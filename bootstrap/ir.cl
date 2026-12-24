@@ -2,6 +2,7 @@
 //
 //   cpu-lang build bootstrap/ir.cl -o ir
 //   ./ir f.cl                      // l'IR, une ligne par fonction : le texte de `cpu-lang ir`
+//   ./ir f.cl --target aarch64     // celui d'aarch64 (ou la ligne `target aarch64` du fichier)
 //
 // Le fichier est lu par parser.cl ; les passes communes (sema.prepared) le récrivent, puis chaque
 // fonction a ses durées de vie (exprs.live_ranges), ses registres (exprs.allocate) et ses
@@ -9,8 +10,9 @@
 // octet (tests/test_bootstrap_ir.py). Ce qu'il ne sait pas encore abaisser est une erreur :
 // `ir : <ce qui manque>` et le code 3, jamais un IR différent.
 //
-// Premier jalon (x86-64) : des fonctions sur des u64, sans appel ni division : paramètres,
-// variables, + - * & | ^ << >>, if / else, while, return.
+// Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
+// if / else, while, break, continue, return ; sur x86-64 les appels aux fonctions du module,
+// sur aarch64 (aarch64.lower, homes.assign) pas encore.
 
 import std.alloc
 import std.array
@@ -37,6 +39,10 @@ const SELF = 0xFFFFFFFFFFFFFFFE    // owner : le registre se montre lui-même (r
 
 // les registres entiers, par numéro (celui du codage x86) : 64 et 32 bits
 fn reg64(r: u64) -> slice<u8> {
+    if (r >= AR) {
+        var a64: slice<u8> = a64_reg(r, 64)
+        return a64
+    }
     var names: slice<u8> = "raxrcxrdxrbxrsprbprsirdir8 r9 r10r11r12r13r14r15"
     var k: u64 = r * 3
     if (names[k + 2] == ' ') {
@@ -76,6 +82,10 @@ fn reg8(r: u64) -> slice<u8> {
 }
 
 fn reg_name(r: u64, bits: u64) -> slice<u8> {
+    if (r >= AR) {
+        var a64: slice<u8> = a64_reg(r, bits)
+        return a64
+    }
     if (bits == 32) {
         var xreg32: slice<u8> = reg32(r)
         return xreg32
@@ -138,6 +148,7 @@ struct M {
     rank: [u64; 256]        // sa place dans l'ordre d'abaissement
     writes: [u64; 256]      // les registres qu'un appel écrit (bits), une fois abaissée
     state: [u64; 256]
+    a64: u64                // 1 : la cible aarch64 (--target aarch64, ou la ligne `target aarch64`)
 }
 
 // les arguments d'un appel, chargés comme une copie parallèle (exprs._load_register_args)
@@ -217,6 +228,20 @@ struct C {
     clobbered: u64          // les registres que ses appels écrivent (bits)
     caller: [u64; 9]        // les registres caller-saved, ceux qu'aucun appel n'écrit d'abord
     spare: u64              // le registre de la variable qui reçoit le résultat, prêtable pendant les arguments
+    a64: u64                // 1 : la cible aarch64 (aarch64.lower)
+    afree: [u64; 8]         // aarch64 : les temporaires libres (x9..x15), le premier pris d'abord
+    nafree: u64
+    asaved: [u64; 10]       // les callee-saved pris (x19...), dans l'ordre
+    nasaved: u64
+    aslots: u64             // les cases du cadre
+    acount: u64             // le compteur des étiquettes (_Fn.count)
+    aframe: u64             // la taille du cadre (0 : aucun)
+    aend: [u64; 32]         // par boucle ouverte : ses étiquettes done et next
+    astep: [u64; 32]
+    acopy: [u64; 64]        // par variable : la source de sa dernière copie, ou NONE (exprs._copies)
+    aarr: [u64; 64]         // par paramètre : son registre d'arrivée (x0...)
+    aints: [u64; 16]        // homes.Pools.ints, dans l'ordre
+    naints: u64
 }
 
 const POOL_BITS = 0xFC7          // rax rcx rdx rsi rdi r8 r9 r10 r11
@@ -453,7 +478,18 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
             if (get(p, k, 2) != 0 || get(p, k, 3) != 0) {
                 unsupported("while avec @vectorize, @threaded ou unroll")
             }
+            var always: bool = a_always(p, get(p, k, 4))   // while (1) : rien à tester d'abord
             var wc: u64 = fold_consts(p, get(p, k, 4))
+            if (always) {
+                set(p, k, 0, N_LOOP)
+                set(p, k, 2, 0)
+                set(p, k, 3, 0)
+                set(p, k, 4, wc)
+                set(p, k, 5, front_block(p, get(p, k, 5)))
+                set(p, k, 6, NIL)
+                k = get(p, k, 7)
+                continue
+            }
             var loop: u64 = node(p, N_LOOP, get(p, k, 1), 0, 0, wc, front_block(p, get(p, k, 5)), 0)
             set(p, k, 0, N_IF)                 // le nœud devient le if : il garde sa place dans la liste
             set(p, k, 2, 0)
@@ -3385,6 +3421,9 @@ fn lower_loop(c: ptr<C>, st: u64) -> u64 {
     }
     body = append(p, body, lower_block(c, get(p, st, 6)))
     c[0].at = NONE                             // le test : à la fin du corps
+    if (a_always(p, get(p, st, 4))) {
+        unsupported("une boucle sans fin (x86)")
+    }
     var cond: u64 = normalize(p, get(p, st, 4), 0)
     var last: u64 = cond
     while (get(p, last, 0) == N_BOOLOP && op_is(p, last, "&&")) {
@@ -4351,6 +4390,8 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
         }
         if (get(p, o, 4) == 1) {
             write_str(w, " size=\"qword\"")
+        } else if (get(p, o, 4) == 2) {
+            write_str(w, " size=\"!\"")
         }
     }
     write_byte(w, ')')
@@ -4408,7 +4449,11 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
         write_str(w, " (BranchInfo nil 1)")
     }
     if (get(p, n, 5) != NONE) {
-        write_str(w, " origin=")
+        if (kd == I_BR0 || kd == I_BR1) {      // après branch : à sa place, sans nom
+            write_byte(w, ' ')
+        } else {
+            write_str(w, " origin=")
+        }
         quoted_ref(p, w, get(p, n, 5))
     }
     var pos: u64 = get(p, n, 6)
@@ -4832,6 +4877,12 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         c[0].weight[v] = 0
     }
     usage(c, body, 1)
+    if (m[0].a64 == 1) {
+        if (shown == 1) {
+            a_function(c, w)
+        }
+        return
+    }
     vec_init(u64, &c[0].greedy)
     c[0].nh = 0
     // sema : une première fois avec un registre gardé libre ; si des calculs en manquent, encore,
@@ -5066,6 +5117,1313 @@ fn written_in(c: ptr<C>, head: u64, pushed: ptr<u64>, popped: ptr<u64>) -> u64 {
     return out
 }
 
+// --- aarch64 (aarch64.lower, homes.assign) -----------------------------------------------------
+//
+// Une sélection à part, comme dans le compilateur Python : trois opérandes, cmp + b.cc, xzr pour
+// zéro, les variables dans les registres que leurs durées de vie laissent (homes.assign), les
+// temporaires x9-x15, x16 et x17 pour une division par une constante.
+
+const AR = 64           // aarch64 : xk est le registre AR + k ; xzr AR + 31, sp AR + 32
+const A_FP = 93
+const A_LR = 94
+const A_ZR = 95
+const A_SP = 96
+const A_X16 = 80
+const A_X17 = 81
+const A_T = 0x10000     // une valeur (_Val) : son registre, | A_T si c'est un temporaire à rendre
+
+fn a64_reg(r: u64, bits: u64) -> slice<u8> {
+    var xs: slice<u8> = "x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10x11x12x13x14x15x16x17x18x19x20x21x22x23x24x25x26x27x28x29x30xzrxsp"
+    var ws: slice<u8> = "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10w11w12w13w14w15w16w17w18w19w20w21w22w23w24w25w26w27w28w29w30wzrwsp"
+    var names: slice<u8> = xs
+    if (bits == 32) {
+        names = ws
+    }
+    var k: u64 = (r - AR) * 3
+    if (names[k + 2] == ' ') {
+        return names[k..k + 2]
+    }
+    return names[k..k + 3]
+}
+
+// --- les instructions --------------------------------------------------------------------------
+
+fn a_put_operand(p: ptr<P>, o: u64) {
+    var kd: u64 = get(p, o, 0)
+    if (kd == O_REG) {
+        var r: u64 = get(p, o, 2)
+        if (r == A_SP) {
+            put_str(p, "sp")
+        } else {
+            var shown: slice<u8> = a64_reg(r, get(p, o, 3))
+            put_str(p, shown)
+        }
+    } else if (kd == O_IMM) {
+        put_byte(p, '#')
+        put_signed(p, get(p, o, 2), get(p, o, 3))
+    } else if (kd == O_LABEL) {
+        put_ref(p, get(p, o, 2))
+    } else {
+        put_byte(p, '[')
+        a_put_operand(p, reg_op(p, get(p, o, 2), 64))
+        var d: u64 = get(p, o, 3)
+        if (d != 0) {
+            put_str(p, ", #")
+            put_signed(p, d, d >> 63)
+        }
+        put_byte(p, ']')
+        if (get(p, o, 4) == 2) {
+            put_byte(p, '!')
+        }
+    }
+}
+
+fn a_instr(c: ptr<C>, kind: u64, mnemonic: slice<u8>, ops: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var mn: u64 = word_ref(p, mnemonic)
+    var lsl: u64 = 0                           // movk x9, #43992, lsl #16
+    if (word_is(mnemonic, "movz") || word_is(mnemonic, "movk") || word_is(mnemonic, "movn")) {
+        lsl = 1
+    }
+    var m: u64 = mark(p)
+    put_ref(p, mn)
+    var o: u64 = ops
+    var k: u64 = 0
+    while (o != NIL) {
+        if (k == 0) {
+            put_byte(p, ' ')
+        } else {
+            put_str(p, ", ")
+        }
+        if (k == 2 && lsl == 1) {
+            put_str(p, "lsl ")
+        }
+        a_put_operand(p, o)
+        k += 1
+        o = get(p, o, 7)
+    }
+    return node(p, kind, c[0].line, mn, since(p, m), ops, c[0].origin, P_NONE)
+}
+
+fn a_emit(c: ptr<C>, mnemonic: slice<u8>, ops: u64) {
+    c[0].out = append(c[0].p, c[0].out, a_instr(c, I_INSTR, mnemonic, ops))
+}
+
+fn a_ops(p: ptr<P>, a: u64, b: u64, d: u64, e: u64) -> u64 {
+    if (e != NIL) {
+        set(p, d, 7, e)
+    }
+    if (d != NIL) {
+        set(p, b, 7, d)
+    }
+    if (b != NIL) {
+        set(p, a, 7, b)
+    }
+    return a
+}
+
+fn a_reg(c: ptr<C>, r: u64) -> u64 {
+    return reg_op(c[0].p, r, 64)
+}
+
+fn a_imm(c: ptr<C>, v: u64) -> u64 {
+    return imm_op(c[0].p, v, 0)
+}
+
+fn a_mem(c: ptr<C>, base: u64, disp: u64, size: u64) -> u64 {
+    return node(c[0].p, O_MEM, 0, base, disp, size, 0, 0)
+}
+
+fn a_lab(c: ptr<C>, l: u64) -> u64 {
+    return node(c[0].p, O_LABEL, 0, l, 0, 0, 0, 0)
+}
+
+fn a_emit2(c: ptr<C>, mnemonic: slice<u8>, a: u64, b: u64) {
+    a_emit(c, mnemonic, a_ops(c[0].p, a, b, NIL, NIL))
+}
+
+fn a_emit3(c: ptr<C>, mnemonic: slice<u8>, a: u64, b: u64, d: u64) {
+    a_emit(c, mnemonic, a_ops(c[0].p, a, b, d, NIL))
+}
+
+fn a_emit4(c: ptr<C>, mnemonic: slice<u8>, a: u64, b: u64, d: u64, e: u64) {
+    a_emit(c, mnemonic, a_ops(c[0].p, a, b, d, e))
+}
+
+fn a_label(c: ptr<C>, what: slice<u8>) -> u64 {
+    c[0].acount += 1
+    return label_ref(c, what, c[0].acount)
+}
+
+fn a_place(c: ptr<C>, l: u64) {
+    c[0].out = append(c[0].p, c[0].out, ir_label(c, l))
+}
+
+// b LABEL, ou ret quand la fonction n'a pas de cadre (_direct_returns)
+fn a_branch(c: ptr<C>, l: u64) {
+    a_emit(c, "b", a_lab(c, l))
+}
+
+// --- les registres -----------------------------------------------------------------------------
+
+fn a_temp(c: ptr<C>) -> u64 {
+    if (c[0].nafree == 0) {
+        c[0].short = 1                         // plus de temporaire : la tentative est abandonnée
+        return AR + 9
+    }
+    var r: u64 = c[0].afree[0]
+    for (var k: u64 = 1; k < c[0].nafree; k += 1) {
+        c[0].afree[k - 1] = c[0].afree[k]
+    }
+    c[0].nafree -= 1
+    return r
+}
+
+fn a_release(c: ptr<C>, v: u64) {
+    if ((v & A_T) == 0 || c[0].nafree == 8) {
+        return
+    }
+    var k: u64 = c[0].nafree
+    while (k > 0) {
+        c[0].afree[k] = c[0].afree[k - 1]
+        k -= 1
+    }
+    c[0].afree[0] = v & 0xFFFF
+    c[0].nafree += 1
+}
+
+fn a_dest(c: ptr<C>, dest: u64) -> u64 {
+    if (dest != NONE) {
+        return dest
+    }
+    return a_temp(c)
+}
+
+fn a_val(r: u64, dest: u64) -> u64 {
+    if (dest == NONE) {
+        return r | A_T
+    }
+    return r
+}
+
+fn a_slot(c: ptr<C>, k: u64) -> u64 {
+    return 16 + 8 * c[0].nasaved + 8 * k
+}
+
+// --- les constantes ----------------------------------------------------------------------------
+
+// un immédiat de orr / and : une suite de uns, tournée, répétée tous les 2, 4... 64 bits
+fn a_logical(value: u64) -> bool {
+    if (value == 0 || value == 0xFFFFFFFFFFFFFFFF) {
+        return 0
+    }
+    var size: u64 = 64
+    var v: u64 = value
+    while (size > 2) {
+        var half: u64 = size / 2
+        var mask: u64 = (1 << half) - 1
+        if ((v & mask) != ((v >> half) & mask)) {
+            break
+        }
+        size = half
+        v = v & mask
+    }
+    var top: u64 = 0
+    if (size < 64) {
+        top = (v & 1) << (size - 1)
+    } else {
+        top = (v & 1) << 63
+    }
+    var flips: u64 = v ^ ((v >> 1) | top)
+    var count: u64 = 0
+    while (flips != 0) {
+        count += flips & 1
+        flips = flips >> 1
+    }
+    return count == 2
+}
+
+fn a_chunk(value: u64, k: u64) -> u64 {
+    return (value >> (16 * k)) & 0xFFFF
+}
+
+// movz, puis un movk par morceau de 16 bits non nul ; un orr pour un motif répété ; movn
+fn a_constant(c: ptr<C>, value: u64, dest: u64) {
+    if (value == 0) {
+        a_emit2(c, "mov", a_reg(c, dest), a_reg(c, A_ZR))
+        return
+    }
+    var nonzero: u64 = 0
+    var notones: u64 = 0
+    var first: u64 = NONE
+    var lowone: u64 = NONE
+    for (var k: u64 = 0; k < 4; k += 1) {
+        var ck: u64 = a_chunk(value, k)
+        if (ck != 0) {
+            nonzero += 1
+            if (first == NONE) {
+                first = k
+            }
+        }
+        if (ck != 0xFFFF) {
+            notones += 1
+            if (lowone == NONE) {
+                lowone = k
+            }
+        }
+    }
+    if (nonzero > 1 && a_logical(value)) {
+        a_emit3(c, "orr", a_reg(c, dest), a_reg(c, A_ZR), a_imm(c, value))
+        return
+    }
+    if (notones < nonzero) {                   // -1, -16 : movn écrit des uns
+        var low: u64 = 0
+        if (lowone != NONE) {
+            low = lowone
+        }
+        var inv: u64 = (a_chunk(value, low) ^ 0xFFFF) & 0xFFFF
+        if (low == 0) {
+            a_emit2(c, "movn", a_reg(c, dest), a_imm(c, inv))
+        } else {
+            a_emit3(c, "movn", a_reg(c, dest), a_imm(c, inv), a_imm(c, 16 * low))
+        }
+        for (var k: u64 = low + 1; k < 4; k += 1) {
+            if (a_chunk(value, k) != 0xFFFF) {
+                a_emit3(c, "movk", a_reg(c, dest), a_imm(c, a_chunk(value, k)), a_imm(c, 16 * k))
+            }
+        }
+        return
+    }
+    if (first == 0) {
+        a_emit2(c, "movz", a_reg(c, dest), a_imm(c, a_chunk(value, 0)))
+    } else {
+        a_emit3(c, "movz", a_reg(c, dest), a_imm(c, a_chunk(value, first)), a_imm(c, 16 * first))
+    }
+    for (var k: u64 = first + 1; k < 4; k += 1) {
+        if (a_chunk(value, k) != 0) {
+            a_emit3(c, "movk", a_reg(c, dest), a_imm(c, a_chunk(value, k)), a_imm(c, 16 * k))
+        }
+    }
+}
+
+// --- les expressions ---------------------------------------------------------------------------
+
+fn a_small(p: ptr<P>, op: u64, rhs: u64) -> bool {
+    if (!is_kind(p, rhs, N_IMM)) {
+        return 0
+    }
+    var o: slice<u8> = text_of(p, op)
+    if (word_is(o, "<<") || word_is(o, ">>")) {
+        return 1
+    }
+    return (word_is(o, "+") || word_is(o, "-")) && get(p, rhs, 3) == 0 && get(p, rhs, 2) < 4096
+}
+
+// les temporaires qu'il faut pour calculer e (Sethi-Ullman) : le côté le plus gourmand d'abord
+fn a_need(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, e, 2))
+        if (v != NONE && c[0].vreg[v] != NONE) {
+            return 0
+        }
+        return 1
+    }
+    if (kd == N_IMM) {
+        if (get(p, e, 2) == 0) {
+            return 0
+        }
+        return 1
+    }
+    if (kd == N_BINOP) {
+        var left: u64 = a_need(c, get(p, e, 4))
+        var right: u64 = 0
+        if (!a_small(p, get(p, e, 2), get(p, e, 5))) {
+            right = a_need(c, get(p, e, 5))
+        }
+        if (left == right) {
+            return left + 1
+        }
+        var most: u64 = left
+        if (right > most) {
+            most = right
+        }
+        if (most < 1) {
+            most = 1
+        }
+        return most
+    }
+    return 1
+}
+
+// la variable u64 (pas un drapeau) que nomme e, ou NONE
+fn a_u64_name(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (!is_kind(p, e, N_NAME)) {
+        return NONE
+    }
+    var v: u64 = vindex(c, get(p, e, 2))
+    if (v == NONE || c[0].vflag[v] == 1) {
+        return NONE
+    }
+    return v
+}
+
+fn a_value(c: ptr<C>, e: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, e, 2))
+        if (v == NONE) {
+            unsupported("un nom qui n'est pas une variable")
+        }
+        var home: u64 = c[0].vreg[v]
+        if (home != NONE) {
+            if (dest != NONE && dest != home) {
+                a_emit2(c, "mov", a_reg(c, dest), a_reg(c, home))
+                return dest
+            }
+            return home
+        }
+        var r: u64 = a_dest(c, dest)
+        a_emit2(c, "ldr", a_reg(c, r), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+        return a_val(r, dest)
+    }
+    if (kd == N_IMM) {
+        var value: u64 = get(p, e, 2)
+        if (value == 0 && dest == NONE) {
+            return A_ZR
+        }
+        var r2: u64 = a_dest(c, dest)
+        a_constant(c, value, r2)
+        return a_val(r2, dest)
+    }
+    if (kd == N_BINOP) {
+        var o: slice<u8> = text_of(p, get(p, e, 2))
+        if (!plain_op(o)) {
+            unsupported("une opération hors du premier jalon")
+        }
+        return a_binop(c, get(p, e, 2), get(p, e, 4), get(p, e, 5), dest)
+    }
+    unsupported("une expression hors du premier jalon (aarch64)")
+    return A_ZR
+}
+
+fn a_mnemonic(c: ptr<C>, op: u64) -> slice<u8> {
+    var o: slice<u8> = text_of(c[0].p, op)
+    var names: slice<u8> = "addsubmuland"
+    if (word_is(o, "+")) {
+        return names[0..3]
+    }
+    if (word_is(o, "-")) {
+        return names[3..6]
+    }
+    if (word_is(o, "*")) {
+        return names[6..9]
+    }
+    if (word_is(o, "&")) {
+        return names[9..12]
+    }
+    var more: slice<u8> = "orreorlsllsrudiv"
+    if (word_is(o, "|")) {
+        return more[0..3]
+    }
+    if (word_is(o, "^")) {
+        return more[3..6]
+    }
+    if (word_is(o, "<<")) {
+        return more[6..9]
+    }
+    if (word_is(o, ">>")) {
+        return more[9..12]
+    }
+    return more[12..16]
+}
+
+// (x << a) | (x >> b), a + b = 64 : x tourné à droite de b (exprs.rotation)
+fn a_rotation(c: ptr<C>, lhs: u64, rhs: u64, count: ptr<u64>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var left: u64 = lhs
+    var right: u64 = rhs
+    if (is_kind(p, left, N_BINOP) && op_is(p, left, ">>")) {
+        left = rhs
+        right = lhs
+    }
+    if (!is_kind(p, left, N_BINOP) || !op_is(p, left, "<<") || !is_kind(p, right, N_BINOP) || !op_is(p, right, ">>")) {
+        return NONE
+    }
+    var x: u64 = get(p, left, 4)
+    var y: u64 = get(p, right, 4)
+    var a: u64 = get(p, left, 5)
+    var b: u64 = get(p, right, 5)
+    if (!is_kind(p, x, N_NAME) || !is_kind(p, y, N_NAME) || !is_kind(p, a, N_IMM) || !is_kind(p, b, N_IMM)) {
+        return NONE
+    }
+    if (!same_text(p, get(p, x, 2), get(p, y, 2)) || get(p, a, 3) != 0 || get(p, b, 3) != 0) {
+        return NONE
+    }
+    var av: u64 = get(p, a, 2)
+    var bv: u64 = get(p, b, 2)
+    if (av == 0 || bv == 0 || av >= 64 || bv >= 64 || av + bv != 64) {
+        return NONE
+    }
+    count[0] = bv
+    return x
+}
+
+fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var o: slice<u8> = text_of(p, op)
+    if (word_is(o, "*")) {                     // x * 2^k : lsl
+        var k: u64 = log2_of(p, rhs)
+        if (k > 0 && k < 64) {
+            return a_binop(c, word_ref(p, "<<"), lhs, imm_node(p, k, 0), dest)
+        }
+        k = log2_of(p, lhs)
+        if (k > 0 && k < 64) {
+            return a_binop(c, word_ref(p, "<<"), rhs, imm_node(p, k, 0), dest)
+        }
+    }
+    var divides: u64 = 0
+    if (word_is(o, "/") || word_is(o, "%")) {
+        divides = 1
+    }
+    if (divides == 1 && is_kind(p, rhs, N_IMM) && get(p, rhs, 3) == 0 && get(p, rhs, 2) != 0) {
+        return a_divide_by_constant(c, op, lhs, get(p, rhs, 2), dest)
+    }
+    if (word_is(o, "&") && is_kind(p, rhs, N_IMM) && get(p, rhs, 3) == 0) {   // ubfx
+        var mask: u64 = get(p, rhs, 2)
+        var n: u64 = 0
+        while (n < 64 && (mask >> n) != 0) {
+            n += 1
+        }
+        if (mask != 0 && n < 64 && mask == (1 << n) - 1) {
+            var src: u64 = lhs
+            var from: u64 = 0
+            var ok: u64 = 1
+            if (is_kind(p, lhs, N_BINOP) && op_is(p, lhs, ">>") && is_kind(p, get(p, lhs, 5), N_IMM)) {
+                var by: u64 = get(p, lhs, 5)
+                var kv: u64 = get(p, by, 2)
+                if (get(p, by, 3) != 0 || kv == 0 || kv >= 64 || kv + n > 64) {
+                    ok = 0
+                } else {
+                    src = get(p, lhs, 4)
+                    from = kv
+                }
+            }
+            if (ok == 1) {
+                var a: u64 = a_value(c, src, NONE)
+                a_release(c, a)
+                var out: u64 = a_dest(c, dest)
+                a_emit4(c, "ubfx", a_reg(c, out), a_reg(c, a & 0xFFFF), a_imm(c, from), a_imm(c, n))
+                return a_val(out, dest)
+            }
+        }
+    }
+    if (word_is(o, "|")) {
+        var bv: u64 = 0
+        var x: u64 = a_rotation(c, lhs, rhs, &bv)
+        if (x != NONE && a_u64_name(c, x) != NONE) {
+            var rx: u64 = a_value(c, x, NONE)
+            a_release(c, rx)
+            var out2: u64 = a_dest(c, dest)
+            a_emit3(c, "ror", a_reg(c, out2), a_reg(c, rx & 0xFFFF), a_imm(c, bv))
+            return a_val(out2, dest)
+        }
+        var whole: u64 = node(p, N_BINOP, 0, op, 0, lhs, rhs, 0)
+        if (turning(p, whole)) {               // une rotation par une variable : ror (rorv)
+            var main: u64 = lhs
+            var other: u64 = rhs
+            if (!turning_way(p, lhs, rhs)) {
+                main = rhs
+                other = lhs
+            }
+            var tx: u64 = get(p, main, 4)
+            var tk: u64 = masked63(p, get(p, main, 5))
+            if (a_u64_name(c, tx) != NONE && is_kind(p, tk, N_NAME) && vindex(c, get(p, tk, 2)) != NONE) {
+                var ta: u64 = a_value(c, tx, NONE)
+                var tb: u64 = a_value(c, tk, NONE)
+                var count: u64 = tb & 0xFFFF
+                if (op_is(p, main, "<<")) {    // à gauche : de l'opposé
+                    count = a_temp(c)
+                    a_emit3(c, "sub", a_reg(c, count), a_reg(c, A_ZR), a_reg(c, tb & 0xFFFF))
+                    a_release(c, count | A_T)
+                }
+                a_release(c, ta)
+                a_release(c, tb)
+                var out3: u64 = a_dest(c, dest)
+                a_emit3(c, "ror", a_reg(c, out3), a_reg(c, ta & 0xFFFF), a_reg(c, count))
+                return a_val(out3, dest)
+            }
+        }
+    }
+    if (a_small(p, op, rhs)) {                 // add x9, x19, #1 / lsl x9, x19, #3
+        var sa: u64 = a_value(c, lhs, NONE)
+        a_release(c, sa)
+        var out4: u64 = a_dest(c, dest)
+        var amount: u64 = get(p, rhs, 2)
+        if (word_is(o, "<<") || word_is(o, ">>")) {
+            amount = amount & 63
+        }
+        var mn: slice<u8> = a_mnemonic(c, op)
+        a_emit3(c, mn, a_reg(c, out4), a_reg(c, sa & 0xFFFF), a_imm(c, amount))
+        return a_val(out4, dest)
+    }
+    var va: u64 = 0
+    var vb: u64 = 0
+    if (a_need(c, rhs) > a_need(c, lhs)) {
+        vb = a_value(c, rhs, NONE)
+        va = a_value(c, lhs, NONE)
+    } else {
+        va = a_value(c, lhs, NONE)
+        vb = a_value(c, rhs, NONE)
+    }
+    a_release(c, va)
+    a_release(c, vb)
+    var out5: u64 = a_dest(c, dest)
+    var ra: u64 = va & 0xFFFF
+    var rb: u64 = vb & 0xFFFF
+    if (word_is(o, "%")) {                     // a - (a / b) * b
+        a_emit3(c, "udiv", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
+        a_emit4(c, "msub", a_reg(c, out5), a_reg(c, A_X16), a_reg(c, rb), a_reg(c, ra))
+    } else {
+        var mn2: slice<u8> = a_mnemonic(c, op)
+        a_emit3(c, mn2, a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+    }
+    return a_val(out5, dest)
+}
+
+// a / d, a % d sans udiv : lsr et and par une puissance de deux, sinon le nombre magique
+fn a_divide_by_constant(c: ptr<C>, op: u64, lhs: u64, d: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var rem: u64 = 0
+    var o: slice<u8> = text_of(p, op)
+    if (word_is(o, "%")) {
+        rem = 1
+    }
+    var pow2: u64 = 0
+    if ((d & (d - 1)) == 0) {
+        pow2 = 1
+    }
+    if (pow2 == 1 && rem == 1) {
+        return a_binop(c, word_ref(p, "&"), lhs, imm_node(p, d - 1, 0), dest)
+    }
+    var a: u64 = a_value(c, lhs, NONE)
+    a_release(c, a)
+    var out: u64 = a_dest(c, dest)
+    var ra: u64 = a & 0xFFFF
+    if (pow2 == 1) {
+        var k: u64 = 0
+        while ((d >> k) != 1) {
+            k += 1
+        }
+        a_emit3(c, "lsr", a_reg(c, out), a_reg(c, ra), a_imm(c, k))
+        return a_val(out, dest)
+    }
+    var q: u64 = out
+    if (rem == 1) {
+        q = A_X16
+    }
+    var m: u64 = 0
+    var shift: u64 = 0
+    var fixup: u64 = magic_divisor(d, &m, &shift)
+    a_constant(c, m, A_X16)
+    if (fixup == 1) {                          // t = high(a * m), q = (((a - t) >> 1) + t) >> (p - 1)
+        a_emit3(c, "umulh", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, A_X16))
+        a_emit3(c, "sub", a_reg(c, A_X17), a_reg(c, ra), a_reg(c, A_X16))
+        a_emit3(c, "lsr", a_reg(c, A_X17), a_reg(c, A_X17), a_imm(c, 1))
+        a_emit3(c, "add", a_reg(c, q), a_reg(c, A_X17), a_reg(c, A_X16))
+        shift -= 1
+    } else {
+        a_emit3(c, "umulh", a_reg(c, q), a_reg(c, ra), a_reg(c, A_X16))
+    }
+    if (shift != 0) {
+        a_emit3(c, "lsr", a_reg(c, q), a_reg(c, q), a_imm(c, shift))
+    }
+    if (rem == 1) {                            // a - q * d
+        a_constant(c, d, A_X17)
+        a_emit4(c, "msub", a_reg(c, out), a_reg(c, q), a_reg(c, A_X17), a_reg(c, ra))
+    }
+    return a_val(out, dest)
+}
+
+// --- les conditions ----------------------------------------------------------------------------
+
+// b.cc d'une comparaison non signée ; inverse : la condition contraire
+fn a_cc(op: slice<u8>, inverse: u64) -> slice<u8> {
+    var ops: slice<u8> = "==!=< <=> >="
+    var direct: slice<u8> = "b.eqb.neb.lob.lsb.hib.hs"
+    var inverted: slice<u8> = "b.neb.eqb.hsb.hib.lsb.lo"
+    var names: slice<u8> = direct
+    if (inverse == 1) {
+        names = inverted
+    }
+    for (var k: u64 = 0; k < 6; k += 1) {
+        var n: u64 = 2
+        if (ops[k * 2 + 1] == ' ') {
+            n = 1
+        }
+        if (op.len == n && op[0] == ops[k * 2] && (n == 1 || op[1] == ops[k * 2 + 1])) {
+            return names[k * 4..k * 4 + 4]
+        }
+    }
+    unsupported("une comparaison inconnue")
+    return names[0..4]
+}
+
+// cmp des deux côtés
+fn a_compare(c: ptr<C>, e: u64) {
+    var p: ptr<P> = c[0].p
+    var rhs: u64 = get(p, e, 5)
+    var a: u64 = a_value(c, get(p, e, 4), NONE)
+    if (is_kind(p, rhs, N_IMM) && get(p, rhs, 3) == 0 && get(p, rhs, 2) < 4096) {
+        if ((a & 0xFFFF) == A_ZR) {            // le registre 31 est sp dans cmp #imm
+            a = a_temp(c) | A_T
+            a_emit2(c, "mov", a_reg(c, a & 0xFFFF), a_reg(c, A_ZR))
+        }
+        a_emit2(c, "cmp", a_reg(c, a & 0xFFFF), a_imm(c, get(p, rhs, 2)))
+        a_release(c, a)
+        return
+    }
+    var b: u64 = a_value(c, rhs, NONE)
+    a_emit2(c, "cmp", a_reg(c, a & 0xFFFF), a_reg(c, b & 0xFFFF))
+    a_release(c, a)
+    a_release(c, b)
+}
+
+fn a_text(p: ptr<P>, e: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_expr(p, e)
+    return since(p, m)
+}
+
+// saute à target quand e vaut when ; && et || s'arrêtent dès que le résultat est connu
+fn a_jump(c: ptr<C>, e: u64, target: u64, when: u64, branch: u64) {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NOT) {
+        a_jump(c, get(p, e, 4), target, 1 - when, branch)
+        return
+    }
+    if (kd == N_BOOLOP) {
+        var both: u64 = 0
+        if (op_is(p, e, "&&")) {
+            both = 1
+        }
+        if (both == when) {                    // les deux doivent tenir (&& vrai, || faux)
+            var skip: u64 = a_label(c, "skip")
+            a_jump(c, get(p, e, 4), skip, 1 - when, branch)
+            a_jump(c, get(p, e, 5), target, when, branch)
+            a_place(c, skip)
+        } else {
+            a_jump(c, get(p, e, 4), target, when, branch)
+            a_jump(c, get(p, e, 5), target, when, branch)
+        }
+        return
+    }
+    if (kd != N_COND) {
+        unsupported("une condition hors du premier jalon")
+    }
+    if (get(p, e, 6) != 0) {
+        unsupported("une comparaison signée")
+    }
+    c[0].line = get(p, e, 1)
+    c[0].origin = a_text(p, e)
+    var kind: u64 = I_INSTR
+    if (branch == 1) {
+        kind = I_BR0
+        if (when == 1) {
+            kind = I_BR1
+        }
+    }
+    var op: slice<u8> = text_of(p, get(p, e, 2))
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    var zero: u64 = 0
+    if ((word_is(op, "==") || word_is(op, "!=")) && is_kind(p, rhs, N_IMM) && get(p, rhs, 2) == 0) {
+        zero = 1
+    }
+    if (zero == 1 && !is_kind(p, lhs, N_IMM)) {  // cbz / cbnz : ni cmp, ni drapeaux
+        var a: u64 = a_value(c, lhs, NONE)
+        a_release(c, a)
+        var eq: u64 = 0
+        if (word_is(op, "==")) {
+            eq = 1
+        }
+        var mnemonic: slice<u8> = "cbnz"
+        if (eq == when) {
+            mnemonic = "cbz"
+        }
+        var mn: u64 = word_ref(p, mnemonic)
+        var m: u64 = mark(p)
+        put_ref(p, mn)
+        put_byte(p, ' ')
+        a_put_operand(p, a_reg(c, a & 0xFFFF))
+        put_str(p, ", ")
+        put_ref(p, target)
+        var text: u64 = since(p, m)
+        var ops: u64 = a_ops(p, a_lab(c, target), a_reg(c, a & 0xFFFF), NIL, NIL)
+        c[0].out = append(p, c[0].out, node(p, kind, c[0].line, mn, text, ops, c[0].origin, P_NONE))
+        return
+    }
+    a_compare(c, e)
+    var inverse: u64 = 1 - when
+    var bname: slice<u8> = a_cc(op, inverse)
+    c[0].out = append(p, c[0].out, a_instr(c, kind, bname, a_lab(c, target)))
+}
+
+// une comparaison de deux constantes qui tient (syntax.is_always)
+fn a_always(p: ptr<P>, e: u64) -> bool {
+    if (get(p, e, 0) != N_COND || !is_kind(p, get(p, e, 4), N_IMM) || !is_kind(p, get(p, e, 5), N_IMM)) {
+        return 0
+    }
+    var l: u64 = get(p, e, 4)
+    var r: u64 = get(p, e, 5)
+    var lneg: u64 = get(p, l, 3)
+    var rneg: u64 = get(p, r, 3)
+    var less: u64 = 0                          // l < r
+    if (lneg != rneg) {
+        less = lneg
+    } else if (get(p, l, 2) < get(p, r, 2)) {
+        less = 1
+    }
+    var equal: u64 = 0
+    if (lneg == rneg && get(p, l, 2) == get(p, r, 2)) {
+        equal = 1
+    }
+    var op: slice<u8> = text_of(p, get(p, e, 2))
+    if (word_is(op, "==")) {
+        return equal == 1
+    }
+    if (word_is(op, "!=")) {
+        return equal == 0
+    }
+    if (word_is(op, "<")) {
+        return less == 1
+    }
+    if (word_is(op, "<=")) {
+        return less == 1 || equal == 1
+    }
+    if (word_is(op, ">")) {
+        return less == 0 && equal == 0
+    }
+    return less == 0
+}
+
+// --- les instructions du langage ---------------------------------------------------------------
+
+// str(stmt)
+fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
+    var m: u64 = mark(p)
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_VARDECL) {
+        put_str(p, "var ")
+        put_ref(p, get(p, st, 2))
+        put_str(p, ": ")
+        put_ref(p, get(p, st, 3))
+        if (get(p, st, 4) != NIL) {
+            put_str(p, " = ")
+            put_expr(p, get(p, st, 4))
+        }
+    } else if (kd == N_ASSIGN) {
+        put_expr(p, get(p, st, 4))
+        put_byte(p, ' ')
+        put_ref(p, get(p, st, 2))
+        put_str(p, "= ")
+        put_expr(p, get(p, st, 5))
+    } else if (kd == N_RETURN) {
+        if (get(p, st, 4) == NIL) {
+            put_str(p, "return")
+        } else {
+            put_str(p, "return ")
+            put_expr(p, get(p, st, 4))
+        }
+    } else if (kd == N_BREAK) {
+        put_str(p, "break")
+    } else if (kd == N_CONTINUE) {
+        put_str(p, "continue")
+    }
+    return since(p, m)
+}
+
+fn a_store(c: ptr<C>, v: u64, e: u64) {
+    var home: u64 = c[0].vreg[v]
+    if (home != NONE) {
+        var got: u64 = a_value(c, e, home)
+        if ((got & 0xFFFF) != home) {
+            a_emit2(c, "mov", a_reg(c, home), a_reg(c, got & 0xFFFF))
+        }
+        return
+    }
+    var r: u64 = a_temp(c)
+    a_value(c, e, r)
+    a_emit2(c, "str", a_reg(c, r), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+    a_release(c, r | A_T)
+}
+
+fn a_block(c: ptr<C>, head: u64) {
+    var k: u64 = head
+    while (k != NIL) {
+        a_statement(c, k)
+        k = get(c[0].p, k, 7)
+    }
+}
+
+fn a_statement(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, st, 0)
+    c[0].line = get(p, st, 1)
+    if (kd == N_IF || kd == N_LOOP) {
+        c[0].origin = word_ref(p, "")
+    } else {
+        c[0].origin = a_stmt_text(p, st)
+    }
+    if (kd == N_VARDECL) {
+        if (get(p, st, 4) != NIL) {
+            a_store(c, vindex(c, get(p, st, 2)), get(p, st, 4))
+        }
+    } else if (kd == N_ASSIGN) {
+        var target: u64 = get(p, st, 4)
+        if (!is_kind(p, target, N_NAME)) {
+            unsupported("une affectation hors du premier jalon")
+        }
+        var v: u64 = vindex(c, get(p, target, 2))
+        var aop: slice<u8> = text_of(p, get(p, st, 2))
+        if (aop.len == 0) {
+            a_store(c, v, get(p, st, 5))
+        } else {
+            a_store(c, v, node(p, N_BINOP, get(p, st, 1), get(p, st, 2), 0, target, get(p, st, 5), 0))
+        }
+    } else if (kd == N_RETURN) {
+        if (get(p, st, 4) != NIL) {
+            a_value(c, get(p, st, 4), AR)
+        }
+        if (c[0].aframe == 0) {                // pas d'épilogue à partager : ret sur place
+            a_emit(c, "ret", NIL)
+        } else {
+            a_branch(c, label_ret(c))
+        }
+    } else if (kd == N_IF) {
+        var other: u64 = a_label(c, "else")
+        var end: u64 = a_label(c, "end")
+        var orelse: u64 = get(p, st, 6)
+        var target2: u64 = end
+        if (orelse != NIL) {
+            target2 = other
+        }
+        a_jump(c, get(p, st, 4), target2, 0, 1)
+        a_block(c, get(p, st, 5))
+        if (orelse != NIL) {
+            a_branch(c, end)
+            a_place(c, other)
+            a_block(c, orelse)
+        }
+        a_place(c, end)
+    } else if (kd == N_LOOP) {
+        a_loop(c, st)
+    } else if (kd == N_BREAK || kd == N_CONTINUE) {
+        if (c[0].depth == 0) {
+            unsupported("break hors d'une boucle")
+        }
+        if (kd == N_BREAK) {
+            a_branch(c, c[0].aend[c[0].depth - 1])
+        } else {
+            a_branch(c, c[0].astep[c[0].depth - 1])
+        }
+    } else {
+        unsupported("une instruction hors du premier jalon (aarch64)")
+    }
+}
+
+fn label_ret(c: ptr<C>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: u64 = mark(p)
+    put_str(p, ".L")
+    put_ref(p, c[0].fname)
+    put_str(p, "_ret")
+    return since(p, m)
+}
+
+// un IrLoop : son corps, puis le test qui revient à son début
+fn a_loop(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var top: u64 = a_label(c, "loop")
+    var step: u64 = a_label(c, "next")
+    var end: u64 = a_label(c, "done")
+    var outer: u64 = c[0].out
+    c[0].out = NIL
+    if (c[0].depth == 32) {
+        unsupported("plus de 32 boucles imbriquées")
+    }
+    c[0].aend[c[0].depth] = end
+    c[0].astep[c[0].depth] = step
+    c[0].depth += 1
+    a_block(c, get(p, st, 5))
+    c[0].depth -= 1
+    a_place(c, step)
+    a_block(c, get(p, st, 6))
+    var cond: u64 = get(p, st, 4)
+    if (a_always(p, cond)) {                   // quitté par return ou break : un saut sans condition
+        var at: u64 = get(p, cond, 1)
+        if (at == 0) {
+            at = get(p, st, 1)
+        }
+        if (at != 0) {
+            c[0].line = at
+        }
+        c[0].origin = word_ref(p, "début de boucle")
+        a_branch(c, top)
+    } else {
+        a_jump(c, cond, top, 1, 0)
+    }
+    var inner: u64 = c[0].out
+    c[0].out = outer
+    var line: u64 = get(p, st, 1)
+    if (line == 0) {
+        line = c[0].line
+    }
+    c[0].out = append(p, c[0].out, node(p, I_LOOP, line, top, 0, inner, 0, 0))
+    a_place(c, end)
+}
+
+// --- les registres des variables (homes.assign) ------------------------------------------------
+
+// vivantes quelque part en même temps ; `var b = a`, a morte là : le même registre
+fn a_meet(c: ptr<C>, a: u64, b: u64) -> bool {
+    var lo: u64 = 0
+    var hi: u64 = 0
+    var n: u64 = pieces_meet(c, a, b, &lo, &hi)
+    if (n == 1 && lo == hi) {
+        if (ends_at(c, a, lo) && starts_at(c, b, lo) && c[0].acopy[b] == a) {
+            return 0
+        }
+        if (ends_at(c, b, lo) && starts_at(c, a, lo) && c[0].acopy[a] == b) {
+            return 0
+        }
+    }
+    return n != 0
+}
+
+fn a_taken(c: ptr<C>, r: u64) -> bool {
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == r) {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn a_arrives(c: ptr<C>, r: u64) -> bool {
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 1 && c[0].aarr[v] == r) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// les registres que v peut prendre, le moins cher d'abord (homes.assign : choices)
+fn a_choices(c: ptr<C>, v: u64, out: slice<u64>) -> u64 {
+    var n: u64 = 0
+    if (c[0].vparam[v] == 1) {                 // déplacé à l'entrée : les autres sont encore où ils arrivent
+        var own: u64 = c[0].aarr[v]
+        for (var k: u64 = 0; k < c[0].naints; k += 1) {
+            if (c[0].aints[k] == own) {
+                out[n] = own
+                n += 1
+            }
+        }
+        for (var k: u64 = 0; k < c[0].naints; k += 1) {
+            var r: u64 = c[0].aints[k]
+            if (r != own && !a_arrives(c, r)) {
+                out[n] = r
+                n += 1
+            }
+        }
+    } else {
+        for (var k: u64 = 0; k < c[0].naints; k += 1) {
+            out[n] = c[0].aints[k]
+            n += 1
+        }
+    }
+    for (var pass: u64 = 0; pass < 2; pass += 1) {   // un registre déjà sauvé avant un nouveau
+        for (var k: u64 = 19; k < 29; k += 1) {
+            var used: u64 = 0
+            if (a_taken(c, AR + k)) {
+                used = 1
+            }
+            if (used == 1 - pass) {
+                out[n] = AR + k
+                n += 1
+            }
+        }
+    }
+    return n
+}
+
+// un registre à chacune, dans cet ordre ; les variables qui n'en ont pas eu (bits)
+fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        c[0].vreg[v] = NONE
+    }
+    var failed: u64 = 0
+    var ch: [u64; 64]
+    for (var i: u64 = 0; i < names.len; i += 1) {
+        var v: u64 = names[i]
+        var busy: u64 = 0
+        for (var o: u64 = 0; o < c[0].nv; o += 1) {
+            if (c[0].vreg[o] != NONE && a_meet(c, o, v)) {
+                busy = busy | (1 << (c[0].vreg[o] - AR))
+            }
+        }
+        var n: u64 = a_choices(c, v, ch[..])
+        var hint: u64 = NONE
+        if (c[0].acopy[v] != NONE) {
+            hint = c[0].vreg[c[0].acopy[v]]
+        }
+        var chosen: u64 = NONE
+        for (var k: u64 = 0; k < n; k += 1) {
+            if ((busy & (1 << (ch[k] - AR))) == 0) {
+                if (chosen == NONE) {
+                    chosen = ch[k]
+                }
+                if (ch[k] == hint) {
+                    chosen = hint
+                    break
+                }
+            }
+        }
+        if (chosen == NONE) {
+            failed = failed | (1 << v)
+        } else {
+            c[0].vreg[v] = chosen
+        }
+    }
+    return failed
+}
+
+fn a_assign(c: ptr<C>, spare: u64) {
+    var p: ptr<P> = c[0].p
+    var body: u64 = get(p, c[0].f, 5)
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        var last: u64 = NONE
+        var all: u64 = 0
+        copy_of(c, body, v, &last, &all)
+        c[0].acopy[v] = last
+    }
+    // une feuille : les paramètres restent où ils arrivent, sauf dans x0 qui rend le résultat
+    var taken: u64 = 0                         // les registres d'arrivée (bits sur k)
+    var np: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        c[0].aarr[v] = NONE
+        if (c[0].vparam[v] == 1) {
+            if (np == 8) {
+                unsupported("plus de 8 paramètres entiers (la pile)")
+            }
+            c[0].aarr[v] = AR + np
+            taken = taken | (1 << np)
+            np += 1
+        }
+    }
+    var results: u64 = 0
+    if (c[0].has_ret == 1) {
+        results = 1
+    }
+    c[0].naints = 0
+    var k: u64 = 9
+    while (k > 0) {                            // leaf_pool (x0..x7, x8) à l'envers
+        k -= 1
+        if ((taken & (1 << k)) == 0 && (results & (1 << k)) == 0) {
+            c[0].aints[c[0].naints] = AR + k
+            c[0].naints += 1
+        }
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) { // arg_homes
+        if (c[0].aarr[v] != NONE && (results & (1 << (c[0].aarr[v] - AR))) == 0) {
+            c[0].aints[c[0].naints] = c[0].aarr[v]
+            c[0].naints += 1
+        }
+    }
+    if (spare == 2) {                          // x15, x14 : des temporaires sinon
+        c[0].aints[c[0].naints] = AR + 15
+        c[0].aints[c[0].naints + 1] = AR + 14
+        c[0].naints += 2
+    }
+    var order: [u64; 64]
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        order[v] = v
+    }
+    var failed: u64 = a_color(c, order[0..c[0].nv])
+    if (failed != 0) {                         // les plus utilisées d'abord
+        for (var i: u64 = 1; i < c[0].nv; i += 1) {
+            var x: u64 = order[i]
+            var j: u64 = i
+            while (j > 0 && c[0].weight[order[j - 1]] < c[0].weight[x]) {
+                order[j] = order[j - 1]
+                j -= 1
+            }
+            order[j] = x
+        }
+        failed = a_color(c, order[0..c[0].nv])
+    }
+    c[0].aslots = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        c[0].slot[v] = NONE
+        if (c[0].vreg[v] == NONE) {
+            c[0].slot[v] = c[0].aslots
+            c[0].aslots += 1
+        }
+    }
+    c[0].nasaved = 0
+    for (var r: u64 = 19; r < 29; r += 1) {
+        if (a_taken(c, AR + r)) {
+            c[0].asaved[c[0].nasaved] = AR + r
+            c[0].nasaved += 1
+        }
+    }
+    c[0].nafree = 0
+    for (var r: u64 = 9; r < 16; r += 1) {
+        if (!a_taken(c, AR + r)) {
+            c[0].afree[c[0].nafree] = AR + r
+            c[0].nafree += 1
+        }
+    }
+}
+
+// --- une fonction ------------------------------------------------------------------------------
+
+fn a_attempt(c: ptr<C>, spare: u64) {
+    var p: ptr<P> = c[0].p
+    var f: u64 = c[0].f
+    a_assign(c, spare)
+    var end: u64 = a_slot(c, c[0].aslots)
+    var frame: u64 = (end + 15) / 16 * 16
+    if (end == 16) {                           // une feuille sans rien dans le cadre : pas de cadre
+        frame = 0
+    }
+    c[0].aframe = frame
+    c[0].acount = 0
+    c[0].depth = 0
+    c[0].short = 0
+    c[0].out = NIL
+    c[0].line = get(p, f, 1)
+    c[0].origin = word_ref(p, "")
+    if (frame != 0 && frame <= 504) {
+        a_emit3(c, "stp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0 - frame, 2))
+    } else if (frame != 0) {
+        a_emit3(c, "sub", a_reg(c, A_SP), a_reg(c, A_SP), a_imm(c, frame))
+        a_emit3(c, "stp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0, 0))
+    }
+    if (frame != 0) {
+        a_emit2(c, "mov", a_reg(c, A_FP), a_reg(c, A_SP))
+    }
+    a_saves(c, "stp", "str")
+    for (var v: u64 = 0; v < c[0].nv; v += 1) { // chaque paramètre chez lui
+        if (c[0].vparam[v] == 0) {
+            continue
+        }
+        var src: u64 = c[0].aarr[v]
+        if (c[0].vreg[v] != NONE) {
+            if (c[0].vreg[v] != src) {
+                a_emit2(c, "mov", a_reg(c, c[0].vreg[v]), a_reg(c, src))
+            }
+        } else {
+            a_emit2(c, "str", a_reg(c, src), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+        }
+    }
+    a_block(c, get(p, f, 5))
+    a_place(c, label_ret(c))
+    c[0].line = get(p, f, 1)
+    c[0].origin = word_ref(p, "")
+    a_saves(c, "ldp", "ldr")
+    if (frame != 0 && frame <= 504) {
+        a_emit4(c, "ldp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0, 0), a_imm(c, frame))
+    } else if (frame != 0) {
+        a_emit3(c, "ldp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0, 0))
+        a_emit3(c, "add", a_reg(c, A_SP), a_reg(c, A_SP), a_imm(c, frame))
+    }
+    a_emit(c, "ret", NIL)
+}
+
+// les callee-saved par paires : stp x19, x20, [sp, #16]
+fn a_saves(c: ptr<C>, pair: slice<u8>, one: slice<u8>) {
+    for (var k: u64 = 0; k < c[0].nasaved; k += 2) {
+        var at: u64 = a_mem(c, A_SP, 16 + 8 * k, 0)
+        if (k + 1 < c[0].nasaved) {
+            a_emit3(c, pair, a_reg(c, c[0].asaved[k]), a_reg(c, c[0].asaved[k + 1]), at)
+        } else {
+            a_emit2(c, one, a_reg(c, c[0].asaved[k]), at)
+        }
+    }
+}
+
+fn a_function(c: ptr<C>, w: ptr<Writer>) {
+    var p: ptr<P> = c[0].p
+    var f: u64 = c[0].f
+    if (c[0].calling == 1) {
+        unsupported("un appel (aarch64)")
+    }
+    var body: u64 = get(p, f, 5)
+    if (!ends(p, body) && c[0].has_ret == 1) {
+        unsupported("une fonction qui rend un u64 sans return à la fin")
+    }
+    a_attempt(c, 2)                            // aarch64.lower_module : spare 2, puis 0
+    if (c[0].short == 1) {
+        a_attempt(c, 0)
+    }
+    if (c[0].short == 1) {
+        unsupported("plus de registre libre pour un résultat intermédiaire")
+    }
+    write_str(w, "(IrFunction ")
+    quoted_ref(p, w, c[0].fname)
+    write_byte(w, ' ')
+    write_u64(w, get(p, f, 1))
+    var np: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 0) {
+            continue
+        }
+        if (np == 0) {
+            write_str(w, " [")
+        } else {
+            write_byte(w, ' ')
+        }
+        np += 1
+        write_byte(w, '[')
+        quoted_ref(p, w, c[0].vname[v])
+        write_byte(w, ' ')
+        var home: u64 = c[0].vreg[v]
+        if (home == NONE) {
+            home = c[0].aarr[v]
+        }
+        var rn: slice<u8> = a64_reg(home, 64)
+        quoted_str(w, rn)
+        write_byte(w, ']')
+    }
+    if (np > 0) {
+        write_byte(w, ']')
+    }
+    var ret: u64 = get(p, f, 3)
+    if (ret != NONE) {
+        write_str(w, " ret=")
+        quoted_ref(p, w, ret)
+    }
+    write_str(w, " body=")
+    dump_nodes(p, w, c[0].out)
+    write_str(w, ")\n")
+}
+
+// un argument (terminé par 0) vaut-il word ?
+fn arg_is(a: ptr<u8>, word: slice<u8>) -> bool {
+    for (var k: u64 = 0; k < word.len; k += 1) {
+        if (a[k] != word[k]) {
+            return 0
+        }
+    }
+    return a[word.len] == 0
+}
+
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (argc < 2) {
         eprint("ir : un fichier\n")
@@ -5098,6 +6456,26 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var ms: M
     var m: ptr<M> = &ms
     m[0].n = fns.len
+    m[0].a64 = 0
+    if (p.target != NONE) {
+        var tt: slice<u8> = text_of(&p, p.target)
+        if (word_is(tt, "aarch64")) {
+            m[0].a64 = 1
+        }
+    }
+    var debug: u64 = 0
+    var na: u64 = u64(argc)
+    for (var k: u64 = 2; k < na; k += 1) {
+        if (arg_is(argv[k], "--target") && k + 1 < na) {
+            m[0].a64 = 0
+            if (arg_is(argv[k + 1], "aarch64")) {
+                m[0].a64 = 1
+            }
+            k += 1
+        } else {
+            debug = 1
+        }
+    }
     for (var j: u64 = 0; j < fns.len; j += 1) {
         prepare(&p, m, j, fns[j])
     }
@@ -5114,13 +6492,13 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     for (var j: u64 = 0; j < fns.len; j += 1) {
-        var debug: u64 = 0
-        if (argc > 2) {
-            debug = 1
-        }
         lower_function(&p, m, j, &w, 1, debug)
     }
-    write_str(&w, "target=\"x86_64\"\n")
+    if (m[0].a64 == 1) {
+        write_str(&w, "target=\"aarch64\"\n")
+    } else {
+        write_str(&w, "target=\"x86_64\"\n")
+    }
     writer_flush(&w)
     return 0
 }
