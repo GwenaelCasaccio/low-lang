@@ -8246,12 +8246,14 @@ chacun d'eux est exactement une suite de lexèmes atomiques : les deux découpen
 mêmes endroits.
 
 Sur le corpus (926 Ko, 211 000 lexèmes), `lex` met 0,02 s, `lexemes.py` 0,31 s, et le seul
-lexeur de lark 0,69 s. Ce qui a manqué au langage :
-- une expression booléenne dans un `return` ;
-- un appel ou un indice après `&&` ou `||` dans une condition : on calcule avant, par `peek`
-  qui rend 0 au-delà de la fin ;
-- une boucle qui finit par un `||` ;
-- une variable redéclarée dans un autre bloc, puisqu'une variable vaut pour toute la fonction.
+lexeur de lark 0,69 s. Le lexeur a relevé ce qui manquait au langage. Ces manques sont
+comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code au lieu de 304),
+à la même vitesse :
+- `return c >= 'a' && c <= 'z'` (#717) ;
+- un appel ou un indice après `&&` ou `||`, calculé seulement s'il le faut :
+  `while (k < s.len && is_digit(s[k]))` (#717) ;
+- une boucle qui finit par un `||` (#717) ;
+- une variable par bloc : deux blocs voisins déclarent chacun leur `k` (#719).
 
 ## Développement
 
