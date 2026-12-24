@@ -8420,7 +8420,8 @@ sans condition ; les `@expect` d'une boucle restent sur son `IrLoop`, et `@data`
 Une `const` entière est remplacée par son nombre ; les globales s'écrivent après les fonctions, la
 taille `[T; N]` comptée. Sur x86-64, une globale `u64` ou `i64` modifiable se lit et s'écrit en
 place (`qword [nom]`, `[rip + nom]`), comme une variable déversée, sans jamais prendre de registre ;
-sur aarch64, elle est encore refusée.
+sur aarch64, `adrp` donne sa page, puis `ldr` / `str` à `:lo12:nom` (une écriture passe par x17), et
+une rotation ne se reconnaît que sur une variable de la fonction.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

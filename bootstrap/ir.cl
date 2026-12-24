@@ -12,7 +12,7 @@
 //
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
 // if / else, while, for, break, continue, return (@expect, @data), les const entières, les
-// globales u64 / i64 (x86-64 : [rip + nom]), les appels aux fonctions du module ; sur x86-64
+// globales u64 / i64 ([rip + nom], adrp + :lo12:), les appels aux fonctions du module ; sur x86-64
 // (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign) ; tous les entiers
 // (u8..u64, i8..i64) et leurs conversions, et les pointeurs p[i], sur les deux cibles
 // (exprs.Lowerer.index_mem : indices affines, éléments étroits, comparés en place ; aarch64.address).
@@ -40,6 +40,7 @@ const I_MEM = 206        // dans une expression : a[i] abaissé, a base, b indic
                          // d déplacement, e élément étroit ou NONE (exprs.index_mem) ; base et indice :
                          // une variable, ou TEMPREG | un registre temporaire
 const TEMPREG = 0x10000
+const A_SYM = 6            // la taille d'un O_MEM aarch64 sur une globale : [xN, :lo12:nom], le déplacement est le nom
 const G_RIP = 0xFFFE       // la base d'un O_MEM sur une globale : [rip + nom], le déplacement est le nom
 const I_SLOT = 205       // dans une expression : une variable en mémoire, sa case (a variable)
 const P_NONE = 0xFFFFFFFFFFFFFFFF
@@ -6594,11 +6595,14 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
         var base: slice<u8> = reg64(get(p, o, 2))
         quoted_str(w, base)
         write_str(w, " nil")
-        if (get(p, o, 3) != 0) {
+        if (get(p, o, 3) != 0 && get(p, o, 4) != A_SYM) {
             write_str(w, " disp=")
             signed_out(w, get(p, o, 3))
         }
-        if (get(p, o, 4) == 1) {
+        if (get(p, o, 4) == A_SYM) {           // (MemOp "x9" nil symbol="nom") : aarch64, :lo12:
+            write_str(w, " symbol=")
+            quoted_ref(p, w, get(p, o, 3))
+        } else if (get(p, o, 4) == 1) {
             write_str(w, " size=\"qword\"")
         } else if (get(p, o, 4) == 2) {
             write_str(w, " size=\"!\"")
@@ -7158,11 +7162,6 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     usage(c, body, 1)
     if (m[0].a64 == 1) {
-        for (var gv: u64 = 0; gv < c[0].nv; gv += 1) {
-            if (c[0].vglob[gv] != NONE) {
-                unsupported("une globale modifiable lue ou écrite (aarch64)")
-            }
-        }
         if (shown == 1) {
             a_function(c, w)
         }
@@ -7486,6 +7485,12 @@ fn a_put_operand(p: ptr<P>, o: u64) {
             put_str(p, ", #")
             put_signed(p, get(p, o, 3), get(p, o, 3) >> 63)
         }
+        put_byte(p, ']')
+    } else if (get(p, o, 4) == A_SYM) {        // [x9, :lo12:nom]
+        put_byte(p, '[')
+        a_put_operand(p, reg_op(p, get(p, o, 2), 64))
+        put_str(p, ", :lo12:")
+        put_ref(p, get(p, o, 3))
         put_byte(p, ']')
     } else {
         put_byte(p, '[')
@@ -7821,6 +7826,12 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
             }
             return home
         }
+        if (c[0].vglob[v] != NONE) {           // global_value : adrp pour sa page, ldr à :lo12:
+            var rg: u64 = a_dest(c, dest)
+            a_emit2(c, "adrp", a_reg(c, rg), a_lab(c, c[0].vname[v]))
+            a_emit2(c, "ldr", a_reg(c, rg), a_mem(c, rg, c[0].vname[v], A_SYM))
+            return a_val(rg, dest)
+        }
         var r: u64 = a_dest(c, dest)
         a_emit2(c, "ldr", a_reg(c, r), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
         return a_val(r, dest)
@@ -7981,6 +7992,12 @@ fn a_mnemonic(c: ptr<C>, op: u64) -> slice<u8> {
     return more[12..16]
 }
 
+// un nom de self.types : une variable de la fonction, pas une globale
+fn a_local(c: ptr<C>, e: u64) -> bool {
+    var v: u64 = vindex(c, get(c[0].p, e, 2))
+    return v != NONE && c[0].vglob[v] == NONE
+}
+
 // (x << a) | (x >> b), a + b = la largeur : x tourné à droite de b (exprs.rotation)
 fn a_rotation(c: ptr<C>, lhs: u64, rhs: u64, width: u64, count: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
@@ -8089,7 +8106,7 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
     if (turns == 1) {
         var bv: u64 = 0
         var x: u64 = a_rotation(c, lhs, rhs, width, &bv)
-        if (x != NONE && a_same_kind(c, a_type(c, x), t)) {
+        if (x != NONE && a_local(c, x) && a_same_kind(c, a_type(c, x), t)) {
             var rx: u64 = a_value(c, x, t, NONE)
             a_release(c, rx)
             var out2: u64 = a_dest(c, dest)
@@ -8101,7 +8118,7 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
         if (main != NIL) {                     // une rotation par une variable : ror (rorv)
             var tx: u64 = get(p, main, 4)
             var kt: u64 = a_type(c, tk)
-            if (a_same_kind(c, a_type(c, tx), t) && kt != NONE) {
+            if (a_local(c, tx) && a_local(c, tk) && a_same_kind(c, a_type(c, tx), t) && kt != NONE) {
                 var ta: u64 = a_value(c, tx, t, NONE)
                 var tb: u64 = a_value(c, tk, kt, NONE)
                 var count: u64 = tb & 0xFFFF
@@ -8926,6 +8943,13 @@ fn a_store_index(c: ptr<C>, idx: u64, e: u64) {
 
 fn a_store(c: ptr<C>, v: u64, e: u64) {
     var t: u64 = c[0].vkind[v]
+    if (c[0].vglob[v] != NONE) {               // une globale : la valeur, puis adrp x17 et str à :lo12:
+        var g: u64 = a_value(c, e, t, NONE)
+        a_emit2(c, "adrp", a_reg(c, A_X17), a_lab(c, c[0].vname[v]))
+        a_emit2(c, "str", a_reg(c, g & 0xFFFF), a_mem(c, A_X17, c[0].vname[v], A_SYM))
+        a_release(c, g)
+        return
+    }
     var home: u64 = c[0].vreg[v]
     if (home != NONE) {
         var got: u64 = a_value(c, e, t, home)
@@ -9179,6 +9203,9 @@ fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
     var ch: [u64; 64]
     for (var i: u64 = 0; i < names.len; i += 1) {
         var v: u64 = names[i]
+        if (c[0].vglob[v] != NONE) {           // une globale : à son adresse, jamais dans un registre
+            continue
+        }
         var busy: u64 = 0
         for (var o: u64 = 0; o < c[0].nv; o += 1) {
             if (c[0].vreg[o] != NONE && a_meet(c, o, v)) {
@@ -9287,7 +9314,7 @@ fn a_assign(c: ptr<C>, spare: u64) {
     c[0].aslots = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         c[0].slot[v] = NONE
-        if (c[0].vreg[v] == NONE) {
+        if (c[0].vreg[v] == NONE && c[0].vglob[v] == NONE) {
             c[0].slot[v] = c[0].aslots
             c[0].aslots += 1
         }
