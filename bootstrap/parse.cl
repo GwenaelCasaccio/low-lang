@@ -53,7 +53,7 @@ const N_IMPORT = 25     // a: nom, b: alias ou NONE
 const N_GLOBAL = 26     // a: nom, b: type, c: nombre ou NONE, d: valeurs, e: const
 const N_STRUCT = 27     // a: nom, c: champs (des N_PARAM sans ligne)
 const N_CHAINED = 28    // a: champ ou NONE, c: intérieur, d: indice
-const N_LOOP = 29       // c: condition, d: corps (do { } while (c))
+const N_LOOP = 29       // a: rôle ou 0, c: condition, d: corps (do { } while (c))
 const N_DEFER = 30      // c: corps
 const N_FOREACH = 31    // a: variable ou NONE, b: Iter ou NIL, c: début, d: fin, e: corps
 const N_ITER = 32       // a: genre (each, enumerate...), c: suites (N_NAME), d: liaisons (N_PAIR)
@@ -75,7 +75,7 @@ const N_EXPECT2 = 44    // a: uarch ou NONE, b: arg ou NONE, c: per ou NONE
 const N_SCOPE = 45      // c: corps, d: la ligne de sa fin (celle du lexème après sa fin de ligne)
 const N_SPAWN = 46      // c: appel, d: options (N_PAIR nom, valeur)
 const N_PARALLEL = 47   // c: options, d: boucle
-const N_ATOMIC = 48     // a: opération, b: ordre, c: arguments
+const N_ATOMIC = 48     // a: opération, b: ordre, c: arguments, d: rôle ou 0
 const N_BUILTIN = 49    // a: nom, c: argument (hsum(v), splat(x) : Call)
 const N_PROFILE = 50    // @branch : a taken (repr) ou NONE, b pattern ou NONE, c bounds (check)
 const N_IFACE = 51      // a: nom, c: méthodes, d: paramètres (des N_NAME)
@@ -1287,6 +1287,323 @@ fn comptime_if(p: ptr<P>, ln: u64) -> u64 {
     return node(p, N_IF, ln, NIL, 2, c, then, orelse)
 }
 
+// --- lock(m[i]) { } : déplié comme parser.py (_lock, _ticket_lock, _mcs_lock, ...) -------------
+
+// une copie d'une expression : chaque nœud est chaîné dans une seule liste
+fn clone(p: ptr<P>, e: u64) -> u64 {
+    if (e == NIL) {
+        return NIL
+    }
+    var kd: u64 = get(p, e, 0)
+    var c: u64 = get(p, e, 4)
+    var d: u64 = get(p, e, 5)
+    if (kd == N_INDEX || kd == N_CONVERT || kd == N_REF || kd == N_NOT || kd == N_BUILTIN) {
+        c = clone(p, c)
+    }
+    if (kd == N_BINOP || kd == N_CHAINED || kd == N_COND || kd == N_BOOLOP) {
+        c = clone(p, c)
+        d = clone(p, d)
+    }
+    if (kd == N_FNCALL || kd == N_ATOMIC || kd == N_VALUES) {
+        var out: u64 = NIL
+        var k: u64 = c
+        while (k != NIL) {
+            out = append(p, out, clone(p, k))
+            k = get(p, k, 7)
+        }
+        c = out
+    }
+    return node(p, kd, get(p, e, 1), get(p, e, 2), get(p, e, 3), c, d, get(p, e, 6))
+}
+
+// lock12.ok : le nom d'une variable du verrou
+fn lname(p: ptr<P>, ln: u64, x: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "lock")
+    put_number(p, ln)
+    put_byte(p, '.')
+    put_str(p, x)
+    return node(p, N_NAME, 0, since(p, m), 0, 0, 0, 0)
+}
+
+fn imm(p: ptr<P>, v: u64) -> u64 {
+    return node(p, N_IMM, 0, v, 0, 0, 0, 0)
+}
+
+fn cond(p: ptr<P>, l: u64, op: slice<u8>, r: u64, ln: u64) -> u64 {
+    return node(p, N_COND, ln, word_ref(p, op), 0, l, r, 0)
+}
+
+fn assign(p: ptr<P>, target: u64, op: slice<u8>, v: u64, ln: u64) -> u64 {
+    return node(p, N_ASSIGN, ln, word_ref(p, op), 0, target, v, 0)
+}
+
+fn atomic(p: ptr<P>, op: slice<u8>, args: u64, order: slice<u8>, role: slice<u8>) -> u64 {
+    var r: u64 = 0
+    if (role.len > 0) {
+        r = word_ref(p, role)
+    }
+    return node(p, N_ATOMIC, 0, word_ref(p, op), word_ref(p, order), args, r, 0)
+}
+
+// une opération atomique sans résultat : Assign((), "", op)
+fn effect(p: ptr<P>, op: u64, ln: u64) -> u64 {
+    return assign(p, node(p, N_VALUES, 0, 0, 0, NIL, 0, 0), "", op, ln)
+}
+
+fn pause_at(p: ptr<P>, ln: u64) -> u64 {
+    return effect(p, atomic(p, "pause", NIL, "seq_cst", ""), ln)
+}
+
+fn store(p: ptr<P>, cell: u64, v: u64, order: slice<u8>, ln: u64, role: slice<u8>) -> u64 {
+    return effect(p, atomic(p, "atomic_store", append(p, clone(p, cell), v), order, role), ln)
+}
+
+fn load(p: ptr<P>, cell: u64, order: slice<u8>) -> u64 {
+    return atomic(p, "atomic_load", clone(p, cell), order, "")
+}
+
+fn loop_node(p: ptr<P>, body: u64, c: u64, ln: u64, role: slice<u8>) -> u64 {
+    return node(p, N_LOOP, ln, word_ref(p, role), 0, c, body, 0)
+}
+
+fn if_node(p: ptr<P>, c: u64, then: u64, ln: u64) -> u64 {
+    return node(p, N_IF, ln, NIL, 0, c, then, NIL)
+}
+
+fn decl(p: ptr<P>, ln: u64, x: slice<u8>, k: slice<u8>) -> u64 {
+    return node(p, N_VARDECL, ln, get(p, lname(p, ln, x), 2), word_ref(p, k), NIL, 0, 0)
+}
+
+fn list3(p: ptr<P>, a: u64, b: u64, c: u64) -> u64 {
+    return append(p, append(p, a, b), c)
+}
+
+// while (v op w) { pause() ; v = load(acquire) } : s.Loop est un do-while, derrière son propre test
+// (name, op, role : des textes de l'arène ; une tranche prendrait deux registres)
+fn spin_until(p: ptr<P>, ln: u64, name: u64, cell: u64, op: u64, w: u64, role: u64) -> u64 {
+    var v: u64 = node(p, N_NAME, 0, name, 0, 0, 0, 0)
+    var body: u64 = append(p, pause_at(p, ln), assign(p, v, "", load(p, cell, "acquire"), ln))
+    var c1: u64 = node(p, N_COND, ln, op, 0, node(p, N_NAME, 0, name, 0, 0, 0, 0), w, 0)
+    var inner: u64 = node(p, N_LOOP, ln, role, 0, c1, body, 0)
+    var c2: u64 = node(p, N_COND, ln, op, 0, node(p, N_NAME, 0, name, 0, 0, 0, 0), clone(p, w), 0)
+    return if_node(p, c2, inner, ln)
+}
+
+fn lock_stmt(p: ptr<P>, ln: u64) -> u64 {
+    expect(p, "(")
+    var cell: u64 = named(p)
+    expect(p, ")")
+    if (get(p, cell, 0) != N_INDEX) {
+        fail(p)
+    }
+    var how: u64 = 0                           // 0 simple, 1 spin, 2 ticket, 3 mcs, 4 seq(write), 5 seq(read), 6 read, 7 write
+    var arg: u64 = NIL
+    if (is(p, "@")) {
+        next(p)
+        if (accept(p, "spin")) {
+            expect(p, "(")
+            arg = expr(p)
+            expect(p, ")")
+            how = 1
+        } else if (accept(p, "ticket")) {
+            how = 2
+        } else if (accept(p, "mcs")) {
+            expect(p, "(")
+            arg = expr(p)
+            expect(p, ")")
+            how = 3
+        } else if (accept(p, "seq")) {
+            expect(p, "(")
+            if (accept(p, "write")) {
+                how = 4
+            } else {
+                expect(p, "read")
+                how = 5
+            }
+            expect(p, ")")
+        } else if (accept(p, "read")) {
+            how = 6
+        } else {
+            expect(p, "write")
+            how = 7
+        }
+    }
+    if (!is(p, "{") || kind_at(p, p[0].at + 1) != T_NL) {
+        fail(p)
+    }
+    var body: u64 = block(p)
+    var end: u64 = get_line(p, p[0].at - 1)    // la ligne de } : la libération
+    if (how == 1) {
+        return futex_lock(p, cell, arg, body, ln, end)
+    }
+    if (how == 2) {
+        return ticket_lock(p, cell, body, ln, end)
+    }
+    if (how == 3) {
+        return mcs_lock(p, cell, arg, body, ln, end)
+    }
+    if (how == 4) {
+        return seq_write(p, cell, body, ln, end)
+    }
+    if (how == 5) {
+        return seq_read(p, cell, body, ln)
+    }
+    if (how == 6 || how == 7) {
+        var writer: bool = how == 7
+        return rw_lock(p, cell, body, ln, end, writer)
+    }
+    var cas: u64 = atomic(p, "cas", list3(p, clone(p, cell), imm(p, 0), imm(p, 1)), "acquire", "acquire")
+    var take: u64 = assign(p, lname(p, ln, "ok"), "", cas, ln)
+    var spin_body: u64 = append(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln))
+    var spin: u64 = loop_node(p, spin_body, cond(p, lname(p, ln, "v"), "!=", imm(p, 0), ln), ln, "attente du verrou")
+    var wait: u64 = if_node(p, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), spin, ln)
+    var acquire: u64 = loop_node(p, append(p, take, wait), cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), ln, "prise du verrou")
+    var release: u64 = store(p, cell, imm(p, 0), "release", end, "release")
+    var out: u64 = list3(p, decl(p, ln, "ok", "bool"), decl(p, ln, "v", "u64"), acquire)
+    return append(p, append(p, out, body), release)
+}
+
+fn ticket_lock(p: ptr<P>, cell: u64, body: u64, ln: u64, end: u64) -> u64 {
+    var served: u64 = clone(p, cell)           // m[i + 1] : le ticket servi
+    set(p, served, 4, node(p, N_BINOP, 0, word_ref(p, "+"), 0, get(p, served, 4), imm(p, 1), 0))
+    var take: u64 = assign(p, lname(p, ln, "my"), "", atomic(p, "atomic_add", append(p, clone(p, cell), imm(p, 1)), "relaxed", "acquire"), ln)
+    var first: u64 = assign(p, lname(p, ln, "cur"), "", load(p, served, "acquire"), ln)
+    var wait: u64 = spin_until(p, ln, get(p, lname(p, ln, "cur"), 2), served, word_ref(p, "!="), lname(p, ln, "my"), word_ref(p, "attente de son ticket"))
+    var nxt: u64 = assign(p, lname(p, ln, "next"), "", node(p, N_BINOP, 0, word_ref(p, "+"), 0, lname(p, ln, "my"), imm(p, 1), 0), end)
+    var give: u64 = append(p, nxt, store(p, served, lname(p, ln, "next"), "release", end, "release"))
+    var out: u64 = list3(p, decl(p, ln, "my", "u64"), decl(p, ln, "cur", "u64"), decl(p, ln, "next", "u64"))
+    out = list3(p, out, take, first)
+    out = append(p, out, wait)
+    return append(p, append(p, out, body), give)
+}
+
+fn futex_lock(p: ptr<P>, cell: u64, spins: u64, body: u64, ln: u64, end: u64) -> u64 {
+    var retry: u64 = if_node(p, cond(p, lname(p, ln, "v"), "==", imm(p, 0), ln), assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), imm(p, 0), imm(p, 1)), "acquire", ""), ln), ln)
+    var sbody: u64 = list3(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), retry)
+    sbody = append(p, sbody, assign(p, lname(p, ln, "k"), "+", imm(p, 1), ln))
+    var sc: u64 = node(p, N_BOOLOP, 0, word_ref(p, "&&"), 0, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), cond(p, lname(p, ln, "k"), "<", clone(p, spins), ln), 0)
+    var spin: u64 = loop_node(p, sbody, sc, ln, "attente du verrou")
+    var slow_c: u64 = node(p, N_BOOLOP, 0, word_ref(p, "&&"), 0, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), cond(p, imm(p, 0), "<", clone(p, spins), ln), 0)
+    var slow: u64 = if_node(p, slow_c, append(p, assign(p, lname(p, ln, "k"), "", imm(p, 0), ln), spin), ln)
+    var sleeping: u64 = if_node(p, cond(p, lname(p, ln, "c"), "!=", imm(p, 0), ln), futex_sleep(p, cell, ln), ln)
+    var asleep: u64 = if_node(p, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), append(p, futex_exchange(p, cell, ln), sleeping), ln)
+    var take: u64 = append(p, assign(p, lname(p, ln, "ok"), "", imm(p, 0), ln), assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), imm(p, 0), imm(p, 1)), "acquire", "acquire"), ln))
+    var give: u64 = assign(p, lname(p, ln, "old"), "", atomic(p, "atomic_add", append(p, clone(p, cell), imm(p, 18446744073709551615)), "release", "release"), end)
+    var ref1: u64 = node(p, N_REF, 0, 0, 0, clone(p, cell), 0, 0)
+    var woken: u64 = assign(p, lname(p, ln, "w"), "", node(p, N_FNCALL, 0, word_ref(p, "wake"), 0, append(p, ref1, imm(p, 1)), 0, 0), end)
+    var wake: u64 = if_node(p, cond(p, lname(p, ln, "old"), "!=", imm(p, 1), end), append(p, store(p, cell, imm(p, 0), "release", end, ""), woken), end)
+    var out: u64 = list3(p, decl(p, ln, "ok", "bool"), decl(p, ln, "v", "u64"), decl(p, ln, "k", "u64"))
+    out = list3(p, out, decl(p, ln, "c", "u64"), decl(p, ln, "s", "bool"))
+    out = list3(p, out, decl(p, ln, "old", "u64"), decl(p, ln, "w", "u64"))
+    out = list3(p, out, take, slow)
+    out = append(p, out, asleep)
+    return append(p, append(p, append(p, out, body), give), wake)
+}
+
+// s = 0 ; do { c = load ; s = cas(c, 2) } while (s == 0) : la cellule marquée disputée
+fn futex_exchange(p: ptr<P>, cell: u64, ln: u64) -> u64 {
+    var cas: u64 = atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "c"), imm(p, 2)), "acquire", "")
+    var body: u64 = append(p, assign(p, lname(p, ln, "c"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "s"), "", cas, ln))
+    var lp: u64 = loop_node(p, body, cond(p, lname(p, ln, "s"), "==", imm(p, 0), ln), ln, "le verrou marqué disputé")
+    return append(p, assign(p, lname(p, ln, "s"), "", imm(p, 0), ln), lp)
+}
+
+fn futex_sleep(p: ptr<P>, cell: u64, ln: u64) -> u64 {
+    var ref1: u64 = node(p, N_REF, 0, 0, 0, clone(p, cell), 0, 0)
+    var w: u64 = node(p, N_CALLSTMT, ln, 0, 0, node(p, N_FNCALL, 0, word_ref(p, "wait"), 0, append(p, ref1, imm(p, 2)), 0, 0), 0, 0)
+    return loop_node(p, append(p, w, futex_exchange(p, cell, ln)), cond(p, lname(p, ln, "c"), "!=", imm(p, 0), ln), ln, "dort sur le verrou")
+}
+
+fn mcs_lock(p: ptr<P>, cell: u64, nd: u64, body: u64, ln: u64, end: u64) -> u64 {
+    if (get(p, nd, 0) != N_NAME) {
+        fail(p)
+    }
+    var nn: u64 = get(p, nd, 2)
+    var link: u64 = node(p, N_INDEX, 0, nn, NONE, imm(p, 0), 0, 0)
+    var flag: u64 = node(p, N_INDEX, 0, nn, NONE, imm(p, 1), 0, 0)
+    var wait: u64 = spin_until(p, ln, get(p, lname(p, ln, "w"), 2), flag, word_ref(p, "!="), imm(p, 0), word_ref(p, "attente sur son maillon"))
+    var pp: u64 = assign(p, lname(p, ln, "pp"), "", node(p, N_CONVERT, 0, word_ref(p, "ptr<u64>"), 0, lname(p, ln, "prev"), 0, 0), ln)
+    var pidx: u64 = node(p, N_INDEX, 0, get(p, lname(p, ln, "pp"), 2), NONE, imm(p, 0), 0, 0)
+    var qbody: u64 = list3(p, pp, store(p, pidx, lname(p, ln, "me"), "release", ln, ""), assign(p, lname(p, ln, "w"), "", load(p, flag, "acquire"), ln))
+    var queued: u64 = if_node(p, cond(p, lname(p, ln, "prev"), "!=", imm(p, 0), ln), append(p, qbody, wait), ln)
+    var me: u64 = assign(p, lname(p, ln, "me"), "", node(p, N_CONVERT, 0, word_ref(p, "u64"), 0, clone(p, nd), 0, 0), ln)
+    var swap: u64 = assign(p, lname(p, ln, "prev"), "", atomic(p, "atomic_swap", append(p, clone(p, cell), lname(p, ln, "me")), "seq_cst", "acquire"), ln)
+    var take: u64 = list3(p, store(p, link, imm(p, 0), "relaxed", ln, ""), store(p, flag, imm(p, 1), "relaxed", ln, ""), me)
+    take = append(p, append(p, take, swap), queued)
+    var linking: u64 = spin_until(p, end, get(p, lname(p, ln, "next"), 2), link, word_ref(p, "=="), imm(p, 0), word_ref(p, "attente du suivant"))
+    var cas: u64 = atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "me"), imm(p, 0)), "release", "release")
+    var abody: u64 = list3(p, assign(p, lname(p, ln, "ok"), "", imm(p, 0), end), assign(p, lname(p, ln, "ok"), "", cas, end), if_node(p, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), end), linking, end))
+    var alone: u64 = if_node(p, cond(p, lname(p, ln, "next"), "==", imm(p, 0), end), abody, end)
+    var np: u64 = assign(p, lname(p, ln, "np"), "", node(p, N_CONVERT, 0, word_ref(p, "ptr<u64>"), 0, lname(p, ln, "next"), 0, 0), end)
+    var nidx: u64 = node(p, N_INDEX, 0, get(p, lname(p, ln, "np"), 2), NONE, imm(p, 1), 0, 0)
+    var hand: u64 = if_node(p, cond(p, lname(p, ln, "next"), "!=", imm(p, 0), end), append(p, np, store(p, nidx, imm(p, 0), "release", end, "release")), end)
+    var give: u64 = list3(p, assign(p, lname(p, ln, "next"), "", load(p, link, "acquire"), end), alone, hand)
+    var out: u64 = list3(p, decl(p, ln, "me", "u64"), decl(p, ln, "prev", "u64"), decl(p, ln, "w", "u64"))
+    out = list3(p, out, decl(p, ln, "next", "u64"), decl(p, ln, "ok", "bool"))
+    out = list3(p, out, decl(p, ln, "pp", "ptr<u64>"), decl(p, ln, "np", "ptr<u64>"))
+    return append(p, append(p, append(p, out, take), body), give)
+}
+
+fn seq_write(p: ptr<P>, cell: u64, body: u64, ln: u64, end: u64) -> u64 {
+    var wbody: u64 = list3(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "odd"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v"), imm(p, 1), 0), ln))
+    var inner: u64 = loop_node(p, wbody, cond(p, lname(p, ln, "odd"), "!=", imm(p, 0), ln), ln, "attente d'un écrivain")
+    var wait: u64 = if_node(p, cond(p, lname(p, ln, "odd"), "!=", imm(p, 0), ln), inner, ln)
+    var tbody: u64 = list3(p, assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "odd"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v"), imm(p, 1), 0), ln), wait)
+    tbody = list3(p, tbody, assign(p, lname(p, ln, "nv"), "", node(p, N_BINOP, 0, word_ref(p, "+"), 0, lname(p, ln, "v"), imm(p, 1), 0), ln), assign(p, lname(p, ln, "ok"), "", imm(p, 0), ln))
+    tbody = append(p, tbody, assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "v"), lname(p, ln, "nv")), "acquire", "acquire"), ln))
+    var take: u64 = loop_node(p, tbody, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), ln, "prise du seqlock")
+    var fence: u64 = effect(p, atomic(p, "fence", NIL, "release", ""), ln)
+    var nv: u64 = assign(p, lname(p, ln, "nv"), "", node(p, N_BINOP, 0, word_ref(p, "+"), 0, lname(p, ln, "v"), imm(p, 2), 0), end)
+    var give: u64 = append(p, nv, store(p, cell, lname(p, ln, "nv"), "release", end, "release"))
+    var out: u64 = list3(p, decl(p, ln, "v", "u64"), decl(p, ln, "odd", "u64"), decl(p, ln, "nv", "u64"))
+    out = list3(p, out, decl(p, ln, "ok", "bool"), take)
+    out = append(p, out, fence)
+    return append(p, append(p, out, body), give)
+}
+
+fn seq_read(p: ptr<P>, cell: u64, body: u64, ln: u64) -> u64 {
+    var odd: u64 = if_node(p, cond(p, lname(p, ln, "odd"), "!=", imm(p, 0), ln), pause_at(p, ln), ln)
+    var ebody: u64 = list3(p, assign(p, lname(p, ln, "v1"), "", load(p, cell, "acquire"), ln), assign(p, lname(p, ln, "odd"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v1"), imm(p, 1), 0), ln), odd)
+    var even: u64 = loop_node(p, ebody, cond(p, lname(p, ln, "odd"), "!=", imm(p, 0), ln), ln, "attente d'un écrivain")
+    var check: u64 = append(p, effect(p, atomic(p, "fence", NIL, "acquire", ""), ln), assign(p, lname(p, ln, "v2"), "", load(p, cell, "relaxed"), ln))
+    var retry: u64 = loop_node(p, append(p, append(p, even, body), check), cond(p, lname(p, ln, "v2"), "!=", lname(p, ln, "v1"), ln), ln, "lecture du seqlock")
+    return append(p, list3(p, decl(p, ln, "v1", "u64"), decl(p, ln, "v2", "u64"), decl(p, ln, "odd", "u64")), retry)
+}
+
+// @read : 4 × lecteurs + 2 quand un écrivain attend ou tient ; @write : le bit 1, puis les lecteurs partis
+fn rw_lock(p: ptr<P>, cell: u64, body: u64, ln: u64, end: u64, writer: bool) -> u64 {
+    var role: slice<u8> = "attente de l'écrivain"
+    var step: u64 = 4
+    if (writer) {
+        role = "attente d'un autre écrivain"
+        step = 2
+    }
+    var wbody: u64 = list3(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "w"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v"), imm(p, 2), 0), ln))
+    var inner: u64 = loop_node(p, wbody, cond(p, lname(p, ln, "w"), "!=", imm(p, 0), ln), ln, role)
+    var wait: u64 = if_node(p, cond(p, lname(p, ln, "w"), "!=", imm(p, 0), ln), inner, ln)
+    var tbody: u64 = list3(p, assign(p, lname(p, ln, "v"), "", load(p, cell, "relaxed"), ln), assign(p, lname(p, ln, "w"), "", node(p, N_BINOP, 0, word_ref(p, "&"), 0, lname(p, ln, "v"), imm(p, 2), 0), ln), wait)
+    tbody = list3(p, tbody, assign(p, lname(p, ln, "nv"), "", node(p, N_BINOP, 0, word_ref(p, "+"), 0, lname(p, ln, "v"), imm(p, step), 0), ln), assign(p, lname(p, ln, "ok"), "", imm(p, 0), ln))
+    var out: u64 = list3(p, decl(p, ln, "v", "u64"), decl(p, ln, "w", "u64"), decl(p, ln, "nv", "u64"))
+    out = append(p, out, decl(p, ln, "ok", "bool"))
+    if (!writer) {
+        tbody = append(p, tbody, assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "v"), lname(p, ln, "nv")), "acquire", "acquire"), ln))
+        var take: u64 = loop_node(p, tbody, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), ln, "prise en lecture")
+        var give: u64 = effect(p, atomic(p, "atomic_add", append(p, clone(p, cell), imm(p, 18446744073709551612)), "release", "release"), end)
+        return append(p, append(p, append(p, out, take), body), give)
+    }
+    tbody = append(p, tbody, assign(p, lname(p, ln, "ok"), "", atomic(p, "cas", list3(p, clone(p, cell), lname(p, ln, "v"), lname(p, ln, "nv")), "relaxed", ""), ln))
+    var claim: u64 = loop_node(p, tbody, cond(p, lname(p, ln, "ok"), "==", imm(p, 0), ln), ln, "l'écrivain s'annonce")
+    var drained: u64 = assign(p, lname(p, ln, "v"), "", atomic(p, "atomic_load", clone(p, cell), "acquire", "acquire"), ln)
+    var rbody: u64 = append(p, pause_at(p, ln), assign(p, lname(p, ln, "v"), "", load(p, cell, "acquire"), ln))
+    var rl: u64 = loop_node(p, rbody, cond(p, lname(p, ln, "v"), "!=", imm(p, 2), ln), ln, "attente des lecteurs")
+    var readers: u64 = if_node(p, cond(p, lname(p, ln, "v"), "!=", imm(p, 2), ln), rl, ln)
+    var give2: u64 = store(p, cell, imm(p, 0), "release", end, "release")
+    out = list3(p, out, claim, drained)
+    out = append(p, out, readers)
+    return append(p, append(p, out, body), give2)
+}
+
 fn statement(p: ptr<P>) -> u64 {
     var st: u64 = statement_core(p)
     end_line(p)
@@ -1418,6 +1735,11 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         }
         expect(p, "=")
         out[0] = node(p, N_CLET, ln, cname, 0, value(p), ck, 0)
+        return 1
+    }
+    if (is(p, "lock") && is_at(p, p[0].at + 1, "(")) {  // lock(m[0]) { ... } : une section critique
+        next(p)
+        out[0] = lock_stmt(p, ln)
         return 1
     }
     if (accept(p, "do")) {                     // do { ... } while (c)
@@ -3331,9 +3653,16 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         space(w)
         list(p, w, c)
         var o: slice<u8> = text_of(p, b)
-        if (!word_is(o, "seq_cst")) {
-            space(w)
+        var anamed: u64 = 0
+        var strong: u64 = 0
+        if (word_is(o, "seq_cst")) {
+            strong = 1
+        }
+        if (field(w, &anamed, strong, 1, "order")) {
             text(p, w, b)
+        }
+        if (field(w, &anamed, d, 0, "role")) {
+            text(p, w, d)
         }
     }
     if (kd == N_BUILTIN) {
@@ -3428,6 +3757,10 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         loop_expects(p, w, id, d)
         space(w)
         write_u64(w, ln)
+        if (a != 0) {
+            space(w)
+            text(p, w, a)
+        }
     }
     if (kd == N_DEFER) {
         open(w, "Defer ")
