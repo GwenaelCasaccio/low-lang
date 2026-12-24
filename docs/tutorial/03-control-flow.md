@@ -201,6 +201,10 @@ through the same flag.
 A function can return a condition: `return c >= 'a' && c <= 'z'` gives 1 or 0. It is written
 `if (c >= 'a' && c <= 'z') { return 1 }` followed by `return 0`. A plain `return x` stays a value.
 
+A variable lives from its declaration to the end of its block. Two neighbour blocks can each
+declare their own `k`, and two `for (var i ...)` loops can follow each other. Hiding a name that
+is still visible, in the same block or an inner one, is an error.
+
 ## `match`
 
 `match` picks one arm by value. There is no fall-through into the next arm, and `else` (if

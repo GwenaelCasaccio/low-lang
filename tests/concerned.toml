@@ -60,6 +60,7 @@ simulateur = [
 "equivalence" = ["equivalence"]
 "evaluate" = ["comptime_functions", "comptime_tables"]
 "expand" = ["expand", "drop"]
+"scopes" = ["scopes", "@socle", "comptime", "json"]
 "sharing" = ["sharing", "guarded_by", "lock_order", "spawn", "parallel", "parallel_slices", "threaded", "tutorial"]
 "guards" = ["guarded_by", "lock_order", "sharing", "spinlock", "fair_locks", "seqlock", "tutorial"]
 "explore" = ["explore_opt", "planning", "schedule", "rc"]

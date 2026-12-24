@@ -15,7 +15,7 @@ from lark import Lark, Token, Transformer, v_args
 from lark.exceptions import UnexpectedInput, VisitError
 from lark.tree import Meta
 
-from cpu_lang import guards, races, sharing, variants
+from cpu_lang import guards, races, scopes, sharing, variants
 from cpu_lang import syntax as s
 from cpu_lang.ir import MEMORY_METRICS, Diagnostic
 
@@ -2183,7 +2183,7 @@ def parse(
         syntax = _ToSyntax()
         syntax.races = races
         syntax.__dict__["unsafe"] = list(one_line)
-        module = syntax.transform(tree)
+        module = scopes.scoped(syntax.transform(tree))
     except VisitError as e:
         if isinstance(e.orig_exc, ParseError):
             raise e.orig_exc from None

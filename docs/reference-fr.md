@@ -3758,6 +3758,16 @@ label après la boucle) et un compte à rebours, qui exige `signed`. `sum_rows` 
   simple. Dans une boucle qui a un `break` ou un `continue`, aucune variable n'est « neuve à
   chaque itération » pour l'allocateur : le saut pourrait éviter son écriture.
 
+### Une variable par bloc
+
+Une variable vaut de sa déclaration à la fin de son bloc (#718). Deux blocs voisins peuvent
+donc déclarer chacun leur `k`, et deux boucles `for (var i ...)` se suivre. Le second nom est
+renommé `k__2` juste après le parsing (`scopes.py`), de sa déclaration à la fin de son bloc. Le
+reste du compilateur garde un nom par variable et par fonction, et les rapports montrent
+`k__2`. Masquer un nom encore visible, dans le même bloc ou dans un bloc intérieur, reste une
+erreur. Les bras d'un `comptime if` n'ouvrent pas de bloc : un seul reste, et ce qu'il déclare
+sert après lui.
+
 ### Code de sortie : `defer`
 
 `defer { ... }` (ou `defer f(x)`) écrit une fois, à un endroit visible du texte, ce qui doit
