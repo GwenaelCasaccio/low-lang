@@ -3750,8 +3750,9 @@ label après la boucle) et un compte à rebours, qui exige `signed`. `sum_rows` 
   deux sauts mal prédits ≈ 11 % du temps chacun, 6 c/itér. au lieu de 1).
 - **`!`** ne coûte rien : la comparaison est inversée à la compilation (De Morgan pour `&&` et
   `||`).
-- **Limites** : une condition de boucle ne finit pas par `||` (il faudrait deux sauts
-  arrière ; écrire `if (...) { break }`), et `@branch` ne s'applique qu'à une comparaison
+- **Limites** : une condition de boucle qui finit par `||` (il faudrait deux sauts
+  arrière) est calculée dans un drapeau, comme une condition avec un appel après `&&` (#248) ;
+  `if (...) { break }` reste plus rapide. `@branch` ne s'applique qu'à une comparaison
   simple. Dans une boucle qui a un `break` ou un `continue`, aucune variable n'est « neuve à
   chaque itération » pour l'allocateur : le saut pourrait éviter son écriture.
 
@@ -6339,8 +6340,8 @@ var q: ptr<i64> = &p[i].value      // d'un champ ; &p[i] : d'un élément ; &G :
   `i + k`, `k*i + c`). Un autre indice (`a[idx[i]]`, `d[v[0].len]`, `a[i * j]`) est d'abord
   calculé dans sa variable, et l'assembleur le montre (`# 15: __c15_0 = v[0].len` puis
   `mov [d + __c15_0*8], x`). Dans la condition d'une boucle, il est relu à chaque test. Après
-  `&&` ou `||`, c'est une erreur : `i < n && a[idx[i]] > 0` lirait `idx[i]` avant de savoir
-  que `i < n`.
+  `&&` ou `||`, il n'est lu que si les termes d'avant ne décident pas (voir plus bas, les
+  appels) : `i < n && a[idx[i]] > 0` ne lit `idx[i]` que quand `i < n`.
 - **somme d'indices** (`a[i + j]`, `a[i + j - 1]`, `a[i - j]`, #387) : une adresse x86 n'a qu'un
   index en plus de sa base, donc la somme est calculée à l'adresse même (`lea t, [i + j]`, puis
   `[a + t*4]`), une fois par instruction : `a[i + j] += 5` additionne une fois. Elle ne lit pas la
@@ -7628,8 +7629,12 @@ visible dans l'assembleur et le rapport (`examples/functions.cl`) :
   les registres caller-saved, l'allocateur doit le voir là où il a lieu. Une division entière
   dans une expression est sortie de la même façon (`x = a / b + 1`, `return (a / b, a % b)`).
   Une fonction à plusieurs résultats n'est pas une valeur : `d(a) + 1` est une erreur qui
-  propose `a, b = d(a)`. Dans une condition, un appel après `&&` / `||` reste une erreur (il
-  ne serait pas toujours évalué) ;
+  propose `a, b = d(a)`. Dans une condition, un appel, un indice ou une division après `&&` / `||` n'est
+  calculé que si les termes d'avant ne décident pas (#248) : la condition est alors calculée
+  dans un drapeau `u8`, terme par terme (`if (k < n && f(s[k]))` donne `__c = 0 ; if (k < n)
+  { __c = f(s[k]) != 0 }`, puis `if (__c != 0)`), et une boucle la recalcule à la fin de chaque
+  tour. Ce test coûte un saut de plus que la forme écrite à la main ; une condition sans rien à
+  calculer garde son code ;
 
 - **arguments** chargés dans les registres System V (rdi, rsi... ; xmm0, ymm1...) ; au-delà
   du 6e entier, posés en bas du cadre (`mov qword ptr [rsp + 8], 40`) ; chaque argument est

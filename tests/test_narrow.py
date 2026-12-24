@@ -145,13 +145,14 @@ def test_a_division_by_a_power_of_two_after_and(tmp_path: Path, target: str) -> 
 
 
 @pytest.mark.parametrize("test", ["n / 8 > 2", "u / 7 > 2", "u / v > 2"])  # signed: rounds otherwise
-def test_other_divisions_stay_refused(test: str) -> None:
+def test_other_divisions_are_made_only_when_needed(test: str) -> None:
+    """#248: computed only when v > 3 (u / v with v == 0 would trap otherwise)."""
     from cpu_lang import sema
 
     body = f"    if (v > 3 && {test}) {{\n        return 1\n    }}\n    return 0\n"
     source = f"fn f(n: i64, u: u64, v: u64) -> u64 {{\n{body}}}\n"
     _, diags = sema.analyze(parser.parse(source))
-    assert any("après && / ||" in d.message for d in diags if d.level is Level.ERROR)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
 
 
 def _filtered(kind: str, body: str) -> str:

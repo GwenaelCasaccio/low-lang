@@ -8,7 +8,7 @@ import pytest
 from cpu_lang import testing
 from cpu_lang.ir import IrInstr, Level
 
-from .conftest import compile_ok, compile_source
+from .conftest import compile_ok
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 
@@ -90,7 +90,8 @@ fn g(n: u64) -> u64 {
     assert len(calls) == 2  # before the loop (its guard), and again after each iteration
 
 
-def test_a_call_after_and_is_refused() -> None:
+def test_a_call_after_and_is_made_only_when_needed() -> None:
+    """#248: `n > 3 && ok(n) == 1`, ok called only when n > 3 (the call sits under a jump)."""
     src = """fn ok(x: u64) -> u64 {
     return x
 }
@@ -100,9 +101,10 @@ fn g(n: u64) -> u64 {
     }
     return 0
 }"""
-    _, diags = compile_source(src)
-    (e,) = [d for d in diags if d.level is Level.ERROR]
-    assert e.line == 5 and "après && / ||" in e.message
+    g = compile_ok(src).function("g")
+    assert g is not None
+    code = [i.mnemonic for i in g.code()[0]]
+    assert code.index("call") > next(k for k, m in enumerate(code) if m.startswith("j"))
 
 
 def test_a_float_compares_to_an_integer_constant() -> None:
