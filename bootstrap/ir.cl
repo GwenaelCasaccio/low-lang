@@ -485,7 +485,6 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
         } else if (kd != N_BREAK && kd != N_CONTINUE) {
             unsupported("une instruction hors du premier jalon")
         }
-        check_calls(p, k)
         k = get(p, k, 7)
     }
     return head
@@ -506,6 +505,19 @@ fn has_call(p: ptr<P>, e: u64) -> bool {
         return has_call(p, get(p, e, 4))
     }
     return 0
+}
+
+fn calls_checked(p: ptr<P>, head: u64) {
+    var k: u64 = head
+    while (k != NIL) {
+        check_calls(p, k)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            calls_checked(p, get(p, k, 5))
+            calls_checked(p, get(p, k, 6))
+        }
+        k = get(p, k, 7)
+    }
 }
 
 // un appel : seul, ou toute la valeur d'une déclaration, d'une affectation ou d'un return
@@ -546,6 +558,219 @@ struct H {
     lines: [u64; 64]        // les lignes déjà nommées, et combien de noms chacune
     counts: [u64; 64]
     n: u64
+}
+
+// --- les appels hors des expressions (conditions._Hoister) -------------------------------------
+
+// les temporaires d'un drapeau : déclarés une fois, avant (une boucle les recalcule au latch)
+struct T {
+    names: [u64; 64]
+    n: u64
+}
+
+fn copy_node(p: ptr<P>, e: u64) -> u64 {
+    return node(p, get(p, e, 0), get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
+}
+
+fn temp_decl(p: ptr<P>, line: u64, name: u64, init: u64) -> u64 {
+    return node(p, N_VARDECL, line, name, word_ref(p, "u64"), init, 0, 0)
+}
+
+// e avec chaque appel qui n'en est pas le tout (top) calculé avant dans une variable, ceux de
+// l'intérieur d'abord, de gauche à droite (calls) ; pre reçoit les déclarations. Rend des nœuds
+// neufs : une condition de while sert au if et à la boucle.
+fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, pre: ptr<u64>) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_FNCALL) {
+        var args: u64 = NIL
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            args = append(p, args, copy_node(p, hoist_expr(p, h, a, line, 0, pre)))
+            a = get(p, a, 7)
+        }
+        var call: u64 = node(p, N_FNCALL, get(p, e, 1), get(p, e, 2), get(p, e, 3), args, 0, 0)
+        if (top == 1) {
+            return call
+        }
+        var name: u64 = flag_name(p, h, line)
+        pre[0] = append(p, pre[0], temp_decl(p, line, name, call))
+        return node(p, N_NAME, 0, name, 0, 0, 0, 0)
+    }
+    if (kd == N_BINOP) {
+        var op: slice<u8> = text_of(p, get(p, e, 2))
+        if ((word_is(op, "/") || word_is(op, "%")) && has_call(p, e)) {
+            unsupported("une division")
+        }
+        var l: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, pre)
+        var r: u64 = hoist_expr(p, h, get(p, e, 5), line, 0, pre)
+        return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l, r, get(p, e, 6))
+    }
+    return e
+}
+
+// une feuille, ses côtés sans appel (cond, side)
+fn hoist_cond(p: ptr<P>, h: ptr<H>, c: u64, pre: ptr<u64>) -> u64 {
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_COND) {
+        var line: u64 = get(p, c, 1)
+        var l: u64 = get(p, c, 4)
+        var r: u64 = get(p, c, 5)
+        if (has_call(p, l)) {
+            l = hoist_expr(p, h, l, line, 0, pre)
+        }
+        if (has_call(p, r)) {
+            r = hoist_expr(p, h, r, line, 0, pre)
+        }
+        return node(p, N_COND, line, get(p, c, 2), get(p, c, 3), l, r, get(p, c, 6))
+    }
+    if (kd == N_BOOLOP) {
+        var lside: u64 = hoist_cond(p, h, get(p, c, 4), pre)
+        var rside: u64 = hoist_cond(p, h, get(p, c, 5), pre)
+        return node(p, N_BOOLOP, get(p, c, 1), get(p, c, 2), get(p, c, 3), lside, rside, get(p, c, 6))
+    }
+    return node(p, N_NOT, get(p, c, 1), 0, 0, hoist_cond(p, h, get(p, c, 4), pre), 0, 0)
+}
+
+fn leaf_calls(p: ptr<P>, c: u64, seen: ptr<u64>) -> bool {
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_COND) {
+        seen[0] += 1
+        return seen[0] > 1 && (has_call(p, get(p, c, 4)) || has_call(p, get(p, c, 5)))
+    }
+    if (kd == N_BOOLOP) {
+        var first: bool = leaf_calls(p, get(p, c, 4), seen)
+        var second: bool = leaf_calls(p, get(p, c, 5), seen)
+        return first || second
+    }
+    return leaf_calls(p, get(p, c, 4), seen)
+}
+
+// c se teste tel qu'écrit : après sa première feuille, aucun appel (eager)
+fn eager(p: ptr<P>, c: u64) -> bool {
+    var seen: u64 = 0
+    return !leaf_calls(p, c, &seen)
+}
+
+// les instructions qui laissent la valeur de c (0 ou 1) dans flag, chaque terme calculé
+// seulement si ceux d'avant ne décident pas (conditions._Hoister.lazy)
+fn lazy(p: ptr<P>, h: ptr<H>, c: u64, flag: u64, line: u64, temps: ptr<T>) -> u64 {
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_COND) {
+        var pre: u64 = NIL
+        var leaf: u64 = hoist_cond(p, h, c, &pre)
+        var out: u64 = NIL
+        var d: u64 = pre
+        while (d != NIL) {
+            if (temps[0].n == 64) {
+                unsupported("plus de 64 appels dans une condition")
+            }
+            temps[0].names[temps[0].n] = get(p, d, 2)
+            temps[0].n += 1
+            var target: u64 = node(p, N_NAME, 0, get(p, d, 2), 0, 0, 0, 0)
+            out = append(p, out, node(p, N_ASSIGN, line, word_ref(p, ""), 0, target, get(p, d, 4), 0))
+            d = get(p, d, 7)
+        }
+        var one: u64 = flag_set(p, flag, "", 1, line)
+        var set_one: u64 = node(p, N_IF, line, 0, 0, leaf, one, NIL)
+        return append(p, append(p, out, flag_set(p, flag, "", 0, line)), set_one)
+    }
+    if (kd == N_BOOLOP) {
+        var rest: u64 = lazy(p, h, get(p, c, 5), flag, line, temps)
+        var op: slice<u8> = "=="
+        if (op_is(p, c, "&&")) {
+            op = "!="
+        }
+        var fname: u64 = node(p, N_NAME, 0, flag, 0, 0, 0, 0)
+        var decided: u64 = node(p, N_COND, line, word_ref(p, op), 0, fname, imm_node(p, 0, 0), 0)
+        var first: u64 = lazy(p, h, get(p, c, 4), flag, line, temps)
+        return append(p, first, node(p, N_IF, line, 0, 0, decided, rest, NIL))
+    }
+    var inner: u64 = lazy(p, h, get(p, c, 4), flag, line, temps)
+    return append(p, inner, flag_set(p, flag, "^", 1, line))
+}
+
+// c calculée dans un drapeau : decls reçoit les déclarations, body le calcul ; rend le test flag != 0
+fn flagged(p: ptr<P>, h: ptr<H>, c: u64, line: u64, decls: ptr<u64>, body: ptr<u64>) -> u64 {
+    var flag: u64 = flag_name(p, h, line)
+    var temps: T
+    temps.n = 0
+    body[0] = lazy(p, h, c, flag, line, &temps)
+    decls[0] = node(p, N_VARDECL, line, flag, word_ref(p, "u8"), NIL, 0, 0)
+    for (var j: u64 = 0; j < temps.n; j += 1) {
+        decls[0] = append(p, decls[0], temp_decl(p, line, temps.names[j], NIL))
+    }
+    var fname: u64 = node(p, N_NAME, 0, flag, 0, 0, 0, 0)
+    return node(p, N_COND, line, word_ref(p, "!="), 0, fname, imm_node(p, 0, 0), 0)
+}
+
+// les appels hors des expressions et des conditions (conditions._Hoister.block)
+fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        var line: u64 = get(p, k, 1)
+        var pre: u64 = NIL
+        if (kd == N_ASSIGN) {
+            var op: slice<u8> = text_of(p, get(p, k, 2))
+            var top: u64 = 0
+            if (op.len == 0) {
+                top = 1
+            }
+            set(p, k, 5, hoist_expr(p, h, get(p, k, 5), line, top, &pre))
+        } else if ((kd == N_VARDECL || kd == N_RETURN) && get(p, k, 4) != NIL) {
+            set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, &pre))
+        } else if (kd == N_CALLSTMT) {
+            set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, &pre))
+        }
+        out = append(p, out, pre)
+        if (kd == N_IF && !eager(p, get(p, k, 4))) {
+            var decls: u64 = NIL
+            var body: u64 = NIL
+            set(p, k, 4, flagged(p, h, get(p, k, 4), line, &decls, &body))
+            out = append(p, append(p, out, decls), hoist_block(p, h, body))
+            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
+            set(p, k, 6, hoist_block(p, h, get(p, k, 6)))
+        } else if (kd == N_LOOP && (!eager(p, get(p, k, 4)) || final_or(p, get(p, k, 4)))) {
+            // une boucle est un do-while : c se calcule à la fin du tour (au latch)
+            var ldecls: u64 = NIL
+            var lbody: u64 = NIL
+            set(p, k, 4, flagged(p, h, get(p, k, 4), line, &ldecls, &lbody))
+            var again: u64 = hoist_block(p, h, lbody)
+            out = append(p, out, ldecls)
+            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
+            set(p, k, 6, append(p, hoist_block(p, h, get(p, k, 6)), again))
+        } else if (kd == N_IF) {
+            var ipre: u64 = NIL
+            set(p, k, 4, hoist_cond(p, h, get(p, k, 4), &ipre))
+            var dk: u64 = ipre
+            while (dk != NIL) {                // déclarées à la ligne du if (les noms : celle de la feuille)
+                set(p, dk, 1, line)
+                dk = get(p, dk, 7)
+            }
+            out = append(p, out, ipre)
+            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
+            set(p, k, 6, hoist_block(p, h, get(p, k, 6)))
+        } else if (kd == N_LOOP) {
+            var lpre: u64 = NIL
+            set(p, k, 4, hoist_cond(p, h, get(p, k, 4), &lpre))
+            var redo: u64 = NIL                // déclarées une fois, dehors ; recalculées au latch
+            var d: u64 = lpre
+            while (d != NIL) {
+                out = append(p, out, temp_decl(p, line, get(p, d, 2), NIL))
+                var target: u64 = node(p, N_NAME, 0, get(p, d, 2), 0, 0, 0, 0)
+                redo = append(p, redo, node(p, N_ASSIGN, line, word_ref(p, ""), 0, target, get(p, d, 4), 0))
+                d = get(p, d, 7)
+            }
+            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
+            set(p, k, 6, append(p, hoist_block(p, h, get(p, k, 6)), redo))
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
 }
 
 // __c<ligne>_<k>
@@ -589,64 +814,7 @@ fn flag_set(p: ptr<P>, flag: u64, op: slice<u8>, v: u64, line: u64) -> u64 {
     return node(p, N_ASSIGN, line, word_ref(p, op), 0, target, imm_node(p, v, 0), 0)
 }
 
-// les instructions qui laissent la valeur de c (0 ou 1) dans flag, chaque terme calculé
-// seulement si ceux d'avant ne décident pas (conditions._Hoister.lazy)
-fn lazy(p: ptr<P>, c: u64, flag: u64, line: u64) -> u64 {
-    var kd: u64 = get(p, c, 0)
-    if (kd == N_COND) {
-        var one: u64 = flag_set(p, flag, "", 1, line)
-        var set_one: u64 = node(p, N_IF, line, 0, 0, c, one, NIL)
-        return append(p, flag_set(p, flag, "", 0, line), set_one)
-    }
-    if (kd == N_BOOLOP) {
-        var rest: u64 = lazy(p, get(p, c, 5), flag, line)
-        var op: slice<u8> = "=="
-        if (op_is(p, c, "&&")) {
-            op = "!="
-        }
-        var fname: u64 = node(p, N_NAME, 0, flag, 0, 0, 0, 0)
-        var decided: u64 = node(p, N_COND, line, word_ref(p, op), 0, fname, imm_node(p, 0, 0), 0)
-        var first: u64 = lazy(p, get(p, c, 4), flag, line)
-        return append(p, first, node(p, N_IF, line, 0, 0, decided, rest, NIL))
-    }
-    var inner: u64 = lazy(p, get(p, c, 4), flag, line)
-    return append(p, inner, flag_set(p, flag, "^", 1, line))
-}
 
-fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
-    var out: u64 = head
-    var prev: u64 = NIL
-    var k: u64 = head
-    while (k != NIL) {
-        var nxt: u64 = get(p, k, 7)
-        var kd: u64 = get(p, k, 0)
-        if (kd == N_LOOP && final_or(p, get(p, k, 4))) {
-            var line: u64 = get(p, k, 1)
-            var flag: u64 = flag_name(p, h, line)
-            var decl: u64 = node(p, N_VARDECL, line, flag, word_ref(p, "u8"), NIL, 0, 0)
-            var again: u64 = lazy(p, get(p, k, 4), flag, line)
-            var fname: u64 = node(p, N_NAME, 0, flag, 0, 0, 0, 0)
-            set(p, k, 4, node(p, N_COND, line, word_ref(p, "!="), 0, fname, imm_node(p, 0, 0), 0))
-            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
-            set(p, k, 6, append(p, hoist_block(p, h, get(p, k, 6)), hoist_block(p, h, again)))
-            set(p, decl, 7, k)                 // la déclaration, juste avant la boucle
-            if (prev == NIL) {
-                out = decl
-            } else {
-                set(p, prev, 7, decl)
-            }
-        } else if (kd == N_LOOP) {
-            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
-            set(p, k, 6, hoist_block(p, h, get(p, k, 6)))
-        } else if (kd == N_IF) {
-            set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
-            set(p, k, 6, hoist_block(p, h, get(p, k, 6)))
-        }
-        prev = k
-        k = nxt
-    }
-    return out
-}
 
 // --- les durées de vie (exprs.live_ranges, _exact) ----------------------------------------------
 
@@ -4454,6 +4622,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     var hs: H
     hs.n = 0
     body = hoist_block(p, &hs, body)
+    calls_checked(p, body)
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
 }
 

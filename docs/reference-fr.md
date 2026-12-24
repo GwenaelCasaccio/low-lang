@@ -8372,10 +8372,12 @@ leur registre à l'entrée. `ir FICHIER -v` montre chaque allocation sur stderr.
 Les appels aux fonctions du module : arguments dans les registres de System V (une copie
 parallèle, un cycle par un temporaire), résultat dans rax ; les appelées sont abaissées d'abord,
 et une variable vivante à travers un appel évite les registres que cet appel écrit (ce que
-l'appelée écrit, ses arguments, rax) ; un cadre garde rsp aligné sur 16.
-Premier jalon : x86-64, des fonctions sur des `u64` sans division, un appel seulement comme
-instruction ou comme toute la valeur d'une déclaration, d'une affectation ou d'un `return`. Le
-reste est refusé (`ir : ...`, code 3), jamais abaissé autrement.
+l'appelée écrit, ses arguments, rax) ; un cadre garde rsp aligné sur 16. Un appel dans une
+expression ou une condition est calculé avant, dans une variable `__c<ligne>_<k>`
+(`conditions.hoist`) ; une condition dont un terme après le premier appelle est calculée dans
+un drapeau, terme par terme, et une boucle la recalcule au latch.
+Premier jalon : x86-64, des fonctions sur des `u64` sans division. Le reste est refusé
+(`ir : ...`, code 3), jamais abaissé autrement.
 
 ## Développement
 
