@@ -8356,6 +8356,16 @@ le même partout. `cpu-lang ir --front FICHIER` écrit à la place l'arbre que l
 reçoit, après les passes communes (`sema.prepared`) : un `while` y est un `if` autour d'un
 `do-while`. Les passes auto-hébergées se vérifient là, l'abaissement sur l'IR.
 
+`bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
+`./ir FICHIER` écrit l'IR de `cpu-lang ir`, octet pour octet. Pour chaque fonction, comme
+Python : les constantes repliées (`comptime`), le `while` récrit, les durées de vie exactes
+(flot de données sur les positions des instructions), les registres (paramètres dans ceux de
+System V, la valeur rendue dans rax, une copie dans le registre de sa source, un registre
+gardé libre quand les variables sont trop nombreuses), les instructions (`gen_int`,
+`int_binop`, `lea`, `rorx`, `movzx`, `shlx`, sauts de `&&` et `||`) et les copies repliées.
+Premier jalon : x86-64, des fonctions sur des `u64` sans appel ni division. Le reste est
+refusé (`ir : ...`, code 3), jamais abaissé autrement.
+
 ## Développement
 
 ```sh

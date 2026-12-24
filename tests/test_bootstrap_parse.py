@@ -92,7 +92,8 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
     more.cl: @opt(flatten(it)), for &o in c if o < 0, comptime for f in fields(T), size_of(Slot<K, V>),
     sstack { }, @threaded then @expect, @expect before for x in, masked(a[i], on), fma(x, y, z);
     end.cl: = |i| f(i) tables (the @comptime functions run on the tree), chunks<8>(a), ptr<T in sstack>,
-    f(x)? and check(x)?, field(p, f) = x, type_of(f) == Option<u64>, comptime if arms (no block), in as a name;
+    f(x)? and check(x)?, field(p, f) = x, type_of(f) == Option<u64>, comptime if arms (no block), in as a name,
+    return n != 0 written (an if, then return 0) against return n;
     std/file.cl: @safety(ptr), ?ptr<u8>, unsafe { s } on
     one line (read before the grammar: first in unsafe_blocks). edges.cl: (x + 1) < y, else if,
     x >> 3 << 1, >>=, signed, q[1].b[2], s[x..],

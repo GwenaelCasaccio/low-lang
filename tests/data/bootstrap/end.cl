@@ -77,3 +77,10 @@ fn scoped(comptime tail: u64, p: ptr<u64>) -> u64 {
     in = in ^ 1
     return in
 }
+
+fn nonzero(n: u64, k: u64) -> bool {
+    if (k == 0) {
+        return n
+    }
+    return n != 0
+}
