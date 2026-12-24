@@ -104,7 +104,7 @@ trusted_attr: "@trusted" "(" STRING ")" _NL
 // @opt(sroa(it), try(licm)): passes run on the function, on the loop that follows or on the block
 // opt(...) { }, in the order written; nothing else runs them (opt.py)
 opt_attr: "@opt" "(" opt_pass ("," opt_pass)* ")" _NL
-_OPT.2: /opt(?=[ \t]*\((?:[^()\n]|\([^()\n]*\))*\)[ \t]*\{)/  // opt(...) { only: a function may be called opt (#722)
+_OPT.2: /opt(?=[ \t]*\((?:[^()\n]|\((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*\))*\)[ \t]*\{)/  // opt(...) { only, parentheses nested 4 deep: a function may be called opt (#722)
 opt_pass: NAME ("(" opt_arg ("," opt_arg)* ")")?
         | _REQUIRE "(" contract ("," contract)* ")" -> opt_require  // require(cycles_per_iter <= 2.5), optrequire.py
 _REQUIRE.2: /require(?=[ \t]*\()/
