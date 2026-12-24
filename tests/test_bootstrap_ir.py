@@ -44,10 +44,12 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     """loop.cl: while becomes if + do-while, the value returned already in rax; branches.cl: else, &&,
     a register shown as itself after a return; exprs.cl: copies sharing a register, mov + add -> lea,
     the destination read on the right (sub), bit fields (movzx, rorx + and), rotation (rorx), shifts by a
-    variable (shlx), a function without result (ret at the end); flow.cl: break, continue, ||, !, 5 < a,
-    a register kept free under pressure; consts.cl: constants folded (64-bit wrap), expressions compared
-    (computed aside, and + cmp 0 merged), constants wider than 32 bits or on the left (loaded first);
-    copies.cl: a copy that dies (its mov removed), a return reading two variables of one register."""
+    variable (shlx) and their | (not a rotation), a function without result (ret at the end); flow.cl:
+    break, continue, ||, !, 5 < a, a register kept free under pressure; consts.cl: constants folded
+    (64-bit wrap), expressions compared (computed aside, and + cmp 0 merged), constants wider than 32 bits
+    or on the left (loaded first); copies.cl: a copy that dies (its mov removed), a return reading two
+    variables of one register; latch.cl: a loop condition ending with || (a u8 flag computed lazily in
+    the latch, continue to it)."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -132,8 +134,8 @@ def _program(seed: int) -> str:
 
 @needs_cc
 def test_random_functions_give_the_same_ir(tmp_path: Path) -> None:
-    """Programs drawn at random: the IR is Python's, or refused (exit 3: a loop condition ending
-    with ||, a spill...); most of them are lowered."""
+    """Programs drawn at random: the IR is Python's, or refused (exit 3: a spill, a rotation by a
+    variable...); most of them are lowered."""
     runner = _build(tmp_path, "x86_64")
     lowered = 0
     for seed in range(40):
@@ -149,7 +151,7 @@ def test_random_functions_give_the_same_ir(tmp_path: Path) -> None:
         assert got.returncode == 0, (seed, got.stderr)
         assert got.stdout.decode() == res.output, seed
         lowered += 1
-    assert lowered >= 25
+    assert lowered >= 30
 
 
 @needs_cc

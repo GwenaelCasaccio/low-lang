@@ -34,3 +34,9 @@ fn none(n: u64) {
         i += 1
     }
 }
+
+fn shifted_or(x: u64, k: u64) -> u64 {
+    var a: u64 = (x << k) | (x >> k)
+    var b: u64 = (x << 3) | (x >> k)
+    return a ^ b
+}
