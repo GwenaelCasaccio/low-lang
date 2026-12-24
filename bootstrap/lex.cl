@@ -7,84 +7,56 @@
 // NAME, INT (0x.., décimal, 'a'), FLOAT, STRING, OP (le plus long ; `>` toujours seul), NL (une
 // suite de fins de ligne, commentaires et indentation compris, écrite \n). Les blancs et les
 // commentaires séparent les lexèmes. La colonne compte les caractères (UTF-8), depuis 1.
-//
-// Une condition ne calcule ni appel ni indice après && / || : chaque octet est lu avant, par
-// peek, qui rend 0 au-delà de la fin (aucun lexème ne contient d'octet nul).
 
 import std.file
 import std.io
 
-fn peek(s: slice<u8>, k: u64) -> u8 {
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn is_hex(c: u8) -> bool {
+    return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// l'octet k, ou 0 au-delà de la fin (aucun lexème ne contient d'octet nul)
+fn at(s: slice<u8>, k: u64) -> u8 {
     if (k >= s.len) {
         return 0
     }
     return s[k]
 }
 
-fn is_alpha(c: u8) -> bool {
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
-        return 1
-    }
-    return 0
-}
-
-fn is_digit(c: u8) -> bool {
-    if (c >= '0' && c <= '9') {
-        return 1
-    }
-    return 0
-}
-
-fn is_hex(c: u8) -> bool {
-    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-        return 1
-    }
-    return 0
-}
-
-fn is_word(c: u8) -> bool {
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9')) {
-        return 1
-    }
-    return 0
-}
-
-// les chiffres à partir de at : où ils s'arrêtent
-fn digits(s: slice<u8>, at: u64) -> u64 {
-    var k: u64 = at
-    while (is_digit(peek(s, k))) {
+// les chiffres à partir de k : où ils s'arrêtent
+fn digits(s: slice<u8>, k: u64) -> u64 {
+    while (k < s.len && is_digit(s[k])) {
         k += 1
     }
     return k
 }
 
-// une fin de ligne (et ce qui la suit : commentaires, lignes vides, indentation) : sa fin, ou at
-fn line_ends(s: slice<u8>, at: u64) -> u64 {
-    var end: u64 = at
-    var k: u64 = at
+// une fin de ligne (et ce qui la suit : commentaires, lignes vides, indentation) : sa fin, ou from
+fn line_ends(s: slice<u8>, from: u64) -> u64 {
+    var end: u64 = from
+    var k: u64 = from
     while (k < s.len) {
-        var c: u8 = s[k]
-        var d: u8 = peek(s, k + 1)
-        if (c == '/' && d == '/') {
-            while (k < s.len) {
-                if (s[k] == '\n') {
-                    break
-                }
+        if (s[k] == '/' && at(s, k + 1) == '/') {
+            while (k < s.len && s[k] != '\n') {
                 k += 1
             }
         }
-        if (peek(s, k) == '\r') {
+        if (at(s, k) == '\r') {
             k += 1
         }
-        if (peek(s, k) != '\n') {
+        if (at(s, k) != '\n') {
             return end
         }
         k += 1
-        while (1 == 1) {
-            var b: u8 = peek(s, k)
-            if (b != ' ' && b != '\t') {
-                break
-            }
+        while (k < s.len && (s[k] == ' ' || s[k] == '\t')) {
             k += 1
         }
         end = k
@@ -92,41 +64,33 @@ fn line_ends(s: slice<u8>, at: u64) -> u64 {
     return end
 }
 
-// un exposant e10, E-3 à partir de at : sa fin, ou at
-fn exponent(s: slice<u8>, at: u64) -> u64 {
-    var e: u8 = peek(s, at)
-    if (e != 'e' && e != 'E') {
-        return at
+// un exposant e10, E-3 à partir de from : sa fin, ou from
+fn exponent(s: slice<u8>, from: u64) -> u64 {
+    if (at(s, from) != 'e' && at(s, from) != 'E') {
+        return from
     }
-    var k: u64 = at + 1
-    var sign: u8 = peek(s, k)
-    if (sign == '+' || sign == '-') {
+    var k: u64 = from + 1
+    if (at(s, k) == '+' || at(s, k) == '-') {
         k += 1
     }
-    if (!is_digit(peek(s, k))) {
-        return at
+    if (!is_digit(at(s, k))) {
+        return from
     }
     return digits(s, k)
 }
 
 // un nombre : (sa fin, 1 s'il est flottant)
-fn number(s: slice<u8>, at: u64) -> (u64, u64) {
-    var x: u8 = peek(s, at + 1)
-    var h: u8 = peek(s, at + 2)
-    var hex: bool = is_hex(h)
-    if (s[at] == '0' && x == 'x' && hex) {
-        var h_end: u64 = at + 2
-        while (is_hex(peek(s, h_end))) {
-            h_end += 1
+fn number(s: slice<u8>, from: u64) -> (u64, u64) {
+    if (s[from] == '0' && at(s, from + 1) == 'x' && is_hex(at(s, from + 2))) {
+        var k: u64 = from + 2
+        while (k < s.len && is_hex(s[k])) {
+            k += 1
         }
-        return (h_end, 0)
+        return (k, 0)
     }
-    var k: u64 = digits(s, at)
-    var dot: u8 = peek(s, k)
-    var after: bool = is_digit(peek(s, k + 1))
-    if (dot == '.' && after) {
-        var frac: u64 = digits(s, k + 1)
-        return (exponent(s, frac), 1)
+    var k: u64 = digits(s, from)
+    if (at(s, k) == '.' && is_digit(at(s, k + 1))) {
+        return (exponent(s, digits(s, k + 1)), 1)
     }
     var e: u64 = exponent(s, k)
     if (e != k) {
@@ -135,63 +99,56 @@ fn number(s: slice<u8>, at: u64) -> (u64, u64) {
     return (k, 0)
 }
 
-// un caractère 'a', '\n', '\x41' : sa fin, ou at s'il est mal formé
-fn character(s: slice<u8>, at: u64) -> u64 {
-    var k: u64 = at + 1
-    var c: u8 = peek(s, k)
+// un caractère 'a', '\n', '\x41' : sa fin, ou from s'il est mal formé
+fn character(s: slice<u8>, from: u64) -> u64 {
+    var k: u64 = from + 1
+    var c: u8 = at(s, k)
     if (c == '\\') {
-        var e: u8 = peek(s, k + 1)
-        var h1: bool = is_hex(peek(s, k + 2))
-        var h2: bool = is_hex(peek(s, k + 3))
+        var e: u8 = at(s, k + 1)
         if (e == 'n' || e == 'r' || e == 't' || e == '0' || e == '\\' || e == '\'' || e == '"') {
             k += 2
         } else {
-            if (e == 'x' && h1 && h2) {
-                k += 4
-            } else {
-                return at
+            if (e != 'x' || !is_hex(at(s, k + 2)) || !is_hex(at(s, k + 3))) {
+                return from
             }
+            k += 4
         }
     } else {
         if (c < ' ' || c > '~' || c == '\'') {
-            return at
+            return from
         }
         k += 1
     }
-    if (peek(s, k) != '\'') {
-        return at
+    if (at(s, k) != '\'') {
+        return from
     }
     return k + 1
 }
 
-// une chaîne "..." : sa fin, ou at si elle ne se ferme pas sur la ligne
-fn string(s: slice<u8>, at: u64) -> u64 {
-    var k: u64 = at + 1
+// une chaîne "..." : sa fin, ou from si elle ne se ferme pas sur la ligne
+fn string(s: slice<u8>, from: u64) -> u64 {
+    var k: u64 = from + 1
     while (k < s.len) {
         var c: u8 = s[k]
         if (c == '"') {
             return k + 1
         }
-        if (c == '\n') {
-            return at
+        if (c == '\n' || (c == '\\' && at(s, k + 1) == '\n')) {
+            return from
         }
         if (c == '\\') {
-            var d: u8 = peek(s, k + 1)
-            if (k + 1 >= s.len || d == '\n') {
-                return at
-            }
             k += 1
         }
         k += 1
     }
-    return at
+    return from
 }
 
-// l'opérateur le plus long à at : sa longueur, 0 s'il n'y en a pas
-fn operator(s: slice<u8>, at: u64) -> u64 {
-    var a: u8 = s[at]
-    var b: u8 = peek(s, at + 1)
-    var c: u8 = peek(s, at + 2)
+// l'opérateur le plus long à from : sa longueur, 0 s'il n'y en a pas
+fn operator(s: slice<u8>, from: u64) -> u64 {
+    var a: u8 = s[from]
+    var b: u8 = at(s, from + 1)
+    var c: u8 = at(s, from + 2)
     if ((a == '.' && b == '.' && c == '.') || (a == '<' && b == '<' && c == '=')) {
         return 3
     }
@@ -246,75 +203,73 @@ fn emit(w: ptr<Writer>, line: u64, column: u64, kind: slice<u8>, text: slice<u8>
 
 // les lexèmes de s, sur w ; 0, ou la ligne d'une erreur
 fn lex(w: ptr<Writer>, s: slice<u8>) -> u64 {
-    var at: u64 = 0
+    var k: u64 = 0
     var line: u64 = 1
     var bol: u64 = 0       // le début de la ligne
-    while (at < s.len) {
-        var column: u64 = chars(s, bol, at) + 1
-        var c: u8 = s[at]
-        var nl: u64 = line_ends(s, at)
-        if (nl != at) {
+    while (k < s.len) {
+        var column: u64 = chars(s, bol, k) + 1
+        var c: u8 = s[k]
+        var nl: u64 = line_ends(s, k)
+        if (nl != k) {
             emit(w, line, column, "NL", "\\n")
-            for (var k: u64 = at; k < nl; k += 1) {
+            while (k < nl) {
                 if (s[k] == '\n') {
                     line += 1
                     bol = k + 1
                 }
+                k += 1
             }
-            at = nl
             continue
         }
         if (c == ' ' || c == '\t' || c == 12) {
-            at += 1
+            k += 1
             continue
         }
-        var d: u8 = peek(s, at + 1)
-        if (c == '/' && d == '/') {       // un commentaire sans fin de ligne : la fin du texte
-            at = s.len
+        if (c == '/' && at(s, k + 1) == '/') {       // un commentaire sans fin de ligne : la fin du texte
+            k = s.len
             continue
         }
-        var end: u64 = at
+        var end: u64 = k
         if (is_alpha(c)) {
-            end = at + 1
-            while (is_word(peek(s, end))) {
+            end = k + 1
+            while (end < s.len && (is_alpha(s[end]) || is_digit(s[end]))) {
                 end += 1
             }
-            emit(w, line, column, "NAME", s[at..end])
+            emit(w, line, column, "NAME", s[k..end])
         } else {
             if (is_digit(c)) {
-                var (e: u64, float: u64) = number(s, at)
+                var (e: u64, float: u64) = number(s, k)
                 end = e
                 if (float == 1) {
-                    emit(w, line, column, "FLOAT", s[at..end])
+                    emit(w, line, column, "FLOAT", s[k..end])
                 } else {
-                    emit(w, line, column, "INT", s[at..end])
+                    emit(w, line, column, "INT", s[k..end])
                 }
             } else {
                 if (c == '\'') {
-                    end = character(s, at)
-                    if (end == at) {
+                    end = character(s, k)
+                    if (end == k) {
                         return line
                     }
-                    emit(w, line, column, "INT", s[at..end])
+                    emit(w, line, column, "INT", s[k..end])
                 } else {
                     if (c == '"') {
-                        end = string(s, at)
-                        if (end == at) {
+                        end = string(s, k)
+                        if (end == k) {
                             return line
                         }
-                        emit(w, line, column, "STRING", s[at..end])
+                        emit(w, line, column, "STRING", s[k..end])
                     } else {
-                        var n: u64 = operator(s, at)
-                        if (n == 0) {
+                        end = k + operator(s, k)
+                        if (end == k) {
                             return line
                         }
-                        end = at + n
-                        emit(w, line, column, "OP", s[at..end])
+                        emit(w, line, column, "OP", s[k..end])
                     }
                 }
             }
         }
-        at = end
+        k = end
     }
     return 0
 }
