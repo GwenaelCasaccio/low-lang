@@ -21,8 +21,6 @@ ROOT = Path(__file__).parent.parent
 FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir").glob("*.cl"))
 # aarch64: the same files, and its own
 A64_FILES = FILES + sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "aarch64").glob("*.cl"))
-# x86-64: the same files, and those aarch64 does not lower yet
-X86_FILES = FILES + sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "x86_64").glob("*.cl"))
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 needs_qemu = pytest.mark.skipif(
     shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
@@ -84,11 +82,12 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     loops.cl: for (init; c; step) as while with the step in the latch (continue goes to it), while (1)
     left by break or return (jmp back), @expect kept on the IrLoop, @data on the function;
     globals.cl: integer const replaced by their value, globals (const, arrays sized by a const,
-    strings, u64 / i64 scalars) dumped after the functions; x86_64/globalvars.cl (x86-64 only): u64 / i64
-    globals read and written in place ([rip + name], like a spilled variable, never in a register),
-    as loop counters, indexes, call arguments, division results."""
+    strings, u64 / i64 scalars) dumped after the functions; globalvars.cl: u64 / i64 globals read and
+    written in place ([rip + name], like a spilled variable, never in a register; on aarch64 adrp for the
+    page, then ldr / str at :lo12:, a store through x17), as loop counters, indexes, call arguments,
+    division results."""
     runner = _build(tmp_path, target)
-    for path in X86_FILES:
+    for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)
         assert got.stdout.decode() == _want(path), path.name
