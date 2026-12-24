@@ -85,7 +85,10 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     strings, u64 / i64 scalars) dumped after the functions; globalvars.cl: u64 / i64 globals read and
     written in place ([rip + name], like a spilled variable, never in a register; on aarch64 adrp for the
     page, then ldr / str at :lo12:, a store through x17), as loop counters, indexes, call arguments,
-    division results."""
+    division results; imports.cl: modules read from the directory of the file that imports them
+    (mods/), one reached by two paths read once, their functions and globals merged after the file's,
+    then only what the file reaches kept (modules.reached), a global only their tests name left out,
+    module="..." on what comes from a module."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
