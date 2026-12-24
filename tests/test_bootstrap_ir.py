@@ -1,6 +1,6 @@
 """The semantic analysis of cpu-lang written in cpu-lang 0 (bootstrap/ir.cl, #251): the IR of
 `cpu-lang ir`, byte for byte. First milestone: x86-64, u64 functions (parameters, variables,
-+ - * & | ^ << >>, if / else, while, break, continue, return, calls to the module's functions);
++ - * / % & | ^ << >>, if / else, while, break, continue, return, calls to the module's functions);
 anything else is refused (exit code 3), never lowered differently."""
 
 from __future__ import annotations
@@ -57,7 +57,10 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     kept out of the registers it writes (what each callee writes, callees lowered first), a frame
     aligning rsp, recursion; hoist.cl: calls inside expressions and conditions computed first into
     variables (__c<line>_<k>), a condition with a call after its first term computed into a flag,
-    a loop condition recomputed in the latch."""
+    a loop condition recomputed in the latch; divs.cl: integer divisions and remainders (div with
+    rdx:rax kept free, by a power of two a shift or an and, by another constant a multiplication by
+    a magic number, 65-bit ones included), inside expressions and conditions (n / 8 after && a
+    shift), a divisor in memory or negative."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -165,8 +168,8 @@ def test_random_functions_give_the_same_ir(tmp_path: Path) -> None:
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path) -> None:
     runner = _build(tmp_path, "x86_64")
-    path = tmp_path / "div.cl"  # an integer division (rax, rdx: not yet)
-    path.write_text("fn f(a: u64, b: u64) -> u64 {\n    return a / b\n}\n")
+    path = tmp_path / "u32.cl"  # a type other than u64 (not yet)
+    path.write_text("fn f(a: u64) -> u32 {\n    return 1\n}\n")
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr
