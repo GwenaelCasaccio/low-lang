@@ -24,7 +24,7 @@ simulateur = [
 [modules]
 "__init__" = ["@socle"]
 "astdump" = ["astdump"]
-"aarch64" = ["@socle", "json", "harness", "spawn", "tls", "homes", "popcount", "bitfield", "rotations", "boolflags", "for_lanes", "count_lanes", "mulhi", "atomics", "int_reductions", "syscall", "slices", "copies", "mixed_types", "text", "fair_locks", "seqlock", "scope_contracts", "placement", "float_builtins", "select_bitcast", "vector_shifts", "mask_popcount", "negative_zero", "sstack", "memory_contracts", "stack_arrays", "rcu", "rc", "probes"]
+"aarch64" = ["@socle", "json", "harness", "spawn", "tls", "homes", "popcount", "bitfield", "rotations", "boolflags", "for_lanes", "count_lanes", "mulhi", "atomics", "int_reductions", "syscall", "slices", "copies", "mixed_types", "text", "fair_locks", "seqlock", "scope_contracts", "placement", "float_builtins", "select_bitcast", "vector_shifts", "mask_popcount", "negative_zero", "sstack", "memory_contracts", "stack_arrays", "rcu", "rc", "probes", "ref_shadow"]
 "advise" = ["advise", "reprint", "rules"]
 "advise.rules" = ["rules", "advise"]
 "against" = ["against", "against_values"]
