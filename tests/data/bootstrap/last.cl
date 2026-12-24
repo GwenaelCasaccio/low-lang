@@ -32,3 +32,21 @@ fn g(it: ptr<u64>) -> u64 {
     }
     return s
 }
+fn f2(a: ptr<u64>, b: ptr<u64>, n: u64, it: ptr<u64>, c: slice<u64>, d: slice<u64>) -> u64 {
+    var i: u64 = 0
+    @vectorize
+    @expect(golden_cove: cycles_per_iter <= 2)
+    @expect(neoverse_n2: cycles_per_iter <= 2.5)
+    while (i < n && a[i] <= 3) {
+        i += 1
+    }
+    var k: { k <= n } = 0
+    barrier(b[0], n)
+    if (var x = next(it)) {
+        i = x
+    }
+    parallel(threads = 4) for (&o, x) in zip(c, d) {
+        o = x
+    }
+    return i
+}

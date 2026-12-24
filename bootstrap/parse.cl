@@ -1098,11 +1098,18 @@ fn atom(p: ptr<P>) -> u64 {
     }
     if (is(p, "unsafe") && is_at(p, p[0].at + 1, "{")) {  // while (unsafe { s[n] } != 0) : sa ligne
         var uln: u64 = line(p)
+        var at: u64 = p[0].at + 1              // une condition relue après un retour en arrière : notée une fois
         next(p)
         next(p)
         var u: u64 = expr(p)
         expect(p, "}")
-        p[0].unsafes = append(p, p[0].unsafes, node(p, N_PAIR, 0, uln, uln, 0, 0, 0))
+        var k: u64 = p[0].unsafes
+        while (k != NIL && get(p, k, 4) != at) {
+            k = get(p, k, 7)
+        }
+        if (k == NIL) {
+            p[0].unsafes = append(p, p[0].unsafes, node(p, N_PAIR, 0, uln, uln, at, 0, 0))
+        }
         return u
     }
     if (accept(p, "&")) {
@@ -1480,6 +1487,22 @@ fn var_decl(p: ptr<P>, ln: u64) -> u64 {
     }
     var name: u64 = dotted(p)
     expect(p, ":")
+    if (is(p, "{") || (kind(p) == T_NAME && is_at(p, p[0].at + 1, "{"))) {  // var k: { k <= n } = 0 (refine.py)
+        var rk: u64 = word_ref(p, "u64")
+        if (!is(p, "{")) {
+            rk = parse_kind(p)
+        }
+        expect(p, "{")
+        var where: u64 = conjuncts(p, bcond(p))
+        expect(p, "}")
+        var rinit: u64 = NIL
+        if (accept(p, "=")) {
+            rinit = value(p)
+        }
+        var rv: u64 = node(p, N_VARDECL, ln, declare(p, name), rk, rinit, 0, 0)
+        put_extra(p, rv, where)
+        return rv
+    }
     if (is(p, "[") && on_stack(p)) {           // var buf: [u8; n] on stack @max(64)
         next(p)
         var em: u64 = mark(p)
@@ -1556,9 +1579,23 @@ fn await_call(p: ptr<P>) -> u64 {
     return node(p, N_FNCALL, 0, name, 0, arguments(p), 0, 0)
 }
 
+// une condition, ou var x = f(a) : la valeur d'un Option, quand il y en a une (bindings.py)
+fn test(p: ptr<P>, ln: u64) -> u64 {
+    if (accept(p, "var")) {
+        var bname: u64 = declare(p, dotted(p))
+        expect(p, "=")
+        var bcall: u64 = expr(p)
+        if (get(p, bcall, 0) != N_FNCALL) {
+            fail(p)
+        }
+        return node(p, N_BIND, ln, bname, 0, bcall, 0, 0)
+    }
+    return bcond(p)
+}
+
 fn if_stmt(p: ptr<P>, ln: u64) -> u64 {
     expect(p, "(")
-    var c: u64 = bcond(p)
+    var c: u64 = test(p, ln)
     expect(p, ")")
     var then: u64 = block(p)
     var orelse: u64 = NIL
@@ -1914,6 +1951,30 @@ fn attach_refusal(p: ptr<P>, id: u64, msg: u64) {
     attach(p, id, node(p, N_STR, 0, msg, 0, 0, 0, 0))
 }
 
+fn bname(p: ptr<P>, ln: u64, x: slice<u8>) -> u64 {
+    return node(p, N_NAME, 0, text_of_name(p, ln, "barrier", x), 0, 0, 0, 0)
+}
+
+fn barrier(p: ptr<P>, cell: u64, n: u64, ln: u64) -> u64 {
+    var gen: u64 = clone(p, cell)              // b[i + 1] : la génération
+    set(p, gen, 4, node(p, N_BINOP, 0, word_ref(p, "+"), 0, get(p, gen, 4), imm(p, 1), 0))
+    var lp: u64 = append(p, pause_at(p, ln), assign(p, bname(p, ln, "cur"), "", load(p, gen, "acquire"), ln))
+    var spin: u64 = loop_node(p, lp, cond(p, bname(p, ln, "cur"), "==", bname(p, ln, "g"), ln), ln, "attente de la barrière")
+    var wait: u64 = if_node(p, cond(p, bname(p, ln, "cur"), "==", bname(p, ln, "g"), ln), spin, ln)
+    var flip: u64 = list3(p, store(p, cell, imm(p, 0), "relaxed", ln, ""), assign(p, bname(p, ln, "cur"), "", node(p, N_BINOP, 0, word_ref(p, "+"), 0, bname(p, ln, "g"), imm(p, 1), 0), ln), store(p, gen, bname(p, ln, "cur"), "release", ln, ""))
+    var other: u64 = append(p, assign(p, bname(p, ln, "cur"), "", load(p, gen, "acquire"), ln), wait)
+    var arrive: u64 = node(p, N_IF, ln, NIL, 0, cond(p, bname(p, ln, "k"), "==", bname(p, ln, "last"), ln), flip, other)
+    var out: u64 = NIL
+    out = append(p, out, node(p, N_VARDECL, ln, text_of_name(p, ln, "barrier", "g"), word_ref(p, "u64"), NIL, 0, 0))
+    out = append(p, out, node(p, N_VARDECL, ln, text_of_name(p, ln, "barrier", "k"), word_ref(p, "u64"), NIL, 0, 0))
+    out = append(p, out, node(p, N_VARDECL, ln, text_of_name(p, ln, "barrier", "last"), word_ref(p, "u64"), NIL, 0, 0))
+    out = append(p, out, node(p, N_VARDECL, ln, text_of_name(p, ln, "barrier", "cur"), word_ref(p, "u64"), NIL, 0, 0))
+    out = append(p, out, assign(p, bname(p, ln, "g"), "", load(p, gen, "acquire"), ln))
+    out = append(p, out, assign(p, bname(p, ln, "last"), "", node(p, N_BINOP, 0, word_ref(p, "-"), 0, n, imm(p, 1), 0), ln))
+    out = append(p, out, assign(p, bname(p, ln, "k"), "", atomic(p, "atomic_add", append(p, clone(p, cell), imm(p, 1)), "seq_cst", "barrier"), ln))
+    return append(p, out, arrive)
+}
+
 // stack12.sp
 fn text_of_name(p: ptr<P>, ln: u64, head: slice<u8>, x: slice<u8>) -> u64 {
     var m: u64 = mark(p)
@@ -2035,18 +2096,7 @@ fn statement_core(p: ptr<P>) -> u64 {
         } else {
             if (accept(p, "while")) {
                 expect(p, "(")
-                var c: u64 = NIL
-                if (accept(p, "var")) {        // while (var x = next(&it)) : la valeur d'un Option
-                    var bname: u64 = declare(p, dotted(p))
-                    expect(p, "=")
-                    var bcall: u64 = expr(p)
-                    if (get(p, bcall, 0) != N_FNCALL) {
-                        fail(p)
-                    }
-                    c = node(p, N_BIND, ln, bname, 0, bcall, 0, 0)
-                } else {
-                    c = bcond(p)
-                }
+                var c: u64 = test(p, ln)
                 expect(p, ")")
                 st = node(p, N_WHILE, ln, 0, 0, c, block(p), 0)
             } else {
@@ -2278,6 +2328,10 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         expect(p, ",")
         var bn: u64 = expr(p)
         expect(p, ")")
+        if (!is(p, "@")) {                     // barrier(b[i], n) : sense-reversing (parser.py, _barrier)
+            out[0] = barrier(p, bcell, bn, ln)
+            return 1
+        }
         expect(p, "@")
         expect(p, "tree")
         expect(p, "(")
@@ -2306,11 +2360,20 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         }
         end_line(p)
         var wln: u64 = line(p)
+        var wx: u64 = NIL
+        while (is_expect(p)) {                 // les @expect de la boucle : sa ligne, celle du premier
+            var xln: u64 = line(p)
+            next(p)
+            wx = append(p, wx, expectation(p, xln))
+            end_line(p)
+        }
         expect(p, "while")
         expect(p, "(")
         var wc: u64 = bcond(p)
         expect(p, ")")
-        out[0] = node(p, N_WHILE, wln, 1, unroll, wc, block(p), 0)
+        var vw: u64 = node(p, N_WHILE, wln, 1, unroll, wc, block(p), 0)
+        attach(p, vw, wx)
+        out[0] = vw
         return 1
     }
     if (accept(p, "comptime")) {               // comptime MR = 6
@@ -2401,7 +2464,7 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         var fln: u64 = line(p)
         expect(p, "for")
         var loop: u64 = NIL
-        if (kind(p) == T_NAME || is(p, "&") || (is(p, "(") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, ","))) {
+        if (kind(p) == T_NAME || is(p, "&") || (is(p, "(") && ((kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, ",")) || is_at(p, p[0].at + 1, "&")))) {
             loop = for_each(p, fln)
         } else {
             loop = for_stmt(p, fln)
@@ -4235,6 +4298,11 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (c != NIL) {
             write_str(w, " init=")
             dump(p, w, c)
+        }
+        var vwhere: u64 = extra_of(p, id)      // var k: { k <= n } : ses comparaisons
+        if (vwhere != NIL) {
+            write_str(w, " where=")
+            list(p, w, vwhere)
         }
     }
     if (kd == N_ASSIGN) {
