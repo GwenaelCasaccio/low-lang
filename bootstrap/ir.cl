@@ -11,7 +11,8 @@
 // `ir : <ce qui manque>` et le code 3, jamais un IR différent.
 //
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
-// if / else, while, for, break, continue, return (@expect, @data), les const entières, les appels aux fonctions du module ; sur x86-64
+// if / else, while, for, break, continue, return (@expect, @data), les const entières, les
+// globales u64 / i64 (x86-64 : [rip + nom]), les appels aux fonctions du module ; sur x86-64
 // (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign) ; tous les entiers
 // (u8..u64, i8..i64) et leurs conversions, et les pointeurs p[i], sur les deux cibles
 // (exprs.Lowerer.index_mem : indices affines, éléments étroits, comparés en place ; aarch64.address).
@@ -5426,6 +5427,7 @@ fn held_low(c: ptr<C>, value: u64, width: u64) -> u64 {
 // constante une multiplication par un nombre magique ; sinon div, le dividende dans rdx:rax
 fn lower_divide(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> u64 {
     var got: u64 = lower_divide_in(c, st, target, op, a, b)
+    release_index_temps(c)                     // a[i] = x / d : son adresse (le finally de Lowerer)
     if (c[0].short == 1) {
         c[0].short = 0
         return NIL
@@ -5480,6 +5482,7 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     var busy: u64 = ((1 << R_AX) | (1 << R_DX)) & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
     c[0].temps = c[0].temps | busy
     var tmp: u64 = NONE
+    var tmp2: u64 = NONE
     var result: u64 = NONE
     if (is_kind(p, ub, N_NAME) && (reg_of(c, ub) == R_AX || reg_of(c, ub) == R_DX)) {
         unsupported("un diviseur dans rax ou rdx")
@@ -5488,7 +5491,7 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     if (is_kind(p, ub, N_IMM) && get(p, ub, 3) == 0 && !sgn) {
         result = divide_by_constant(c, quotient, ua, get(p, ub, 2), &tmp)
     } else if (is_kind(p, ub, N_IMM) && sgn && (get(p, ub, 3) != 0 || (get(p, ub, 2) >> 63) == 0)) {
-        result = divide_signed_by_constant(c, quotient, ua, get(p, ub, 2), get(p, ub, 3), &tmp, &norm)
+        result = divide_signed_by_constant(c, quotient, ua, get(p, ub, 2), get(p, ub, 3), &tmp, &tmp2, &norm)
     } else {
         if (int_bits(p, ty) <= 32) {
             c[0].w32 = 1                       // div ecx : plus court que div rcx
@@ -5532,6 +5535,9 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     if (tmp != NONE) {
         release(c, tmp)
     }
+    if (tmp2 != NONE) {
+        release(c, tmp2)
+    }
     c[0].temps = c[0].temps & (busy ^ 0xFFFFFFFFFFFFFFFF)
     return c[0].out
 }
@@ -5540,12 +5546,12 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
 // target = src, le registre du résultat ; norm : ramené à la forme de son type (finish_reg)
 fn finish_reg(c: ptr<C>, target: u64, src: u64, norm: u64) {
     var p: ptr<P> = c[0].p
-    if (is_kind(p, target, N_INDEX)) {         // a[i] : rangé à son adresse, calculée maintenant
+    if (is_kind(p, target, N_INDEX)) {         // a[i] : son adresse d'abord, puis le résultat ramené et rangé
+        var mem: u64 = index_mem(c, target)
+        var mop: u64 = operand(c, mem)
         if (norm == 1) {
             x_normalize(c, c[0].xty, src, 1)
         }
-        var mem: u64 = index_mem(c, target)
-        var mop: u64 = operand(c, mem)
         if (get(p, mem, 6) != NONE) {
             raw2(c, "mov", mop, reg_op(p, src, int_bits(p, get(p, mem, 6))))
         } else {
@@ -5574,7 +5580,7 @@ fn finish_reg(c: ptr<C>, target: u64, src: u64, norm: u64) {
 // t = haut(a * m), q = (((a - t) >> 1) + t) >> (p - 1) ; a % d = a - q * d. Rend le registre du résultat.
 // a / d, a % d signés par une constante, tronqués comme idiv (divide_signed_by_constant) ;
 // rend le registre du résultat, norm à 1 s'il faut le ramener à son type
-fn divide_signed_by_constant(c: ptr<C>, quotient: u64, a: u64, dv: u64, dneg: u64, tmp: ptr<u64>, norm: ptr<u64>) -> u64 {
+fn divide_signed_by_constant(c: ptr<C>, quotient: u64, a: u64, dv: u64, dneg: u64, tmp: ptr<u64>, tmp2: ptr<u64>, norm: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
     var n: u64 = temp(c)
     tmp[0] = n
@@ -5654,6 +5660,7 @@ fn divide_signed_by_constant(c: ptr<C>, quotient: u64, a: u64, dv: u64, dneg: u6
         if (c[0].short == 1) {
             return R_AX
         }
+        tmp2[0] = less                         // pris jusqu'à la fin de la division (temps)
         raw2(c, "mov", reg_op(p, R_AX, 64), imm_op(p, m, 0))
         raw2(c, "mov", reg_op(p, less, 64), reg_op(p, n, 64))
         raw2(c, "sar", reg_op(p, less, 64), imm_op(p, 63, 0))
@@ -5666,7 +5673,6 @@ fn divide_signed_by_constant(c: ptr<C>, quotient: u64, a: u64, dv: u64, dneg: u6
         if (shift != 0) {
             raw2(c, "sar", reg_op(p, R_DX, 64), imm_op(p, shift, 0))
         }
-        release(c, less)
         q2 = R_DX
         sign = R_AX
     }
