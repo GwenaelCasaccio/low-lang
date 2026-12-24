@@ -12,7 +12,8 @@
 //
 // Premier jalon : des fonctions sur des u64 : paramètres, variables, + - * / % & | ^ << >>,
 // if / else, while, break, continue, return, les appels aux fonctions du module ; sur x86-64
-// (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign).
+// (sema, exprs.Lowerer) et sur aarch64 (aarch64.lower, homes.assign). Sur aarch64, tous les
+// entiers (u8..u64, i8..i64) et leurs conversions ; x86-64 les refuse encore.
 
 import std.alloc
 import std.array
@@ -173,6 +174,7 @@ struct C {
     vreg: [u64; 64]         // leur registre, ou NONE
     vparam: [u64; 64]       // 1 : un paramètre
     vflag: [u64; 64]        // 1 : un u8, le drapeau d'une condition (conditions.flagged)
+    vkind: [u64; 64]        // leur type (texte)
     pos: Vec<u64>           // par nœud : sa position (NONE : aucune)
     npos: u64               // positions données : 0 (les paramètres) .. npos - 1
     loop_end: Vec<u64>      // par nœud : la position du test d'une boucle
@@ -296,6 +298,8 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     var flag: u64 = 0
     if (word_is(kt, "u8") && is_flag_name(p, name)) {
         flag = 1
+    } else if (c[0].m[0].a64 == 1 && int_bits(p, kind) != 0) {
+        flag = 0                               // aarch64 : tous les entiers
     } else if (!word_is(kt, "u64")) {
         unsupported("une variable qui n'est pas un u64")
     }
@@ -309,6 +313,7 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     c[0].vreg[c[0].nv] = NONE
     c[0].vparam[c[0].nv] = param
     c[0].vflag[c[0].nv] = flag
+    c[0].vkind[c[0].nv] = kind
     c[0].seg[c[0].nv] = NIL
     c[0].declared[c[0].nv] = NONE
     c[0].nv += 1
@@ -408,7 +413,11 @@ fn fold_op(p: ptr<P>, op: slice<u8>, a: u64, b: u64) -> u64 {
             return imm_node(p, shifted, 0)
         }
         var top: u64 = va >> (63 - k)          // les k + 1 bits du haut, tous à 1 : il tient
-        if (top == (1 << (k + 1)) - 1 || k == 63 && top == 1) {
+        var ones: u64 = 0xFFFFFFFFFFFFFFFF
+        if (k < 63) {
+            ones = (1 << (k + 1)) - 1
+        }
+        if (top == ones) {
             return imm_node(p, shifted, 1)
         }
         return imm_node(p, shifted, 0)
@@ -432,6 +441,9 @@ fn fold_consts(p: ptr<P>, e: u64) -> u64 {
     }
     if (kd == N_NOT) {
         return node(p, N_NOT, get(p, e, 1), 0, 0, fold_consts(p, get(p, e, 4)), 0, 0)
+    }
+    if (kd == N_CONVERT) {                     // la conversion reste : sa valeur seulement
+        return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), 0, fold_consts(p, get(p, e, 4)), 0, 0)
     }
     if (kd == N_FNCALL) {                      // comptime : les arguments
         var args: u64 = NIL
@@ -547,29 +559,24 @@ fn needs_stmt(p: ptr<P>, e: u64) -> bool {
     if (kd == N_BINOP) {
         return needs_stmt(p, get(p, e, 4)) || needs_stmt(p, get(p, e, 5))
     }
+    if (kd == N_CONVERT) {
+        return needs_stmt(p, get(p, e, 4))
+    }
     return 0
 }
 
 // son type se connaît par un nom qu'elle lit (Kinds.of : une constante seule n'en a pas)
-fn kind_known(p: ptr<P>, e: u64) -> bool {
-    var kd: u64 = get(p, e, 0)
-    if (kd == N_NAME || kd == N_FNCALL) {
-        return 1
-    }
-    if (kd == N_BINOP) {
-        return kind_known(p, get(p, e, 4)) || kind_known(p, get(p, e, 5))
-    }
-    return 0
-}
-
 // après && ou || : n / 8 -> n >> 3, n % 8 -> n & 7 (shifted)
-fn shifted(p: ptr<P>, e: u64) -> u64 {
+fn shifted(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
+    if (get(p, e, 0) == N_CONVERT) {
+        return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), 0, shifted(p, h, get(p, e, 4)), 0, 0)
+    }
     if (get(p, e, 0) != N_BINOP) {
         return e
     }
-    var a: u64 = shifted(p, get(p, e, 4))
-    var b: u64 = shifted(p, get(p, e, 5))
-    if (is_div(p, e) && get(p, b, 0) == N_IMM && get(p, b, 3) == 0 && get(p, b, 2) != 0 && (get(p, b, 2) & (get(p, b, 2) - 1)) == 0 && kind_known(p, get(p, e, 4))) {
+    var a: u64 = shifted(p, h, get(p, e, 4))
+    var b: u64 = shifted(p, h, get(p, e, 5))
+    if (is_div(p, e) && get(p, b, 0) == N_IMM && get(p, b, 3) == 0 && get(p, b, 2) != 0 && (get(p, b, 2) & (get(p, b, 2) - 1)) == 0 && unsigned_kind(p, kind_of(p, h, get(p, e, 4)))) {
         var v: u64 = get(p, b, 2)
         var sop: slice<u8> = text_of(p, get(p, e, 2))
         if (word_is(sop, "/")) {
@@ -584,6 +591,51 @@ fn shifted(p: ptr<P>, e: u64) -> u64 {
     return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), a, b, get(p, e, 6))
 }
 
+// une conversion dans e (x86 : pas encore)
+fn has_convert(p: ptr<P>, e: u64) -> bool {
+    if (e == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_CONVERT) {
+        return 1
+    }
+    if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
+        return has_convert(p, get(p, e, 4)) || has_convert(p, get(p, e, 5))
+    }
+    if (kd == N_NOT) {
+        return has_convert(p, get(p, e, 4))
+    }
+    if (kd == N_FNCALL) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            if (has_convert(p, a)) {
+                return 1
+            }
+            a = get(p, a, 7)
+        }
+    }
+    return 0
+}
+
+fn block_converts(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN && has_convert(p, get(p, k, 5))) {
+            return 1
+        }
+        if (kd != N_ASSIGN && kd != N_BREAK && kd != N_CONTINUE && has_convert(p, get(p, k, 4))) {
+            return 1
+        }
+        if ((kd == N_IF || kd == N_LOOP) && (block_converts(p, get(p, k, 5)) || block_converts(p, get(p, k, 6)))) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
 fn has_call(p: ptr<P>, e: u64) -> bool {
     if (e == NIL) {
         return 0
@@ -595,7 +647,7 @@ fn has_call(p: ptr<P>, e: u64) -> bool {
     if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
         return has_call(p, get(p, e, 4)) || has_call(p, get(p, e, 5))
     }
-    if (kd == N_NOT) {
+    if (kd == N_NOT || kd == N_CONVERT) {
         return has_call(p, get(p, e, 4))
     }
     return 0
@@ -652,6 +704,163 @@ struct H {
     lines: [u64; 64]        // les lignes déjà nommées, et combien de noms chacune
     counts: [u64; 64]
     n: u64
+    m: ptr<M>               // les fonctions du module : leurs paramètres et leur résultat
+    kn: [u64; 256]          // conditions.Kinds.vars : nom -> type (texte)
+    kk: [u64; 256]
+    nk: u64
+    ret: u64                // le type rendu par la fonction, ou NONE
+}
+
+// --- les types des expressions (conditions.Kinds) ----------------------------------------------
+
+fn int_bits(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE) {
+        return 0
+    }
+    var k: slice<u8> = text_of(p, kind)
+    if (word_is(k, "u8") || word_is(k, "i8")) {
+        return 8
+    }
+    if (word_is(k, "u16") || word_is(k, "i16")) {
+        return 16
+    }
+    if (word_is(k, "u32") || word_is(k, "i32")) {
+        return 32
+    }
+    if (word_is(k, "u64") || word_is(k, "i64")) {
+        return 64
+    }
+    return 0
+}
+
+fn unsigned_kind(p: ptr<P>, kind: u64) -> bool {
+    if (int_bits(p, kind) == 0) {
+        return 0
+    }
+    var k: slice<u8> = text_of(p, kind)
+    return k[0] == 'u'
+}
+
+// kind, ou le type autour quand c'est un entier plus large (conditions.wider)
+fn wider(p: ptr<P>, kind: u64, want: u64) -> u64 {
+    var kb: u64 = int_bits(p, kind)
+    if (kb > 0 && kb < int_bits(p, want)) {
+        return want
+    }
+    if (kind != NONE) {
+        return kind
+    }
+    return want
+}
+
+fn kind_add(h: ptr<H>, name: u64, kind: u64) {
+    if (h[0].nk == 256) {
+        unsupported("plus de 256 noms dans une fonction")
+    }
+    h[0].kn[h[0].nk] = name
+    h[0].kk[h[0].nk] = kind
+    h[0].nk += 1
+}
+
+fn kind_of_name(p: ptr<P>, h: ptr<H>, name: u64) -> u64 {
+    var found: u64 = NONE
+    for (var k: u64 = 0; k < h[0].nk; k += 1) {
+        if (same_text(p, h[0].kn[k], name)) {
+            found = h[0].kk[k]
+        }
+    }
+    return found
+}
+
+fn kinds_collect(p: ptr<P>, h: ptr<H>, head: u64) {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            kind_add(h, get(p, k, 2), get(p, k, 3))
+        } else if (kd == N_IF || kd == N_LOOP) {
+            kinds_collect(p, h, get(p, k, 5))
+            kinds_collect(p, h, get(p, k, 6))
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn fn_node(p: ptr<P>, m: ptr<M>, name: u64) -> u64 {
+    for (var j: u64 = 0; j < m[0].n; j += 1) {
+        if (same_text(p, get(p, m[0].fnode[j], 2), name)) {
+            return m[0].fnode[j]
+        }
+    }
+    return NIL
+}
+
+// le type de l'argument k d'un appel à name, ou NONE
+fn param_kind(p: ptr<P>, m: ptr<M>, name: u64, k: u64) -> u64 {
+    var f: u64 = fn_node(p, m, name)
+    if (f == NIL) {
+        return NONE
+    }
+    var prm: u64 = get(p, f, 4)
+    var j: u64 = 0
+    while (prm != NIL) {
+        if (j == k) {
+            return get(p, prm, 3)
+        }
+        j += 1
+        prm = get(p, prm, 7)
+    }
+    return NONE
+}
+
+fn kind_of(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        return kind_of_name(p, h, get(p, e, 2))
+    }
+    if (kd == N_FNCALL) {
+        var f: u64 = fn_node(p, h[0].m, get(p, e, 2))
+        if (f == NIL) {
+            return NONE
+        }
+        return get(p, f, 3)
+    }
+    if (kd == N_CONVERT) {
+        return get(p, e, 2)
+    }
+    if (kd == N_BINOP) {
+        var a: u64 = kind_of(p, h, get(p, e, 4))
+        var b: u64 = kind_of(p, h, get(p, e, 5))
+        var o: slice<u8> = text_of(p, get(p, e, 2))
+        var shift: u64 = 0
+        if (word_is(o, "<<") || word_is(o, ">>")) {
+            shift = 1
+        }
+        var ab: u64 = int_bits(p, a)
+        if (shift == 0 && ab > 0 && ab < int_bits(p, b)) {
+            return b
+        }
+        if (a != NONE) {
+            return a
+        }
+        return b
+    }
+    return NONE
+}
+
+// e peut sortir du type de ce qu'elle lit (conditions._leaves)
+fn leaves(p: ptr<P>, e: u64) -> bool {
+    if (get(p, e, 0) != N_BINOP) {
+        return 0
+    }
+    var o: slice<u8> = text_of(p, get(p, e, 2))
+    if (word_is(o, ">>") && !is_kind(p, get(p, e, 5), N_IMM)) {
+        return 1
+    }
+    if (word_is(o, "+") || word_is(o, "-") || word_is(o, "*") || word_is(o, "<<")) {
+        return 1
+    }
+    return leaves(p, get(p, e, 4)) || leaves(p, get(p, e, 5))
 }
 
 // --- les appels hors des expressions (conditions._Hoister) -------------------------------------
@@ -659,6 +868,7 @@ struct H {
 // les temporaires d'un drapeau : déclarés une fois, avant (une boucle les recalcule au latch)
 struct T {
     names: [u64; 64]
+    kinds: [u64; 64]
     n: u64
 }
 
@@ -666,79 +876,137 @@ fn copy_node(p: ptr<P>, e: u64) -> u64 {
     return node(p, get(p, e, 0), get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
 }
 
-fn temp_decl(p: ptr<P>, line: u64, name: u64, init: u64) -> u64 {
-    return node(p, N_VARDECL, line, name, word_ref(p, "u64"), init, 0, 0)
+fn temp_decl(p: ptr<P>, line: u64, name: u64, kind: u64, init: u64) -> u64 {
+    return node(p, N_VARDECL, line, name, kind, init, 0, 0)
 }
 
 // e avec chaque appel qui n'en est pas le tout (top) calculé avant dans une variable, ceux de
 // l'intérieur d'abord, de gauche à droite (calls) ; pre reçoit les déclarations. Rend des nœuds
 // neufs : une condition de while sert au if et à la boucle.
-fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, pre: ptr<u64>) -> u64 {
+// want : le type dans lequel e est calculée (stockée, passée, rendue), ou NONE (calls)
+fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre: ptr<u64>) -> u64 {
     var kd: u64 = get(p, e, 0)
-    if (is_div(p, e) && top == 0) {            // une division dans une expression : seule, avant
-        var dlhs: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, pre)
-        var drhs: u64 = hoist_expr(p, h, get(p, e, 5), line, 0, pre)
-        dlhs = div_operand(p, h, dlhs, line, pre)
-        drhs = div_operand(p, h, drhs, line, pre)
-        return hoisted_name(p, h, node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), dlhs, drhs, get(p, e, 6)), line, pre)
-    }
     if (kd == N_FNCALL) {
-        var args: u64 = NIL
-        var a: u64 = get(p, e, 4)
-        while (a != NIL) {
-            args = append(p, args, copy_node(p, hoist_expr(p, h, a, line, 0, pre)))
-            a = get(p, a, 7)
-        }
-        var call: u64 = node(p, N_FNCALL, get(p, e, 1), get(p, e, 2), get(p, e, 3), args, 0, 0)
+        var call: u64 = node(p, N_FNCALL, get(p, e, 1), get(p, e, 2), get(p, e, 3), passed(p, h, e, line, pre), 0, 0)
         if (top == 1) {
             return call
         }
-        return hoisted_name(p, h, call, line, pre)
+        return hoisted_name(p, h, call, word_ref(p, "u64"), NONE, line, pre)
     }
     if (kd == N_BINOP) {
-        var l: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, pre)
-        var r: u64 = hoist_expr(p, h, get(p, e, 5), line, 0, pre)
+        var l: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, want, pre)
+        var r: u64 = hoist_expr(p, h, get(p, e, 5), line, 0, want, pre)
+        if (is_div(p, e) && top == 0) {        // une division dans une expression : seule, avant
+            var kind: u64 = kind_of(p, h, e)
+            if (kind == NONE) {
+                kind = word_ref(p, "u64")
+            }
+            if (leaves(p, get(p, e, 4)) || leaves(p, get(p, e, 5))) {
+                kind = wider(p, kind, want)
+            }
+            var dlhs: u64 = div_operand(p, h, l, kind, line, pre)
+            var drhs: u64 = div_operand(p, h, r, kind, line, pre)
+            var div: u64 = node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), dlhs, drhs, get(p, e, 6))
+            return hoisted_name(p, h, div, kind, kind, line, pre)
+        }
         return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l, r, get(p, e, 6))
+    }
+    if (kd == N_CONVERT) {
+        return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), 0, hoist_expr(p, h, get(p, e, 4), line, 0, NONE, pre), 0, 0)
     }
     return e
 }
 
-fn hoisted_name(p: ptr<P>, h: ptr<H>, e: u64, line: u64, pre: ptr<u64>) -> u64 {
+// les arguments d'un appel, chacun calculé dans le type de son paramètre (passed)
+fn passed(p: ptr<P>, h: ptr<H>, call: u64, line: u64, pre: ptr<u64>) -> u64 {
+    var args: u64 = NIL
+    var a: u64 = get(p, call, 4)
+    var k: u64 = 0
+    while (a != NIL) {
+        var want: u64 = param_kind(p, h[0].m, get(p, call, 2), k)
+        args = append(p, args, copy_node(p, hoist_expr(p, h, a, line, 0, want, pre)))
+        a = get(p, a, 7)
+        k += 1
+    }
+    return args
+}
+
+// e dans une variable de son type (kind s'il est inconnu), ou de least s'il est plus large (named)
+fn hoisted_name(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, least: u64, line: u64, pre: ptr<u64>) -> u64 {
     var name: u64 = flag_name(p, h, line)
-    pre[0] = append(p, pre[0], temp_decl(p, line, name, e))
+    var held: u64 = kind_of(p, h, e)
+    if (held == NONE) {
+        held = kind
+    }
+    if (least != NONE) {
+        held = wider(p, held, least)
+        if (held == NONE) {
+            held = kind
+        }
+    }
+    kind_add(h, name, held)
+    pre[0] = append(p, pre[0], temp_decl(p, line, name, held, e))
     return node(p, N_NAME, 0, name, 0, 0, 0, 0)
 }
 
 // ce qu'une division lit : une variable ou une constante (operand)
-fn div_operand(p: ptr<P>, h: ptr<H>, e: u64, line: u64, pre: ptr<u64>) -> u64 {
+fn div_operand(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
     var kd: u64 = get(p, e, 0)
     if (kd == N_NAME || kd == N_IMM) {
         return e
     }
-    var x: u64 = split(p, h, e, line, pre)
+    var x: u64 = split(p, h, e, kind, line, pre)
     if (get(p, x, 0) == N_NAME) {
         return x
     }
-    return hoisted_name(p, h, x, line, pre)
+    var least: u64 = NONE
+    if (leaves(p, x)) {
+        least = kind
+    }
+    return hoisted_name(p, h, x, kind, least, line, pre)
 }
 
 // un côté de comparaison : ses appels et divisions avant, côté par côté (split)
-fn split(p: ptr<P>, h: ptr<H>, e: u64, line: u64, pre: ptr<u64>) -> u64 {
+fn split(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
     var kd: u64 = get(p, e, 0)
     if (kd == N_FNCALL) {
-        return hoist_expr(p, h, e, line, 0, pre)
+        var call: u64 = node(p, N_FNCALL, get(p, e, 1), get(p, e, 2), get(p, e, 3), passed(p, h, e, line, pre), 0, 0)
+        return hoisted_name(p, h, call, kind, NONE, line, pre)
     }
-    if (is_div(p, e)) {
-        var a: u64 = div_operand(p, h, get(p, e, 4), line, pre)
-        var b: u64 = div_operand(p, h, get(p, e, 5), line, pre)
-        return hoisted_name(p, h, node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), a, b, get(p, e, 6)), line, pre)
+    if (is_div(p, e) && needs_stmt(p, e)) {
+        var a: u64 = div_operand(p, h, get(p, e, 4), kind, line, pre)
+        var b: u64 = div_operand(p, h, get(p, e, 5), kind, line, pre)
+        var div: u64 = node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), a, b, get(p, e, 6))
+        return hoisted_name(p, h, div, kind, NONE, line, pre)
     }
     if (kd == N_BINOP) {
-        var l: u64 = split(p, h, get(p, e, 4), line, pre)
-        var r: u64 = split(p, h, get(p, e, 5), line, pre)
+        var l: u64 = split(p, h, get(p, e, 4), kind, line, pre)
+        var r: u64 = split(p, h, get(p, e, 5), kind, line, pre)
         return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l, r, get(p, e, 6))
     }
+    if (kd == N_CONVERT) {
+        var inner: u64 = kind_of(p, h, get(p, e, 4))
+        if (inner == NONE) {
+            inner = kind
+        }
+        return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), 0, split(p, h, get(p, e, 4), inner, line, pre), 0, 0)
+    }
     return e
+}
+
+// un côté de comparaison, le type de l'autre côté s'il le faut (side)
+fn side_split(p: ptr<P>, h: ptr<H>, e: u64, other: u64, line: u64, pre: ptr<u64>) -> u64 {
+    if (!needs_stmt(p, e)) {
+        return e
+    }
+    var kind: u64 = kind_of(p, h, e)
+    if (kind == NONE && !is_kind(p, other, N_IMM)) {
+        kind = kind_of(p, h, other)
+    }
+    if (kind == NONE) {
+        kind = word_ref(p, "u64")
+    }
+    return split(p, h, e, kind, line, pre)
 }
 
 // une feuille, ses côtés sans appel (cond, side)
@@ -754,15 +1022,12 @@ fn hoist_leaves(p: ptr<P>, h: ptr<H>, c: u64, pre: ptr<u64>, first: ptr<u64>) ->
         var l: u64 = get(p, c, 4)
         var r: u64 = get(p, c, 5)
         if (first[0] == 0) {                   // après && / || : une division par 2^k est un décalage
-            l = shifted(p, l)
-            r = shifted(p, r)
+            l = shifted(p, h, l)
+            r = shifted(p, h, r)
         }
-        if (needs_stmt(p, l)) {
-            l = split(p, h, l, line, pre)
-        }
-        if (needs_stmt(p, r)) {
-            r = split(p, h, r, line, pre)
-        }
+        var l2: u64 = side_split(p, h, l, r, line, pre)
+        r = side_split(p, h, r, l, line, pre)
+        l = l2
         first[0] = 0
         return node(p, N_COND, line, get(p, c, 2), get(p, c, 3), l, r, get(p, c, 6))
     }
@@ -774,24 +1039,24 @@ fn hoist_leaves(p: ptr<P>, h: ptr<H>, c: u64, pre: ptr<u64>, first: ptr<u64>) ->
     return node(p, N_NOT, get(p, c, 1), 0, 0, hoist_leaves(p, h, get(p, c, 4), pre, first), 0, 0)
 }
 
-fn leaf_calls(p: ptr<P>, c: u64, seen: ptr<u64>) -> bool {
+fn leaf_calls(p: ptr<P>, h: ptr<H>, c: u64, seen: ptr<u64>) -> bool {
     var kd: u64 = get(p, c, 0)
     if (kd == N_COND) {
         seen[0] += 1
-        return seen[0] > 1 && (needs_stmt(p, shifted(p, get(p, c, 4))) || needs_stmt(p, shifted(p, get(p, c, 5))))
+        return seen[0] > 1 && (needs_stmt(p, shifted(p, h, get(p, c, 4))) || needs_stmt(p, shifted(p, h, get(p, c, 5))))
     }
     if (kd == N_BOOLOP) {
-        var first: bool = leaf_calls(p, get(p, c, 4), seen)
-        var second: bool = leaf_calls(p, get(p, c, 5), seen)
+        var first: bool = leaf_calls(p, h, get(p, c, 4), seen)
+        var second: bool = leaf_calls(p, h, get(p, c, 5), seen)
         return first || second
     }
-    return leaf_calls(p, get(p, c, 4), seen)
+    return leaf_calls(p, h, get(p, c, 4), seen)
 }
 
 // c se teste tel qu'écrit : après sa première feuille, aucun appel (eager)
-fn eager(p: ptr<P>, c: u64) -> bool {
+fn eager(p: ptr<P>, h: ptr<H>, c: u64) -> bool {
     var seen: u64 = 0
-    return !leaf_calls(p, c, &seen)
+    return !leaf_calls(p, h, c, &seen)
 }
 
 // les instructions qui laissent la valeur de c (0 ou 1) dans flag, chaque terme calculé
@@ -808,6 +1073,7 @@ fn lazy(p: ptr<P>, h: ptr<H>, c: u64, flag: u64, line: u64, temps: ptr<T>) -> u6
                 unsupported("plus de 64 appels dans une condition")
             }
             temps[0].names[temps[0].n] = get(p, d, 2)
+            temps[0].kinds[temps[0].n] = get(p, d, 3)
             temps[0].n += 1
             var target: u64 = node(p, N_NAME, 0, get(p, d, 2), 0, 0, 0, 0)
             out = append(p, out, node(p, N_ASSIGN, line, word_ref(p, ""), 0, target, get(p, d, 4), 0))
@@ -835,12 +1101,13 @@ fn lazy(p: ptr<P>, h: ptr<H>, c: u64, flag: u64, line: u64, temps: ptr<T>) -> u6
 // c calculée dans un drapeau : decls reçoit les déclarations, body le calcul ; rend le test flag != 0
 fn flagged(p: ptr<P>, h: ptr<H>, c: u64, line: u64, decls: ptr<u64>, body: ptr<u64>) -> u64 {
     var flag: u64 = flag_name(p, h, line)
+    kind_add(h, flag, word_ref(p, "u8"))
     var temps: T
     temps.n = 0
     body[0] = lazy(p, h, c, flag, line, &temps)
     decls[0] = node(p, N_VARDECL, line, flag, word_ref(p, "u8"), NIL, 0, 0)
     for (var j: u64 = 0; j < temps.n; j += 1) {
-        decls[0] = append(p, decls[0], temp_decl(p, line, temps.names[j], NIL))
+        decls[0] = append(p, decls[0], temp_decl(p, line, temps.names[j], temps.kinds[j], NIL))
     }
     var fname: u64 = node(p, N_NAME, 0, flag, 0, 0, 0, 0)
     return node(p, N_COND, line, word_ref(p, "!="), 0, fname, imm_node(p, 0, 0), 0)
@@ -862,21 +1129,27 @@ fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
             if (op.len == 0) {
                 top = 1
             }
-            set(p, k, 5, hoist_expr(p, h, get(p, k, 5), line, top, &pre))
-        } else if ((kd == N_VARDECL || kd == N_RETURN) && get(p, k, 4) != NIL) {
-            set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, &pre))
+            var held: u64 = NONE
+            if (is_kind(p, get(p, k, 4), N_NAME)) {
+                held = kind_of(p, h, get(p, k, 4))
+            }
+            set(p, k, 5, hoist_expr(p, h, get(p, k, 5), line, top, held, &pre))
+        } else if (kd == N_VARDECL && get(p, k, 4) != NIL) {
+            set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, get(p, k, 3), &pre))
+        } else if (kd == N_RETURN && get(p, k, 4) != NIL) {
+            set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, h[0].ret, &pre))
         } else if (kd == N_CALLSTMT) {
-            set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, &pre))
+            set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, NONE, &pre))
         }
         out = append(p, out, pre)
-        if (kd == N_IF && !eager(p, get(p, k, 4))) {
+        if (kd == N_IF && !eager(p, h, get(p, k, 4))) {
             var decls: u64 = NIL
             var body: u64 = NIL
             set(p, k, 4, flagged(p, h, get(p, k, 4), line, &decls, &body))
             out = append(p, append(p, out, decls), hoist_block(p, h, body))
             set(p, k, 5, hoist_block(p, h, get(p, k, 5)))
             set(p, k, 6, hoist_block(p, h, get(p, k, 6)))
-        } else if (kd == N_LOOP && (!eager(p, get(p, k, 4)) || final_or(p, get(p, k, 4)))) {
+        } else if (kd == N_LOOP && (!eager(p, h, get(p, k, 4)) || final_or(p, get(p, k, 4)))) {
             // une boucle est un do-while : c se calcule à la fin du tour (au latch)
             var ldecls: u64 = NIL
             var lbody: u64 = NIL
@@ -902,7 +1175,7 @@ fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
             var redo: u64 = NIL                // déclarées une fois, dehors ; recalculées au latch
             var d: u64 = lpre
             while (d != NIL) {
-                out = append(p, out, temp_decl(p, line, get(p, d, 2), NIL))
+                out = append(p, out, temp_decl(p, line, get(p, d, 2), get(p, d, 3), NIL))
                 var target: u64 = node(p, N_NAME, 0, get(p, d, 2), 0, 0, 0, 0)
                 redo = append(p, redo, node(p, N_ASSIGN, line, word_ref(p, ""), 0, target, get(p, d, 4), 0))
                 d = get(p, d, 7)
@@ -981,7 +1254,7 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
         return reads(c, get(p, e, 4)) | reads(c, get(p, e, 5))
     }
-    if (kd == N_NOT) {
+    if (kd == N_NOT || kd == N_CONVERT) {
         return reads(c, get(p, e, 4))
     }
     if (kd == N_FNCALL) {
@@ -1711,7 +1984,7 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
     } else if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
         count_names(c, get(p, e, 4), w)
         count_names(c, get(p, e, 5), w)
-    } else if (kd == N_NOT) {
+    } else if (kd == N_NOT || kd == N_CONVERT) {
         count_names(c, get(p, e, 4), w)
     } else if (kd == N_FNCALL) {
         var a: u64 = get(p, e, 4)
@@ -2330,6 +2603,13 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_ref(p, get(p, e, 2))
         put_byte(p, ' ')
         put_expr(p, get(p, e, 5))
+        put_byte(p, ')')
+        return
+    }
+    if (kd == N_CONVERT) {
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '(')
+        put_expr(p, get(p, e, 4))
         put_byte(p, ')')
         return
     }
@@ -4817,7 +5097,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].has_ret = 0
     if (ret != NONE) {
         var rt: slice<u8> = text_of(p, ret)
-        if (!word_is(rt, "u64")) {
+        if (!word_is(rt, "u64") && (c[0].m[0].a64 == 0 || int_bits(p, ret) == 0)) {
             unsupported("une fonction qui ne rend pas un u64")
         }
         c[0].has_ret = 1
@@ -4882,6 +5162,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             a_function(c, w)
         }
         return
+    }
+    if (block_converts(p, body)) {
+        unsupported("une conversion (x86)")
     }
     vec_init(u64, &c[0].greedy)
     c[0].nh = 0
@@ -5042,6 +5325,15 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     var body: u64 = front_block(p, get(p, f, 5))
     var hs: H
     hs.n = 0
+    hs.m = m
+    hs.nk = 0
+    hs.ret = get(p, f, 3)
+    var pk: u64 = get(p, f, 4)
+    while (pk != NIL) {
+        kind_add(&hs, get(p, pk, 2), get(p, pk, 3))
+        pk = get(p, pk, 7)
+    }
+    kinds_collect(p, &hs, body)
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
@@ -5470,8 +5762,16 @@ fn a_u64_name(c: ptr<C>, e: u64) -> u64 {
     return v
 }
 
-fn a_value(c: ptr<C>, e: u64, dest: u64) -> u64 {
+fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    var t: u64 = t0
+    if (t == NONE) {
+        t = a_type(c, e)
+    }
+    if (t == NONE) {
+        t = a_u64(c)
+    }
+    a_check(c, e, t)
     var kd: u64 = get(p, e, 0)
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, e, 2))
@@ -5491,7 +5791,7 @@ fn a_value(c: ptr<C>, e: u64, dest: u64) -> u64 {
         return a_val(r, dest)
     }
     if (kd == N_IMM) {
-        var value: u64 = get(p, e, 2)
+        var value: u64 = a_fit(c, get(p, e, 2), t)
         if (value == 0 && dest == NONE) {
             return A_ZR
         }
@@ -5504,12 +5804,23 @@ fn a_value(c: ptr<C>, e: u64, dest: u64) -> u64 {
         if (!plain_op(o)) {
             unsupported("une opération hors du premier jalon")
         }
-        return a_binop(c, get(p, e, 2), get(p, e, 4), get(p, e, 5), dest)
+        var out: u64 = a_binop(c, get(p, e, 2), get(p, e, 4), get(p, e, 5), t, dest)
+        if (a_carry(c, get(p, e, 2))) {
+            a_normalize(c, out & 0xFFFF, t)
+        }
+        return out
+    }
+    if (kd == N_CONVERT) {
+        return a_convert(c, get(p, e, 2), get(p, e, 4), dest)
     }
     if (kd == N_FNCALL) {                      // le résultat arrive dans x0
         a_call(c, e)
         var r3: u64 = a_dest(c, dest)
         a_emit2(c, "mov", a_reg(c, r3), a_reg(c, AR))
+        var ret: u64 = a_type(c, e)
+        if (ret != NONE && a_bits(c, ret) < 64) {   // l'appelée laisse les bits du haut indéfinis
+            a_normalize(c, r3, ret)
+        }
         return a_val(r3, dest)
     }
     unsupported("une expression hors du premier jalon (aarch64)")
@@ -5555,6 +5866,10 @@ fn a_call(c: ptr<C>, call: u64) {
             unsupported("plus de 8 arguments entiers (la pile)")
         }
         var dest: u64 = AR + ints
+        var at: u64 = param_kind(p, c[0].m, get(p, call, 2), ints)
+        if (at == NONE) {
+            at = a_type(c, a)
+        }
         var lives: u64 = 0
         if (is_kind(p, a, N_NAME)) {
             var v: u64 = vindex(c, get(p, a, 2))
@@ -5568,7 +5883,7 @@ fn a_call(c: ptr<C>, call: u64) {
             continue
         }
         if (a_still_read(c, args, ints, dest)) {   // une variable vit là : la valeur attend
-            var got: u64 = a_value(c, a, NONE)
+            var got: u64 = a_value(c, a, at, NONE)
             if ((got & A_T) == 0) {
                 var copy: u64 = a_temp(c)
                 a_emit2(c, "mov", a_reg(c, copy), a_reg(c, got & 0xFFFF))
@@ -5581,7 +5896,7 @@ fn a_call(c: ptr<C>, call: u64) {
             a = get(p, a, 7)
             continue
         }
-        var put: u64 = a_value(c, a, dest)
+        var put: u64 = a_value(c, a, at, dest)
         if ((put & 0xFFFF) != dest) {
             a_emit2(c, "mov", a_reg(c, dest), a_reg(c, put & 0xFFFF))
         }
@@ -5626,8 +5941,8 @@ fn a_mnemonic(c: ptr<C>, op: u64) -> slice<u8> {
     return more[12..16]
 }
 
-// (x << a) | (x >> b), a + b = 64 : x tourné à droite de b (exprs.rotation)
-fn a_rotation(c: ptr<C>, lhs: u64, rhs: u64, count: ptr<u64>) -> u64 {
+// (x << a) | (x >> b), a + b = la largeur : x tourné à droite de b (exprs.rotation)
+fn a_rotation(c: ptr<C>, lhs: u64, rhs: u64, width: u64, count: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
     var left: u64 = lhs
     var right: u64 = rhs
@@ -5650,34 +5965,51 @@ fn a_rotation(c: ptr<C>, lhs: u64, rhs: u64, count: ptr<u64>) -> u64 {
     }
     var av: u64 = get(p, a, 2)
     var bv: u64 = get(p, b, 2)
-    if (av == 0 || bv == 0 || av >= 64 || bv >= 64 || av + bv != 64) {
+    if (av == 0 || bv == 0 || av >= width || bv >= width || av + bv != width) {
         return NONE
     }
     count[0] = bv
     return x
 }
 
-fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, dest: u64) -> u64 {
+fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var o: slice<u8> = text_of(p, op)
+    var width: u64 = a_bits(c, t)
+    var sgn: bool = a_signed(c, t)
+    var narrow: u64 = 0                        // un entier étroit décale comme sur x86 (en 32 bits)
+    if ((word_is(o, "<<") || word_is(o, ">>")) && width < 64) {
+        narrow = 1
+    }
     if (word_is(o, "*")) {                     // x * 2^k : lsl
         var k: u64 = log2_of(p, rhs)
-        if (k > 0 && k < 64) {
-            return a_binop(c, word_ref(p, "<<"), lhs, imm_node(p, k, 0), dest)
+        if (k > 0 && k < width) {
+            return a_binop(c, word_ref(p, "<<"), lhs, imm_node(p, k, 0), t, dest)
         }
         k = log2_of(p, lhs)
-        if (k > 0 && k < 64) {
-            return a_binop(c, word_ref(p, "<<"), rhs, imm_node(p, k, 0), dest)
+        if (k > 0 && k < width) {
+            return a_binop(c, word_ref(p, "<<"), rhs, imm_node(p, k, 0), t, dest)
         }
     }
     var divides: u64 = 0
     if (word_is(o, "/") || word_is(o, "%")) {
         divides = 1
     }
-    if (divides == 1 && is_kind(p, rhs, N_IMM) && get(p, rhs, 3) == 0 && get(p, rhs, 2) != 0) {
-        return a_divide_by_constant(c, op, lhs, get(p, rhs, 2), dest)
+    if (divides == 1 && is_kind(p, rhs, N_IMM)) {
+        var dv: u64 = get(p, rhs, 2)
+        var dneg: u64 = get(p, rhs, 3)
+        if (!sgn && dneg == 0 && dv != 0 && (width == 64 || dv < (1 << width))) {
+            return a_divide_by_constant(c, op, lhs, dv, t, dest)
+        }
+        var size: u64 = dv
+        if (dneg != 0) {
+            size = 0 - dv
+        }
+        if (sgn && dv != 0 && (size >> 63) == 0) {
+            return a_divide_signed_by_constant(c, op, lhs, dv, dneg, t, dest)
+        }
     }
-    if (word_is(o, "&") && is_kind(p, rhs, N_IMM) && get(p, rhs, 3) == 0) {   // ubfx
+    if (word_is(o, "&") && !sgn && width == 64 && is_kind(p, rhs, N_IMM) && get(p, rhs, 3) == 0) {   // ubfx
         var mask: u64 = get(p, rhs, 2)
         var n: u64 = 0
         while (n < 64 && (mask >> n) != 0) {
@@ -5698,7 +6030,7 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, dest: u64) -> u64 {
                 }
             }
             if (ok == 1) {
-                var a: u64 = a_value(c, src, NONE)
+                var a: u64 = a_value(c, src, t, NONE)
                 a_release(c, a)
                 var out: u64 = a_dest(c, dest)
                 a_emit4(c, "ubfx", a_reg(c, out), a_reg(c, a & 0xFFFF), a_imm(c, from), a_imm(c, n))
@@ -5706,71 +6038,106 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, dest: u64) -> u64 {
             }
         }
     }
-    if (word_is(o, "|")) {
+    var turns: u64 = 0
+    if (word_is(o, "|") && !sgn && (width == 32 || width == 64)) {
+        turns = 1
+    }
+    var half: u64 = 0                          // 32 bits : un registre w (la moitié haute effacée)
+    if (width == 32) {
+        half = 1
+    }
+    if (turns == 1) {
         var bv: u64 = 0
-        var x: u64 = a_rotation(c, lhs, rhs, &bv)
-        if (x != NONE && a_u64_name(c, x) != NONE) {
-            var rx: u64 = a_value(c, x, NONE)
+        var x: u64 = a_rotation(c, lhs, rhs, width, &bv)
+        if (x != NONE && a_same_kind(c, a_type(c, x), t)) {
+            var rx: u64 = a_value(c, x, t, NONE)
             a_release(c, rx)
             var out2: u64 = a_dest(c, dest)
-            a_emit3(c, "ror", a_reg(c, out2), a_reg(c, rx & 0xFFFF), a_imm(c, bv))
+            a_emit3(c, "ror", a_view(p, out2, half), a_view(p, rx & 0xFFFF, half), a_imm(c, bv))
             return a_val(out2, dest)
         }
-        var whole: u64 = node(p, N_BINOP, 0, op, 0, lhs, rhs, 0)
-        if (turning(p, whole)) {               // une rotation par une variable : ror (rorv)
-            var main: u64 = lhs
-            var other: u64 = rhs
-            if (!turning_way(p, lhs, rhs)) {
-                main = rhs
-                other = lhs
-            }
+        var tk: u64 = NIL
+        var main: u64 = a_turning(p, lhs, rhs, width, &tk)
+        if (main != NIL) {                     // une rotation par une variable : ror (rorv)
             var tx: u64 = get(p, main, 4)
-            var tk: u64 = masked63(p, get(p, main, 5))
-            if (a_u64_name(c, tx) != NONE && is_kind(p, tk, N_NAME) && vindex(c, get(p, tk, 2)) != NONE) {
-                var ta: u64 = a_value(c, tx, NONE)
-                var tb: u64 = a_value(c, tk, NONE)
+            var kt: u64 = a_type(c, tk)
+            if (a_same_kind(c, a_type(c, tx), t) && kt != NONE) {
+                var ta: u64 = a_value(c, tx, t, NONE)
+                var tb: u64 = a_value(c, tk, kt, NONE)
                 var count: u64 = tb & 0xFFFF
                 if (op_is(p, main, "<<")) {    // à gauche : de l'opposé
                     count = a_temp(c)
-                    a_emit3(c, "sub", a_reg(c, count), a_reg(c, A_ZR), a_reg(c, tb & 0xFFFF))
+                    a_emit3(c, "sub", a_view(p, count, half), a_view(p, A_ZR, half), a_view(p, tb & 0xFFFF, half))
                     a_release(c, count | A_T)
                 }
                 a_release(c, ta)
                 a_release(c, tb)
                 var out3: u64 = a_dest(c, dest)
-                a_emit3(c, "ror", a_reg(c, out3), a_reg(c, ta & 0xFFFF), a_reg(c, count))
+                a_emit3(c, "ror", a_view(p, out3, half), a_view(p, ta & 0xFFFF, half), a_view(p, count, half))
                 return a_val(out3, dest)
             }
         }
     }
+    var shift_op: u64 = 0
+    if (word_is(o, "<<") || word_is(o, ">>")) {
+        shift_op = 1
+    }
     if (a_small(p, op, rhs)) {                 // add x9, x19, #1 / lsl x9, x19, #3
-        var sa: u64 = a_value(c, lhs, NONE)
+        var sa: u64 = a_value(c, lhs, t, NONE)
         a_release(c, sa)
         var out4: u64 = a_dest(c, dest)
         var amount: u64 = get(p, rhs, 2)
-        if (word_is(o, "<<") || word_is(o, ">>")) {
-            amount = amount & 63
+        if (shift_op == 1) {
+            if (narrow == 1) {
+                amount = amount & 31
+            } else {
+                amount = amount & 63
+            }
         }
         var mn: slice<u8> = a_mnemonic(c, op)
-        a_emit3(c, mn, a_reg(c, out4), a_reg(c, sa & 0xFFFF), a_imm(c, amount))
+        if (word_is(o, ">>") && sgn) {
+            mn = "asr"
+        }
+        a_emit3(c, mn, a_view(p, out4, narrow), a_view(p, sa & 0xFFFF, narrow), a_imm(c, amount))
+        if (narrow == 1) {
+            a_normalize(c, out4, t)
+        }
         return a_val(out4, dest)
     }
     var va: u64 = 0
     var vb: u64 = 0
     if (a_need(c, rhs) > a_need(c, lhs)) {
-        vb = a_value(c, rhs, NONE)
-        va = a_value(c, lhs, NONE)
+        vb = a_value(c, rhs, t, NONE)
+        va = a_value(c, lhs, t, NONE)
     } else {
-        va = a_value(c, lhs, NONE)
-        vb = a_value(c, rhs, NONE)
+        va = a_value(c, lhs, t, NONE)
+        vb = a_value(c, rhs, t, NONE)
     }
     a_release(c, va)
     a_release(c, vb)
     var out5: u64 = a_dest(c, dest)
     var ra: u64 = va & 0xFFFF
     var rb: u64 = vb & 0xFFFF
-    if (word_is(o, "%")) {                     // a - (a / b) * b
-        a_emit3(c, "udiv", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
+    var div: slice<u8> = "udiv"
+    if (sgn) {
+        div = "sdiv"
+    }
+    if (shift_op == 1 && narrow == 1) {
+        var smn: slice<u8> = a_mnemonic(c, op)
+        if (word_is(o, ">>") && sgn) {
+            smn = "asr"
+        }
+        a_emit3(c, smn, reg_op(p, out5, 32), reg_op(p, ra, 32), reg_op(p, rb, 32))
+        a_normalize(c, out5, t)
+    } else if (word_is(o, ">>") && sgn) {
+        a_emit3(c, "asr", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+    } else if (word_is(o, "/")) {
+        a_emit3(c, div, a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+        if (sgn) {                          // le plus petit i8, i16, i32 divisé par -1
+            a_normalize(c, out5, t)
+        }
+    } else if (word_is(o, "%")) {              // a - (a / b) * b
+        a_emit3(c, div, a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
         a_emit4(c, "msub", a_reg(c, out5), a_reg(c, A_X16), a_reg(c, rb), a_reg(c, ra))
     } else {
         var mn2: slice<u8> = a_mnemonic(c, op)
@@ -5780,7 +6147,7 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, dest: u64) -> u64 {
 }
 
 // a / d, a % d sans udiv : lsr et and par une puissance de deux, sinon le nombre magique
-fn a_divide_by_constant(c: ptr<C>, op: u64, lhs: u64, d: u64, dest: u64) -> u64 {
+fn a_divide_by_constant(c: ptr<C>, op: u64, lhs: u64, d: u64, t: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var rem: u64 = 0
     var o: slice<u8> = text_of(p, op)
@@ -5792,9 +6159,9 @@ fn a_divide_by_constant(c: ptr<C>, op: u64, lhs: u64, d: u64, dest: u64) -> u64 
         pow2 = 1
     }
     if (pow2 == 1 && rem == 1) {
-        return a_binop(c, word_ref(p, "&"), lhs, imm_node(p, d - 1, 0), dest)
+        return a_binop(c, word_ref(p, "&"), lhs, imm_node(p, d - 1, 0), t, dest)
     }
-    var a: u64 = a_value(c, lhs, NONE)
+    var a: u64 = a_value(c, lhs, t, NONE)
     a_release(c, a)
     var out: u64 = a_dest(c, dest)
     var ra: u64 = a & 0xFFFF
@@ -5812,19 +6179,29 @@ fn a_divide_by_constant(c: ptr<C>, op: u64, lhs: u64, d: u64, dest: u64) -> u64 
     }
     var m: u64 = 0
     var shift: u64 = 0
-    var fixup: u64 = magic_divisor(d, &m, &shift)
-    a_constant(c, m, A_X16)
-    if (fixup == 1) {                          // t = high(a * m), q = (((a - t) >> 1) + t) >> (p - 1)
-        a_emit3(c, "umulh", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, A_X16))
-        a_emit3(c, "sub", a_reg(c, A_X17), a_reg(c, ra), a_reg(c, A_X16))
-        a_emit3(c, "lsr", a_reg(c, A_X17), a_reg(c, A_X17), a_imm(c, 1))
-        a_emit3(c, "add", a_reg(c, q), a_reg(c, A_X17), a_reg(c, A_X16))
-        shift -= 1
-    } else {
-        a_emit3(c, "umulh", a_reg(c, q), a_reg(c, ra), a_reg(c, A_X16))
+    var short: bool = 0
+    if (a_bits(c, t) <= 32) {
+        short = a_magic32(d, &m, &shift)
     }
-    if (shift != 0) {
-        a_emit3(c, "lsr", a_reg(c, q), a_reg(c, q), a_imm(c, shift))
+    if (short) {                               // un produit sur 64 bits par un nombre de 32 bits
+        a_constant(c, m, A_X16)
+        a_emit3(c, "mul", a_reg(c, q), a_reg(c, ra), a_reg(c, A_X16))
+        a_emit3(c, "lsr", a_reg(c, q), a_reg(c, q), a_imm(c, 32 + shift))
+    } else {
+        var fixup: u64 = magic_divisor(d, &m, &shift)
+        a_constant(c, m, A_X16)
+        if (fixup == 1) {                      // t = high(a * m), q = (((a - t) >> 1) + t) >> (p - 1)
+            a_emit3(c, "umulh", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, A_X16))
+            a_emit3(c, "sub", a_reg(c, A_X17), a_reg(c, ra), a_reg(c, A_X16))
+            a_emit3(c, "lsr", a_reg(c, A_X17), a_reg(c, A_X17), a_imm(c, 1))
+            a_emit3(c, "add", a_reg(c, q), a_reg(c, A_X17), a_reg(c, A_X16))
+            shift -= 1
+        } else {
+            a_emit3(c, "umulh", a_reg(c, q), a_reg(c, ra), a_reg(c, A_X16))
+        }
+        if (shift != 0) {
+            a_emit3(c, "lsr", a_reg(c, q), a_reg(c, q), a_imm(c, shift))
+        }
     }
     if (rem == 1) {                            // a - q * d
         a_constant(c, d, A_X17)
@@ -5835,11 +6212,15 @@ fn a_divide_by_constant(c: ptr<C>, op: u64, lhs: u64, d: u64, dest: u64) -> u64 
 
 // --- les conditions ----------------------------------------------------------------------------
 
-// b.cc d'une comparaison non signée ; inverse : la condition contraire
-fn a_cc(op: slice<u8>, inverse: u64) -> slice<u8> {
+// b.cc d'une comparaison ; sgn (signée) : lt le gt ge ; inverse : la condition contraire
+fn a_cc(op: slice<u8>, sgn: u64, inverse: u64) -> slice<u8> {
     var ops: slice<u8> = "==!=< <=> >="
     var direct: slice<u8> = "b.eqb.neb.lob.lsb.hib.hs"
     var inverted: slice<u8> = "b.neb.eqb.hsb.hib.lsb.lo"
+    if (sgn == 1) {
+        direct = "b.eqb.neb.ltb.leb.gtb.ge"
+        inverted = "b.neb.eqb.geb.gtb.leb.lt"
+    }
     var names: slice<u8> = direct
     if (inverse == 1) {
         names = inverted
@@ -5857,11 +6238,25 @@ fn a_cc(op: slice<u8>, inverse: u64) -> slice<u8> {
     return names[0..4]
 }
 
-// cmp des deux côtés
-fn a_compare(c: ptr<C>, e: u64) {
+// cmp des deux côtés ; rend 1 si la comparaison est signée
+fn a_compare(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
-    var a: u64 = a_value(c, get(p, e, 4), NONE)
+    var left: u64 = a_type(c, lhs)
+    var right: u64 = a_type(c, rhs)
+    var t: u64 = left
+    if (t == NONE) {
+        t = right
+    }
+    if (t == NONE) {
+        t = a_u64(c)
+    }
+    var sgn: u64 = 0
+    if (get(p, e, 6) != 0 || (left != NONE && a_signed(c, left)) || (right != NONE && a_signed(c, right))) {
+        sgn = 1
+    }
+    var a: u64 = a_value(c, lhs, t, NONE)
     if (is_kind(p, rhs, N_IMM) && get(p, rhs, 3) == 0 && get(p, rhs, 2) < 4096) {
         if ((a & 0xFFFF) == A_ZR) {            // le registre 31 est sp dans cmp #imm
             a = a_temp(c) | A_T
@@ -5869,12 +6264,17 @@ fn a_compare(c: ptr<C>, e: u64) {
         }
         a_emit2(c, "cmp", a_reg(c, a & 0xFFFF), a_imm(c, get(p, rhs, 2)))
         a_release(c, a)
-        return
+        return sgn
     }
-    var b: u64 = a_value(c, rhs, NONE)
+    var rt: u64 = right
+    if (rt == NONE) {
+        rt = t
+    }
+    var b: u64 = a_value(c, rhs, rt, NONE)
     a_emit2(c, "cmp", a_reg(c, a & 0xFFFF), a_reg(c, b & 0xFFFF))
     a_release(c, a)
     a_release(c, b)
+    return sgn
 }
 
 fn a_text(p: ptr<P>, e: u64) -> u64 {
@@ -5910,9 +6310,6 @@ fn a_jump(c: ptr<C>, e: u64, target: u64, when: u64, branch: u64) {
     if (kd != N_COND) {
         unsupported("une condition hors du premier jalon")
     }
-    if (get(p, e, 6) != 0) {
-        unsupported("une comparaison signée")
-    }
     c[0].line = get(p, e, 1)
     c[0].origin = a_text(p, e)
     var kind: u64 = I_INSTR
@@ -5930,7 +6327,7 @@ fn a_jump(c: ptr<C>, e: u64, target: u64, when: u64, branch: u64) {
         zero = 1
     }
     if (zero == 1 && !is_kind(p, lhs, N_IMM)) {  // cbz / cbnz : ni cmp, ni drapeaux
-        var a: u64 = a_value(c, lhs, NONE)
+        var a: u64 = a_value(c, lhs, NONE, NONE)
         a_release(c, a)
         var eq: u64 = 0
         if (word_is(op, "==")) {
@@ -5952,9 +6349,9 @@ fn a_jump(c: ptr<C>, e: u64, target: u64, when: u64, branch: u64) {
         c[0].out = append(p, c[0].out, node(p, kind, c[0].line, mn, text, ops, c[0].origin, P_NONE))
         return
     }
-    a_compare(c, e)
+    var sgn: u64 = a_compare(c, e)
     var inverse: u64 = 1 - when
-    var bname: slice<u8> = a_cc(op, inverse)
+    var bname: slice<u8> = a_cc(op, sgn, inverse)
     c[0].out = append(p, c[0].out, a_instr(c, kind, bname, a_lab(c, target)))
 }
 
@@ -5996,6 +6393,371 @@ fn a_always(p: ptr<P>, e: u64) -> bool {
     return less == 0
 }
 
+fn a_u64(c: ptr<C>) -> u64 {
+    return word_ref(c[0].p, "u64")
+}
+
+fn a_bits(c: ptr<C>, t: u64) -> u64 {
+    var b: u64 = int_bits(c[0].p, t)
+    if (b == 0) {
+        return 64
+    }
+    return b
+}
+
+fn a_signed(c: ptr<C>, t: u64) -> bool {
+    if (t == NONE) {
+        return 0
+    }
+    var k: slice<u8> = text_of(c[0].p, t)
+    return k[0] == 'i'
+}
+
+fn a_same_kind(c: ptr<C>, a: u64, b: u64) -> bool {
+    if (a == NONE || b == NONE) {
+        return a == b
+    }
+    return same_text(c[0].p, a, b)
+}
+
+// le type d'une expression, ou NONE (une constante)
+fn a_type(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, e, 2))
+        if (v == NONE) {
+            return NONE
+        }
+        return c[0].vkind[v]
+    }
+    if (kd == N_CONVERT) {
+        return get(p, e, 2)
+    }
+    if (kd == N_FNCALL) {
+        var f: u64 = fn_node(p, c[0].m, get(p, e, 2))
+        if (f == NIL) {
+            return NONE
+        }
+        return get(p, f, 3)
+    }
+    if (kd == N_BINOP) {
+        var a: u64 = a_type(c, get(p, e, 4))
+        var b: u64 = a_type(c, get(p, e, 5))
+        var o: slice<u8> = text_of(p, get(p, e, 2))
+        if (word_is(o, "<<") || word_is(o, ">>") || a == NONE || b == NONE) {
+            if (a != NONE) {
+                return a
+            }
+            return b
+        }
+        if (a_bits(c, a) < a_bits(c, b)) {
+            return b
+        }
+        return a
+    }
+    return NONE
+}
+
+// rien de plus large que t n'est lu sans conversion (_Fn.check)
+fn a_check(c: ptr<C>, e: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd != N_NAME && kd != N_CONVERT && kd != N_FNCALL) {
+        return
+    }
+    var src: u64 = a_type(c, e)
+    if (src == NONE) {
+        return
+    }
+    if (a_bits(c, src) > a_bits(c, t)) {
+        unsupported("une valeur plus large que sa destination, sans conversion")
+    }
+}
+
+// une constante comme une valeur de t la tient : sa largeur, étendue à 64 bits (_fit)
+fn a_fit(c: ptr<C>, v: u64, t: u64) -> u64 {
+    var w: u64 = a_bits(c, t)
+    if (w == 64) {
+        return v
+    }
+    var x: u64 = v & ((1 << w) - 1)
+    if (a_signed(c, t) && (x >> (w - 1)) == 1) {
+        x = x | (0xFFFFFFFFFFFFFFFF << w)
+    }
+    return x
+}
+
+// ramené à la largeur de t, étendu à 64 bits : ce qu'une valeur étroite est au repos
+fn a_normalize(c: ptr<C>, r: u64, t: u64) {
+    var w: u64 = a_bits(c, t)
+    if (w == 64 || r == A_ZR) {
+        return
+    }
+    var p: ptr<P> = c[0].p
+    if (a_signed(c, t)) {
+        var mn: slice<u8> = "sxtw"
+        if (w == 8) {
+            mn = "sxtb"
+        } else if (w == 16) {
+            mn = "sxth"
+        }
+        a_emit2(c, mn, a_reg(c, r), reg_op(p, r, 32))
+    } else if (w == 32) {
+        a_emit2(c, "mov", reg_op(p, r, 32), reg_op(p, r, 32))
+    } else {
+        var un: slice<u8> = "uxth"
+        if (w == 8) {
+            un = "uxtb"
+        }
+        a_emit2(c, un, reg_op(p, r, 32), reg_op(p, r, 32))
+    }
+}
+
+// une variable étroite écrite d'une valeur d'un autre type : étendue à nouveau (narrowed)
+fn a_narrowed(c: ptr<C>, r: u64, t: u64, e: u64) {
+    var src: u64 = a_type(c, e)
+    if (a_bits(c, t) < 64 && src != NONE && !a_same_kind(c, src, t)) {
+        a_normalize(c, r, t)
+    }
+}
+
+fn a_carry(c: ptr<C>, op: u64) -> bool {
+    var o: slice<u8> = text_of(c[0].p, op)
+    return word_is(o, "+") || word_is(o, "-") || word_is(o, "*") || word_is(o, "<<")
+}
+
+fn a_convert(c: ptr<C>, to: u64, arg: u64, dest: u64) -> u64 {
+    if (int_bits(c[0].p, to) == 0) {
+        unsupported("une conversion hors des entiers")
+    }
+    var src: u64 = a_type(c, arg)
+    if (src == NONE) {
+        src = a_u64(c)
+    }
+    var v: u64 = a_value(c, arg, src, dest)
+    var tw: u64 = a_bits(c, to)
+    var other_sign: u64 = 0
+    if (a_signed(c, to) != a_signed(c, src)) {
+        other_sign = 1
+    }
+    if (tw < 64 && (tw < a_bits(c, src) || other_sign == 1)) {
+        if ((v & A_T) == 0 && (v & 0xFFFF) != dest) {  // le registre d'une variable : étendue dans un autre
+            var out: u64 = a_dest(c, dest)
+            a_emit2(c, "mov", a_reg(c, out), a_reg(c, v & 0xFFFF))
+            v = a_val(out, dest)
+        }
+        a_normalize(c, v & 0xFFFF, to)
+    }
+    return v
+}
+
+fn a_masked(p: ptr<P>, e: u64, mask: u64) -> u64 {
+    if (is_kind(p, e, N_BINOP) && op_is(p, e, "&") && imm_is(p, get(p, e, 5), mask)) {
+        return get(p, e, 4)
+    }
+    return NIL
+}
+
+// k, de k ou u32(k) : ses bits bas sont ceux de k (exprs.turning.count), ou NIL
+fn a_count(p: ptr<P>, e: u64) -> u64 {
+    var x: u64 = e
+    while (x != NIL && is_kind(p, x, N_CONVERT) && int_bits(p, get(p, x, 2)) != 0) {
+        x = get(p, x, 4)
+    }
+    if (x != NIL && is_kind(p, x, N_NAME)) {
+        return x
+    }
+    return NIL
+}
+
+// (x << (k & w-1)) | (x >> ((w - k) & w-1)), dans un sens ou l'autre (exprs.turning) :
+// le côté de k (main), son compte dans count ; NIL sinon
+fn a_turning(p: ptr<P>, lhs: u64, rhs: u64, width: u64, count: ptr<u64>) -> u64 {
+    for (var turn: u64 = 0; turn < 2; turn += 1) {
+        var main: u64 = lhs
+        var other: u64 = rhs
+        if (turn == 1) {
+            main = rhs
+            other = lhs
+        }
+        if (!is_kind(p, main, N_BINOP) || !is_kind(p, other, N_BINOP)) {
+            continue
+        }
+        var mo: slice<u8> = text_of(p, get(p, main, 2))
+        var oo: slice<u8> = text_of(p, get(p, other, 2))
+        var ml: u64 = 0
+        if (word_is(mo, "<<")) {
+            ml = 1
+        } else if (!word_is(mo, ">>")) {
+            continue
+        }
+        var ol: u64 = 0
+        if (word_is(oo, "<<")) {
+            ol = 1
+        } else if (!word_is(oo, ">>")) {
+            continue
+        }
+        var a: u64 = get(p, main, 4)
+        var b: u64 = get(p, other, 4)
+        if (ml == ol || !is_kind(p, a, N_NAME) || !is_kind(p, b, N_NAME) || !same_text(p, get(p, a, 2), get(p, b, 2))) {
+            continue
+        }
+        var k: u64 = a_masked(p, get(p, main, 5), width - 1)
+        var left: u64 = a_masked(p, get(p, other, 5), width - 1)
+        if (k == NIL || left == NIL || !is_kind(p, left, N_BINOP) || !op_is(p, left, "-") || !imm_is(p, get(p, left, 4), width)) {
+            continue
+        }
+        var inner: u64 = a_masked(p, get(p, left, 5), width - 1)
+        if (inner == NIL) {
+            inner = get(p, left, 5)
+        }
+        var n: u64 = a_count(p, k)
+        var n2: u64 = a_count(p, inner)
+        if (n != NIL && n2 != NIL && same_text(p, get(p, n, 2), get(p, n2, 2))) {
+            count[0] = n
+            return main
+        }
+    }
+    return NIL
+}
+
+fn a_view(p: ptr<P>, r: u64, narrow: u64) -> u64 {
+    if (narrow == 1) {
+        return reg_op(p, r, 32)
+    }
+    return reg_op(p, r, 64)
+}
+
+// (m, p) d'une division sur 32 bits au plus : n / d == (n * m) >> (32 + p), m < 2^32 (magic_divisor_32)
+fn a_magic32(d: u64, m: ptr<u64>, shift: ptr<u64>) -> bool {
+    for (var k: u64 = 0; k < 32; k += 1) {
+        var top: u64 = 1 << (32 + k)
+        var q: u64 = top / d
+        var r: u64 = top - q * d
+        var mm: u64 = q
+        if (r != 0) {
+            mm = q + 1
+        }
+        if ((mm >> 32) != 0) {
+            return 0
+        }
+        if (mm * d - top <= (1 << k)) {
+            m[0] = mm
+            shift[0] = k
+            return 1
+        }
+    }
+    return 0
+}
+
+// (m, p) d'une division signée par d >= 3, pas une puissance de deux (magic_divisor_signed)
+fn a_magic_signed(d: u64, width: u64, m: ptr<u64>, shift: ptr<u64>) {
+    for (var k: u64 = 0; k < width; k += 1) {
+        var qh: u64 = 0
+        var ql: u64 = 0
+        var r: u64 = 0
+        if (width == 32) {
+            var top: u64 = 1 << (32 + k)
+            ql = top / d
+            r = top - ql * d
+        } else {
+            r = udiv128(1 << k, 0, d, &qh, &ql)    // 2^(64+k) / d
+        }
+        // m = q + 1 ; m * d - 2^(w+k) = d - r
+        if (d - r <= (1 << (k + 1))) {
+            m[0] = ql + 1
+            shift[0] = k
+            return
+        }
+    }
+    unsupported("un diviseur signé sans nombre magique")
+}
+
+// a / d, a % d signés, tronqués comme sdiv, sans lui (divide_signed_by_constant)
+fn a_divide_signed_by_constant(c: ptr<C>, op: u64, lhs: u64, dv: u64, dneg: u64, t: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var rem: u64 = 0
+    var o: slice<u8> = text_of(p, op)
+    if (word_is(o, "%")) {
+        rem = 1
+    }
+    var a: u64 = a_value(c, lhs, t, NONE)
+    a_release(c, a)
+    var out: u64 = a_dest(c, dest)
+    var ra: u64 = a & 0xFFFF
+    var size: u64 = dv
+    if (dneg != 0) {
+        size = 0 - dv
+    }
+    if (size == 1) {
+        if (rem == 1) {
+            a_emit2(c, "mov", a_reg(c, out), a_reg(c, A_ZR))
+        } else if (dneg != 0) {
+            a_emit3(c, "sub", a_reg(c, out), a_reg(c, A_ZR), a_reg(c, ra))
+            a_normalize(c, out, t)             // -(-128)
+        } else if (out != ra) {
+            a_emit2(c, "mov", a_reg(c, out), a_reg(c, ra))
+        }
+        return a_val(out, dest)
+    }
+    if ((size & (size - 1)) == 0) {
+        var k: u64 = 0
+        while ((size >> k) != 1) {
+            k += 1
+        }
+        var from: u64 = ra
+        if (k > 1) {
+            a_emit3(c, "asr", a_reg(c, A_X16), a_reg(c, ra), a_imm(c, 63))
+            from = A_X16
+        }
+        a_emit3(c, "lsr", a_reg(c, A_X16), a_reg(c, from), a_imm(c, 64 - k))
+        a_emit3(c, "add", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, A_X16))
+        if (rem == 1) {                        // a - (a arrondi vers 0 à un multiple de d)
+            a_emit3(c, "lsr", a_reg(c, A_X16), a_reg(c, A_X16), a_imm(c, k))
+            a_emit3(c, "lsl", a_reg(c, A_X16), a_reg(c, A_X16), a_imm(c, k))
+            a_emit3(c, "sub", a_reg(c, out), a_reg(c, ra), a_reg(c, A_X16))
+        } else {
+            a_emit3(c, "asr", a_reg(c, out), a_reg(c, A_X16), a_imm(c, k))
+            if (dneg != 0) {
+                a_emit3(c, "sub", a_reg(c, out), a_reg(c, A_ZR), a_reg(c, out))
+            }
+        }
+        return a_val(out, dest)
+    }
+    var m: u64 = 0
+    var shift: u64 = 0
+    if (a_bits(c, t) <= 32 && size < (1 << 31)) {
+        a_magic_signed(size, 32, &m, &shift)
+        a_constant(c, m, A_X16)
+        a_emit3(c, "mul", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, A_X16))
+        shift += 32
+    } else {
+        a_magic_signed(size, 64, &m, &shift)
+        a_constant(c, m, A_X16)
+        a_emit3(c, "smulh", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, A_X16))
+        if ((m >> 63) == 1) {                  // lu comme m - 2^64 : un a de moins
+            a_emit3(c, "add", a_reg(c, A_X16), a_reg(c, A_X16), a_reg(c, ra))
+        }
+    }
+    if (shift != 0) {
+        a_emit3(c, "asr", a_reg(c, A_X16), a_reg(c, A_X16), a_imm(c, shift))
+    }
+    a_emit3(c, "asr", a_reg(c, A_X17), a_reg(c, ra), a_imm(c, 63))
+    if (rem == 0) {
+        if (dneg == 0) {
+            a_emit3(c, "sub", a_reg(c, out), a_reg(c, A_X16), a_reg(c, A_X17))
+        } else {
+            a_emit3(c, "sub", a_reg(c, out), a_reg(c, A_X17), a_reg(c, A_X16))
+        }
+        return a_val(out, dest)
+    }
+    a_emit3(c, "sub", a_reg(c, A_X16), a_reg(c, A_X16), a_reg(c, A_X17))
+    a_constant(c, size, A_X17)
+    a_emit4(c, "msub", a_reg(c, out), a_reg(c, A_X16), a_reg(c, A_X17), a_reg(c, ra))
+    return a_val(out, dest)
+}
+
 // --- les instructions du langage ---------------------------------------------------------------
 
 // str(stmt)
@@ -6035,16 +6797,19 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
 }
 
 fn a_store(c: ptr<C>, v: u64, e: u64) {
+    var t: u64 = c[0].vkind[v]
     var home: u64 = c[0].vreg[v]
     if (home != NONE) {
-        var got: u64 = a_value(c, e, home)
+        var got: u64 = a_value(c, e, t, home)
         if ((got & 0xFFFF) != home) {
             a_emit2(c, "mov", a_reg(c, home), a_reg(c, got & 0xFFFF))
         }
+        a_narrowed(c, home, t, e)
         return
     }
     var r: u64 = a_temp(c)
-    a_value(c, e, r)
+    a_value(c, e, t, r)
+    a_narrowed(c, r, t, e)
     a_emit2(c, "str", a_reg(c, r), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
     a_release(c, r | A_T)
 }
@@ -6084,7 +6849,12 @@ fn a_statement(c: ptr<C>, st: u64) {
         }
     } else if (kd == N_RETURN) {
         if (get(p, st, 4) != NIL) {
-            a_value(c, get(p, st, 4), AR)
+            var rt: u64 = get(p, c[0].f, 3)
+            if (rt == NONE) {
+                rt = a_u64(c)
+            }
+            a_value(c, get(p, st, 4), rt, AR)
+            a_narrowed(c, AR, rt, get(p, st, 4))
         }
         if (c[0].aframe == 0) {                // pas d'épilogue à partager : ret sur place
             a_emit(c, "ret", NIL)
@@ -6438,7 +7208,9 @@ fn a_attempt(c: ptr<C>, spare: u64) {
             if (c[0].vreg[v] != src) {
                 a_emit2(c, "mov", a_reg(c, c[0].vreg[v]), a_reg(c, src))
             }
+            a_normalize(c, c[0].vreg[v], c[0].vkind[v])  // AAPCS64 : le haut d'un argument étroit est indéfini
         } else {
+            a_normalize(c, src, c[0].vkind[v])
             a_emit2(c, "str", a_reg(c, src), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
         }
     }
@@ -6582,6 +7354,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         } else {
             debug = 1
         }
+    }
+    for (var j: u64 = 0; j < fns.len; j += 1) {  // les signatures, connues de chaque fonction (Kinds)
+        m[0].fnode[j] = fns[j]
     }
     for (var j: u64 = 0; j < fns.len; j += 1) {
         prepare(&p, m, j, fns[j])

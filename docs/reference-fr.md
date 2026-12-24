@@ -8390,7 +8390,13 @@ Un appel calcule chaque argument dans son registre (x0 à x7), sauf celui dont l
 encore une variable lue plus loin (il attend dans un temporaire), puis `bl` ; le résultat vient
 de x0. Une variable vivante à travers un appel prend x19 à x28, et une fonction qui appelle a
 toujours un cadre.
-Premier jalon : x86-64 et aarch64, des fonctions sur des `u64`. Le reste est refusé
+Sur aarch64, tous les entiers : u8 à u64, i8 à i64 et leurs conversions. Une variable étroite est
+gardée étendue à 64 bits (`sxtb`, `uxth`, `mov w` après une opération qui peut déborder, un
+paramètre, le résultat d'un appel ou une conversion), un décalage étroit se fait sur un registre w,
+une division signée par une constante passe par `asr` ou `smulh` (un nombre magique de 32 bits en
+32 bits), sinon `sdiv`, et une comparaison signée donne `b.lt`... Les temporaires de
+`conditions.hoist` prennent le type de ce qu'ils calculent (`Kinds`).
+Premier jalon : x86-64 sur des `u64`, aarch64 sur tous les entiers. Le reste est refusé
 (`ir : ...`, code 3), jamais abaissé autrement.
 
 ## Développement
