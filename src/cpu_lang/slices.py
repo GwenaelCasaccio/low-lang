@@ -244,6 +244,7 @@ class _Fn:
     # the names written; then dead (still in facts, not used)
     fragile: dict[int, set[str]] = field(default_factory=dict)
     entry: dict[str, s.Expr] = field(default_factory=dict)  # var i: u64 = 0, i not written since (counted)
+    invariant: dict[int, list[s.Cond]] = field(default_factory=dict)  # a while (id) -> true at each test of it
     dead: set[int] = field(default_factory=set)
     hoisting: list[_Hoisting] = field(default_factory=list)  # the loops around, innermost last
     refined_vars: dict[str, tuple[s.Cond, ...]] = field(default_factory=dict)  # var k: { k < n } (#677)
@@ -308,17 +309,25 @@ class _Fn:
         depth = len(self.facts)
         for k, st in enumerate(stmts):
             exit_ = self.exited(st)  # before it: i's value on entry
+            held = self.invariants(st)
             if isinstance(st, (*_LOOPS, s.Goto, s.Label)):  # written on a later turn of it: before it
                 self.written(st)
             out += self.statement(st)
             self.written(st)
-            for name in [n for n in self.entry if _writes(st, n)]:
-                del self.entry[name]
-            if isinstance(st, s.VarDecl) and st.init is not None and refine.atom(self.normal(st.init)):
-                self.entry[st.name] = self.normal(st.init)
+            for name, value in list(self.entry.items()):  # i, or a name of its value, written: unknown
+                if any(_writes(st, split(n)[0]) for n in {name, *refine.names((value,))}):
+                    del self.entry[name]
+            if (
+                isinstance(st, s.VarDecl)
+                and st.init is not None
+                and _valued(init := self.normal(st.init))
+                and all(self.unsigned(n) for n in refine.names((init,)))
+            ):
+                self.entry[st.name] = init
             rest = stmts[k + 1 :]
-            if exit_ is not None and rest:
-                self.facts += self.tested([exit_], rest)
+            after = ([exit_] if exit_ is not None else []) + held
+            if after and rest:  # true until rest writes their names (edge -= 1: shifted, written())
+                self.facts += self.tested(after, rest, until_written=True)
             if isinstance(st, s.If) and not st.orelse and not st.comptime and self.leaves(st.then):
                 self.facts += self.tested(refine.contrary(st.cond), rest)
             elif isinstance(st, s.VarDecl) and st.init is not None and st.kind in refine.UNSIGNED and rest:
@@ -357,7 +366,14 @@ class _Fn:
 
     def written(self, st: Any) -> None:
         """The fragile facts st writes a name of are dead. `i += 1` after `i < n` (n not written by
-        the loop): i <= n (i < n <= 2^64 - 1, no wrap), fragile in its turn (#676)."""
+        the loop): i <= n (i < n <= 2^64 - 1, no wrap), fragile in its turn (#676). `x -= k`, x >= k
+        known: each fact on x holds of x + k (#696)."""
+        shift: tuple[str, int] | None = None
+        match st:
+            case s.Assign(s.Name(x), "-", s.Imm(k)) if self.unsigned(x) and self.holds(
+                refine.Fact(s.Name(x), ">=", s.Imm(k))
+            ):
+                shift = (x, k)
         for f in [f for f in self.facts if id(f) in self.fragile and id(f) not in self.dead]:
             names = self.fragile[id(f)]
             if not any(_writes(st, n) for n in names):
@@ -368,6 +384,13 @@ class _Fn:
                     after = refine.Fact(s.Name(i), "<=", hi)
                     self.facts.append(after)
                     self.fragile[id(after)] = {i}
+                    continue
+            if shift is not None and shift[0] in names and not any(_writes(st, n) for n in names - {shift[0]}):
+                x, k = shift
+                old = s.BinOp("+", s.Name(x), s.Imm(k))
+                moved = refine.Fact(_put(f.lhs, x, old), f.op, _put(f.rhs, x, old))
+                self.facts.append(moved)
+                self.fragile[id(moved)] = names
 
     def leaves(self, body: tuple[s.Stmt, ...]) -> bool:
         """body never reaches its end: return, break, continue, a trap."""
@@ -391,7 +414,8 @@ class _Fn:
                 counted = self.counted(c, block)
                 self.facts += counted
                 try:
-                    return counted + self.tested(refine.conjuncts(c), block, until_written=True)
+                    conds = (refine.conjuncts(c) or []) + self.invariant.get(id(st), [])
+                    return counted + self.tested(conds, block, until_written=True)
                 finally:
                     del self.facts[len(self.facts) - len(counted) :]
             case s.For(cond=c) if name == "body":
@@ -820,6 +844,87 @@ class _Fn:
             out.append(refine.Fact(s.Name(i), "<=", self.normal(s.BinOp("+", bound, s.Imm(k)))))
         return out
 
+    def invariants(self, st: Any) -> list[s.Cond]:
+        """A while whose body (no break, continue, goto of its own) writes y and x once a turn, each
+        in a statement of its own (not in an if, not in an inner loop): y by `y += 1`, `y < hi` a
+        side of its condition (no wrap), x by `x += d`, 0 <= d <= 1. x <= y on entry stays true at
+        each test and at the end, and both stay at least their values on entry. A counter only
+        lowered (lowered()) stays at most its value on entry. Kept in self.invariant for the body
+        (#696)."""
+        if not isinstance(st, s.While) or _leaves_turn(st.body):
+            return []
+        steps = {name: d for name, d in self.steps(st.body).items() if name in self.entry}
+        out: list[s.Cond] = []
+        tested = {
+            c.lhs.ident
+            for c in refine.conjuncts(st.cond) or []
+            if isinstance(c, s.Cond) and not c.signed and c.op == "<" and isinstance(c.lhs, s.Name)
+        }
+        for y in [y for y in steps if steps[y] == (1, 1) and y in tested]:  # y < hi tested: y + 1 <= hi
+            below = [y]
+            for x, (_, x_hi) in steps.items():  # x <= y, x += 1 at most: x + 1 <= y + 1, no wrap either
+                if x != y and x_hi <= 1 and self.holds(refine.Fact(self.entry[x], "<=", self.entry[y])):
+                    out.append(s.Cond(s.Name(x), "<=", s.Name(y), line=st.line))
+                    below.append(x)
+            out += [  # only up, never past 2^64 - 1: at least where it started
+                s.Cond(s.Name(x), ">=", self.entry[x], line=st.line)
+                for x in below
+                if self.holds(refine.Fact(s.Name(x), ">=", self.entry[x])) is None
+            ]
+        # n / 2 <= n: the bound without its division, linear
+        out += [s.Cond(s.Name(x), "<=", _above(self.entry[x]), line=st.line) for x in self.lowered(st)]
+        self.invariant[id(st)] = out
+        return out
+
+    def lowered(self, st: s.While) -> list[str]:
+        """The names the loop only lowers: one write `x -= k` (k > 0, not in an inner loop), the first
+        statement of the loop's body or of an arm of an if in it, where the conditions around it
+        (the loop's, the ifs') prove x >= k: no wrap, so x <= its value on entry (#696)."""
+        out: list[str] = []
+        for x in self.entry:
+            writes = [n for n in _nodes(st.body) if isinstance(n, s.Assign) and n.target == s.Name(x)]
+            others = [n for n in _nodes(st.body) if isinstance(n, (s.Ref, s.Instr, s.Values)) and _writes(n, x)]
+            if len(writes) != 1 or others or not self.unsigned(x):
+                continue
+            w = writes[0]
+            if w.op != "-" or not isinstance(w.value, s.Imm) or w.value.value <= 0:
+                continue
+            guards = _guards(st.body, w, refine.conjuncts(st.cond) or [])
+            if guards is None:
+                continue
+            facts = [self.fact(c) for c in guards if not c.signed and c.op != "!="]
+            names = sorted({n for f in facts for n in refine.names((f.lhs, f.rhs))} | {x})
+            if refine.proves(facts, refine.Fact(s.Name(x), ">=", w.value), names):
+                out.append(x)
+        return out
+
+    def steps(self, body: tuple[s.Stmt, ...]) -> dict[str, tuple[int, int]]:
+        """The unsigned names body writes once, by a statement `x += d` of its own: d's least and
+        largest values (a constant; u64(c), c a condition: 0 or 1; 1 - u64(c))."""
+        out: dict[str, tuple[int, int]] = {}
+        for st in body:
+            match st:
+                case s.Assign(s.Name(x), "+", d) if self.unsigned(x) and (r := self.span(d)) is not None:
+                    writes = [n for n in _nodes(body) if isinstance(n, s.Assign) and n.target == s.Name(x)]
+                    others = [n for n in _nodes(body) if isinstance(n, (s.Ref, s.Instr, s.Values)) and _writes(n, x)]
+                    if len(writes) == 1 and not others:
+                        out[x] = r
+        return out
+
+    def span(self, d: Any) -> tuple[int, int] | None:
+        """d's least and largest values, when they are known without the facts."""
+        match d:
+            case s.Imm(v) if v >= 0:
+                return (v, v)
+            case s.Convert("u64", c) if self.boolean(c):
+                return (0, 1)
+            case s.BinOp("-", s.Imm(1), s.Convert("u64", c)) if self.boolean(c):
+                return (0, 1)
+        return None
+
+    def boolean(self, c: Any) -> bool:
+        return isinstance(c, (s.Cond, s.BoolOp, s.Not)) or (isinstance(c, s.Name) and self.kinds.get(c.ident) == "bool")
+
     def exited(self, st: Any) -> s.Cond | None:
         """After `while (i < hi && ...) { ... i += 1 ... }` (i written only there, hi not written,
         i <= hi on entry, no goto): i <= hi. Each turn starts with i < hi and adds 1 at most; a
@@ -1094,6 +1199,10 @@ class _Fn:
             self.site(line, e, f"gardée : {self.kept.get(id(e), 'hors d’une boucle sur la tranche')}")
             index = self.expr(e.index, line)
             out.append(self.check(s.Cond(index, ">=", self.length(e.base), line), index, e.base, line))
+            if refine.atom(e.index):  # past the test: e.index < len, until one of them is written (#696)
+                past = refine.Fact(self.normal(e.index), "<", self.length(e.base))
+                self.facts.append(past)
+                self.fragile[id(past)] = {split(n)[0] for n in refine.names((e.index,))} | {e.base}
         for r in _ranges([x for x in own if not _is_block(x)]):
             if str(r) not in seen and (end := self.end(r.base)) is not None:
                 seen.add(str(r))
@@ -1549,6 +1658,73 @@ class _Fn:
                         changed[fld.name] = new
             return replace(e, **changed) if changed else e
         return e
+
+
+def _guards(body: tuple[s.Stmt, ...], target: Any, around: list[Any]) -> list[Any] | None:
+    """The conditions true where target runs, when it is the first statement of body or of an arm
+    of an if (no loop in between): around, and each if's condition (or its contrary, else arm)."""
+    if body and body[0] is target:
+        return around
+    for st in body:
+        if isinstance(st, s.If) and not st.comptime:
+            then = _guards(st.then, target, around + (refine.conjuncts(st.cond) or []))
+            if then is not None:
+                return then
+            other = _guards(st.orelse, target, around + (refine.contrary(st.cond) or []))
+            if other is not None:
+                return other
+    return None
+
+
+def _leaves_turn(body: tuple[s.Stmt, ...]) -> bool:
+    """body may end a turn early: a break or continue of its own (not an inner loop's), a goto, a
+    label."""
+    if any(isinstance(n, (s.Goto, s.Label)) for n in _nodes(body)):
+        return True
+
+    def own(node: Any) -> bool:
+        match node:
+            case s.Break() | s.Continue():
+                return True
+            case _ if isinstance(node, _LOOPS):
+                return False
+            case tuple() | list():
+                return any(own(x) for x in node)
+            case s.If():
+                return own(node.then) or own(node.orelse)
+        return False
+
+    return own(body)
+
+
+def _above(e: Any) -> Any:
+    """A value at least e (unsigned) without / or >> by a constant: e / c <= e."""
+    match e:
+        case s.BinOp("/" | ">>", lhs, s.Imm()):
+            return _above(lhs)
+    return e
+
+
+def _valued(e: Any) -> bool:
+    """Names, constants, + - * and / or >> by a constant: a value the facts can speak of."""
+    match e:
+        case s.Name() | s.Imm():
+            return True
+        case s.BinOp("+" | "-" | "*", lhs, rhs):
+            return _valued(lhs) and _valued(rhs)
+        case s.BinOp("/" | ">>", lhs, s.Imm()):
+            return _valued(lhs)
+    return False
+
+
+def _put(e: Any, name: str, value: Any) -> Any:
+    """e, value in place of the name."""
+    match e:
+        case s.Name(n) if n == name:
+            return value
+        case s.BinOp(op, lhs, rhs):
+            return s.BinOp(op, _put(lhs, name, value), _put(rhs, name, value))
+    return e
 
 
 def _unwrapped(goal: refine.Fact) -> list[refine.Fact] | None:
