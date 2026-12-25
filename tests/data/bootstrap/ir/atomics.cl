@@ -1,5 +1,6 @@
-// atomic_load / store / add / swap, fence, pause (exprs.Lowerer.atomic) : mov marqué atomic=1, lock add,
-// lock xadd, lock xchg, mfence ; le temporaire d'un indice calculé reste pris (jamais rendu par Python)
+// atomic_load / store / add / swap, fence, pause : x86 (exprs.Lowerer.atomic) mov marqué atomic=1, lock add,
+// lock xadd, lock xchg, mfence, le temporaire d'un indice calculé jamais rendu ; aarch64 (aarch64.atomic)
+// ldapr, ldar, stlr, ldadd*, swp*, dmb, yield, l'adresse seule dans un registre
 
 fn f1(p: ptr<u64>, n: u64) -> u64 {
     var t: u64 = atomic_load(p[1], acquire)

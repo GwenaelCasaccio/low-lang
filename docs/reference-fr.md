@@ -8503,11 +8503,12 @@ tel pointeur lu aussi comme une valeur (`d == p`, `g(d)`) n'est pas replié (`vi
 `unsafe { }`, `@unsafe`, `@trusted` : rien dans l'IR (`unsafes.py` les compte pour `check`). Sous
 `@safety(ptr)`, une fonction où une opération pourrait être brute hors de `unsafe` (un accès, une
 conversion en pointeur, un appel) est refusée : ses avertissements ne sont pas encore écrits.
-Opérations atomiques sur x86-64 (`exprs.Lowerer.atomic`) : `atomic_load`, `atomic_store`,
+Opérations atomiques (`exprs.Lowerer.atomic`, `aarch64.atomic`) : `atomic_load`, `atomic_store`,
 `atomic_add`, `atomic_swap`, `fence`, `pause`, seules sur leur ligne, sur un élément `c[i]` u64 /
-i64 ; le `mov` d'un load ou d'un store relaxed / release marqué `atomic=1` (`consume=1`), jamais
-replié par `folds.fold_copies`. Refusés : `cas` (un bool), `rc_inc`, `rc_dec`, `lock(m[i]) { }`,
-et toutes les atomiques sur aarch64.
+i64. x86-64 : le `mov` d'un load ou d'un store relaxed / release marqué `atomic=1` (`consume=1`),
+jamais replié par `folds.fold_copies`. aarch64 : LSE (`ldadd*`, `swp*`, `ldapr`, `ldar`, `stlr`,
+`dmb`, `yield`), l'adresse seule dans un registre. Refusés : `cas` (un bool), `rc_inc`, `rc_dec`,
+`lock(m[i]) { }`.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

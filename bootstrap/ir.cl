@@ -13766,12 +13766,15 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
 
 // l'adresse de p[i] (aarch64.address) : [base, #k] pour une constante, sinon [base, i, lsl #k] ;
 // held[0], held[1] : la base et l'indice, à rendre après l'accès
-fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>) -> u64 {
+fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>, acc: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var size: u64 = 0                          // le pas d'un élément
     var offset: u64 = 0                        // le déplacement du champ
     var kind: u64 = index_place(c, idx, &size, &offset)
-    var access: u64 = int_bits(p, kind) >> 3   // les octets lus ou écrits là
+    var access: u64 = int_bits(p, kind) >> 3   // les octets lus ou écrits là (acc : imposés, 0 sinon)
+    if (acc != 0) {
+        access = acc
+    }
     var bn: u64 = node(p, N_NAME, get(p, idx, 1), get(p, idx, 2), 0, 0, 0, 0)
     var base: u64 = a_value(c, bn, a_u64(c), NONE)
     held[0] = base
@@ -13853,7 +13856,7 @@ fn a_load(c: ptr<C>, idx: u64, dest: u64) {
     var p: ptr<P> = c[0].p
     var t: u64 = index_elem(c, idx)
     var held: [u64; 3]
-    var at: u64 = a_address(c, idx, &held[0])
+    var at: u64 = a_address(c, idx, &held[0], 0)
     var size: u64 = int_bits(p, t) / 8
     var sgn: bool = a_signed(c, t)
     if (size == 8) {
@@ -13888,7 +13891,7 @@ fn a_store_index(c: ptr<C>, idx: u64, e: u64) {
     var t: u64 = index_elem(c, idx)
     var v: u64 = a_value(c, e, t, NONE)
     var held: [u64; 3]
-    var at: u64 = a_address(c, idx, &held[0])
+    var at: u64 = a_address(c, idx, &held[0], 0)
     var size: u64 = int_bits(p, t) / 8
     if (size == 8) {
         a_emit2(c, "str", a_reg(c, v & 0xFFFF), at)
@@ -13932,6 +13935,237 @@ fn a_store(c: ptr<C>, v: u64, e: u64) {
     a_release(c, r | A_T)
 }
 
+// --- les opérations atomiques (aarch64.atomic) : LSE ----------------------------------------------
+
+// aarch64.ORDERED : l'instruction de chaque opération, par ordre ; "" s'il n'y en a pas
+fn a_ordered(fname: slice<u8>, ord: slice<u8>) -> slice<u8> {
+    var seq: bool = word_is(ord, "seq_cst")
+    var acq: bool = word_is(ord, "acquire")
+    var rel: bool = word_is(ord, "release")
+    var rlx: bool = word_is(ord, "relaxed")
+    if (word_is(fname, "atomic_add")) {
+        if (rlx) {
+            return "ldadd"
+        } else if (acq) {
+            return "ldadda"
+        } else if (rel) {
+            return "ldaddl"
+        } else if (seq) {
+            return "ldaddal"
+        }
+    } else if (word_is(fname, "atomic_swap")) {
+        if (rlx) {
+            return "swp"
+        } else if (acq) {
+            return "swpa"
+        } else if (rel) {
+            return "swpl"
+        } else if (seq) {
+            return "swpal"
+        }
+    } else if (word_is(fname, "atomic_load")) {
+        if (rlx || word_is(ord, "consume")) {
+            return "ldr"
+        } else if (acq) {
+            return "ldapr"
+        } else if (seq) {
+            return "ldar"
+        }
+    } else if (word_is(fname, "atomic_store")) {
+        if (rlx) {
+            return "str"
+        } else if (rel || seq) {
+            return "stlr"
+        }
+    }
+    return ""
+}
+
+fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
+    var p: ptr<P> = c[0].p
+    var fname: slice<u8> = text_of(p, get(p, e, 2))
+    var ord: slice<u8> = text_of(p, get(p, e, 3))
+    var result: u64 = NIL
+    if (is_kind(p, target, N_NAME)) {
+        result = target
+    } else if (!is_kind(p, target, N_VALUES) || get(p, target, 4) != NIL) {
+        unsupported("le résultat d'une opération atomique ailleurs que dans une variable")
+    }
+    var o: slice<u8> = text_of(p, op)
+    if (o.len > 0) {
+        unsupported("le résultat d'une opération atomique dans x op= ...")
+    }
+    if (get(p, e, 5) != 0) {
+        unsupported("lock(m[i]) { } : la section")
+    }
+    if (word_is(fname, "fence")) {
+        if (result != NIL) {
+            unsupported("fence() qui rend quelque chose")
+        }
+        if (word_is(ord, "acquire")) {         // ishld : les lectures avant les lectures et les écritures
+            a_emit(c, "dmb", a_lab(c, word_ref(p, "ishld")))
+        } else {
+            a_emit(c, "dmb", a_lab(c, word_ref(p, "ish")))
+        }
+        return
+    }
+    if (word_is(fname, "pause")) {
+        if (result != NIL) {
+            unsupported("pause() qui rend quelque chose")
+        }
+        a_emit(c, "yield", NIL)
+        return
+    }
+    var mn: slice<u8> = a_ordered(fname, ord)
+    if (mn.len == 0) {
+        unsupported("cette opération atomique, ou cet ordre (cas, rc_inc, rc_dec, stack_*)")
+    }
+    if (word_is(fname, "atomic_store") && result != NIL) {
+        unsupported("atomic_store qui rend quelque chose")
+    }
+    if (word_is(fname, "atomic_load") && result == NIL) {
+        unsupported("atomic_load sans variable pour son résultat")
+    }
+    var cell: u64 = get(p, e, 4)
+    if (!is_kind(p, cell, N_INDEX)) {
+        unsupported("une opération atomique sur autre chose qu'un élément c[i]")
+    }
+    var t: u64 = index_elem(c, cell)
+    var et: slice<u8> = text_of(p, t)
+    if (!word_is(et, "u64") && !word_is(et, "i64")) {
+        unsupported("une opération atomique sur un élément qui n'est pas u64 / i64")
+    }
+    var arg: u64 = get(p, cell, 7)
+    while (arg != NIL) {
+        if (!is_kind(p, arg, N_NAME) && !is_kind(p, arg, N_IMM)) {
+            unsupported("un argument d'opération atomique qui n'est ni une variable ni une constante")
+        }
+        arg = get(p, arg, 7)
+    }
+    var rv: u64 = NONE
+    if (result != NIL) {
+        rv = vindex(c, get(p, result, 2))
+        var rk: slice<u8> = text_of(p, c[0].vkind[rv])
+        if (!word_is(rk, "u64") && !word_is(rk, "i64")) {
+            unsupported("le résultat d'une opération atomique dans une variable qui n'est pas u64 / i64")
+        }
+    }
+    var held: [u64; 3]
+    var at: u64 = a_address(c, cell, &held[0], 1)
+    var addr: u64 = NONE
+    if (get(p, at, 5) == NONE && get(p, at, 3) == 0) {   // déjà dans un registre : [x9]
+        var keep: u64 = NONE
+        for (var j: u64 = 0; j < 3; j += 1) {
+            if (keep == NONE && held[j] != A_ZR && (held[j] & 0xFFFF) == get(p, at, 2)) {
+                keep = j
+            }
+        }
+        if (keep != NONE) {
+            addr = held[keep]
+            held[keep] = A_ZR
+        } else {
+            addr = get(p, at, 2)
+        }
+    } else {                                   // [x9, x10, lsl #3], [x9, #8] : la somme d'abord ([xn] seul)
+        a_release(c, held[0])
+        a_release(c, held[1])
+        a_release(c, held[2])
+        held[0] = A_ZR
+        held[1] = A_ZR
+        held[2] = A_ZR
+        var sum: u64 = a_temp(c)
+        addr = sum | A_T
+        if (get(p, at, 5) != NONE) {
+            var sc: u64 = get(p, at, 6)
+            if (sc > 1) {
+                var lg: u64 = 0
+                while ((1 << lg) < sc) {
+                    lg += 1
+                }
+                var m: u64 = mark(p)
+                put_str(p, "lsl #")
+                put_number(p, lg)
+                a_emit4(c, "add", a_reg(c, sum), a_reg(c, get(p, at, 2)), a_reg(c, get(p, at, 5)), node(p, O_LABEL, 0, since(p, m), 0, 0, 0, 0))
+            } else {
+                a_emit3(c, "add", a_reg(c, sum), a_reg(c, get(p, at, 2)), a_reg(c, get(p, at, 5)))
+            }
+        } else {
+            a_emit3(c, "add", a_reg(c, sum), a_reg(c, get(p, at, 2)), a_imm(c, get(p, at, 3)))
+        }
+    }
+    var vals: [u64; 2]
+    var nv: u64 = 0
+    var a2: u64 = get(p, cell, 7)
+    while (a2 != NIL && nv < 2) {
+        vals[nv] = a_value(c, a2, t, NONE)
+        nv += 1
+        a2 = get(p, a2, 7)
+    }
+    var home: u64 = NONE
+    if (rv != NONE && c[0].vglob[rv] == NONE) {
+        home = c[0].vreg[rv]
+    }
+    var out: u64 = home
+    if (out != NONE && (out == (addr & 0xFFFF) || (nv > 0 && out == (vals[0] & 0xFFFF)))) {
+        out = NONE
+    }
+    var mem: u64 = a_mem(c, addr & 0xFFFF, 0, 0)
+    var dest: u64 = A_ZR
+    if (word_is(fname, "atomic_add") || word_is(fname, "atomic_swap")) {
+        if (result != NIL) {
+            dest = out
+            if (dest == NONE) {
+                dest = a_temp(c) | A_T
+            }
+        }
+        a_emit3(c, mn, a_reg(c, vals[0] & 0xFFFF), a_reg(c, dest & 0xFFFF), mem)
+        set(p, mem, 1, 1)
+    } else if (word_is(fname, "atomic_load")) {
+        dest = out
+        if (dest == NONE) {
+            dest = a_temp(c) | A_T
+        }
+        a_emit2(c, mn, a_reg(c, dest & 0xFFFF), mem)
+        if (word_is(ord, "consume")) {
+            set(p, mem, 1, 2)
+        } else {
+            set(p, mem, 1, 1)
+        }
+    } else {
+        a_emit2(c, mn, a_reg(c, vals[0] & 0xFFFF), mem)
+        set(p, mem, 1, 1)
+    }
+    a_release(c, addr)
+    a_release(c, held[0])
+    a_release(c, held[1])
+    a_release(c, held[2])
+    for (var k: u64 = 0; k < nv; k += 1) {
+        a_release(c, vals[k])
+    }
+    if (result != NIL && (dest & 0xFFFF) != home) {   // store(result, _InReg(dest))
+        a_store_reg(c, rv, dest & 0xFFFF)
+        a_release(c, dest | A_T)
+    }
+}
+
+// la variable v reçoit le registre r (aarch64.store d'un _InReg) : mov, ou par un temporaire vers sa place
+fn a_store_reg(c: ptr<C>, v: u64, r: u64) {
+    if (c[0].vglob[v] != NONE) {
+        unsupported("le résultat d'une opération atomique dans une globale")
+    }
+    var home: u64 = c[0].vreg[v]
+    if (home != NONE) {
+        if (r != home) {
+            a_emit2(c, "mov", a_reg(c, home), a_reg(c, r))
+        }
+        return
+    }
+    var tr: u64 = a_temp(c)
+    a_emit2(c, "mov", a_reg(c, tr), a_reg(c, r))
+    a_emit2(c, "str", a_reg(c, tr), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+    a_release(c, tr | A_T)
+}
+
 fn a_block(c: ptr<C>, head: u64) {
     var k: u64 = head
     while (k != NIL) {
@@ -13959,6 +14193,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         if (get(p, st, 4) != NIL) {
             a_store(c, vindex(c, get(p, st, 2)), get(p, st, 4))
         }
+    } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 5), N_ATOMIC)) {
+        a_atomic(c, get(p, st, 4), get(p, st, 2), get(p, st, 5))
     } else if (kd == N_ASSIGN) {
         var target: u64 = get(p, st, 4)
         var aop: slice<u8> = text_of(p, get(p, st, 2))
