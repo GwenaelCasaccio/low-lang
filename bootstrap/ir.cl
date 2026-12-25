@@ -1703,6 +1703,348 @@ fn defer_block(p: ptr<P>, fnode: u64, head: u64, outer: u64, loop: u64) -> u64 {
     return out
 }
 
+// --- les bool (0 ou 1, un octet) : les formes où Python fait comme pour un u8 --------------------
+//
+// une constante 0 ou 1, un bool, l'appel d'une fonction qui rend un bool ; lus par if (b), b == 0,
+// b != 1, passés à un paramètre bool, rendus. Le reste est refusé (b = x < y : setcc et
+// boolflags.py, pas encore ; un calcul sur un bool : les règles de exprs.py).
+
+fn bl_kind(p: ptr<P>, k: u64) -> bool {
+    if (k == NONE || k == NIL) {
+        return 0
+    }
+    var s: slice<u8> = text_of(p, k)
+    return word_is(s, "bool")
+}
+
+// un type qui contient bool sans l'être (ptr<bool>, [bool; 4], ?bool)
+fn bl_inside(p: ptr<P>, k: u64) -> bool {
+    if (k == NONE || k == NIL || bl_kind(p, k)) {
+        return 0
+    }
+    var s: slice<u8> = text_of(p, k)
+    for (var j: u64 = 0; j + 4 <= s.len; j += 1) {
+        if (s[j] == 'b' && s[j + 1] == 'o' && s[j + 2] == 'o' && s[j + 3] == 'l') {
+            return 1
+        }
+    }
+    return 0
+}
+
+// la fonction (ou l'extern) de ce nom, NIL sinon
+fn bl_fn(p: ptr<P>, l: ptr<L>, name: u64) -> u64 {
+    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (same_text(p, get(p, fs[j], 2), name)) {
+            return fs[j]
+        }
+    }
+    for (var i: u64 = 0; i < l[0].exs.len; i += 1) {
+        var e: u64 = vget(&l[0].exs, i)
+        if (same_text(p, get(p, e, 2), name)) {
+            return e
+        }
+    }
+    return NIL
+}
+
+fn bl_name(p: ptr<P>, names: u64, e: u64) -> bool {
+    if (e == NIL || get(p, e, 0) != N_NAME) {
+        return 0
+    }
+    return in_names(p, names, get(p, e, 2))
+}
+
+fn bl_unit(p: ptr<P>, e: u64) -> bool {
+    return e != NIL && get(p, e, 0) == N_IMM && get(p, e, 3) == 0 && get(p, e, 2) <= 1
+}
+
+// e : une valeur bool permise (0, 1, un bool, l'appel d'une fonction bool aux arguments permis)
+fn bl_value(p: ptr<P>, l: ptr<L>, names: u64, e: u64) -> bool {
+    if (bl_unit(p, e) || bl_name(p, names, e)) {
+        return 1
+    }
+    if (e != NIL && get(p, e, 0) == N_FNCALL) {
+        var g: u64 = bl_fn(p, l, get(p, e, 2))
+        if (g != NIL && bl_kind(p, get(p, g, 3))) {
+            bl_args(p, l, names, e)
+            return 1
+        }
+    }
+    return 0
+}
+
+// les arguments d'un appel : bool pour un paramètre bool, sans bool ailleurs
+fn bl_args(p: ptr<P>, l: ptr<L>, names: u64, call: u64) {
+    var g: u64 = bl_fn(p, l, get(p, call, 2))
+    var prm: u64 = NIL
+    if (g != NIL) {
+        prm = get(p, g, 4)
+    }
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        if (prm != NIL && bl_kind(p, get(p, prm, 3))) {
+            if (!bl_value(p, l, names, a)) {
+                unsupported("un paramètre bool qui reçoit autre chose qu'un bool")
+            }
+        } else {
+            bl_none(p, l, names, a)
+        }
+        if (prm != NIL) {
+            prm = get(p, prm, 7)
+        }
+        a = get(p, a, 7)
+    }
+}
+
+// aucun bool dans e (sauf dans les arguments bool d'un appel)
+fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
+    if (e == NIL || e == NONE) {
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        if (in_names(p, names, get(p, e, 2))) {
+            unsupported("un bool dans un calcul (exprs.py : ses règles, pas encore)")
+        }
+        return
+    }
+    if (kd == N_IMM || kd == N_STR || kd == N_FLOAT) {
+        return
+    }
+    if (kd == N_FNCALL) {
+        var g: u64 = bl_fn(p, l, get(p, e, 2))
+        if (g != NIL && bl_kind(p, get(p, g, 3))) {
+            unsupported("le résultat d'une fonction bool hors d'un bool")
+        }
+        bl_args(p, l, names, e)
+        return
+    }
+    if (kd == N_INDEX || kd == N_RANGE) {
+        if (in_names(p, names, get(p, e, 2))) {
+            unsupported("un bool indexé")
+        }
+        bl_none(p, l, names, get(p, e, 4))
+        if (kd == N_RANGE) {
+            bl_none(p, l, names, get(p, e, 5))
+        }
+        return
+    }
+    if (kd == N_BINOP || kd == N_BOOLOP) {
+        bl_none(p, l, names, get(p, e, 4))
+        bl_none(p, l, names, get(p, e, 5))
+        return
+    }
+    if (kd == N_COND) {
+        bl_cond(p, l, names, e)
+        return
+    }
+    if (kd == N_CONVERT || kd == N_NOT || kd == N_REF) {
+        bl_none(p, l, names, get(p, e, 4))
+        return
+    }
+    if (kd == N_ATOMIC || kd == N_VALUES) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            bl_none(p, l, names, a)
+            a = get(p, a, 7)
+        }
+        return
+    }
+    unsupported("une expression d'une autre forme dans une fonction qui a des bool")
+}
+
+// une condition : b (b != 0), b == 0, b != 1... ; sans bool ailleurs
+fn bl_cond(p: ptr<P>, l: ptr<L>, names: u64, c: u64) {
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_NOT) {
+        bl_cond(p, l, names, get(p, c, 4))
+        return
+    }
+    if (kd == N_BOOLOP) {
+        bl_cond(p, l, names, get(p, c, 4))
+        bl_cond(p, l, names, get(p, c, 5))
+        return
+    }
+    if (kd != N_COND) {
+        bl_none(p, l, names, c)
+        return
+    }
+    var lhs: u64 = get(p, c, 4)
+    var rhs: u64 = get(p, c, 5)
+    if (bl_name(p, names, lhs) || bl_name(p, names, rhs)) {
+        var op: slice<u8> = text_of(p, get(p, c, 2))
+        var other: u64 = rhs
+        if (bl_name(p, names, rhs)) {
+            other = lhs
+        }
+        if (!(word_is(op, "==") || word_is(op, "!=")) || !bl_unit(p, other)) {
+            unsupported("un bool comparé à autre chose que 0 ou 1")
+        }
+        return
+    }
+    bl_none(p, l, names, lhs)
+    bl_none(p, l, names, rhs)
+}
+
+fn bl_block(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, head: u64) {
+    var k: u64 = head
+    while (k != NIL) {
+        bl_stmt(p, l, names, ret, k)
+        k = get(p, k, 7)
+    }
+}
+
+fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_VARDECL) {
+        if (bl_inside(p, get(p, st, 3))) {
+            unsupported("un type qui contient un bool (ptr<bool>, [bool; n])")
+        }
+        if (bl_kind(p, get(p, st, 3))) {
+            if (get(p, st, 4) != NIL && !bl_value(p, l, names, get(p, st, 4))) {
+                unsupported("un bool écrit d'autre chose que 0, 1, un bool ou un appel (setcc : pas encore)")
+            }
+        } else {
+            bl_none(p, l, names, get(p, st, 4))
+        }
+        return
+    }
+    if (kd == N_ASSIGN) {
+        var target: u64 = get(p, st, 4)
+        if (bl_name(p, names, target)) {
+            var op: slice<u8> = text_of(p, get(p, st, 2))
+            if (op.len != 0 || !bl_value(p, l, names, get(p, st, 5))) {
+                unsupported("un bool écrit d'autre chose que 0, 1, un bool ou un appel (setcc : pas encore)")
+            }
+            return
+        }
+        bl_none(p, l, names, target)
+        bl_none(p, l, names, get(p, st, 5))
+        return
+    }
+    if (kd == N_RETURN) {
+        if (bl_kind(p, ret)) {
+            if (get(p, st, 4) == NIL || !bl_value(p, l, names, get(p, st, 4))) {
+                unsupported("un bool rendu d'autre chose que 0, 1, un bool ou un appel")
+            }
+            return
+        }
+        bl_none(p, l, names, get(p, st, 4))
+        return
+    }
+    if (kd == N_CALLSTMT) {
+        var call: u64 = get(p, st, 4)
+        if (call != NIL && get(p, call, 0) == N_FNCALL) {
+            bl_args(p, l, names, call)
+        } else {
+            bl_none(p, l, names, call)
+        }
+        return
+    }
+    if (kd == N_IF) {
+        bl_cond(p, l, names, get(p, st, 4))
+        bl_block(p, l, names, ret, get(p, st, 5))
+        bl_block(p, l, names, ret, get(p, st, 6))
+        return
+    }
+    if (kd == N_WHILE || kd == N_LOOP) {
+        bl_cond(p, l, names, get(p, st, 4))
+        bl_block(p, l, names, ret, get(p, st, 5))
+        return
+    }
+    if (kd == N_FOR) {
+        bl_block(p, l, names, ret, get(p, st, 2))
+        bl_cond(p, l, names, get(p, st, 4))
+        bl_block(p, l, names, ret, get(p, st, 5))
+        bl_block(p, l, names, ret, get(p, st, 6))
+        return
+    }
+    if (kd == N_SCOPE) {
+        bl_block(p, l, names, ret, get(p, st, 4))
+        return
+    }
+    if (kd == N_BREAK || kd == N_CONTINUE || kd == N_MODE || kd == N_OPTMODE) {
+        return
+    }
+    unsupported("une instruction d'une autre forme dans une fonction qui a des bool")
+}
+
+// les bool de la fonction (variables, dans tous ses blocs) ajoutés à names (chaînés par le champ 4,
+// comme in_names) ; *any : un type qui contient bool, ou un bloc que bl_stmt ne connaît pas
+fn bl_names(p: ptr<P>, head: u64, names: u64, any: ptr<u64>) -> u64 {
+    var out: u64 = names
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            if (bl_inside(p, get(p, k, 3))) {
+                any[0] = 1
+            }
+            if (bl_kind(p, get(p, k, 3))) {
+                out = node(p, N_PAIR, 0, get(p, k, 2), 0, out, 0, 0)
+            }
+        } else if (kd == N_IF) {
+            out = bl_names(p, get(p, k, 5), out, any)
+            out = bl_names(p, get(p, k, 6), out, any)
+        } else if (kd == N_WHILE || kd == N_LOOP) {
+            out = bl_names(p, get(p, k, 5), out, any)
+        } else if (kd == N_SCOPE) {
+            out = bl_names(p, get(p, k, 4), out, any)
+        } else if (kd == N_FOR) {
+            out = bl_names(p, get(p, k, 2), out, any)
+            out = bl_names(p, get(p, k, 6), out, any)
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+fn bool_all(p: ptr<P>, l: ptr<L>) {
+    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+    for (var g: u64 = 0; g < gs.len; g += 1) {
+        if (bl_kind(p, get(p, gs[g], 3)) || bl_inside(p, get(p, gs[g], 3))) {
+            unsupported("une globale bool")
+        }
+    }
+    var ss: slice<u64> = vec_slice(u64, &p[0].structs)
+    for (var s: u64 = 0; s < ss.len; s += 1) {
+        var fd: u64 = get(p, ss[s], 4)
+        while (fd != NIL) {
+            if (bl_kind(p, get(p, fd, 3)) || bl_inside(p, get(p, fd, 3))) {
+                unsupported("un champ bool")
+            }
+            fd = get(p, fd, 7)
+        }
+    }
+    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        var f: u64 = fs[j]
+        var any: u64 = 0
+        if (bl_kind(p, get(p, f, 3))) {
+            any = 1
+        }
+        if (bl_inside(p, get(p, f, 3))) {
+            unsupported("un type qui contient un bool (ptr<bool>, [bool; n])")
+        }
+        var names: u64 = NIL
+        var prm: u64 = get(p, f, 4)
+        while (prm != NIL) {
+            if (bl_inside(p, get(p, prm, 3))) {
+                unsupported("un type qui contient un bool (ptr<bool>, [bool; n])")
+            }
+            if (bl_kind(p, get(p, prm, 3))) {
+                names = node(p, N_PAIR, 0, get(p, prm, 2), 0, names, 0, 0)
+            }
+            prm = get(p, prm, 7)
+        }
+        names = bl_names(p, get(p, f, 5), names, &any)
+        if (any == 1 || names != NIL) {
+            bl_block(p, l, names, get(p, f, 3), get(p, f, 5))
+        }
+    }
+}
+
 // --- comptime.decide : comptime if (c) { } décidé par les const, sa branche seule reste ----------
 
 // un côté d'une condition comptime : son nombre (valeur, négatif) ; sinon refusé (un type aussi)
@@ -3952,7 +4294,7 @@ fn int_bits(p: ptr<P>, kind: u64) -> u64 {
         return 64
     }
     var k: slice<u8> = text_of(p, kind)
-    if (word_is(k, "u8") || word_is(k, "i8")) {
+    if (word_is(k, "u8") || word_is(k, "i8") || word_is(k, "bool")) {   // bool : 0 ou 1, un octet
         return 8
     }
     if (word_is(k, "u16") || word_is(k, "i16")) {
@@ -3972,7 +4314,7 @@ fn unsigned_kind(p: ptr<P>, kind: u64) -> bool {
         return 0
     }
     var k: slice<u8> = text_of(p, kind)
-    return k[0] == 'u'
+    return k[0] == 'u' || word_is(k, "bool")
 }
 
 // kind, ou le type autour quand c'est un entier plus large (conditions.wider)
@@ -13810,6 +14152,12 @@ fn a_normalize(c: ptr<C>, r: u64, t: u64) {
         return
     }
     var p: ptr<P> = c[0].p
+    if (t != NONE) {
+        var tk: slice<u8> = text_of(p, t)
+        if (word_is(tk, "bool")) {             // 0 ou 1 : rien à étendre
+            return
+        }
+    }
     if (a_signed(c, t)) {
         var mn: slice<u8> = "sxtw"
         if (w == 8) {
@@ -17055,6 +17403,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var main_tk: slice<u64> = p.tk
     var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
     comptime_all(&p)                           // comptime.decide : la branche choisie seule
+    bool_all(&p, &ld)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     defer_all(&p)                              // defer.rewrite : avant toute autre passe
     instantiate_all(&p, &ld, km)
