@@ -8429,6 +8429,15 @@ se lit et s'écrit par un `ptr<S>` : `p[i].f` à `base + i * taille + déplaceme
 champs, une variable struct, une union ou une struct générique sont refusées. Une division peut lire
 un `p[i]` (dividende ou diviseur). Les `extern` sont lus (ceux des imports compris, le même une
 fois) ; un appel d'un extern variadique ou `noreturn` est refusé.
+Le `@branch` d'un `if` (`taken`, `pattern`) va dans le `BranchInfo` de son saut, et une comparaison
+`signed` reste signée quand elle est inversée. Sur x86-64, une fonction écrite en instructions
+(paramètres et variables épinglés à des registres, `do`/`while` et `if` sur des registres) donne
+l'IR de sema : chaque instruction telle qu'écrite (table `isa_table()`, tirée de `isa.TABLE`),
+`vzeroupper` avant `ret` quand ymm sert, un `ret` implicite. Elle ne mêle pas encore variables
+typées et instructions, ni sauts, labels ou appels écrits. Les avertissements sortent sur stderr
+avant l'IR, comme ceux de sema : un registre lu avant d'avoir reçu une valeur (`_Fn.track`, sur
+toute fonction), un callee-saved écrit sans être sauvegardé, une comparaison entre entiers signé
+et non signé ; sur x86-64 triés par ligne, sur aarch64 dans l'ordre des fonctions.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

@@ -163,6 +163,10 @@ struct M {
     writes: [u64; 256]      // les registres qu'un appel écrit (bits), une fois abaissée
     state: [u64; 256]
     a64: u64                // 1 : la cible aarch64 (--target aarch64, ou la ligne `target aarch64`)
+    nmw: u64                // les avertissements du module : ligne, message, fonction (rendus avant l'IR)
+    mwl: [u64; 512]
+    mwm: [u64; 512]
+    mwf: [u64; 512]
 }
 
 // les arguments d'un appel, chargés comme une copie parallèle (exprs._load_register_args)
@@ -188,6 +192,17 @@ struct C {
     vparam: [u64; 64]       // 1 : un paramètre
     vflag: [u64; 64]        // 1 : un u8, le drapeau d'une condition (conditions.flagged)
     vkind: [u64; 64]        // leur type (texte)
+    valias: [u64; 64]       // var i: rax, p: rdi : son registre (x86_reg) | 1 << 24, 0 pour une variable typée
+    profile: u64            // le @branch du if abaissé (N_PROFILE), NIL sinon : dans le BranchInfo de son saut
+    raw: u64                // 1 : une fonction écrite en registres et en instructions (sema, sans allocation)
+    defined: u64            // track : les registres qui ont reçu une valeur (bits, 48 : les drapeaux)
+    pushed: u64
+    warned: u64             // ... ceux dont la lecture avant écriture est déjà signalée
+    warned_cs: u64          // ... les callee-saved déjà signalés
+    uses_ymm: u64
+    ndg: u64                // les avertissements de la fonction : ligne, message (texte)
+    dgl: [u64; 64]
+    dgm: [u64; 64]
     pos: Vec<u64>           // par nœud : sa position (NONE : aucune)
     npos: u64               // positions données : 0 (les paramètres) .. npos - 1
     loop_end: Vec<u64>      // par nœud : la position du test d'une boucle
@@ -324,6 +339,10 @@ fn vindex(c: ptr<C>, name: u64) -> u64 {
 fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     var p: ptr<P> = c[0].p
     var kt: slice<u8> = text_of(p, kind)
+    if (x86_reg(kt) != NONE) {
+        add_alias(c, name, x86_reg(kt), param)
+        return
+    }
     var flag: u64 = 0
     if (word_is(kt, "u8") && is_flag_name(p, name)) {
         flag = 1
@@ -344,6 +363,42 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     c[0].vparam[c[0].nv] = param
     c[0].vflag[c[0].nv] = flag
     c[0].vkind[c[0].nv] = kind
+    c[0].valias[c[0].nv] = 0
+    c[0].seg[c[0].nv] = NIL
+    c[0].declared[c[0].nv] = NONE
+    c[0].vglob[c[0].nv] = NONE
+    c[0].nv += 1
+}
+
+// var i: rax, p: rdi (sema.bind) : un nom du registre, sans type (une comparaison est non signée)
+fn add_alias(c: ptr<C>, name: u64, rc: u64, param: u64) {
+    var p: ptr<P> = c[0].p
+    var nt: slice<u8> = text_of(p, name)
+    if (x86_reg(nt) != NONE) {
+        unsupported("une variable qui porte le nom d'un registre")
+    }
+    if (vindex(c, name) != NONE) {
+        unsupported("une variable déclarée deux fois")
+    }
+    if ((rc & 0xFF) >= 48 || ((rc >> 8) & 0xFFF) == 512) {
+        unsupported("un registre zmm (AVX-512)")
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].valias[v] != 0 && c[0].vreg[v] == (rc & 0xFF)) {
+            unsupported("deux noms sur le même registre")
+        }
+    }
+    if (c[0].nv == MAXV) {
+        unsupported("plus de 64 variables")
+    }
+    c[0].vname[c[0].nv] = name
+    c[0].vreg[c[0].nv] = rc & 0xFF
+    c[0].vparam[c[0].nv] = param
+    c[0].vflag[c[0].nv] = 0
+    c[0].vkind[c[0].nv] = word_ref(p, "u64")
+    c[0].valias[c[0].nv] = rc | (1 << 24)
+    c[0].slot[c[0].nv] = NONE
+    c[0].vmoved[c[0].nv] = 0
     c[0].seg[c[0].nv] = NIL
     c[0].declared[c[0].nv] = NONE
     c[0].vglob[c[0].nv] = NONE
@@ -370,6 +425,7 @@ fn add_global_var(c: ptr<C>, g: u64) {
     c[0].vparam[v] = 0
     c[0].vflag[v] = 0
     c[0].vkind[v] = get(p, g, 3)
+    c[0].valias[v] = 0
     c[0].seg[v] = NIL
     c[0].declared[v] = NONE
     c[0].vglob[v] = g
@@ -900,7 +956,7 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
                 unsupported("une instruction hors du premier jalon")
             }
             set(p, k, 4, fold_consts(p, get(p, k, 4)))
-        } else if (kd != N_BREAK && kd != N_CONTINUE) {
+        } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_INSTR) {
             unsupported("une instruction hors du premier jalon")
         }
         k = get(p, k, 7)
@@ -3745,6 +3801,10 @@ fn unspill(c: ptr<C>, e: u64) -> u64 {
 fn operand(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
     if (is_kind(p, e, N_NAME)) {
+        var av: u64 = vindex(c, get(p, e, 2))
+        if (av != NONE && c[0].valias[av] != 0) {
+            return reg_op(p, c[0].vreg[av], (c[0].valias[av] >> 8) & 0xFFF)
+        }
         return reg_op(p, reg_of(c, e), 64)
     }
     if (is_kind(p, e, N_IMM)) {
@@ -4913,11 +4973,8 @@ fn normalize(p: ptr<P>, e: u64, negate: u64) -> u64 {
     if (kd != N_COND) {
         unsupported("une condition hors du premier jalon")
     }
-    if (get(p, e, 6) != 0) {
-        unsupported("une comparaison signée")
-    }
-    if (negate == 1) {
-        return node(p, N_COND, get(p, e, 1), negated(p, get(p, e, 2)), 0, get(p, e, 4), get(p, e, 5), 0)
+    if (negate == 1) {                         // `signed` reste (dataclasses.replace)
+        return node(p, N_COND, get(p, e, 1), negated(p, get(p, e, 2)), 0, get(p, e, 4), get(p, e, 5), get(p, e, 6))
     }
     return e
 }
@@ -4950,6 +5007,27 @@ fn side_type(c: ptr<C>, e: u64) -> u64 {
         return word_ref(p, "i64")
     }
     return word_ref(p, "u64")
+}
+
+// un nom de variable typée (sema : fn.types), pas un registre épinglé
+fn typed_name(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (!is_kind(p, e, N_NAME)) {
+        return 0
+    }
+    var v: u64 = vindex(c, get(p, e, 2))
+    return v != NONE && c[0].valias[v] == 0
+}
+
+// comparaison entre entiers signé et non signé (c) : signée
+fn mixed_signs(c: ptr<C>, line: u64, e: u64) {
+    var p: ptr<P> = c[0].p
+    var text: u64 = cond_text_s(p, get(p, e, 4), get(p, e, 2), get(p, e, 5), get(p, e, 6))
+    var mk: u64 = mark(p)
+    put_str(p, "comparaison entre entiers signé et non signé (")
+    put_ref(p, text)
+    put_str(p, "): signée")
+    warn_at(c, line, since(p, mk))
 }
 
 fn name_signed(c: ptr<C>, e: u64) -> bool {
@@ -4995,6 +5073,9 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         var named: u64 = 0                     // sema.typed_cond : une variable signée la rend signée
         if (get(p, e, 6) != 0 || name_signed(c, lhs) || name_signed(c, rhs)) {
             named = 1
+        }
+        if (typed_name(c, lhs) && typed_name(c, rhs) && name_signed(c, lhs) != name_signed(c, rhs)) {
+            mixed_signs(c, get(p, e, 1), e)
         }
         var sgn: u64 = named
         if ((!is_kind(p, lhs, N_IMM) && x_signed(p, x_source(c, lhs))) || (!is_kind(p, rhs, N_IMM) && x_signed(p, x_source(c, rhs)))) {
@@ -5181,7 +5262,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         if (when == 1) {
             kind = I_BR1
         }
-        var lab: u64 = node(p, O_LABEL, 0, target, 0, 0, 0, 0)
+        var lab: u64 = node(p, O_LABEL, 0, target, 0, c[0].profile, 0, 0)
         var jcc: u64 = node(p, kind, get(p, e, 1), jmn, since(p, m2), lab, NONE, P_NONE)
         return append(p, out, jcc)
     }
@@ -5264,6 +5345,21 @@ fn last_jumps(p: ptr<P>, head: u64) -> bool {
     return word_is(mn, "jmp") || word_is(mn, "ret")
 }
 
+// @branch, @cold d'un if : le profil (taken, pattern) d'une comparaison simple, rien d'autre
+fn branch_checked(c: ptr<C>, st: u64, cond: u64) {
+    var p: ptr<P> = c[0].p
+    if (get(p, st, 3) != 0) {
+        unsupported("un if @cold")
+    }
+    if (loop_expects(p, st) != NIL) {
+        unsupported("un @branch avec des contrats")
+    }
+    var prof: u64 = get(p, st, 2)
+    if (prof != NIL && (get(p, prof, 4) != 0 || get(p, cond, 0) != N_COND)) {
+        unsupported("un @branch(check) ou sur une condition composée")
+    }
+}
+
 fn lower_if(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var k: u64 = c[0].if_count
@@ -5273,6 +5369,7 @@ fn lower_if(c: ptr<C>, st: u64) -> u64 {
     var cond: u64 = normalize(p, get(p, st, 4), 0)
     var then: u64 = get(p, st, 5)
     var orelse: u64 = get(p, st, 6)
+    branch_checked(c, st, cond)
     if (orelse == NIL && then != NIL && get(p, then, 7) == NIL && c[0].depth > 0) {
         var only: u64 = get(p, then, 0)
         if (only == N_BREAK || only == N_CONTINUE) { // if (c) { break } : un seul saut conditionnel
@@ -5287,14 +5384,19 @@ fn lower_if(c: ptr<C>, st: u64) -> u64 {
                 target = label_ref(c, "next", c[0].lk[d])
                 word = "continue si ("
             }
-            return cond_jumps(c, cond, target, 1, worded(p, word, get(p, st, 4)), NONE)
+            c[0].profile = get(p, st, 2)
+            var only_jump: u64 = cond_jumps(c, cond, target, 1, worded(p, word, get(p, st, 4)), NONE)
+            c[0].profile = NIL
+            return only_jump
         }
     }
     var target2: u64 = end_label
     if (orelse != NIL) {
         target2 = else_label
     }
+    c[0].profile = get(p, st, 2)
     var out: u64 = cond_jumps(c, cond, target2, 0, worded(p, "si non (", get(p, st, 4)), NONE)
+    c[0].profile = NIL
     var body: u64 = lower_block(c, then)
     var body_jumps: bool = last_jumps(p, body)
     out = append(p, out, body)
@@ -6226,7 +6328,17 @@ fn lower_block(c: ptr<C>, head: u64) -> u64 {
             c[0].returned = reads(c, get(p, k, 4))
         }
         var got: u64 = NIL
-        if (kd == N_VARDECL) {
+        if (kd == N_INSTR) {
+            got = x_instr(c, k)
+        } else if (kd == N_VARDECL && c[0].raw == 1) {
+            var av: u64 = vindex(c, get(p, k, 2))   // var i: rax : rien à faire, le nom montre le registre
+            if (get(p, k, 4) != NIL) {
+                unsupported("une variable épinglée avec une valeur")
+            }
+            if (c[0].vreg[av] < NREG) {
+                c[0].owner[c[0].vreg[av]] = av
+            }
+        } else if (kd == N_VARDECL) {
             var v: u64 = vindex(c, get(p, k, 2))
             if (c[0].vreg[v] != NONE) {
                 c[0].owner[c[0].vreg[v]] = v      // declare : la variable prend son registre
@@ -6632,6 +6744,25 @@ fn quoted_ref(p: ptr<P>, w: ptr<Writer>, r: u64) {
     write_byte(w, '"')
 }
 
+// "rax", "ymm3" : un registre x86 (16 + k : xmm, ymm ou zmm k)
+fn quoted_reg(w: ptr<Writer>, r: u64, bits: u64) {
+    if (r >= 16 && r < 48) {
+        write_byte(w, '"')
+        if (bits == 128) {
+            write_str(w, "xmm")
+        } else if (bits == 256) {
+            write_str(w, "ymm")
+        } else {
+            write_str(w, "zmm")
+        }
+        write_u64(w, r - 16)
+        write_byte(w, '"')
+        return
+    }
+    var name: slice<u8> = reg_name(r, bits)
+    quoted_str(w, name)
+}
+
 fn quoted_str(w: ptr<Writer>, s: slice<u8>) {
     write_byte(w, '"')
     write_str(w, s)
@@ -6651,8 +6782,7 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
     var kd: u64 = get(p, o, 0)
     if (kd == O_REG) {
         write_str(w, "(RegOp ")
-        var name: slice<u8> = reg_name(get(p, o, 2), get(p, o, 3))
-        quoted_str(w, name)
+        quoted_reg(w, get(p, o, 2), get(p, o, 3))
     } else if (kd == O_IMM) {
         write_str(w, "(ImmOp ")
         if (get(p, o, 3) != 0) {
@@ -6709,6 +6839,10 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
                 write_str(w, "\"dword\"")
             } else if (sz == 4) {
                 write_str(w, "\"word\"")
+            } else if (sz == 7) {
+                write_str(w, "\"xmmword\"")
+            } else if (sz == 8) {
+                write_str(w, "\"ymmword\"")
             } else {
                 write_str(w, "\"byte\"")
             }
@@ -6800,10 +6934,35 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
     write_u64(w, get(p, n, 1))
     write_byte(w, ' ')
     quoted_ref(p, w, get(p, n, 3))
-    if (kd == I_BR0) {
-        write_str(w, " (BranchInfo nil 0)")
-    } else if (kd == I_BR1) {
-        write_str(w, " (BranchInfo nil 1)")
+    if (kd == I_BR0 || kd == I_BR1) {
+        var prof: u64 = NIL
+        if (get(p, n, 4) != NIL && get(p, get(p, n, 4), 0) == O_LABEL) {
+            prof = get(p, get(p, n, 4), 4)
+        }
+        write_str(w, " (BranchInfo ")
+        if (prof == NIL || prof == 0) {
+            write_str(w, "nil")
+        } else {                               // (BranchProfile "0.3"), (BranchProfile pattern="TTN")
+            write_str(w, "(BranchProfile")
+            if (get(p, prof, 2) != NONE) {
+                write_byte(w, ' ')
+                quoted_ref(p, w, get(p, prof, 2))
+            }
+            if (get(p, prof, 3) != NONE) {
+                if (get(p, prof, 2) == NONE) {
+                    write_str(w, " pattern=")
+                } else {
+                    write_byte(w, ' ')
+                }
+                quoted_ref(p, w, get(p, prof, 3))
+            }
+            write_byte(w, ')')
+        }
+        if (kd == I_BR0) {
+            write_str(w, " 0)")
+        } else {
+            write_str(w, " 1)")
+        }
     }
     if (get(p, n, 5) != NONE) {
         if (kd == I_BR0 || kd == I_BR1) {      // après branch : à sa place, sans nom
@@ -7158,6 +7317,7 @@ fn debug_alloc(c: ptr<C>) {
 fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var f: u64 = c[0].f
+    c[0].ndg = 0                               // del diags[first_diag:] : une nouvelle tentative
     c[0].held = held
     c[0].hungry_on = regional
     c[0].greedy.len = 0
@@ -7211,6 +7371,824 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     return ir
 }
 
+// --- les instructions écrites (sema._lower_instr, _Fn.track, isa.TABLE, registers.reg_info) ----
+
+// isa.TABLE (x86-64) : nom=bits, (test_bootstrap_ir le vérifie) ; bits : 0 écrit son premier
+// opérande, 1 le lit, 2 écrit les drapeaux, 3 les lit, 4 zero idiom, 5 ones idiom, 6 une adresse
+// seule (lea), 7 un saut, 8 écrit le second ; 9 + a : a opérandes ; 16 + r lu, 32 + r écrit, sans
+// être nommés (div : rdx:rax)
+fn isa_table() -> slice<u8> {
+    return "mov=801,movzx=801,movsx=801,movsxd=801,lea=841,add=807,sub=817,and=807,or=807,xor=817,adc=80f,inc=407,dec=407,neg=407,not=403,imul=807,popcnt=805,tzcnt=805,div=500050406,idiv=500050406,mul=500010406,cqo=400010200,cdq=400010200,shl=807,shr=807,sar=807,rol=807,ror=807,sbb=80f,bswap=403,lzcnt=805,bsf=807,bsr=807,bt=806,andn=1005,blsr=805,blsi=805,blsmsk=805,bzhi=1005,pdep=1001,pext=1001,shlx=1001,shrx=1001,sarx=1001,rorx=1001,prefetcht0=400,prefetcht1=400,prefetcht2=400,prefetchnta=400,pause=200,ud2=200,mfence=200,cmp=806,test=806,nop=200,ret=280,call=480,syscall=80300010200,push=400,pop=401,jmp=480,vmovups=801,vmovaps=801,vmovupd=801,vmovapd=801,vmovdqu=801,vmovdqa=801,vmovss=801,vmovsd=801,vmovshdup=801,vmovsldup=801,vbroadcastss=801,vbroadcastsd=801,vzeroupper=200,vaddps=1001,vaddpd=1001,vsubps=1001,vsubpd=1001,vmulps=1001,vmulpd=1001,vandps=1001,vorps=1001,vpand=1001,vpor=1001,vpaddd=1001,vpcmpgtd=1001,vpcmpeqd=1021,vpcmpgtq=1001,vpcmpeqb=1021,vpcmpgtb=1001,vpcmpeqq=1001,vpaddb=1001,vpsubb=1001,vpminub=1001,vpmaxub=1001,vpandn=1001,vandnps=1001,vpshufb=1001,vpalignr=2001,vpclmulqdq=2001,vpsadbw=1001,vpslld=1001,vpsllq=1001,vpsrld=1001,vpsrlq=1001,vpsrad=1001,vptest=806,vpblendvb=2001,vblendvps=2001,vblendvpd=2001,vsqrtps=801,vsqrtpd=801,vsqrtss=1001,vsqrtsd=1001,vroundps=1001,vroundpd=1001,vroundss=2001,vroundsd=2001,vcvtdq2ps=801,vcvttps2dq=801,vinsertf128=2001,vinserti128=2001,vperm2f128=2001,vpermps=1001,vpermd=1001,vpbroadcastb=801,vpbroadcastd=801,vpbroadcastq=801,vmaskmovps=1001,vmaskmovpd=1001,vpaddq=1001,vpsubd=1001,vpsubq=1001,vpshufd=1001,vmovd=801,vmovq=801,vpmulld=1001,vxorps=1011,vxorpd=1011,vpxor=1011,vhaddps=1001,vaddss=1001,vaddsd=1001,vsubss=1001,vsubsd=1001,vmulss=1001,vmulsd=1001,vdivss=1001,vdivsd=1001,vdivps=1001,vdivpd=1001,vcvtsi2ss=1001,vcvtsi2sd=1001,vcvtss2sd=1001,vcvtsd2ss=1001,vcvttss2si=801,vcvttsd2si=801,vmaxps=1001,vmaxpd=1001,vmaxss=1001,vmaxsd=1001,vminps=1001,vminpd=1001,vminss=1001,vminsd=1001,vucomiss=806,vucomisd=806,vmovhlps=1001,vcmpps=2001,vcmppd=2001,vcmpss=2001,vcmpsd=2001,vmovmskps=801,vmovmskpd=801,vpmovmskb=801,vunpckhps=1001,vunpckhpd=1001,vshufps=2001,vpermilps=1001,vextractf128=1001,vextracti128=1001,vfmadd132ps=1003,vfmadd132pd=1003,vfmadd132ss=1003,vfmadd132sd=1003,vfmadd213ps=1003,vfmadd213pd=1003,vfmadd213ss=1003,vfmadd213sd=1003,vfmadd231ps=1003,vfmadd231pd=1003,vfmadd231ss=1003,vfmadd231sd=1003,jnae=488,jo=488,jns=488,jne=488,jnb=488,jnge=488,jl=488,jg=488,jnl=488,js=488,jnle=488,jnc=488,jpo=488,jbe=488,je=488,ja=488,jng=488,jnp=488,jna=488,jpe=488,jno=488,jb=488,jp=488,jge=488,jz=488,jnz=488,jle=488,jnbe=488,jae=488,jc=488,setnae=409,seto=409,setns=409,setne=409,setnb=409,setnge=409,setl=409,setg=409,setnl=409,sets=409,setnle=409,setnc=409,setpo=409,setbe=409,sete=409,seta=409,setng=409,setnp=409,setna=409,setpe=409,setno=409,setb=409,setp=409,setge=409,setz=409,setnz=409,setle=409,setnbe=409,setae=409,setc=409,cmovnae=80b,cmovo=80b,cmovns=80b,cmovne=80b,cmovnb=80b,cmovnge=80b,cmovl=80b,cmovg=80b,cmovnl=80b,cmovs=80b,cmovnle=80b,cmovnc=80b,cmovpo=80b,cmovbe=80b,cmove=80b,cmova=80b,cmovng=80b,cmovnp=80b,cmovna=80b,cmovpe=80b,cmovno=80b,cmovb=80b,cmovp=80b,cmovge=80b,cmovz=80b,cmovnz=80b,cmovle=80b,cmovnbe=80b,cmovae=80b,cmovc=80b,"
+}
+
+const S_DW = 1
+const S_DR = 2
+const S_WF = 4
+const S_RF = 8
+const S_ZERO = 16
+const S_ONES = 32
+const S_BRANCH = 128
+const S_SRCW = 256
+const R_FLAGS = 48
+
+// la sémantique d'une mnémonique (isa.semantics), NONE si le modèle ne la connaît pas
+fn isa_sem(mn: slice<u8>) -> u64 {
+    var t: slice<u8> = isa_table()
+    var j: u64 = 0
+    while (j < t.len) {
+        var e: u64 = j
+        while (t[e] != '=') {
+            e += 1
+        }
+        var hit: u64 = 0
+        if (e - j == mn.len) {
+            hit = 1
+            for (var k: u64 = 0; k < mn.len; k += 1) {
+                if (t[j + k] != mn[k]) {
+                    hit = 0
+                }
+            }
+        }
+        var v: u64 = 0
+        var q: u64 = e + 1
+        while (t[q] != ',') {
+            v = (v << 4) | hex_digit(t[q])
+            q += 1
+        }
+        if (hit == 1) {
+            return v
+        }
+        j = q + 1
+    }
+    return NONE
+}
+
+fn lower_byte(x: u8) -> u8 {
+    if (x >= 'A' && x <= 'Z') {
+        return x + 32
+    }
+    return x
+}
+
+// t, en minuscules, est w (registers.reg_info : le nom, ou le nom en minuscules)
+fn ci_is(t: slice<u8>, w: slice<u8>) -> bool {
+    if (t.len != w.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < t.len; j += 1) {
+        if (lower_byte(t[j]) != w[j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// un registre x86-64 (registers.reg_info) : r | bits << 8 | merges << 20, NONE sinon ; xmm, ymm et
+// zmm k : r = 16 + k ; ah, ch, dh, bh : 9 bits (reg_name)
+fn x86_reg(t: slice<u8>) -> u64 {
+    for (var r: u64 = 0; r < 16; r += 1) {
+        var n64: slice<u8> = reg64(r)
+        if (ci_is(t, n64)) {
+            return r | (64 << 8)
+        }
+        var n32: slice<u8> = reg32(r)
+        if (ci_is(t, n32)) {
+            return r | (32 << 8)
+        }
+        var n16: slice<u8> = reg16(r)
+        if (ci_is(t, n16)) {
+            return r | (16 << 8) | (1 << 20)
+        }
+        var n8: slice<u8> = reg8(r)
+        if (ci_is(t, n8)) {
+            return r | (8 << 8) | (1 << 20)
+        }
+    }
+    var high: slice<u8> = "ahchdhbh"
+    for (var h: u64 = 0; h < 4; h += 1) {
+        if (ci_is(t, high[h * 2..h * 2 + 2])) {
+            return h | (9 << 8) | (1 << 20)
+        }
+    }
+    if (t.len < 4 || t.len > 5 || lower_byte(t[1]) != 'm' || lower_byte(t[2]) != 'm') {
+        return NONE
+    }
+    var bits: u64 = 0
+    var a: u8 = lower_byte(t[0])
+    if (a == 'x') {
+        bits = 128
+    } else if (a == 'y') {
+        bits = 256
+    } else if (a == 'z') {
+        bits = 512
+    } else {
+        return NONE
+    }
+    var k: u64 = 0
+    for (var j: u64 = 3; j < t.len; j += 1) {
+        if (t[j] < '0' || t[j] > '9') {
+            return NONE
+        }
+        k = k * 10 + (u64(t[j]) - 48)
+    }
+    if ((t.len == 5 && t[3] == '0') || k >= 32) {
+        return NONE
+    }
+    return (16 + k) | (bits << 8)
+}
+
+// une fonction écrite : un paramètre ou une variable sur un registre, ou une instruction écrite
+fn raw_fn(p: ptr<P>, f: u64, body: u64) -> bool {
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        var pk: slice<u8> = text_of(p, get(p, prm, 3))
+        if (x86_reg(pk) != NONE) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return has_instr(p, body) || pinned_decl(p, body)
+}
+
+fn pinned_decl(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var dk: slice<u8> = text_of(p, get(p, k, 3))
+            if (x86_reg(dk) != NONE) {
+                return 1
+            }
+        }
+        if ((kd == N_IF || kd == N_LOOP) && (pinned_decl(p, get(p, k, 5)) || pinned_decl(p, get(p, k, 6)))) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// le corps contient une instruction écrite
+fn has_instr(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_INSTR) {
+            return 1
+        }
+        if ((kd == N_IF || kd == N_LOOP) && (has_instr(p, get(p, k, 5)) || has_instr(p, get(p, k, 6)))) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// alloc.positions d'une fonction écrite : comme visit, sans variables à suivre
+fn raw_visit(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        vput(&c[0].pos, k, c[0].npos)
+        if (kd == N_LOOP || kd == N_IF) {
+            c[0].npos += 1
+            raw_visit(c, get(p, k, 5))
+            raw_visit(c, get(p, k, 6))
+        } else if (kd != N_INSTR && kd != N_VARDECL && kd != N_BREAK && kd != N_CONTINUE) {
+            unsupported("une instruction hors du premier jalon (fonction écrite)")
+        }
+        c[0].npos += 1
+        k = get(p, k, 7)
+    }
+}
+
+// un nom d'une instruction écrite : une variable épinglée, sinon un registre (_Fn.resolve_reg)
+fn raw_name(c: ptr<C>, name: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var v: u64 = vindex(c, name)
+    if (v != NONE && c[0].valias[v] != 0) {
+        return c[0].valias[v] & 0xFFFFFF
+    }
+    if (v != NONE) {
+        unsupported("une variable typée dans une instruction écrite")
+    }
+    var nt: slice<u8> = text_of(p, name)
+    var rc: u64 = x86_reg(nt)
+    if (rc == NONE) {
+        unsupported("un nom inconnu dans une instruction écrite")
+    }
+    if ((rc & 0xFF) >= 48 || ((rc >> 8) & 0xFFF) == 512) {
+        unsupported("un registre zmm (AVX-512)")
+    }
+    return rc
+}
+
+// [a + i*4 + 32] (_Fn.resolve_mem) : une base, un indice, une échelle, un déplacement
+fn raw_mem(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var base: u64 = NONE
+    var idx: u64 = NONE
+    var scale: u64 = 1
+    var disp: u64 = 0
+    var t: u64 = get(p, e, 4)
+    while (t != NIL) {
+        if (get(p, t, 2) == NONE) {
+            disp = disp + get(p, t, 4)
+        } else {
+            var rc: u64 = raw_name(c, get(p, t, 2))
+            if ((rc & 0xFF) >= 16 || ((rc >> 8) & 0xFFF) != 64) {
+                unsupported("une adresse sur autre chose qu'un registre 64 bits")
+            }
+            if (get(p, t, 3) != 1 || base != NONE) {
+                if (idx != NONE) {
+                    unsupported("une adresse à deux indices")
+                }
+                var sc: u64 = get(p, t, 3)
+                if (sc != 1 && sc != 2 && sc != 4 && sc != 8) {
+                    unsupported("une échelle d'adresse invalide")
+                }
+                idx = rc & 0xFF
+                scale = sc
+            } else {
+                base = rc & 0xFF
+            }
+        }
+        t = get(p, t, 7)
+    }
+    var size: u64 = 0
+    if (get(p, e, 2) != NONE) {
+        var st: slice<u8> = text_of(p, get(p, e, 2))
+        if (word_is(st, "qword")) {
+            size = 1
+        } else if (word_is(st, "dword")) {
+            size = 3
+        } else if (word_is(st, "word")) {
+            size = 4
+        } else if (word_is(st, "byte")) {
+            size = 5
+        } else if (word_is(st, "xmmword")) {
+            size = 7
+        } else if (word_is(st, "ymmword")) {
+            size = 8
+        } else {
+            unsupported("une taille d'adresse hors de byte .. ymmword")
+        }
+    }
+    return mem_op(p, base, idx, scale, disp, size)
+}
+
+// str(Instr) : l'instruction telle qu'écrite, ses noms, ses constantes, ses adresses (str(Mem))
+fn instr_text(p: ptr<P>, st: u64) -> u64 {
+    var mk: u64 = mark(p)
+    put_ref(p, get(p, st, 2))
+    var o: u64 = get(p, st, 4)
+    var first: u64 = 1
+    while (o != NIL) {
+        if (first == 1) {
+            put_byte(p, ' ')
+        } else {
+            put_str(p, ", ")
+        }
+        first = 0
+        var kd: u64 = get(p, o, 0)
+        if (kd == N_NAME) {
+            put_ref(p, get(p, o, 2))
+        } else if (kd == N_IMM) {
+            put_signed(p, get(p, o, 2), get(p, o, 3))
+        } else {
+            if (get(p, o, 2) != NONE) {
+                put_ref(p, get(p, o, 2))
+                put_byte(p, ' ')
+            }
+            put_byte(p, '[')
+            var t: u64 = get(p, o, 4)
+            var parts: u64 = 0
+            while (t != NIL) {
+                if (get(p, t, 2) == NONE) {
+                    var d: u64 = get(p, t, 4)
+                    if ((d >> 63) == 1) {
+                        put_str(p, " - ")
+                        put_number(p, 0 - d)
+                    } else {
+                        if (parts > 0) {
+                            put_str(p, " + ")
+                        }
+                        put_number(p, d)
+                    }
+                } else {
+                    if (parts > 0) {
+                        put_str(p, " + ")
+                    }
+                    put_ref(p, get(p, t, 2))
+                    if (get(p, t, 3) != 1) {
+                        put_byte(p, '*')
+                        put_number(p, get(p, t, 3))
+                    }
+                }
+                parts += 1
+                t = get(p, t, 7)
+            }
+            put_byte(p, ']')
+        }
+        o = get(p, o, 7)
+    }
+    return since(p, mk)
+}
+
+// une instruction écrite (sema._lower_instr) : ses opérandes résolus, son texte tel qu'écrit
+fn x_instr(c: ptr<C>, st: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var mn: slice<u8> = text_of(p, get(p, st, 2))
+    var sem: u64 = isa_sem(mn)
+    if (sem == NONE) {
+        unsupported("une instruction écrite que le modèle ISA ne connaît pas")
+    }
+    if ((sem & S_BRANCH) != 0 && !word_is(mn, "ret")) {
+        unsupported("un saut ou un appel écrit")
+    }
+    var n: u64 = 0
+    var o: u64 = get(p, st, 4)
+    var ops: u64 = NIL
+    var vmovd: bool = word_is(mn, "vmovd")
+    while (o != NIL) {
+        var kd: u64 = get(p, o, 0)
+        var op: u64 = NIL
+        if (kd == N_NAME) {
+            var rc: u64 = raw_name(c, get(p, o, 2))
+            var bits: u64 = (rc >> 8) & 0xFFF
+            if (vmovd && (rc & 0xFF) < 16) {   // 32 bits : avec rax, l'assembleur lirait vmovq
+                bits = 32
+            }
+            op = reg_op(p, rc & 0xFF, bits)
+            if (bits == 256) {
+                c[0].uses_ymm = 1
+            }
+        } else if (kd == N_IMM) {
+            op = imm_op(p, get(p, o, 2), get(p, o, 3))
+        } else if (kd == N_MEM) {
+            op = raw_mem(c, o)
+        } else {
+            unsupported("un opérande d'instruction écrite hors des registres, constantes et adresses")
+        }
+        ops = append(p, ops, op)
+        n += 1
+        o = get(p, o, 7)
+    }
+    if (n > 4 || ((sem >> (9 + n)) & 1) == 0) {
+        unsupported("une instruction écrite au mauvais nombre d'opérandes")
+    }
+    if (n == 2 && (word_is(mn, "shl") || word_is(mn, "shr") || word_is(mn, "sar") || word_is(mn, "rol") || word_is(mn, "ror"))) {
+        var cnt: u64 = get(p, ops, 7)
+        if (get(p, cnt, 0) == O_MEM || (get(p, cnt, 0) == O_REG && (get(p, cnt, 2) != R_CX || get(p, cnt, 3) != 8))) {
+            unsupported("un décalage par autre chose que cl ou une constante")
+        }
+    }
+    return node(p, I_INSTR, get(p, st, 1), get(p, st, 2), instr_text(p, st), ops, NONE, P_NONE)
+}
+
+// l'IR d'une fonction écrite (sema.lower_function sans allocation) : ses instructions telles
+// qu'écrites, les tests des boucles et des if, un ret à la fin s'il manque
+fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var f: u64 = c[0].f
+    c[0].reserved = 0
+    for (var r: u64 = 0; r < NREG; r += 1) {
+        c[0].owner[r] = NONE
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 1 && c[0].vreg[v] < NREG) {
+            c[0].owner[c[0].vreg[v]] = v
+        }
+    }
+    c[0].frame = 0
+    c[0].saved = 0
+    c[0].nmoves = 0
+    c[0].held = 1
+    c[0].temps = 0
+    c[0].lent = 0
+    c[0].itemps = 0
+    c[0].nsc = 0
+    c[0].if_count = 0
+    c[0].loop_count = 0
+    c[0].depth = 0
+    c[0].short = 0
+    c[0].nsl = 0
+    var ir: u64 = lower_block(c, body)
+    var last: u64 = last_of(p, body)
+    var ended: u64 = 0
+    if (last != NIL && get(p, last, 0) == N_INSTR) {
+        var lm: slice<u8> = text_of(p, get(p, last, 2))
+        if (word_is(lm, "ret") || word_is(lm, "jmp")) {
+            ended = 1
+        }
+    }
+    if (ended == 0) {
+        var end: u64 = get(p, f, 1)
+        var k: u64 = body
+        while (k != NIL) {
+            if (get(p, k, 1) > end) {
+                end = get(p, k, 1)
+            }
+            k = get(p, k, 7)
+        }
+        var implicit: u64 = node(p, I_INSTR, end, word_ref(p, "ret"), word_ref(p, "ret"), NIL, word_ref(p, "fin de la fonction: ret implicite"), P_NONE)
+        ir = append(p, ir, implicit)
+    }
+    if (c[0].uses_ymm == 1) {
+        ir = with_vzeroupper(c, ir)
+    }
+    return ir
+}
+
+// ymm utilisés : vzeroupper devant chaque ret qui n'en a pas (sema._with_vzeroupper)
+fn with_vzeroupper(c: ptr<C>, head: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = NIL
+    var prev: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (get(p, k, 0) == I_LOOP) {
+            set(p, k, 4, with_vzeroupper(c, get(p, k, 4)))
+        } else if (instr_kind(p, k) && mnemonic_is(p, k, "ret")) {
+            if (prev == NIL || !mnemonic_is(p, prev, "vzeroupper")) {
+                var vz: u64 = node(p, I_INSTR, get(p, k, 1), word_ref(p, "vzeroupper"), word_ref(p, "vzeroupper"), NIL, word_ref(p, "ymm utilisés: vzeroupper implicite"), P_NONE)
+                out = append(p, out, vz)
+            }
+        }
+        if (instr_kind(p, k)) {
+            prev = k
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
+}
+
+// le nom d'un registre canonique, tel qu'un avertissement le montre (rax, zmm3, flags)
+fn put_canonical(p: ptr<P>, r: u64) {
+    if (r == R_FLAGS) {
+        put_str(p, "flags")
+    } else if (r >= 16) {
+        put_str(p, "zmm")
+        put_number(p, r - 16)
+    } else {
+        var n: slice<u8> = reg64(r)
+        put_str(p, n)
+    }
+}
+
+fn warn_at(c: ptr<C>, line: u64, msg: u64) {
+    if (c[0].ndg == 64) {
+        unsupported("plus de 64 avertissements dans une fonction")
+    }
+    c[0].dgl[c[0].ndg] = line
+    c[0].dgm[c[0].ndg] = msg
+    c[0].ndg += 1
+}
+
+// le registre r est lu : avant d'avoir reçu une valeur, un avertissement (une fois par registre)
+fn track_read(c: ptr<C>, line: u64, r: u64) {
+    var p: ptr<P> = c[0].p
+    if ((c[0].defined & (1 << r)) != 0) {
+        return
+    }
+    c[0].defined = c[0].defined | (1 << r)
+    if ((c[0].warned & (1 << r)) != 0) {
+        return
+    }
+    c[0].warned = c[0].warned | (1 << r)
+    var mk: u64 = mark(p)
+    put_byte(p, '\'')
+    var who: u64 = NONE
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].valias[v] != 0 && c[0].vreg[v] == r) {
+            who = v
+        }
+    }
+    if (who != NONE) {
+        put_ref(p, c[0].vname[who])
+    } else {
+        put_canonical(p, r)
+    }
+    put_str(p, "' est lu avant d'avoir reçu une valeur")
+    warn_at(c, line, since(p, mk))
+}
+
+// _Fn.track sur toute la fonction : à l'entrée rsp et les paramètres ont une valeur ; typed : une
+// fonction typée, dont sema ajoute l'entrée après coup
+fn track_function(c: ptr<C>, ir: u64, typed: u64) {
+    c[0].defined = (1 << R_SP)
+    c[0].warned = 0
+    c[0].warned_cs = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 1 && c[0].vreg[v] < 48) {
+            c[0].defined = c[0].defined | (1 << c[0].vreg[v])
+        }
+    }
+    var p: ptr<P> = c[0].p
+    var k: u64 = ir                            // l'entrée ajoutée après coup (push, cadre, copies) : pas suivie
+    while (typed == 1 && k != NIL && entry_added(p, k)) {
+        k = get(p, k, 7)
+    }
+    raw_track(c, k)
+}
+
+// une instruction de l'entrée que sema ajoute après l'abaissement (_with_entry_moves, _with_saved,
+// _with_frame) : _Fn.track ne la voit pas
+fn entry_added(p: ptr<P>, k: u64) -> bool {
+    if (!instr_kind(p, k)) {
+        return 0
+    }
+    if (mnemonic_is(p, k, "push") || mnemonic_is(p, k, "sub")) {
+        var first: u64 = get(p, k, 4)
+        return mnemonic_is(p, k, "push") || (first != NIL && get(p, first, 0) == O_REG && canon(p, first) == R_SP)
+    }
+    if (get(p, k, 5) == NONE) {
+        return 0
+    }
+    var o: slice<u8> = text_of(p, get(p, k, 5))
+    return slice_has(o, "' : copié ") || slice_has(o, "' : son adresse est prise") || slice_has(o, "étendu à 64 bits")
+}
+
+fn slice_has(s: slice<u8>, needle: slice<u8>) -> bool {
+    if (needle.len > s.len) {
+        return 0
+    }
+    for (var i: u64 = 0; i + needle.len <= s.len; i += 1) {
+        var same: u64 = 1
+        for (var j: u64 = 0; j < needle.len; j += 1) {
+            if (s[i + j] != needle[j]) {
+                same = 0
+                break
+            }
+        }
+        if (same == 1) {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn canon(p: ptr<P>, o: u64) -> u64 {
+    return get(p, o, 2)
+}
+
+// _Fn.track, sur l'IR de la fonction dans l'ordre : ce qu'une instruction lit sans qu'on l'ait
+// écrit, un callee-saved écrit sans être sauvegardé
+fn raw_track(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        if (get(p, k, 0) == I_LOOP) {
+            raw_track(c, get(p, k, 4))
+        } else if (instr_kind(p, k)) {
+            var mn: slice<u8> = text_of(p, get(p, k, 2))
+            var sem: u64 = isa_sem(mn)
+            if (sem == NONE) {
+                sem = S_DR | (1 << 9)
+            }
+            var line: u64 = get(p, k, 1)
+            var nops: u64 = 0
+            var nregs: u64 = 0
+            var r1: u64 = NONE
+            var r2: u64 = NONE
+            var o: u64 = get(p, k, 4)
+            while (o != NIL) {
+                nops += 1
+                if (get(p, o, 0) == O_REG) {
+                    nregs += 1
+                    r1 = r2
+                    r2 = canon(p, o)
+                }
+                o = get(p, o, 7)
+            }
+            var zero: u64 = 0
+            if ((sem & (S_ZERO | S_ONES)) != 0 && nregs == nops && nops >= 2 && r1 == r2) {
+                zero = 1
+            }
+            var at: u64 = 0
+            o = get(p, k, 4)
+            while (o != NIL) {
+                var kd: u64 = get(p, o, 0)
+                if (kd == O_MEM) {
+                    if (get(p, o, 2) != NONE && get(p, o, 2) < 48) {
+                        track_read(c, line, get(p, o, 2))
+                    }
+                    if (get(p, o, 6) != 0 && get(p, o, 5) != NONE) {
+                        track_read(c, line, get(p, o, 5))
+                    }
+                } else if (kd == O_REG && zero == 0) {
+                    var merges: u64 = 0
+                    if (get(p, o, 2) < 16 && get(p, o, 3) != 64 && get(p, o, 3) != 32) {
+                        merges = 1
+                    }
+                    if (at > 0 || (sem & S_DR) != 0 || merges == 1) {
+                        track_read(c, line, canon(p, o))
+                    }
+                }
+                at += 1
+                o = get(p, o, 7)
+            }
+            if ((sem & S_RF) != 0) {
+                track_read(c, line, R_FLAGS)
+            }
+            for (var r: u64 = 0; r < 16; r += 1) {
+                if (((sem >> (16 + r)) & 1) == 1) {
+                    track_read(c, line, r)
+                }
+            }
+            var first: u64 = get(p, k, 4)
+            if (mnemonic_is(p, k, "call")) {       // le résultat : rax, ou xmm0
+                c[0].defined = c[0].defined | 1 | (1 << 16)
+            }
+            if (mnemonic_is(p, k, "push") && first != NIL && get(p, first, 0) == O_REG) {
+                c[0].pushed = c[0].pushed | (1 << canon(p, first))
+            }
+            if ((sem & S_DW) != 0 && first != NIL && get(p, first, 0) == O_REG) {
+                var w: u64 = canon(p, first)
+                c[0].defined = c[0].defined | (1 << w)
+                var callee: u64 = 0
+                if (w == 3 || w == 5 || w >= 12) {   // rbx rbp r12 .. r15
+                    callee = 1
+                }
+                if (w >= 16) {
+                    callee = 0
+                }
+                if (callee == 1 && (c[0].pushed & (1 << w)) == 0 && (c[0].warned_cs & (1 << w)) == 0) {
+                    c[0].warned_cs = c[0].warned_cs | (1 << w)
+                    var mk: u64 = mark(p)
+                    put_canonical(p, w)
+                    put_str(p, " est callee-saved (ABI System V): il doit être sauvegardé et restauré")
+                    warn_at(c, line, since(p, mk))
+                }
+            }
+            if ((sem & S_WF) != 0) {
+                c[0].defined = c[0].defined | (1 << R_FLAGS)
+            }
+            for (var r: u64 = 0; r < 16; r += 1) {
+                if (((sem >> (32 + r)) & 1) == 1) {
+                    c[0].defined = c[0].defined | (1 << r)
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// les cellules d'un texte UTF-8 (un caractère : une cellule)
+fn cells(s: slice<u8>) -> u64 {
+    var n: u64 = 0
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        if ((s[j] & 0xC0) != 0x80) {
+            n += 1
+        }
+    }
+    return n
+}
+
+// une ligne de diagnostic coupée comme rich la coupe à 80 colonnes (Text.wrap, divide_line) : les
+// mots qui ne tiennent plus passent à la ligne, un mot plus long que la ligne est replié
+fn eprint_wrapped(s: slice<u8>) {
+    var width: u64 = 80
+    var out: [u8; 4096]
+    var n: u64 = 0
+    var ls: u64 = 0                            // le début de la ligne en cours dans out
+    var offset: u64 = 0
+    var j: u64 = 0
+    while (j < s.len && n < 3900) {
+        var a: u64 = j                         // un mot : ses caractères, puis ses espaces
+        while (j < s.len && s[j] != ' ') {
+            j += 1
+        }
+        var b: u64 = j
+        while (j < s.len && s[j] == ' ') {
+            j += 1
+        }
+        var wl: u64 = cells(s[a..b])
+        if (offset <= width && width - offset >= wl) {
+            offset += cells(s[a..j])
+            for (var x: u64 = a; x < j; x += 1) {
+                out[n] = s[x]
+                n += 1
+            }
+        } else if (wl > width) {
+            var q: u64 = a                     // replié : des morceaux de 80 cellules
+            while (q < j) {
+                var r: u64 = q
+                var got: u64 = 0
+                while (r < j && (got < width || (s[r] & 0xC0) == 0x80)) {
+                    if ((s[r] & 0xC0) != 0x80) {
+                        got += 1
+                    }
+                    r += 1
+                }
+                if (q > 0) {
+                    n = line_end(out[0..n], ls, width)
+                    out[n] = '\n'
+                    n += 1
+                    ls = n
+                }
+                for (var x: u64 = q; x < r; x += 1) {
+                    out[n] = s[x]
+                    n += 1
+                }
+                offset = cells(s[q..r])
+                q = r
+            }
+        } else {
+            n = line_end(out[0..n], ls, width)
+            out[n] = '\n'
+            n += 1
+            ls = n
+            offset = cells(s[a..j])
+            for (var x: u64 = a; x < j; x += 1) {
+                out[n] = s[x]
+                n += 1
+            }
+        }
+    }
+    n = line_end(out[0..n], ls, width)
+    out[n] = '\n'
+    n += 1
+    eprint(out[0..n])
+}
+
+// rich, Text.rstrip_end(width) : les espaces de la fin ôtés seulement au-delà de width cellules
+fn line_end(out: slice<u8>, ls: u64, width: u64) -> u64 {
+    var n: u64 = out.len
+    while (n > ls && out[n - 1] == ' ' && cells(out[ls..n]) > width) {
+        n -= 1
+    }
+    return n
+}
+
+// les avertissements de la fonction, gardés dans le module (aarch64 : chacun une fois par fonction)
+fn flush_warnings(c: ptr<C>) {
+    var p: ptr<P> = c[0].p
+    var m: ptr<M> = c[0].m
+    for (var j: u64 = 0; j < c[0].ndg; j += 1) {
+        var twice: u64 = 0
+        if (m[0].a64 == 1) {                   // dict.fromkeys(warnings)
+            for (var i: u64 = 0; i < j; i += 1) {
+                if (c[0].dgl[i] == c[0].dgl[j] && same_text(p, c[0].dgm[i], c[0].dgm[j])) {
+                    twice = 1
+                }
+            }
+        }
+        if (twice == 1) {
+            continue
+        }
+        if (m[0].nmw == 512) {
+            unsupported("plus de 512 avertissements")
+        }
+        m[0].mwl[m[0].nmw] = c[0].dgl[j]
+        m[0].mwm[m[0].nmw] = c[0].dgm[j]
+        m[0].mwf[m[0].nmw] = c[0].me
+        m[0].nmw += 1
+    }
+}
+
+// avant l'IR, comme report.print_diagnostics : sur x86, triés par ligne (sema : diags.sort) ; sur
+// aarch64, dans l'ordre des fonctions du module (lower_module)
+fn print_warnings(p: ptr<P>, m: ptr<M>) {
+    var order: [u64; 512]
+    var n: u64 = m[0].nmw
+    for (var j: u64 = 0; j < n; j += 1) {
+        var key: u64 = m[0].mwl[j]
+        if (m[0].a64 == 1) {
+            key = m[0].mwf[j]
+        }
+        var i: u64 = j
+        while (i > 0) {
+            var prev: u64 = m[0].mwl[order[i - 1]]
+            if (m[0].a64 == 1) {
+                prev = m[0].mwf[order[i - 1]]
+            }
+            if (prev <= key) {
+                break
+            }
+            order[i] = order[i - 1]
+            i -= 1
+        }
+        order[i] = j
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        var k: u64 = order[j]
+        var mk: u64 = mark(p)
+        put_str(p, p[0].path)
+        put_byte(p, ':')
+        put_number(p, m[0].mwl[k])
+        put_str(p, ": avertissement: ")
+        put_ref(p, m[0].mwm[k])
+        var line: u64 = since(p, mk)
+        var lt: slice<u8> = text_of(p, line)
+        eprint_wrapped(lt)
+    }
+}
+
 // une fonction : son IR ; écrite si shown, sinon seulement ce qu'un appel à elle écrit
 fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, debug: u64) {
     var cs: C
@@ -7224,6 +8202,13 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].nv = 0
     c[0].fname = get(p, f, 2)
     c[0].debug = debug
+    c[0].raw = 0
+    c[0].profile = NIL
+    c[0].ndg = 0
+    c[0].uses_ymm = 0
+    c[0].warned = 0
+    c[0].warned_cs = 0
+    c[0].pushed = 0
     if (!plain_attrs(p, get(p, f, 6)) || loop_expects(p, get(p, f, 6)) != NIL) {
         unsupported("une fonction avec des attributs")   // un @expect de fonction change l'IR (vs_c, scaling)
     }
@@ -7243,6 +8228,49 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     var body: u64 = get(p, f, 5)              // déjà récrit (prepare)
     collect(c, body)
+    var typed: u64 = 0
+    var pinned: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].valias[v] != 0) {
+            pinned = 1
+        } else {
+            typed = 1
+        }
+    }
+    if (pinned == 1 || has_instr(p, body)) {
+        if (typed == 1) {
+            unsupported("une fonction qui mêle des variables typées et des registres ou des instructions écrites")
+        }
+        if (m[0].a64 == 1) {
+            unsupported("des instructions x86 écrites, sur aarch64")
+        }
+        if (c[0].has_ret == 1) {
+            unsupported("une fonction écrite qui rend un type")
+        }
+        c[0].raw = 1
+        vec_init(u64, &c[0].pos)
+        var nodes_n: u64 = p[0].nodes.len / NW
+        for (var j: u64 = 0; j < nodes_n; j += 1) {
+            vec_push_or_exit(u64, &c[0].pos, &p[0].heap, NONE)
+        }
+        c[0].npos = 1
+        raw_visit(c, body)
+        var rir: u64 = raw_attempt(c, body)
+        if (shown == 0) {
+            c[0].defined = (1 << R_SP)         // l'entrée : rsp, les paramètres
+            for (var v: u64 = 0; v < c[0].nv; v += 1) {
+                if (c[0].vparam[v] == 1) {
+                    c[0].defined = c[0].defined | (1 << c[0].vreg[v])
+                }
+            }
+            track_function(c, rir, 0)
+            flush_warnings(c)
+            m[0].writes[me] = written_by(c, rir)
+            return
+        }
+        dump_function(c, w, rir)
+        return
+    }
     globals_used(c, body)
     vec_init(u64, &c[0].calls)
     vec_init(u64, &c[0].divs)
@@ -7294,9 +8322,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     usage(c, body, 1)
     if (m[0].a64 == 1) {
-        if (shown == 1) {
-            a_function(c, w)
-        }
+        a_function(c, w, shown)
         return
     }
     vec_init(u64, &c[0].greedy)
@@ -7341,8 +8367,21 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     if (shown == 0) {
         m[0].writes[me] = written_by(c, ir)
+        c[0].pushed = 0xFFFF                   // sema : fn.pushed |= alloc.saved, sauvés par le prologue
+        track_function(c, ir, 1)
+        flush_warnings(c)
         return
     }
+    dump_function(c, w, ir)
+}
+
+// (IrFunction nom ligne [paramètres] ret= stack=(Frame ...) body=[...] module=)
+fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
+    var p: ptr<P> = c[0].p
+    var m: ptr<M> = c[0].m
+    var me: u64 = c[0].me
+    var f: u64 = c[0].f
+    var ret: u64 = get(p, f, 3)
     write_str(w, "(IrFunction ")
     quoted_ref(p, w, c[0].fname)
     write_byte(w, ' ')
@@ -7369,7 +8408,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             write_byte(w, '[')
             quoted_ref(p, w, c[0].vname[v])
             write_byte(w, ' ')
-            if (pass == 0) {
+            if (pass == 0 && c[0].valias[v] != 0) {   // p: rdi : le registre nommé
+                quoted_reg(w, c[0].vreg[v], (c[0].valias[v] >> 8) & 0xFFF)
+            } else if (pass == 0) {
                 var rn: slice<u8> = reg64(c[0].vreg[v])
                 quoted_str(w, rn)
             } else {
@@ -7459,6 +8500,10 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
         m[0].has_ret[j] = 1
     }
     var body: u64 = front_block(p, get(p, f, 5))
+    if (raw_fn(p, f, body)) {                  // écrite : ni types, ni hoisting
+        set(p, f, 5, body)
+        return
+    }
     var hs: H
     hs.n = 0
     hs.m = m
@@ -8490,6 +9535,9 @@ fn a_compare(c: ptr<C>, e: u64) -> u64 {
     if (get(p, e, 6) != 0 || (left != NONE && a_signed(c, left)) || (right != NONE && a_signed(c, right))) {
         sgn = 1
     }
+    if (left != NONE && right != NONE && a_signed(c, left) != a_signed(c, right)) {
+        mixed_signs(c, c[0].line, e)
+    }
     var a: u64 = a_value(c, lhs, t, NONE)
     if (is_kind(p, rhs, N_IMM) && get(p, rhs, 3) == 0 && get(p, rhs, 2) < 4096) {
         if ((a & 0xFFFF) == A_ZR) {            // le registre 31 est sp dans cmp #imm
@@ -8579,14 +9627,18 @@ fn a_jump(c: ptr<C>, e: u64, target: u64, when: u64, branch: u64) {
         put_str(p, ", ")
         put_ref(p, target)
         var text: u64 = since(p, m)
-        var ops: u64 = a_ops(p, a_lab(c, target), a_reg(c, a & 0xFFFF), NIL, NIL)
+        var clab: u64 = a_lab(c, target)
+        set(p, clab, 4, c[0].profile)
+        var ops: u64 = a_ops(p, clab, a_reg(c, a & 0xFFFF), NIL, NIL)
         c[0].out = append(p, c[0].out, node(p, kind, c[0].line, mn, text, ops, c[0].origin, P_NONE))
         return
     }
     var sgn: u64 = a_compare(c, e)
     var inverse: u64 = 1 - when
     var bname: slice<u8> = a_cc(op, sgn, inverse)
-    c[0].out = append(p, c[0].out, a_instr(c, kind, bname, a_lab(c, target)))
+    var blab: u64 = a_lab(c, target)
+    set(p, blab, 4, c[0].profile)
+    c[0].out = append(p, c[0].out, a_instr(c, kind, bname, blab))
 }
 
 // une comparaison de deux constantes qui tient (syntax.is_always)
@@ -9270,7 +10322,10 @@ fn a_statement(c: ptr<C>, st: u64) {
         if (orelse != NIL) {
             target2 = other
         }
+        branch_checked(c, st, normalize(p, get(p, st, 4), 0))
+        c[0].profile = get(p, st, 2)
         a_jump(c, get(p, st, 4), target2, 0, 1)
+        c[0].profile = NIL
         a_block(c, get(p, st, 5))
         if (orelse != NIL) {
             a_branch(c, end)
@@ -9601,6 +10656,7 @@ fn a_forget(c: ptr<C>, name: u64) {
 fn a_attempt(c: ptr<C>, spare: u64) {
     var p: ptr<P> = c[0].p
     var f: u64 = c[0].f
+    c[0].ndg = 0                               // ceux d'une tentative manquée ne restent pas
     a_assign(c, spare)
     var end: u64 = a_slot(c, c[0].aslots)
     var frame: u64 = (end + 15) / 16 * 16
@@ -9665,7 +10721,7 @@ fn a_saves(c: ptr<C>, pair: slice<u8>, one: slice<u8>) {
     }
 }
 
-fn a_function(c: ptr<C>, w: ptr<Writer>) {
+fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     var p: ptr<P> = c[0].p
     var f: u64 = c[0].f
     var body: u64 = get(p, f, 5)
@@ -9678,6 +10734,10 @@ fn a_function(c: ptr<C>, w: ptr<Writer>) {
     }
     if (c[0].short == 1) {
         unsupported("plus de registre libre pour un résultat intermédiaire")
+    }
+    if (shown == 0) {                          // la première passe : les avertissements seulement
+        flush_warnings(c)
+        return
     }
     write_str(w, "(IrFunction ")
     quoted_ref(p, w, c[0].fname)
@@ -9818,6 +10878,22 @@ fn mention(p: ptr<P>, l: ptr<L>, e: u64) {
         mention_list(p, l, get(p, e, 6))
     } else if (kd == N_TEST) {
         mention_list(p, l, get(p, e, 5))
+    } else if (kd == N_INSTR) {                // ses noms, ceux de ses adresses
+        var o: u64 = get(p, e, 4)
+        while (o != NIL) {
+            if (get(p, o, 0) == N_NAME) {
+                vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, o, 2))
+            } else if (get(p, o, 0) == N_MEM) {
+                var tm: u64 = get(p, o, 4)
+                while (tm != NIL) {
+                    if (get(p, tm, 2) != NONE) {
+                        vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, tm, 2))
+                    }
+                    tm = get(p, tm, 7)
+                }
+            }
+            o = get(p, o, 7)
+        }
     }
 }
 
@@ -10295,6 +11371,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var m: ptr<M> = &ms
     m[0].n = fns.len
     m[0].ne = fns.len + exs.len
+    m[0].nmw = 0
     for (var j: u64 = 0; j < exs.len; j += 1) {
         prepare_extern(&p, m, fns.len + j, exs[j])
     }
@@ -10339,6 +11416,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             }
         }
     }
+    print_warnings(&p, m)
     for (var j: u64 = 0; j < fns.len; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
