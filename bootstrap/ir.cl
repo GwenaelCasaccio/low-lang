@@ -4447,6 +4447,9 @@ fn int_bits(p: ptr<P>, kind: u64) -> u64 {
         return 64
     }
     var k: slice<u8> = text_of(p, kind)
+    if (k.len > 3 && k[0] == 'f' && k[1] == 'n' && k[2] == '(') {
+        return 64                              // fn(...) : une adresse de fonction (exprs.type_of)
+    }
     if (word_is(k, "u8") || word_is(k, "i8") || word_is(k, "bool")) {   // bool : 0 ou 1, un octet
         return 8
     }
@@ -4467,7 +4470,7 @@ fn unsigned_kind(p: ptr<P>, kind: u64) -> bool {
         return 0
     }
     var k: slice<u8> = text_of(p, kind)
-    return k[0] == 'u' || word_is(k, "bool")
+    return k[0] == 'u' || word_is(k, "bool") || k[0] == 'f'   // fn(...) : sans signe
 }
 
 // kind, ou le type autour quand c'est un entier plus large (conditions.wider)
@@ -11706,6 +11709,48 @@ fn globals_at_checked(p: ptr<P>, f: u64) {
     }
 }
 
+// &f, f une fonction du programme (pas une variable) : son adresse, lea [rip + f] (adrp + :lo12:f)
+fn fn_addrs(p: ptr<P>, m: ptr<M>, f: u64, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_REF && get(p, get(p, k, 4), 0) == N_NAME) {
+            var name: u64 = get(p, get(p, k, 4), 2)
+            if (fn_index(m, p, name) != NONE && !wg_hidden(p, f, name)) {
+                set(p, k, 0, N_ADDROF)
+                set(p, k, 2, name)
+                set(p, k, 4, 0)
+                kd = N_ADDROF
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
+                rr = 1 << 4
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                fn_addrs(p, m, f, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                fn_addrs(p, m, f, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_MATCH) {
+            fn_addrs(p, m, f, get(p, k, 5), 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
 // avant tout le reste (comptime.expand) : les pointeurs des tableaux globaux en tête du corps
 fn with_globals(p: ptr<P>, f: u64) {
     var any: u64 = 0
@@ -13367,6 +13412,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     p[0].known_ifs = 0
     p[0].clets = NIL
     with_globals(p, f)                         // comptime._with_globals : var G: ptr<T> = &G
+    fn_addrs(p, m, f, get(p, f, 5), 1)         // &f : l'adresse de la fonction
     if (m[0].a64 == 0) {
         globals_at_checked(p, f)
     }

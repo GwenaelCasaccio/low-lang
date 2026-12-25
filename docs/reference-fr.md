@@ -8542,6 +8542,8 @@ Un tableau global lu par une fonction lui donne un pointeur du même nom, posé 
 fonction, son adresse dans le registre de l'argument ; `&G`, le pointeur ; une chaîne, l'adresse de
 son `.LstrN`. Sur x86, un tableau lu seulement à des indices constants (`views.globals_at` :
 `[rip + G + k]`) est refusé, pas encore écrit.
+`&f`, `f` une fonction, est son adresse (`lea [rip + f]`, `adrp` + `add :lo12:f`) ; un type
+`fn(...)` est une adresse de 64 bits sans signe. Un appel par une variable `fn` est refusé.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
