@@ -8553,6 +8553,11 @@ prendre le registre de `a`. `cl_clone3`, que std.thread appelle, est un builtin 
 de `f` et de ce qu'il appelle est lue de l'IR (stacks.check) : trop petite, ou incalculable, le
 programme est refusé. Sur aarch64, `var d: ptr<T> = p` lue comme une valeur n'a pas de
 déclaration : `d` est `p`, le même registre (views.aliases).
+Un pointeur qui ne nomme qu'une place d'un autre (`ptr<u32>(u64(p) + 16)`, `&p[i]`, `p`), jamais
+écrit ensuite et lu seulement comme base d'accès, est replié dans ses accès (views.fold) :
+`e[k]` devient `u32@p[octets]`, la déclaration disparaît ; sur aarch64 seulement ce qui y coûte
+moins. Les interfaces et les impls d'un module de la bibliothèque sont acceptées tant que rien
+n'appelle leurs méthodes ; une fonction générique n'est refusée que si elle est atteinte.
 `&f`, `f` une fonction, est son adresse (`lea [rip + f]`, `adrp` + `add :lo12:f`) ; un type
 `fn(...)` est une adresse de 64 bits sans signe. Un appel par une variable `fn` est refusé.
 `&x`, `x` une variable entière, la met dans sa case du cadre (`lea [rsp + k]`, `add x29, #k`) :

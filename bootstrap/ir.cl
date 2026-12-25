@@ -2106,7 +2106,21 @@ fn bl_names(p: ptr<P>, head: u64, names: u64, any: ptr<u64>) -> u64 {
 }
 
 // sur l.fns, l.gls, l.sts : après gather_module, p ne tient que le dernier module lu (un import relit p)
-fn bool_all(p: ptr<P>, l: ptr<L>) {
+fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
+    // les fonctions qu'on n'atteint pas (modules.reached) ne sont pas abaissées : leurs bool non plus ;
+    // un scope ou un spawn appellera std.thread plus tard (threads.rewrite) : alors toutes
+    var seen: [u64; 1024]
+    var all: Vec<u64>
+    vec_init(u64, &all)
+    reach_marks(p, l, km, &seen[0], &all)
+    var f0: u64 = l[0].f0[km]
+    var f1: u64 = l[0].f1[km]
+    var fs0: slice<u64> = vec_slice(u64, &l[0].fns)
+    for (var j: u64 = 0; j < fs0.len; j += 1) {
+        if (th_has(p, get(p, fs0[j], 5), N_SCOPE) || th_has(p, get(p, fs0[j], 5), N_SPAWN)) {
+            f1 = f0
+        }
+    }
     var gs: slice<u64> = vec_slice(u64, &l[0].gls)
     for (var g: u64 = 0; g < gs.len; g += 1) {
         if (bl_kind(p, get(p, gs[g], 3)) || bl_inside(p, get(p, gs[g], 3))) {
@@ -2126,6 +2140,9 @@ fn bool_all(p: ptr<P>, l: ptr<L>) {
     var fs: slice<u64> = vec_slice(u64, &l[0].fns)
     for (var j: u64 = 0; j < fs.len; j += 1) {
         var f: u64 = fs[j]
+        if (j >= f0 && j < f1 && seen[j - f0] == 0) {
+            continue
+        }
         var any: u64 = 0
         if (bl_kind(p, get(p, f, 3))) {
             any = 1
@@ -2339,19 +2356,24 @@ fn ct_scan(p: ptr<P>, head: u64) -> bool {
     return 0
 }
 
+// une fonction à paramètre comptime (generics : seules ses instances sont abaissées)
+fn generic_fn(p: ptr<P>, f: u64) -> bool {
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 4) != 0) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return 0
+}
+
 // comptime.decide : avant toute autre passe (parser.expand_module) ; sur l.fns, tous les modules
 fn comptime_all(p: ptr<P>, l: ptr<L>) {
     var fs: slice<u64> = vec_slice(u64, &l[0].fns)
     for (var j: u64 = 0; j < fs.len; j += 1) {
-        if (ct_scan(p, get(p, fs[j], 5))) {
-            var prm: u64 = get(p, fs[j], 4)
-            while (prm != NIL) {
-                if (get(p, prm, 4) != 0) {
-                    unsupported("comptime if dans une fonction générique")
-                }
-                prm = get(p, prm, 7)
-            }
-            set(p, fs[j], 5, ct_block(p, l, get(p, fs[j], 5)))
+        if (ct_scan(p, get(p, fs[j], 5)) && !generic_fn(p, fs[j])) {   // une générique : à l'instance
+            set(p, fs[j], 5, ct_block(p, l, get(p, fs[j], 5)))              // (refusée si atteinte)
         }
     }
 }
@@ -2793,7 +2815,7 @@ fn defer_all(p: ptr<P>, l: ptr<L>) {
 
 // --- views.py : un pointeur qui ne nomme qu'une place d'un autre (var e: ptr<f32> = ptr<f32>(u64(p) + 16),
 // var d: ptr<u64> = p, &p[i]) est replié dans les accès par Python (views.fold, views.aliases sur
-// aarch64) : pas encore ici, refusé plutôt qu'abaissé autrement (_candidates, un sur-ensemble)
+// aarch64) : fold_views plus bas ; ce que le sur-ensemble voit et que fold_views ne décide pas : refusé
 
 // ptr<T>, T un nombre (views._scalar)
 fn scalar_ptr(p: ptr<P>, kind: u64) -> bool {
@@ -3045,13 +3067,16 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
     if (!vw_fixed_top(p, f, body, root)) {
         return
     }
+    var v: [u64; 5]
+    if (fd_view(p, f, body, k, &v[0])) {       // une vue que views.fold n'a pas prise (ses usages)
+        if (a64 == 1 && v[2] == NONE && v[4] == 0 && !th_has(p, body, N_INSTR) && !th_has(p, body, N_LABEL) && !th_has(p, body, N_GOTO)) {
+            als[0] = node(p, N_PAIR, 0, get(p, k, 2), v[0], als[0], 0, 0)   // views.aliases : d -> root
+        }
+        return
+    }
     if (vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
         if (a64 == 0 || vw_offset(p, init)) {  // aarch64 : views.aliases fond celles sans décalage
             return                             // (u64(p) + c, c != 0 : un décalage, pas un alias)
-        }
-        if (ik == N_NAME && !th_has(p, body, N_INSTR) && !th_has(p, body, N_LABEL) && !th_has(p, body, N_GOTO)) {
-            als[0] = node(p, N_PAIR, 0, get(p, k, 2), root, als[0], 0, 0)   // views.aliases : d -> root
-            return
         }
     }
     unsupported("un pointeur qui ne nomme qu'une place d'un autre (views.py) : pas encore")
@@ -3173,6 +3198,546 @@ fn vw_scan(p: ptr<P>, f: u64, body: u64, e: u64, chain: u64, a64: u64, als: ptr<
         }
         k = get(p, k, 7)
     }
+}
+
+// --- views.fold : un pointeur qui ne nomme qu'une place d'un autre, replié dans ses accès ---------
+//
+// var e: ptr<f32> = ptr<f32>(u64(p) + n - 16), e jamais écrit ensuite, lu seulement comme base
+// d'accès qui tiennent dans une adresse : e[k] devient f32@p[n + 4 * k - 16] (des octets), la
+// déclaration disparaît (views._candidates, _view, _Uses, _moved, _without). Sur aarch64 seulement
+// ce qui y coûte moins (_cheap). Ce que ce port ne sait pas décider exactement est refusé.
+
+// la taille d'un élément (exprs.ELEM_SIZE)
+fn fd_size(p: ptr<P>, t: u64) -> u64 {
+    var b: u64 = int_bits(p, t)
+    if (b != 0) {
+        return b >> 3
+    }
+    var tt: slice<u8> = text_of(p, t)
+    if (word_is(tt, "f32")) {
+        return 4
+    }
+    if (word_is(tt, "f64")) {
+        return 8
+    }
+    return 1                                   // bool
+}
+
+// u64(p) dans une suite de BinOp lu comme le nom p (views._integers) ; roots : les p trouvés
+fn fd_integers(p: ptr<P>, e: u64, roots: ptr<u64>, nr: ptr<u64>) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_CONVERT && get(p, get(p, e, 4), 0) == N_NAME) {
+        var ct: slice<u8> = text_of(p, get(p, e, 2))
+        if (word_is(ct, "u64")) {
+            if (nr[0] < 4) {
+                roots[nr[0]] = get(p, get(p, e, 4), 2)
+            }
+            nr[0] += 1
+            return get(p, e, 4)
+        }
+    }
+    if (kd == N_BINOP) {
+        var l: u64 = fd_integers(p, get(p, e, 4), roots, nr)
+        var r: u64 = fd_integers(p, get(p, e, 5), roots, nr)
+        return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l, r, get(p, e, 6))
+    }
+    return e
+}
+
+fn fd_word(p: ptr<P>, kind: u64) -> bool {
+    if (kind == NONE) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    return word_is(kt, "u64") || word_is(kt, "i64")
+}
+
+fn fd_scale_ok(c: u64) -> bool {
+    return c == 1 || c == 2 || c == 4 || c == 8
+}
+
+// la déclaration k : une vue (views._candidates et _view) ? v : racine, élément, indice ou NONE,
+// échelle, déplacement (complément à deux)
+fn fd_view(p: ptr<P>, f: u64, body: u64, k: u64, v: ptr<u64>) -> bool {
+    var kind: u64 = get(p, k, 3)
+    var init: u64 = get(p, k, 4)
+    if (init == NIL || !scalar_ptr(p, kind)) {
+        return 0
+    }
+    if (!vw_fixed_top_any(p, f, body, get(p, k, 2))) {
+        return 0
+    }
+    if (get(p, init, 0) == N_CONVERT && same_text(p, get(p, init, 2), kind)) {
+        init = get(p, init, 4)
+    }
+    var names: [u64; 8]
+    var coefs: [u64; 8]
+    var nn: u64 = 0
+    var kk: u64 = 0
+    var root: u64 = NONE
+    var ik: u64 = get(p, init, 0)
+    if (ik == N_NAME) {
+        root = get(p, init, 2)
+        if (!scalar_ptr(p, vw_kind_of(p, f, body, root))) {
+            return 0
+        }
+    } else if (ik == N_REF && get(p, get(p, init, 4), 0) == N_INDEX && get(p, get(p, init, 4), 3) == NONE) {
+        var ix: u64 = get(p, init, 4)
+        root = get(p, ix, 2)
+        var bk: u64 = vw_kind_of(p, f, body, root)
+        if (!scalar_ptr(p, bk)) {
+            return 0
+        }
+        var size: u64 = fd_size(p, ptr_elem(p, bk))
+        if (!affine_of(p, get(p, ix, 4), &names[0], &coefs[0], &nn, &kk, 1)) {
+            return 0
+        }
+        for (var j: u64 = 0; j < nn; j += 1) {
+            coefs[j] = coefs[j] * size
+        }
+        kk = kk * size
+    } else {
+        var roots: [u64; 4]
+        var nr: u64 = 0
+        var e2: u64 = fd_integers(p, init, &roots[0], &nr)
+        if (nr != 1 || !affine_of(p, e2, &names[0], &coefs[0], &nn, &kk, 1)) {
+            return 0
+        }
+        root = roots[0]
+        if (!scalar_ptr(p, vw_kind_of(p, f, body, root))) {
+            return 0
+        }
+        var found: u64 = 0
+        for (var j: u64 = 0; j < nn; j += 1) {
+            if (same_text(p, names[j], root)) {
+                if (coefs[j] != 1) {
+                    return 0
+                }
+                coefs[j] = 0
+                found = 1
+            }
+        }
+        if (found == 0) {
+            return 0
+        }
+    }
+    var index: u64 = NONE
+    var scale: u64 = 1
+    var count: u64 = 0
+    for (var j: u64 = 0; j < nn; j += 1) {
+        if (coefs[j] != 0) {
+            count += 1
+            index = names[j]
+            scale = coefs[j]
+        }
+    }
+    if (count > 1) {
+        return 0
+    }
+    if (count == 1 && (!fd_word(p, vw_kind_of(p, f, body, index)) || !fd_scale_ok(scale))) {
+        return 0
+    }
+    if (!vw_fixed_top(p, f, body, root)) {
+        return 0
+    }
+    if (index != NONE && !vw_fixed_top(p, f, body, index)) {
+        return 0
+    }
+    v[0] = root
+    v[1] = ptr_elem(p, kind)
+    v[2] = index
+    v[3] = scale
+    v[4] = kk
+    return 1
+}
+
+fn fd_fits32(d: u64) -> bool {
+    return d < 0x80000000 || d >= 0xFFFFFFFF80000000
+}
+
+// e (base[k], base une vue v) relatif à la racine (views._moved) : un nouvel N_INDEX, NONE s'il ne
+// tient pas dans une adresse
+fn fd_moved(p: ptr<P>, e: u64, v: ptr<u64>) -> u64 {
+    var byte: u64 = NONE
+    var fld: u64 = get(p, e, 3)
+    if (fld != NONE) {
+        var ft: slice<u8> = text_of(p, fld)
+        if (ft.len < 2 || ft[0] != '@') {
+            return NONE
+        }
+        byte = word_ref(p, ft[1..ft.len])
+    }
+    var names: [u64; 8]
+    var coefs: [u64; 8]
+    var nn: u64 = 0
+    var kk: u64 = 0
+    if (!affine_of(p, get(p, e, 4), &names[0], &coefs[0], &nn, &kk, 1)) {
+        return NONE
+    }
+    var size: u64 = 1
+    if (byte == NONE) {
+        size = fd_size(p, v[1])
+    }
+    var on: [u64; 8]                           // {n: c * size, c != 0}, dans l'ordre
+    var oc: [u64; 8]
+    var m: u64 = 0
+    for (var j: u64 = 0; j < nn; j += 1) {
+        if (coefs[j] != 0) {
+            on[m] = names[j]
+            oc[m] = coefs[j] * size
+            m += 1
+        }
+    }
+    if (v[2] != NONE) {
+        var at: u64 = NONE
+        for (var j: u64 = 0; j < m; j += 1) {
+            if (same_text(p, on[j], v[2])) {
+                at = j
+            }
+        }
+        if (at == NONE) {
+            on[m] = v[2]
+            oc[m] = v[3]
+            m += 1
+        } else {
+            oc[at] += v[3]
+        }
+        for (var j: u64 = 0; j < m; j += 1) {
+            if (!fd_scale_ok(oc[j])) {
+                return NONE
+            }
+        }
+    }
+    var disp: u64 = kk * size + v[4]
+    if (m > 1 || !fd_fits32(disp)) {
+        return NONE
+    }
+    var index: u64 = imm(p, disp)
+    if (m == 1) {
+        index = node(p, N_NAME, 0, on[0], 0, 0, 0, 0)
+        if (oc[0] != 1) {
+            index = node(p, N_BINOP, 0, word_ref(p, "*"), 0, index, imm(p, oc[0]), 0)
+        }
+        if (disp != 0) {
+            if ((disp >> 63) == 0) {
+                index = node(p, N_BINOP, 0, word_ref(p, "+"), 0, index, imm(p, disp), 0)
+            } else {
+                index = node(p, N_BINOP, 0, word_ref(p, "-"), 0, index, imm(p, 0 - disp), 0)
+            }
+        }
+    }
+    var fm: u64 = mark(p)
+    put_byte(p, '@')
+    if (byte != NONE) {
+        put_ref(p, byte)
+    } else {
+        put_ref(p, v[1])
+    }
+    return node(p, N_INDEX, get(p, e, 1), v[0], since(p, fm), index, 0, 0)
+}
+
+// les vues trouvées dans une fonction (au plus 16) : nom, racine, élément, indice, échelle, déplacement,
+// refusée, accès comptés, un accès à indice non constant
+struct FD {
+    n: u64
+    name: [u64; 16]
+    v: [u64; 80]
+    refused: [u64; 16]
+    nat: [u64; 16]
+    nonimm: [u64; 16]
+    calls: u64
+    unsure: u64
+}
+
+fn fd_find(p: ptr<P>, d: ptr<FD>, t: u64) -> u64 {
+    for (var j: u64 = 0; j < d[0].n; j += 1) {
+        if (same_text(p, d[0].name[j], t)) {
+            return j
+        }
+    }
+    return NONE
+}
+
+fn fd_refuse_name(p: ptr<P>, d: ptr<FD>, t: u64) {
+    var j: u64 = fd_find(p, d, t)
+    if (j != NONE) {
+        d[0].refused[j] = 1
+    }
+}
+
+// views._Uses.visit : les vues lues autrement que comme base d'un accès qui tient dans une adresse
+fn fd_uses(p: ptr<P>, d: ptr<FD>, e: u64, chain: u64, inloop: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var j: u64 = NONE
+        if (kd == N_INDEX) {
+            j = fd_find(p, d, get(p, k, 2))
+        }
+        if (j != NONE) {
+            d[0].nat[j] += 1
+            if (get(p, get(p, k, 4), 0) != N_IMM) {
+                d[0].nonimm[j] = 1
+            }
+            if ((d[0].v[j * 5 + 2] != NONE && (inloop == 1 || d[0].calls == 1)) || fd_moved(p, k, &d[0].v[j * 5]) == NONE) {
+                d[0].refused[j] = 1
+            }
+            fd_uses(p, d, get(p, k, 4), 0, inloop)
+        } else {
+            if (kd == N_NAME || kd == N_INDEX || kd == N_RANGE || kd == N_FNCALL || kd == N_FOREACH || kd == N_BIND || kd == N_CLET || kd == N_LABEL) {
+                fd_refuse_name(p, d, get(p, k, 2))   // un nom ailleurs : un argument, une variable d'appel
+            }
+            var lp: u64 = inloop
+            if (kd == N_LOOP || kd == N_WHILE || kd == N_FOR) {
+                lp = 1
+            }
+            var rr: u64 = child_roles(kd)
+            if (rr == NONE) {
+                rr = 0
+                if (kd == N_FOREACH || kd == N_CFOR) {
+                    rr = (1 << 4) | (1 << 5) | (1 << 14)
+                } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                    rr = 1 << 12
+                } else if (kd != N_MODE) {
+                    d[0].unsure = 1            // une instruction que ce parcours ne connaît pas
+                }
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0) {
+                    fd_uses(p, d, get(p, k, fd), 0, lp)
+                } else if (((rr >> (fd + 8)) & 1) != 0) {
+                    fd_uses(p, d, get(p, k, fd), 1, lp)
+                }
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// les déclarations de toute profondeur (_statements), dans d si ce sont des vues
+fn fd_collect(p: ptr<P>, f: u64, body: u64, e: u64, chain: u64, d: ptr<FD>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var v: [u64; 5]
+            if (fd_view(p, f, body, k, &v[0])) {
+                if (d[0].n == 16) {
+                    unsupported("plus de 16 vues dans une fonction (views.fold)")
+                }
+                var j: u64 = d[0].n
+                d[0].name[j] = get(p, k, 2)
+                for (var q: u64 = 0; q < 5; q += 1) {
+                    d[0].v[j * 5 + q] = v[q]
+                }
+                d[0].refused[j] = 0
+                d[0].nat[j] = 0
+                d[0].nonimm[j] = 0
+                d[0].n += 1
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 14)
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                fd_collect(p, f, body, get(p, k, fd), 1, d)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// views._without : les accès relatifs aux racines, les déclarations des vues retirées
+fn fd_without(p: ptr<P>, d: ptr<FD>, keep: u64, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var j: u64 = fd_find(p, d, get(p, k, 2))
+            if (j != NONE && ((keep >> j) & 1) != 0) {
+                k = next
+                continue
+            }
+        }
+        fd_rewrite(p, d, keep, k)
+        out = append(p, out, k)
+        k = next
+    }
+    return out
+}
+
+fn fd_rewrite(p: ptr<P>, d: ptr<FD>, keep: u64, k: u64) {
+    if (k == NIL || k == NONE) {
+        return
+    }
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_INDEX) {
+        var j: u64 = fd_find(p, d, get(p, k, 2))
+        if (j != NONE && ((keep >> j) & 1) != 0) {
+            fd_rewrite(p, d, keep, get(p, k, 4))
+            var mv: u64 = fd_moved(p, k, &d[0].v[j * 5])
+            set(p, k, 2, get(p, mv, 2))
+            set(p, k, 3, get(p, mv, 3))
+            set(p, k, 4, get(p, mv, 4))
+            return
+        }
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        rr = 0
+        if (kd == N_FOREACH || kd == N_CFOR) {
+            rr = (1 << 4) | (1 << 5) | (1 << 14)
+        } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+            rr = 1 << 12
+        }
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            fd_rewrite(p, d, keep, get(p, k, fd))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            set(p, k, fd, fd_without(p, d, keep, get(p, k, fd)))
+        }
+    }
+}
+
+// exprs.fn_calls : un appel (seul, valeur d'un =, rendu), pas tail
+fn fd_calls(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var fcall: u64 = call_of(p, k)
+        if (fcall != NIL && !tail_call(p, fcall)) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 14)
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && fd_calls(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// un mode @overflow quelque part (views.fold n'y touche pas)
+fn fd_overflow(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_MODE) {
+            var wt: slice<u8> = text_of(p, get(p, k, 2))
+            if (!word_is(wt, "BoundsMode")) {
+                return 1
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 14)
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && fd_overflow(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// views.fold : un niveau à la fois (une vue d'une vue), sa racine d'abord
+fn fold_views(p: ptr<P>, f: u64, body: u64, a64: u64) -> u64 {
+    if (th_has(p, body, N_INSTR) || th_has(p, body, N_LABEL) || th_has(p, body, N_GOTO) || fd_overflow(p, body, 1)) {
+        return body
+    }
+    var b: u64 = body
+    for (var round: u64 = 0; round < 16; round += 1) {
+        var ds: FD
+        var d: ptr<FD> = &ds
+        d[0].n = 0
+        d[0].unsure = 0
+        fd_collect(p, f, b, b, 1, d)
+        if (d[0].n == 0) {
+            return b
+        }
+        d[0].calls = 0
+        if (fd_calls(p, b, 1)) {
+            d[0].calls = 1
+        }
+        fd_uses(p, d, b, 1, 0)
+        if (d[0].unsure == 1) {
+            unsupported("views.fold : une instruction que ce parcours ne connaît pas")
+        }
+        var good: u64 = 0
+        for (var j: u64 = 0; j < d[0].n; j += 1) {
+            var ok: u64 = 1 - d[0].refused[j]
+            if (ok == 1 && a64 == 1) {         // _cheap
+                if (d[0].nonimm[j] == 1) {
+                    ok = 0
+                } else if (d[0].v[j * 5 + 2] == NONE) {
+                    var disp: u64 = d[0].v[j * 5 + 4]
+                    if (disp == 0 || disp >= 4096 || (disp & 15) != 0) {
+                        ok = 0
+                    }
+                } else if (d[0].v[j * 5 + 3] != 1 || d[0].nat[j] != 1) {
+                    ok = 0
+                }
+            }
+            if (ok == 1) {
+                good = good | (1 << j)
+            }
+        }
+        var keep: u64 = 0
+        for (var j: u64 = 0; j < d[0].n; j += 1) {
+            if (((good >> j) & 1) != 0) {
+                var r: u64 = fd_find(p, d, d[0].v[j * 5])
+                if (r == NONE || ((good >> r) & 1) == 0) {
+                    keep = keep | (1 << j)
+                }
+            }
+        }
+        if (keep == 0) {
+            return b
+        }
+        b = fd_without(p, d, keep, b)
+    }
+    unsupported("views.fold : trop de niveaux")
+    return b
 }
 
 // --- ?ptr<T> (nulls.py) : testé avant usage, puis un ptr<T> partout -------------------------------
@@ -5552,7 +6117,7 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_NOT || kd == N_CONVERT || kd == N_REF) {
         return reads(c, get(p, e, 4))
     }
-    if (is_view(p, e)) {                       // T@&G[k] : aucune variable pour base
+    if (is_gview(p, e)) {                      // T@&G[k] : aucune variable pour base
         return reads(c, get(p, e, 4))
     }
     if (kd == N_INDEX && arr_index(c, get(p, e, 2)) != NONE) {
@@ -8017,7 +8582,7 @@ fn index_mem(c: ptr<C>, e: u64) -> u64 {
     if (int_bits(p, elem) < 64) {
         narrow0 = elem
     }
-    if (is_view(p, e)) {                       // [rip + G + octets] : le symbole dans c (sans indice)
+    if (is_gview(p, e)) {                      // [rip + G + octets] : le symbole dans c (sans indice)
         var gt: slice<u8> = text_of(p, get(p, e, 2))
         for (var j: u64 = 0; j < nn; j += 1) {
             if (coefs[j] != 0) {
@@ -8768,7 +9333,7 @@ fn focus(c: ptr<C>, e: u64) {
     if (kd == N_NOT || kd == N_CONVERT) {
         focus(c, get(p, e, 4))
     }
-    if (kd == N_INDEX && (is_view(p, e) || arr_index(c, get(p, e, 2)) != NONE)) {
+    if (kd == N_INDEX && (is_gview(p, e) || arr_index(c, get(p, e, 2)) != NONE)) {
         focus(c, get(p, e, 4))
     } else if (kd == N_INDEX) {
         focus(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0))
@@ -8815,7 +9380,7 @@ fn first_reads(c: ptr<C>, e: u64, order: ptr<u64>, n: ptr<u64>) {
         first_reads(c, get(p, e, 5), order, n)
     } else if (kd == N_CONVERT) {
         first_reads(c, get(p, e, 4), order, n)
-    } else if (kd == N_INDEX && (is_view(p, e) || arr_index(c, get(p, e, 2)) != NONE)) {
+    } else if (kd == N_INDEX && (is_gview(p, e) || arr_index(c, get(p, e, 2)) != NONE)) {
         first_reads(c, get(p, e, 4), order, n)
     } else if (kd == N_INDEX) {
         first_reads(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0), order, n)
@@ -12383,6 +12948,15 @@ fn ga_moved(p: ptr<P>, e: u64, x: u64, root: u64, field: u64, size: u64, chain: 
 }
 
 // a[k].@T : un accès relatif à une autre base, son indice en octets (views.py, exprs.VIEW)
+// une vue sur une globale (views.globals_at) : T@&G[octets]
+fn is_gview(p: ptr<P>, e: u64) -> bool {
+    if (!is_view(p, e)) {
+        return 0
+    }
+    var bt: slice<u8> = text_of(p, get(p, e, 2))
+    return bt.len > 0 && bt[0] == '&'
+}
+
 fn is_view(p: ptr<P>, e: u64) -> bool {
     if (get(p, e, 0) != N_INDEX || get(p, e, 3) == NONE) {
         return 0
@@ -14334,12 +14908,13 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
     var als: u64 = NIL                          // aarch64, views.aliases : d -> root, sans déclaration
-    vw_scan(p, f, body, body, 1, m[0].a64, &als)  // views.fold : pas encore
+    safety_check(p, m, f)                       // unsafes.warnings : avant views.fold (sema, puis l'abaissement)
+    body = fold_views(p, f, body, m[0].a64)    // views.fold
+    vw_scan(p, f, body, body, 1, m[0].a64, &als)  // ce que fold n'a pas décidé : refusé
     m[0].x[0].alias[j] = als
     if (als != NIL) {
         body = vw_undeclared(p, body, als)
     }
-    safety_check(p, m, f)                       // unsafes.warnings : pas encore
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
 }
 
@@ -17771,7 +18346,7 @@ fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
     }
     for (var j: u64 = l[0].g0[c]; j < l[0].g1[c]; j += 1) {
         var g: u64 = vget(&l[0].gls, j)
-        if (has_text(p, &l[0].names, get(p, g, 2)) && !has_text(p, &used, get(p, g, 2))) {
+        if (has_text(p, &l[0].names, get(p, g, 2)) && !has_text(p, &used, get(p, g, 2)) && !type_tag(p, l, c, get(p, g, 2))) {
             continue
         }
         var skip2: u64 = 0
@@ -17919,9 +18494,71 @@ fn select_variants(p: ptr<P>, l: ptr<L>) {
     p[0].only = NIL
 }
 
+// T.x, T une struct, une union ou une enum du module c (ses imports fusionnés) : le tag suit son type
+// (modules._merge : Option.Some(x) est un appel, pas un nom)
+fn type_tag(p: ptr<P>, l: ptr<L>, c: u64, t: u64) -> bool {
+    var tt: slice<u8> = text_of(p, t)
+    var dot: u64 = NONE
+    for (var i: u64 = 0; i < tt.len; i += 1) {
+        if (tt[i] == '.') {
+            dot = i
+        }
+    }
+    if (dot == NONE) {
+        return 0
+    }
+    var head: slice<u8> = tt[0..dot]
+    for (var j: u64 = l[0].s0[c]; j < l[0].s1[c]; j += 1) {
+        var sn: slice<u8> = text_of(p, get(p, vget(&l[0].sts, j), 2))
+        if (word_is(sn, head)) {
+            return 1
+        }
+    }
+    var es: slice<u64> = vec_slice(u64, &l[0].ens)
+    for (var j: u64 = 0; j < es.len; j += 1) {
+        var en: slice<u8> = text_of(p, get(p, es[j], 2))
+        if (word_is(en, head)) {
+            return 1
+        }
+    }
+    var gs: slice<u64> = vec_slice(u64, &l[0].gen)   // Option(comptime T: type) : générique
+    for (var j: u64 = 0; j < gs.len; j += 1) {
+        var gn: slice<u8> = text_of(p, get(p, gs[j], 2))
+        if (word_is(gn, head)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// le fichier vient du dossier --lib
+fn from_lib(p: ptr<P>, l: ptr<L>, path: u64) -> bool {
+    if (l[0].lib == NONE) {
+        return 0
+    }
+    var lt: slice<u8> = text_of(p, l[0].lib)
+    var pt: slice<u8> = text_of(p, path)
+    if (pt.len < lt.len) {
+        return 0
+    }
+    for (var i: u64 = 0; i < lt.len; i += 1) {
+        if (pt[i] != lt[i]) {
+            return 0
+        }
+    }
+    return 1
+}
+
 fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
-    if (p[0].impls.len + p[0].interfaces.len + p[0].schedules.len != 0) {
-        unsupported("des interfaces ou des schedules")
+    if (p[0].schedules.len != 0) {
+        unsupported("des schedules")
+    }
+    // les interfaces et les impls d'un import : leurs méthodes (Type__f) ne sont pas reprises, un
+    // appel qui les atteint est refusé (une fonction hors du module) ; celles du fichier : refusées
+    if (p[0].impls.len + p[0].interfaces.len != 0) {   // generics._impls les vérifie, atteintes ou non :
+        if (l[0].ns == 0 || !from_lib(p, l, path)) {   // celles de la bibliothèque le sont (ses tests)
+            unsupported("des interfaces hors de la bibliothèque (std)")
+        }
     }
     select_variants(p, l)
     var ens: slice<u64> = vec_slice(u64, &p[0].enums)
@@ -18956,13 +19593,14 @@ fn merged_view(p: ptr<P>, l: ptr<L>, k: u64) {
 }
 
 // les restantes dans p.functions et p.globals, leur module dans gm
-fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64>>) {
+// modules.reached : seen[j] = 1 pour chaque fonction j de la vue du module k qu'on atteint ; all :
+// les noms mentionnés (les globales gardées)
+fn reach_marks(p: ptr<P>, l: ptr<L>, k: u64, seen: ptr<u64>, all: ptr<Vec<u64>>) {
     var f0: u64 = l[0].f0[k]
     var nf: u64 = l[0].f1[k] - f0
     if (nf > 1024) {
         unsupported("plus de 1024 fonctions")
     }
-    var seen: [u64; 1024]
     var todo: [u64; 1024]
     var nt: u64 = 0
     for (var j: u64 = 0; j < nf; j += 1) {
@@ -18973,8 +19611,6 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
             nt += 1
         }
     }
-    var all: Vec<u64>
-    vec_init(u64, &all)
     while (nt > 0) {
         nt -= 1
         var f: u64 = vget(&l[0].fns, f0 + todo[nt])
@@ -18994,8 +19630,8 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
                 if (pass == 0 && has_text(p, &l[0].locals, ws[i])) {
                     continue
                 }
-                if (!has_text(p, &all, ws[i])) {
-                    vec_push_or_exit(u64, &all, &p[0].heap, ws[i])
+                if (!has_text(p, all, ws[i])) {
+                    vec_push_or_exit(u64, all, &p[0].heap, ws[i])
                 }
                 for (var j: u64 = 0; j < nf; j += 1) {
                     if (seen[j] == 0 && same_text(p, get(p, vget(&l[0].fns, f0 + j), 2), ws[i])) {
@@ -19007,6 +19643,15 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
             }
         }
     }
+}
+
+fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64>>) {
+    var f0: u64 = l[0].f0[k]
+    var nf: u64 = l[0].f1[k] - f0
+    var seen: [u64; 1024]
+    var all: Vec<u64>
+    vec_init(u64, &all)
+    reach_marks(p, l, k, &seen[0], &all)
     vec_init(u64, &p[0].functions)
     vec_init(u64, fm)
     for (var j: u64 = 0; j < nf; j += 1) {
@@ -19106,7 +19751,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.src = slice(src, u64(n))
     p.tk = main_tk
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
-    bool_all(&p, &ld)                          // les bool : comme des u8, aux formes sûres seulement
+    bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
@@ -19120,6 +19765,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var fmods: Vec<u64>
     var gmods: Vec<u64>
     reached_only(&p, &ld, km, &fmods, &gmods)
+    var rf: slice<u64> = vec_slice(u64, &p.functions)
+    for (var j: u64 = 0; j < rf.len; j += 1) {
+        if (generic_fn(&p, rf[j])) {
+            unsupported("une fonction générique atteinte (generics.instantiate : pas encore)")
+        }
+    }
     var gs: slice<u64> = vec_slice(u64, &p.globals)
     for (var g: u64 = 0; g < gs.len; g += 1) {
         check_global(&p, gs[g])

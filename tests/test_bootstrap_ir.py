@@ -141,7 +141,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     [rip + G + k] (views.globals_at); elem_addrs.cl: &p[i], the address of an element;
     local_arrays.cl: var t: [T; N] in the frame; ptr_copies.cl: var p = ptr<T>(a), a copy;
     widened_returns.cl: a returned value goes through indexed twice (u64(i64(r)) is r); aliases.cl:
-    on aarch64 var d = p read as a value has no declaration, d is p (views.aliases)."""
+    on aarch64 var d = p read as a value has no declaration, d is p (views.aliases); views.cl: a
+    pointer naming a place of another, folded into its accesses (views.fold)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -293,7 +294,8 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     imported (--lib: where ir.cl finds std.*), its strings (.LstrN) kept though their functions are not;
     thread_calls.cl: std.thread called by hand; spawn.cl, spawn_calls.cl, spawn_narrow.cl: spawn written
     as thread_make + six words + thread_start, __spawn_f last, the stack checked (stacks.check: the
-    warning of a spawned function with neither loop nor call, after the sorted ones)."""
+    warning of a spawned function with neither loop nor call, after the sorted ones); tags.cl: std.mem
+    imported (its interfaces and impls left aside), the tags of Option and Result kept (modules._merge)."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
@@ -423,12 +425,12 @@ VIEWS = [
 
 @needs_cc
 @pytest.mark.parametrize("target", ["x86_64", "aarch64"])
-def test_views_are_refused(tmp_path: Path, x86_ir: list[str], target: str) -> None:
-    """A pointer that only names a place of another (views.py folds it into the accesses, aliases on
-    aarch64): refused, never lowered as an ordinary variable."""
+def test_views_are_pythons(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """A pointer that only names a place of another: folded into the accesses as views.fold does
+    (aliased on aarch64 when it costs less there), never lowered as an ordinary variable."""
     for k, source in enumerate(VIEWS):
         path = tmp_path / f"v{k}.cl"
         path.write_text(source)
         got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
-        assert got.returncode == 3, (k, got.stdout[-200:])
-        assert b"views.py" in got.stderr, got.stderr
+        assert got.returncode == 0, (k, got.stderr)
+        assert got.stderr.decode() + got.stdout.decode() == _want(path, "--target", target), k
