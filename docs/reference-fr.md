@@ -8485,6 +8485,11 @@ comme un appel : refusé après `&&` / `||` s'il n'est pas le premier terme) ou 
 `comptime N = v` (ou `comptime N: u32 = v`) dans une fonction : un nombre, visible jusqu'à la fin de
 son bloc, replié comme une `const` (`parser.settle`) ; l'instruction s'en va, les positions ne la
 comptent pas. Refusés : une valeur qui n'est pas un nombre entier, ou qui ne tient pas dans son type.
+`defer { ... }` et `defer f(x)` : le corps copié avant chaque sortie de son bloc (sa fin, un `return`,
+un `break` / `continue`), le dernier écrit d'abord, comme `defer.rewrite`, avant toute autre passe ;
+`return e` que les defers pourraient changer : `e` d'abord dans `defer.rN`. Refusés : un defer dans
+une fonction à goto, labels ou instructions écrites, un corps qui n'a pas que des affectations, appels,
+if, boucles et match, un nom du corps déclaré plus loin dans la fonction (même s'il l'est aussi avant).
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
