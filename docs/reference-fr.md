@@ -8492,6 +8492,9 @@ y passent aussi (un `ret` écrit déroule tous les blocs). Les erreurs de `defer
 une déclaration ou un autre defer dans le corps, un nom déclaré après le defer, un defer dans une
 fonction à labels ou goto, `return tail`) sont écrites comme Python : `FICHIER:L:1: erreur: ...`.
 Refusé : un corps avec une instruction qu'`ir.cl` ne copie pas encore (for each, scope, ...).
+Refusé aussi : un pointeur qui ne nomme qu'une place d'un autre (`var d: ptr<u64> = p`,
+`var d: ptr<u64> = &p[i]`, `var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)`, chacun écrit une fois) :
+Python le replie dans les accès (`views.fold`, `views.aliases` sur aarch64), pas encore `ir.cl`.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

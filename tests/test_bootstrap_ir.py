@@ -310,3 +310,24 @@ def test_defer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], k: int) -> 
         parser.parse(path.read_text(), base=path.parent)
     got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
     assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
+
+
+VIEWS = [
+    "fn f(p: ptr<u64>) -> u64 {\n    var d: ptr<u64> = p\n    return d[1]\n}\n",
+    "fn f(p: ptr<u64>, i: u64) -> u64 {\n    var d: ptr<u64> = &p[i]\n    return d[1]\n}\n",
+    "fn f(p: ptr<u64>, n: u64) -> u64 {\n    var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)\n    return u64(e[0])\n}\n",
+    "fn f(p: ptr<u8>) -> u64 {\n    var d: ptr<u8> = p\n    d[0] = 3\n    return u64(d[1])\n}\n",
+]
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_views_are_refused(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """A pointer that only names a place of another (views.py folds it into the accesses, aliases on
+    aarch64): refused, never lowered as an ordinary variable."""
+    for k, source in enumerate(VIEWS):
+        path = tmp_path / f"v{k}.cl"
+        path.write_text(source)
+        got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+        assert got.returncode == 3, (k, got.stdout[-200:])
+        assert b"views.py" in got.stderr, got.stderr
