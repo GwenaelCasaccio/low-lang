@@ -8466,6 +8466,13 @@ aarch64 chacune prend un registre dans l'ordre des déclarations (`declare`, san
 des nombres (`exprs.fold_sizes`) ; l'instruction qui en contient replie ses constantes, ses blocs
 compris (`n * 1`, `x << 0`, `x + 0` : la gauche seule). Refusés : dans l'en-tête d'un `for`, et une
 fonction qui en a et dont un `if` compare deux nombres (`exprs._decided` le déciderait).
+`union U { a: u64, b: u16, none }` (sans paramètre de type) : le tag (`u8`) en 0, chaque variante
+au premier déplacement aligné pour toutes, la taille arrondie au plus grand alignement
+(`exprs._register_union`) ; un `match` sur `p[i].tag` noté `union U : n/n variantes`. Refusés :
+l'union sans tag (deux variantes, une seule valeur, pointeur, slice, bool ou enum :
+`enums._with_niche`), l'union par valeur dans une variable, le bras de `match` qui lit une variante
+qu'il ne traite pas (une erreur pour sema), et sur x86-64 deux variantes d'une même base lues dans
+une instruction (`exprs.Lowerer.mem_types` charge la même adresse avec le type de la dernière).
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

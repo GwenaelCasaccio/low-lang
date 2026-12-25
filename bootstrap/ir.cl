@@ -1512,6 +1512,79 @@ fn struct_named(p: ptr<P>, name: u64) -> u64 {
     return NONE
 }
 
+// enums._with_niche : deux variantes, une seule valeur, un pointeur, une slice, un bool ou une enum
+fn union_niche(p: ptr<P>, st: u64) -> bool {
+    var payload: u64 = get(p, get(p, st, 4), 7)
+    if (payload == NIL || get(p, payload, 7) != NIL) {
+        return 0
+    }
+    var nvar: u64 = 0
+    var ens: slice<u64> = vec_slice(u64, &p[0].enums)
+    for (var j: u64 = 0; j < ens.len; j += 1) {
+        if (get(p, ens[j], 5) != NONE && same_text(p, get(p, ens[j], 5), get(p, st, 2))) {
+            var vr: u64 = get(p, ens[j], 4)
+            while (vr != NIL) {
+                nvar += 1
+                vr = get(p, vr, 7)
+            }
+        }
+    }
+    if (nvar != 2) {
+        return 0
+    }
+    var k: slice<u8> = text_of(p, get(p, payload, 3))
+    if (word_is(k, "bool") || word_is(k, "ptr") || (k.len > 4 && word_is(k[0..4], "ptr<")) || (k.len > 6 && word_is(k[0..6], "slice<"))) {
+        return 1
+    }
+    for (var j: u64 = 0; j < ens.len; j += 1) {
+        if (same_text(p, get(p, ens[j], 2), get(p, payload, 3))) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// une union (exprs._register_union) : le tag en 0, chaque variante au premier déplacement aligné
+// pour toutes ; la taille arrondie au plus grand alignement
+fn union_field(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
+    var tagf: u64 = get(p, st, 4)
+    var tag_size: u64 = field_size(p, get(p, tagf, 3))
+    var align: u64 = 1
+    var largest: u64 = 0
+    var f: u64 = get(p, tagf, 7)
+    while (f != NIL) {
+        var sz: u64 = field_size(p, get(p, f, 3))
+        if (sz > align) {
+            align = sz
+        }
+        if (sz > largest) {
+            largest = sz
+        }
+        f = get(p, f, 7)
+    }
+    var at: u64 = (tag_size + align - 1) & (0 - align)
+    if (name != NONE) {
+        if (same_text(p, get(p, tagf, 2), name)) {
+            off[0] = 0
+            return get(p, tagf, 3)
+        }
+        f = get(p, tagf, 7)
+        while (f != NIL) {
+            if (same_text(p, get(p, f, 2), name)) {
+                off[0] = at
+                return get(p, f, 3)
+            }
+            f = get(p, f, 7)
+        }
+    }
+    var salign: u64 = align
+    if (tag_size > salign) {
+        salign = tag_size
+    }
+    off[0] = (at + largest + salign - 1) & (0 - salign)
+    return NONE
+}
+
 // les octets d'un champ : un entier ou un pointeur (une struct, un tableau, un flottant : refusés)
 fn field_size(p: ptr<P>, kind: u64) -> u64 {
     var b: u64 = int_bits(p, kind)
@@ -1523,6 +1596,9 @@ fn field_size(p: ptr<P>, kind: u64) -> u64 {
 
 // le type du champ name de st, son déplacement dans off ; name NONE : NONE, et la taille de st
 fn field_of(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
+    if (get(p, st, 3) == 1) {
+        return union_field(p, st, name, off)
+    }
     var o: u64 = 0
     var align: u64 = 1
     var f: u64 = get(p, st, 4)
@@ -5920,7 +5996,11 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
             vr = get(p, vr, 7)
         }
         put_str(p, " ; ")
-        put_ref(p, get(p, en, 2))
+        if (get(p, en, 6) != NONE) {           // enum.display : union U
+            put_ref(p, get(p, en, 6))
+        } else {
+            put_ref(p, get(p, en, 2))
+        }
         put_str(p, " : ")
         put_number(p, total - get(p, st, 3))
         put_byte(p, '/')
@@ -9574,6 +9654,9 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     if (get(p, f, 3) != NONE) {
         m[0].has_ret[j] = 1
     }
+    if (m[0].a64 == 0 && mixed_fn(p, f)) {
+        unsupported("deux variantes d'une union lues dans une instruction (exprs.Lowerer.mem_types)")
+    }
     p[0].sized = 0
     p[0].fn_sized = 0
     p[0].known_ifs = 0
@@ -12611,9 +12694,6 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     }
     var ens: slice<u64> = vec_slice(u64, &p[0].enums)
     for (var j: u64 = 0; j < ens.len; j += 1) {    // modules._merge : ceux des imports après
-        if (get(p, ens[j], 5) != NONE) {
-            unsupported("une union ou une struct générique")
-        }
         vec_push_or_exit(u64, &l[0].ens, &p[0].heap, ens[j])
     }
     var es: slice<u64> = vec_slice(u64, &p[0].externs)
@@ -12636,8 +12716,11 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     vec_init(u64, &own_s)
     var ss: slice<u64> = vec_slice(u64, &p[0].structs)
     for (var j: u64 = 0; j < ss.len; j += 1) {
-        if (get(p, ss[j], 3) != 0 || get(p, ss[j], 5) != NIL) {
+        if (get(p, ss[j], 5) != NIL) {
             unsupported("une union ou une struct générique")
+        }
+        if (get(p, ss[j], 3) == 1 && union_niche(p, ss[j])) {
+            unsupported("une union sans tag (enums._with_niche : la valeur libre d'un pointeur, d'un bool, d'une enum)")
         }
         vec_push_or_exit(u64, &own_s, &p[0].heap, ss[j])
     }
@@ -12723,6 +12806,7 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
 // enum note l'enum (a : son nœud + 1) et le nombre de variantes qu'aucun bras ne nomme (b) ; sans
 // else, Python refuse (une variante sans bras, ou une valeur hors de l'enum)
 fn annotate_matches(p: ptr<P>, l: ptr<L>) {
+    p[0].mixed = NIL
     if (l[0].ens.len == 0) {
         return
     }
@@ -12732,10 +12816,88 @@ fn annotate_matches(p: ptr<P>, l: ptr<L>) {
     }
 }
 
+// les lectures base[...].v d'une variante d'union dans cette expression : (base, champ, type) ajoutés
+fn union_reads(p: ptr<P>, l: ptr<L>, f: u64, e: u64, out: ptr<u64>, n: ptr<u64>) {
+    if (e == NIL) {
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_INDEX) {
+        if (get(p, e, 3) != NONE && !is_tag(p, get(p, e, 3)) && n[0] < 60) {
+            var bk: u64 = declared_kind(p, l, f, get(p, e, 2))
+            if (bk != NONE && ptr_elem(p, bk) != NONE) {
+                var stn: u64 = struct_named(p, ptr_elem(p, bk))
+                if (stn != NONE && get(p, stn, 3) == 1) {
+                    out[n[0]] = get(p, e, 2)
+                    out[n[0] + 1] = get(p, e, 3)
+                    n[0] += 2
+                }
+            }
+        }
+        union_reads(p, l, f, get(p, e, 4), out, n)
+        return
+    }
+    if (kd == N_FNCALL || kd == N_VALUES) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            union_reads(p, l, f, a, out, n)
+            a = get(p, a, 7)
+        }
+        return
+    }
+    if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP || kd == N_RANGE || kd == N_CHAINED) {
+        union_reads(p, l, f, get(p, e, 4), out, n)
+        union_reads(p, l, f, get(p, e, 5), out, n)
+    } else if (kd == N_NOT || kd == N_CONVERT || kd == N_REF) {
+        union_reads(p, l, f, get(p, e, 4), out, n)
+    }
+}
+
+// exprs.Lowerer.mem_types (x86) : deux variantes d'une même base lues dans une instruction, la
+// même adresse peut-être, chargées avec le type de la dernière ; la fonction est notée (refusée sur x86)
+fn note_mixed(p: ptr<P>, l: ptr<L>, f: u64, a: u64, b: u64) {
+    var rd: [u64; 64]
+    var n: u64 = 0
+    union_reads(p, l, f, a, &rd[0], &n)
+    union_reads(p, l, f, b, &rd[0], &n)
+    for (var i: u64 = 0; i < n; i += 2) {
+        for (var j: u64 = i + 2; j < n; j += 2) {
+            if (same_text(p, rd[i], rd[j]) && !same_text(p, rd[i + 1], rd[j + 1])) {
+                p[0].mixed = node(p, N_PAIR, 0, f, 0, 0, 0, p[0].mixed)
+                return
+            }
+        }
+    }
+}
+
+fn mixed_fn(p: ptr<P>, f: u64) -> bool {
+    var x: u64 = p[0].mixed
+    while (x != NIL) {
+        if (get(p, x, 2) == f) {
+            return 1
+        }
+        x = get(p, x, 7)
+    }
+    return 0
+}
+
 fn annotate_block(p: ptr<P>, l: ptr<L>, f: u64, head: u64) {
     var k: u64 = head
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            note_mixed(p, l, f, get(p, k, 4), get(p, k, 5))
+        } else if (kd == N_FOR) {
+            note_mixed(p, l, f, get(p, k, 4), NIL)
+            if (get(p, k, 2) != NIL) {
+                note_mixed(p, l, f, get(p, get(p, k, 2), 4), get(p, get(p, k, 2), 5))
+            }
+            if (get(p, k, 5) != NIL) {
+                note_mixed(p, l, f, get(p, get(p, k, 5), 4), get(p, get(p, k, 5), 5))
+            }
+        } else if (kd == N_IF || kd == N_WHILE || kd == N_LOOP || kd == N_VARDECL || kd == N_RETURN || kd == N_CALLSTMT || kd == N_MATCH || kd == N_GOTO) {
+            note_mixed(p, l, f, get(p, k, 4), NIL)
+        }
         if (kd == N_IF) {
             annotate_block(p, l, f, get(p, k, 5))
             annotate_block(p, l, f, get(p, k, 6))
@@ -12811,12 +12973,187 @@ fn decl_in(p: ptr<P>, head: u64, name: u64) -> u64 {
     return NONE
 }
 
+// enums._Checker.kind : une variable, p[i] (l'élément de ptr<E>), p[i].f (le champ de la struct)
+fn match_kind(p: ptr<P>, l: ptr<L>, f: u64, value: u64) -> u64 {
+    var kd: u64 = get(p, value, 0)
+    if (kd == N_NAME) {
+        return declared_kind(p, l, f, get(p, value, 2))
+    }
+    if (kd != N_INDEX) {
+        return NONE
+    }
+    var bk: u64 = declared_kind(p, l, f, get(p, value, 2))
+    if (bk == NONE || ptr_elem(p, bk) == NONE) {
+        return NONE
+    }
+    if (get(p, value, 3) == NONE) {
+        return ptr_elem(p, bk)
+    }
+    var stn: u64 = struct_named(p, ptr_elem(p, bk))
+    if (stn == NONE) {
+        return NONE
+    }
+    var fl: u64 = get(p, stn, 4)
+    while (fl != NIL) {
+        if (same_text(p, get(p, fl, 2), get(p, value, 3))) {
+            return get(p, fl, 3)
+        }
+        fl = get(p, fl, 7)
+    }
+    return NONE
+}
+
+fn is_tag(p: ptr<P>, r: u64) -> bool {
+    var s: slice<u8> = text_of(p, r)
+    return word_is(s, "tag")
+}
+
+// le rang de la variante nommée par ce champ, NONE si ce n'en est pas une
+fn variant_rank(p: ptr<P>, en: u64, field: u64) -> u64 {
+    var r: u64 = 0
+    var vr: u64 = get(p, en, 4)
+    while (vr != NIL) {
+        if (same_text(p, get(p, vr, 2), field)) {
+            return r
+        }
+        r += 1
+        vr = get(p, vr, 7)
+    }
+    return NONE
+}
+
+// enums._Checker.reads_of_others, en plus large (l'indice n'est pas comparé) : base[...].v lu,
+// v une variante hors de allowed (des bits sur les rangs)
+fn bad_read(p: ptr<P>, e: u64, base: u64, en: u64, allowed: u64) -> bool {
+    if (e == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_INDEX) {
+        if (get(p, e, 3) != NONE && same_text(p, get(p, e, 2), base) && !is_tag(p, get(p, e, 3))) {
+            var r: u64 = variant_rank(p, en, get(p, e, 3))
+            if (r != NONE && (r >= 64 || ((allowed >> r) & 1) == 0)) {
+                return 1
+            }
+        }
+        return bad_read(p, get(p, e, 4), base, en, allowed)
+    }
+    if (kd == N_FNCALL || kd == N_VALUES) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            if (bad_read(p, a, base, en, allowed)) {
+                return 1
+            }
+            a = get(p, a, 7)
+        }
+        return 0
+    }
+    if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP || kd == N_RANGE || kd == N_CHAINED) {
+        return bad_read(p, get(p, e, 4), base, en, allowed) || bad_read(p, get(p, e, 5), base, en, allowed)
+    }
+    if (kd == N_NOT || kd == N_CONVERT || kd == N_REF) {
+        return bad_read(p, get(p, e, 4), base, en, allowed)
+    }
+    return 0
+}
+
+fn plain_assign(p: ptr<P>, k: u64) -> bool {
+    var op: slice<u8> = text_of(p, get(p, k, 2))
+    return op.len == 0
+}
+
+fn bad_reads(p: ptr<P>, head: u64, base: u64, en: u64, allowed: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        var bad: bool = 0
+        if (kd == N_IF || kd == N_WHILE || kd == N_LOOP) {
+            if (bad_read(p, get(p, k, 4), base, en, allowed) || bad_reads(p, get(p, k, 5), base, en, allowed) || bad_reads(p, get(p, k, 6), base, en, allowed)) {
+                bad = 1
+            }
+        } else if (kd == N_FOR) {
+            if (bad_reads(p, get(p, k, 2), base, en, allowed) || bad_read(p, get(p, k, 4), base, en, allowed) || bad_reads(p, get(p, k, 5), base, en, allowed) || bad_reads(p, get(p, k, 6), base, en, allowed)) {
+                bad = 1
+            }
+        } else if (kd == N_ASSIGN) {
+            var tg: u64 = get(p, k, 4)         // écrite : permise (un changement de variante), son indice lu
+            var tread: u64 = tg
+            if (get(p, tg, 0) == N_INDEX && plain_assign(p, k)) {
+                tread = get(p, tg, 4)
+            }
+            if (bad_read(p, tread, base, en, allowed) || bad_read(p, get(p, k, 5), base, en, allowed)) {
+                bad = 1
+            }
+        } else if (kd == N_VARDECL || kd == N_RETURN || kd == N_CALLSTMT || kd == N_GOTO) {
+            if (bad_read(p, get(p, k, 4), base, en, allowed)) {
+                bad = 1
+            }
+        } else if (kd == N_MATCH) {
+            if (bad_read(p, get(p, k, 4), base, en, allowed)) {
+                bad = 1
+            }
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (bad_reads(p, get(p, am, 5), base, en, allowed)) {
+                    bad = 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        if (bad) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// les variantes que le bras nomme (bits sur les rangs)
+fn arm_bits(p: ptr<P>, am: u64, en: u64, prefix: u64) -> u64 {
+    var bits: u64 = 0
+    var r: u64 = 0
+    var vr: u64 = get(p, en, 4)
+    while (vr != NIL && r < 64) {
+        var x: u64 = get(p, am, 4)
+        while (x != NIL) {
+            if ((get(p, x, 0) == N_IMM && get(p, x, 3) == 0 && get(p, x, 2) == get(p, vr, 3)) || (get(p, x, 0) == N_NAME && names_variant(p, get(p, x, 2), prefix, get(p, vr, 2)))) {
+                bits = bits | (1 << r)
+            }
+            x = get(p, x, 7)
+        }
+        r += 1
+        vr = get(p, vr, 7)
+    }
+    return bits
+}
+
+// chaque valeur des bras nomme une variante (sans else, une autre est une erreur pour sema)
+fn arms_named(p: ptr<P>, st: u64, en: u64, prefix: u64) -> bool {
+    var am: u64 = get(p, st, 5)
+    while (am != NIL) {
+        var x: u64 = get(p, am, 4)
+        while (x != NIL) {
+            var ok: bool = 0
+            var vr: u64 = get(p, en, 4)
+            while (vr != NIL) {
+                if ((get(p, x, 0) == N_IMM && get(p, x, 3) == 0 && get(p, x, 2) == get(p, vr, 3)) || (get(p, x, 0) == N_NAME && names_variant(p, get(p, x, 2), prefix, get(p, vr, 2)))) {
+                    ok = 1
+                }
+                vr = get(p, vr, 7)
+            }
+            if (!ok) {
+                return 0
+            }
+            x = get(p, x, 7)
+        }
+        am = get(p, am, 7)
+    }
+    return 1
+}
+
 fn annotate_match(p: ptr<P>, l: ptr<L>, f: u64, st: u64) {
     var value: u64 = get(p, st, 4)
-    if (get(p, value, 0) != N_NAME) {
-        return
-    }
-    var kind: u64 = declared_kind(p, l, f, get(p, value, 2))
+    var kind: u64 = match_kind(p, l, f, value)
     if (kind == NONE) {
         return
     }
@@ -12861,8 +13198,36 @@ fn annotate_match(p: ptr<P>, l: ptr<L>, f: u64, st: u64) {
         }
         vr = get(p, vr, 7)
     }
-    if (has_else == 0) {
+    if (has_else == 0 && (missing != 0 || !arms_named(p, st, en, prefix))) {
         unsupported("un match sur une enum sans else (une erreur pour sema)")
+    }
+    if (get(p, en, 5) != NONE && get(p, value, 0) == N_INDEX && get(p, value, 3) != NONE && is_tag(p, get(p, value, 3))) {
+        var nvar: u64 = 0
+        var named_all: u64 = 0
+        var vq: u64 = get(p, en, 4)
+        while (vq != NIL) {
+            nvar += 1
+            vq = get(p, vq, 7)
+        }
+        if (nvar > 63) {
+            unsupported("une union de plus de 63 variantes")
+        }
+        var aq: u64 = get(p, st, 5)
+        while (aq != NIL) {
+            named_all = named_all | arm_bits(p, aq, en, prefix)
+            aq = get(p, aq, 7)
+        }
+        aq = get(p, st, 5)
+        while (aq != NIL) {                    // un bras lit une variante qu'il ne traite pas : refusé
+            var allowed: u64 = arm_bits(p, aq, en, prefix)
+            if (get(p, aq, 4) == NIL) {
+                allowed = ((1 << nvar) - 1) & (named_all ^ 0xFFFFFFFFFFFFFFFF)
+            }
+            if (bad_reads(p, get(p, aq, 5), get(p, value, 2), en, allowed)) {
+                unsupported("un bras de match qui lit une autre variante de l'union (une erreur pour sema)")
+            }
+            aq = get(p, aq, 7)
+        }
     }
     set(p, st, 2, en + 1)
     set(p, st, 3, missing)
