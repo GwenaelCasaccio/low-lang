@@ -121,7 +121,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     chains.cl: pointer elements read and written, p[i].next[j].x with each link loaded into a variable;
     clets.cl: comptime N = v in a function, a number folded like a const until the end of its block;
     defers.cl: defer bodies copied before each exit of their block, return values kept in defer.rN;
-    x86/defers.cl: defer in functions written in instructions, copied before the written ret."""
+    x86/defers.cl: defer in functions written in instructions, copied before the written ret;
+    nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -306,6 +307,22 @@ def test_defer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], k: int) -> 
     defer, return tail, a goto in the function...): the same message, FILE:L:1: erreur: ..."""
     path = tmp_path / "e.cl"
     path.write_text("fn g(x: u64) -> u64 {\n    return x\n}\n\n" + DEFER_ERRORS[k])
+    with pytest.raises(parser.ParseError) as e:
+        parser.parse(path.read_text(), base=path.parent)
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
+    assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
+
+
+NULL_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "null_errors").glob("*.cl"))
+
+
+@needs_cc
+@pytest.mark.parametrize("source", NULL_ERRORS, ids=lambda p: p.stem)
+def test_null_errors_are_pythons(tmp_path: Path, x86_ir: list[str], source: Path) -> None:
+    """What nulls.check refuses (a ?ptr indexed, given or converted before a test, a 0 given as a
+    ptr, in a function or a test): the same message, FILE:L:1: erreur: ..."""
+    path = tmp_path / "e.cl"
+    path.write_text(source.read_text())
     with pytest.raises(parser.ParseError) as e:
         parser.parse(path.read_text(), base=path.parent)
     got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
