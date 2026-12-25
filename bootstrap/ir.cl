@@ -177,6 +177,7 @@ const MAXV = 64         // variables par fonction (un mot de bits par position)
 struct M {
     n: u64                  // les fonctions du module ; de n à ne, ses externs (pas de corps)
     sysg: u64               // syscall(n, ...) : le builtin (exprs.SYSCALL), le dernier de ne ; NONE sinon
+    cloneg: u64             // cl_clone3 : le builtin (exprs.CL_CLONE3) ; NONE sinon
     i64_kind: u64           // le texte i64 (le type d'une constante passée à syscall)
     ne: u64
     fnode: [u64; 256]       // la fonction (N_FUNCTION)
@@ -300,6 +301,12 @@ struct C {
     abi: [u64; 64]          // par paramètre : son registre d'arrivée (System V)
     vmoved: [u64; 64]       // 1 : un paramètre copié hors de ce registre à l'entrée, placé comme une variable
     vaddr: [u64; 64]        // 1 : &x quelque part (exprs.address_taken) : x vit dans sa case
+    nla: u64                // les tableaux locaux (var t: [T; N]) : dans le cadre, après les cases
+    lname: [u64; 8]
+    lelem: [u64; 8]         // T (texte)
+    lcount: [u64; 8]
+    lkind: [u64; 8]         // [T; N] tel qu'écrit
+    lat: [u64; 8]           // x86 : [rsp + lat] ; aarch64 : [x29 + lat]
     moves: [u64; 6]         // ces paramètres, dans l'ordre de leurs copies (entry_moves)
     nmoves: u64
     debug: u64              // ir FICHIER -v : chaque allocation, sur stderr
@@ -386,9 +393,61 @@ fn vindex(c: ptr<C>, name: u64) -> u64 {
     return NONE
 }
 
+// le tableau local nommé name, NONE
+fn arr_index(c: ptr<C>, name: u64) -> u64 {
+    for (var k: u64 = 0; k < c[0].nla; k += 1) {
+        if (same_text(c[0].p, c[0].lname[k], name)) {
+            return k
+        }
+    }
+    return NONE
+}
+
+// var t: [T; N] : un tableau local d'entiers, dans le cadre (exprs.allocate : sizes, aarch64.declare)
+fn add_local_array(c: ptr<C>, name: u64, kind: u64) {
+    var p: ptr<P> = c[0].p
+    var kt: slice<u8> = text_of(p, kind)
+    var semi: u64 = NONE
+    for (var j: u64 = 1; j + 1 < kt.len; j += 1) {
+        if (kt[j] == ';' && semi == NONE) {
+            semi = j
+        }
+    }
+    if (kt[kt.len - 1] != ']' || semi == NONE || semi + 2 >= kt.len - 1 || kt[semi + 1] != ' ') {
+        unsupported("un tableau local d'une autre forme que [T; N]")
+    }
+    var elem: u64 = word_ref(p, kt[1..semi])
+    if (int_bits(p, elem) == 0 || ptr_elem(p, elem) != NONE) {
+        unsupported("un tableau local d'autre chose que des entiers")
+    }
+    var count: u64 = 0
+    for (var j: u64 = semi + 2; j < kt.len - 1; j += 1) {
+        if (kt[j] < '0' || kt[j] > '9') {
+            unsupported("un tableau local dont la taille n'est pas un nombre")
+        }
+        count = count * 10 + u64(kt[j] - '0')
+    }
+    if (vindex(c, name) != NONE || arr_index(c, name) != NONE) {
+        unsupported("une variable déclarée deux fois")
+    }
+    if (c[0].nla == 8) {
+        unsupported("plus de 8 tableaux locaux")
+    }
+    c[0].lname[c[0].nla] = name
+    c[0].lelem[c[0].nla] = elem
+    c[0].lcount[c[0].nla] = count
+    c[0].lkind[c[0].nla] = kind
+    c[0].lat[c[0].nla] = 0
+    c[0].nla += 1
+}
+
 fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     var p: ptr<P> = c[0].p
     var kt: slice<u8> = text_of(p, kind)
+    if (kt.len > 0 && kt[0] == '[' && param == 0) {
+        add_local_array(c, name, kind)
+        return
+    }
     if (x86_reg(kt) != NONE) {
         add_alias(c, name, x86_reg(kt), param)
         return
@@ -5118,6 +5177,9 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_IMM || kd == N_ADDROF) {
         return 0
     }
+    if (kd == N_NAME && arr_index(c, get(p, e, 2)) != NONE) {
+        return 0                               // un tableau local : son adresse, aucune variable lue
+    }
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, e, 2))
         if (v == NONE) {
@@ -5133,6 +5195,9 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
     }
     if (is_view(p, e)) {                       // T@&G[k] : aucune variable pour base
         return reads(c, get(p, e, 4))
+    }
+    if (kd == N_INDEX && arr_index(c, get(p, e, 2)) != NONE) {
+        return reads(c, get(p, e, 4))          // un tableau local : aucune variable pour base
     }
     if (kd == N_INDEX) {                       // la base, puis l'indice (exprs._names)
         var bv: u64 = vindex(c, get(p, e, 2))
@@ -5215,7 +5280,9 @@ fn visit(c: ptr<C>, head: u64) {
             vec_push_or_exit(u64, &c[0].turns, &p[0].heap, at)
             vec_push_or_exit(u64, &c[0].turns, &p[0].heap, by)
         }
-        if (kd == N_VARDECL) {
+        if (kd == N_VARDECL && arr_index(c, get(p, k, 2)) != NONE) {
+            // un tableau local : aucune variable, rien de vivant (son adresse est x29 / rsp + k)
+        } else if (kd == N_VARDECL) {
             var dv: u64 = vindex(c, get(p, k, 2))
             if (get(p, k, 4) != NIL) {
                 touch(c, at, reads(c, get(p, k, 4)), 0)
@@ -5527,6 +5594,11 @@ fn starts_at(c: ptr<C>, v: u64, at: u64) -> bool {
 }
 
 // les copies : a = b, var a = b (a -> chaque b, et la dernière)
+// ptr<T>(b), b un nom (exprs._copies)
+fn ptr_copy(p: ptr<P>, e: u64) -> bool {
+    return get(p, e, 0) == N_CONVERT && kt_starts(p, get(p, e, 2), "ptr<") && get(p, get(p, e, 4), 0) == N_NAME
+}
+
 fn copy_of(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
     var p: ptr<P> = c[0].p
     var k: u64 = head
@@ -5538,6 +5610,10 @@ fn copy_of(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
             dst = vindex(c, get(p, k, 2))
             src = get(p, k, 4)
         }
+        if (kd == N_VARDECL && get(p, k, 4) != NIL && ptr_copy(p, get(p, k, 4))) {
+            dst = vindex(c, get(p, k, 2))      // var a = ptr<T>(b) : une copie aussi (exprs._copies)
+            src = get(p, get(p, k, 4), 4)
+        }
         var plain: u64 = 0
         if (kd == N_ASSIGN) {
             var aop: slice<u8> = text_of(p, get(p, k, 2))
@@ -5548,6 +5624,10 @@ fn copy_of(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
         if (plain == 1 && get(p, get(p, k, 4), 0) == N_NAME && get(p, get(p, k, 5), 0) == N_NAME) {
             dst = vindex(c, get(p, get(p, k, 4), 2))
             src = get(p, k, 5)
+        }
+        if (plain == 1 && get(p, get(p, k, 4), 0) == N_NAME && ptr_copy(p, get(p, k, 5))) {
+            dst = vindex(c, get(p, get(p, k, 4), 2))
+            src = get(p, get(p, k, 5), 4)
         }
         if (dst == a && src != NIL) {
             var sv: u64 = vindex(c, get(p, src, 2))
@@ -6459,6 +6539,17 @@ fn place_memory(c: ptr<C>) {
             c[0].saved = c[0].saved | (1 << c[0].vreg[v])
         }
     }
+    for (var a: u64 = 0; a < c[0].nla; a += 1) {   // les tableaux locaux : après les cases, alignés
+        var esz: u64 = int_bits(c[0].p, c[0].lelem[a]) >> 3
+        var asz: u64 = esz * c[0].lcount[a]
+        var align: u64 = esz
+        if (asz >= 32) {
+            align = 32
+        }
+        end = (end + align - 1) / align * align
+        c[0].lat[a] = end
+        end += asz
+    }
     // au-delà de la red zone, des variables en mémoire et un appel (syscall compris), ou des appels
     // typés : un cadre, rsp aligné sur 16 aux appels (exprs.allocate : frame)
     if (end > 128 || c[0].aligned == 1 || (end > 0 && c[0].calling == 1)) {
@@ -6469,6 +6560,12 @@ fn place_memory(c: ptr<C>) {
             }
         }
         c[0].frame = end + (8 - (end + pushed) % 16) % 16
+    }
+    for (var a: u64 = 0; a < c[0].nla; a += 1) {
+        if (c[0].frame == 0) {                 // la red zone : sous rsp
+            var rz: u64 = int_bits(c[0].p, c[0].lelem[a]) >> 3   // l'appel à part (le compilateur aarch64 : #792)
+            c[0].lat[a] = 0 - (c[0].lat[a] + rz * c[0].lcount[a])
+        }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].slot[v] != NONE && c[0].frame == 0) {
@@ -7476,6 +7573,9 @@ fn x_indexed(c: ptr<C>, e: u64) -> u64 {
         var r: u64 = x_indexed(c, get(p, e, 5))
         return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l, r, get(p, e, 6))
     }
+    if (kd == N_CONVERT && kt_starts(p, get(p, e, 2), "ptr<")) {
+        return x_indexed(c, get(p, e, 4))      // la même valeur vue comme un autre pointeur : aucune instruction
+    }
     if (kd == N_CONVERT) {
         var arg: u64 = get(p, e, 4)
         var at: u64 = get(p, e, 3)
@@ -7503,6 +7603,12 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
         off[0] = 0
         stride[0] = 1
         return word_ref(p, fv[1..fv.len])
+    }
+    var ba: u64 = arr_index(c, get(p, e, 2))
+    if (ba != NONE && get(p, e, 3) == NONE) {   // un tableau local : son élément
+        off[0] = 0
+        stride[0] = int_bits(p, c[0].lelem[ba]) >> 3
+        return c[0].lelem[ba]
     }
     var bv: u64 = vindex(c, get(p, e, 2))
     if (bv == NONE) {
@@ -7576,7 +7682,14 @@ fn index_mem(c: ptr<C>, e: u64) -> u64 {
             m += 1
         }
     }
-    var base: u64 = in_register(c, vindex(c, get(p, e, 2)))
+    var base: u64 = NONE
+    var la: u64 = arr_index(c, get(p, e, 2))
+    if (la != NONE) {                          // un tableau local : [rsp + lat + ...]
+        base = TEMPREG | R_SP
+        off = off + c[0].lat[la]
+    } else {
+        base = in_register(c, vindex(c, get(p, e, 2)))
+    }
     var idx: u64 = NONE
     var scale: u64 = 1
     if (m > 1) {
@@ -7936,6 +8049,11 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
         emit2(c, "lea", reg_op(p, t, 64), mo)
         return
     }
+    if (kd == N_REF && get(p, get(p, e, 4), 0) == N_NAME && arr_index(c, get(p, get(p, e, 4), 2)) != NONE) {
+        var ta: u64 = arr_index(c, get(p, get(p, e, 4), 2))   // &t d'un tableau local : lea [rsp + lat]
+        emit2(c, "lea", reg_op(p, t, 64), mem_op(p, R_SP, NONE, 1, c[0].lat[ta], 0))
+        return
+    }
     if (kd == N_REF && get(p, get(p, e, 4), 0) == N_NAME) {   // &x : le lea de sa case (gen_ref)
         var xv: u64 = vindex(c, get(p, get(p, e, 4), 2))
         if (xv == NONE || c[0].slot[xv] == NONE || c[0].vglob[xv] != NONE) {
@@ -8292,7 +8410,9 @@ fn focus(c: ptr<C>, e: u64) {
     if (kd == N_NOT || kd == N_CONVERT) {
         focus(c, get(p, e, 4))
     }
-    if (kd == N_INDEX && !is_view(p, e)) {
+    if (kd == N_INDEX && (is_view(p, e) || arr_index(c, get(p, e, 2)) != NONE)) {
+        focus(c, get(p, e, 4))
+    } else if (kd == N_INDEX) {
         focus(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0))
         focus(c, get(p, e, 4))
     }
@@ -8337,7 +8457,9 @@ fn first_reads(c: ptr<C>, e: u64, order: ptr<u64>, n: ptr<u64>) {
         first_reads(c, get(p, e, 5), order, n)
     } else if (kd == N_CONVERT) {
         first_reads(c, get(p, e, 4), order, n)
-    } else if (kd == N_INDEX && !is_view(p, e)) {
+    } else if (kd == N_INDEX && (is_view(p, e) || arr_index(c, get(p, e, 2)) != NONE)) {
+        first_reads(c, get(p, e, 4), order, n)
+    } else if (kd == N_INDEX) {
         first_reads(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0), order, n)
         first_reads(c, get(p, e, 4), order, n)
     } else if (kd == N_FNCALL || kd == N_ATOMIC) {
@@ -9043,7 +9165,8 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
             c[0].xty = word_ref(p, "u64")
         }
         x_check(c, value, c[0].xty)
-        gen_typed(c, unspill(c, x_indexed(c, value)), vtemp)
+        var twice: u64 = unspill(c, x_indexed(c, value))   // exprs : _load(indexed(...)), indexed deux fois
+        gen_typed(c, unspill(c, x_indexed(c, twice)), vtemp)
         release_index_temps(c)
     }
     var lo: u64 = 0
@@ -10482,7 +10605,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         put_str(p, "call ")
         put_ref(p, get(p, call, 2))
         var lab: u64 = node(p, O_LABEL, 0, get(p, call, 2), 0, 0, 0, 0)
-        if (g >= m[0].n) {
+        if (g >= m[0].n && g != m[0].cloneg) {   // cl_clone3 : du programme, pas de la libc (x86)
             set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
         }
         var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, stmt_origin, P_NONE)
@@ -10605,6 +10728,7 @@ fn lower_return(c: ptr<C>, st: u64) -> u64 {
         c[0].xty = get(p, c[0].f, 3)
         x_check(c, value, c[0].xty)
         var ready: u64 = unspill(c, x_indexed(c, value))  // ses adresses d'abord : un temporaire peut y prendre rax
+        ready = unspill(c, x_indexed(c, ready))  // _load repasse indexed : u64(i64(r)) n'est plus que r
         var busy: u64 = 0
         if ((c[0].temps & 1) == 0) {
             busy = 1
@@ -10665,6 +10789,10 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         }
         if (c[0].vreg[av] < NREG) {
             c[0].owner[c[0].vreg[av]] = av
+        }
+    } else if (kd == N_VARDECL && arr_index(c, get(p, k, 2)) != NONE) {
+        if (get(p, k, 4) != NIL) {
+            unsupported("un tableau local avec une valeur")
         }
     } else if (kd == N_VARDECL) {
         var v: u64 = vindex(c, get(p, k, 2))
@@ -13375,6 +13503,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].spare = 0
     c[0].f = f
     c[0].nv = 0
+    c[0].nla = 0
     c[0].fname = get(p, f, 2)
     c[0].debug = debug
     c[0].raw = 0
@@ -13654,18 +13783,53 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
             nslot += 1
         }
     }
-    for (var i: u64 = 0; i < nslot; i += 1) {
-        var sv: u64 = byd[i]
-        if (i > 0) {
+    var nout: u64 = 0
+    var ai: u64 = 0                            // les tableaux, par déplacement croissant, mêlés aux cases
+    var order_a: [u64; 8]
+    for (var a: u64 = 0; a < c[0].nla; a += 1) {
+        var j: u64 = a
+        while (j > 0 && (c[0].lat[order_a[j - 1]] ^ 0x8000000000000000) > (c[0].lat[a] ^ 0x8000000000000000)) {
+            order_a[j] = order_a[j - 1]
+            j -= 1
+        }
+        order_a[j] = a
+    }
+    var sk: u64 = 0
+    while (sk < nslot || ai < c[0].nla) {
+        var take_a: u64 = 0
+        if (sk == nslot) {
+            take_a = 1
+        } else if (ai < c[0].nla && (c[0].lat[order_a[ai]] ^ 0x8000000000000000) < (c[0].slot[byd[sk]] ^ 0x8000000000000000)) {
+            take_a = 1
+        }
+        if (nout > 0) {
             write_byte(w, ' ')
         }
+        nout += 1
         write_str(w, "(StackSlot ")
+        if (take_a == 1) {
+            var la: u64 = order_a[ai]
+            var lsize: u64 = int_bits(p, c[0].lelem[la]) >> 3
+            lsize = lsize * c[0].lcount[la]
+            quoted_ref(p, w, c[0].lname[la])
+            write_byte(w, ' ')
+            signed_out(w, c[0].lat[la])
+            write_byte(w, ' ')
+            write_u64(w, lsize)
+            write_str(w, " \"array\" ")
+            quoted_ref(p, w, c[0].lkind[la])
+            write_byte(w, ')')
+            ai += 1
+            continue
+        }
+        var sv: u64 = byd[sk]
         quoted_ref(p, w, c[0].vname[sv])
         write_byte(w, ' ')
         signed_out(w, c[0].slot[sv])
         write_str(w, " 8 \"spill\" ")
         quoted_ref(p, w, c[0].vkind[sv])
         write_byte(w, ')')
+        sk += 1
     }
     write_str(w, "]) body=")
     dump_nodes(p, w, ir)
@@ -14272,6 +14436,15 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
             a_emit2(c, "mov", a_reg(c, ro), a_reg(c, ab))
         }
         return a_val(ro, dest)
+    }
+    if ((get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_NAME && arr_index(c, get(p, get(p, e, 4), 2)) != NONE) || (get(p, e, 0) == N_NAME && arr_index(c, get(p, e, 2)) != NONE)) {
+        var an: u64 = get(p, e, 2)             // t, &t d'un tableau local : son adresse, x29 + son décalage
+        if (get(p, e, 0) == N_REF) {
+            an = get(p, get(p, e, 4), 2)
+        }
+        var rt: u64 = a_dest(c, dest)
+        a_emit3(c, "add", a_reg(c, rt), a_reg(c, A_FP), a_imm(c, c[0].lat[arr_index(c, an)]))
+        return a_val(rt, dest)
     }
     if (get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_NAME) {   // &x : sa case, x29 + son décalage
         var xv: u64 = vindex(c, get(p, get(p, e, 4), 2))
@@ -15396,7 +15569,13 @@ fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>, acc: u64) -> u64 {
         access = acc
     }
     var bn: u64 = node(p, N_NAME, get(p, idx, 1), get(p, idx, 2), 0, 0, 0, 0)
-    var base: u64 = a_value(c, bn, a_u64(c), NONE)
+    var base: u64 = A_FP                       // un tableau local : x29, son décalage au déplacement
+    var la: u64 = arr_index(c, get(p, idx, 2))
+    if (la != NONE) {
+        offset += c[0].lat[la]
+    } else {
+        base = a_value(c, bn, a_u64(c), NONE)
+    }
     held[0] = base
     held[1] = A_ZR
     held[2] = A_ZR
@@ -15434,6 +15613,9 @@ fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>, acc: u64) -> u64 {
     var keyed: bool = 0
     if (is_kind(p, ix, N_NAME)) {
         keyed = a_local(c, bn)
+        if (la != NONE) {                      // un tableau local est dans fn.types aussi
+            keyed = 1
+        }
     }
     if (keyed) {                               // a[i + 4] après a[i] : la même base + i * 4
         for (var j: u64 = 0; j < c[0].nak; j += 1) {
@@ -15809,7 +15991,11 @@ fn a_statement(c: ptr<C>, st: u64) {
     } else {
         c[0].origin = a_stmt_text(p, st)
     }
-    if (kd == N_VARDECL) {
+    if (kd == N_VARDECL && arr_index(c, get(p, st, 2)) != NONE) {
+        if (get(p, st, 4) != NIL) {
+            unsupported("un tableau local avec une valeur")
+        }
+    } else if (kd == N_VARDECL) {
         if (get(p, st, 4) != NIL) {
             a_store(c, vindex(c, get(p, st, 2)), get(p, st, 4))
         }
@@ -16630,6 +16816,12 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     c[0].thr_match = NONE
     a_assign(c, spare)
     var end: u64 = a_slot(c, c[0].aslots)
+    for (var la: u64 = 0; la < c[0].nla; la += 1) {   // les tableaux locaux au-dessus des cases, alignés sur 16
+        end = (end + 15) / 16 * 16
+        c[0].lat[la] = end
+        var lsz: u64 = int_bits(p, c[0].lelem[la]) >> 3
+        end += lsz * c[0].lcount[la]
+    }
     var frame: u64 = (end + 15) / 16 * 16
     if (end == 16 && c[0].calling == 0) {      // une feuille sans rien dans le cadre : pas de cadre
         frame = 0
@@ -18394,6 +18586,16 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         m[0].sysg = m[0].ne
         prepare_extern(&p, m, m[0].ne, sfn)
         m[0].writes[m[0].sysg] = SYS_WRITES
+        m[0].ne += 1
+    }
+    var cname: u64 = word_ref(&p, "cl_clone3")   // exprs.CL_CLONE3 : clone3, écrit par le compilateur (std.thread)
+    m[0].cloneg = NONE
+    if (fn_index(m, &p, cname) == NONE && m[0].ne < 256) {
+        m[0].cloneg = m[0].ne
+        var cprm: u64 = node(&p, N_PARAM, 0, word_ref(&p, "args"), word_ref(&p, "ptr<u64>"), 0, 0, 0)
+        var cattr: u64 = node(&p, N_FATTR, 0, NIL, NIL, NIL, F_EXTERN, node(&p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
+        var cfn: u64 = node(&p, N_FUNCTION, 0, cname, m[0].i64_kind, cprm, NIL, cattr)
+        prepare_extern(&p, m, m[0].ne, cfn)
         m[0].ne += 1
     }
     m[0].a64 = 0
