@@ -2577,13 +2577,26 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
             return 1
         }
         var cln: u64 = line(p)
-        if (kind(p) != T_NAME || !is_at(p, p[0].at + 1, "(")) {
+        if (kind(p) != T_NAME) {
             fail(p)
         }
-        var name: u64 = dotted(p)
+        var name: u64 = dotted(p)              // lark : le nom (a.b) lu, l'erreur au lexème qui suit
+        if (!is(p, "(")) {
+            fail(p)
+        }
         next(p)
         var e: u64 = call(p, name)
-        out[0] = node(p, N_DEFER, ln, 0, 0, node(p, N_CALLSTMT, cln, 0, 0, e, 0, 0), 0, 0)
+        var dst: u64 = NIL
+        if (accept(p, "?")) {                  // defer check(x)? : la valeur jetée dans _ (try_stmt)
+            if (get(p, e, 0) != N_FNCALL) {
+                fail(p)
+            }
+            var under: u64 = node(p, N_NAME, 0, word_ref(p, "_"), 0, 0, 0, 0)
+            dst = node(p, N_ASSIGN, cln, word_ref(p, ""), 0, under, node(p, N_TRY, cln, 0, 0, e, 0, 0), 0)
+        } else {
+            dst = call_statement(p, cln, e)
+        }
+        out[0] = node(p, N_DEFER, ln, 0, 0, dst, 0, 0)
         return 1
     }
     if (is(p, "unsafe") && is_at(p, p[0].at + 1, "{") && kind_at(p, p[0].at + 2) != T_NL) {  // unsafe { stmt }

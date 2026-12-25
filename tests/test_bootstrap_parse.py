@@ -65,7 +65,8 @@ def test_the_files_are_in_the_subset(path: Path) -> None:
 @pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
 def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str) -> None:
     """Itself included; constructs.cl: for x in s, for &y, for (i, x) in enumerate(s), for i in 0..t,
-    do-while, defer f(x), defer { }, unsafe { } (its lines), match on an enum and on integers, enum (u8 too),
+    do-while, defer f(x) (f(x)?, m.h(x)), defer { }, unsafe { } (its lines), match on an enum
+    and on integers, enum (u8 too),
     union (a variant without type), test and assert; attributes.cl: target, uarch, @data, @inline, @hot,
     @align_loops, @overflow, @bounds, @unsafe, @trusted, @same_as, @comptime, @entry; expects.cl: @expect
     before a function and before while, for, do (a value written as Python's repr of a float), @carries;
@@ -138,6 +139,9 @@ ERRORS = {
     "a quote in the context": "fn f(a: u8) -> bool {\n    return a == '\\'' +\n}\n",
     "assert outside a test": "fn f(n: u64) -> u64 {\n    assert(n < 10)\n    return n\n}\n",
     "a conversion of two values": "fn f(a: u64) -> u64 {\n    return u64(a, a)\n}\n",
+    "defer of an assignment": "fn f(s: u64) -> u64 {\n    defer s -= 1\n    return s\n}\n",
+    "defer of a field": "fn f(s: u64) -> u64 {\n    defer s.x -= 1\n    return s\n}\n",
+    "defer of a name alone": "fn f(s: u64) -> u64 {\n    defer s\n    return s\n}\n",
     "a long line": "fn f(a: u64) -> u64 {\n    return " + "a + " * 16 + "* a" + " + a" * 7 + "\n}\n",
 }
 
