@@ -138,7 +138,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     fn_addrs.cl: &f of a function (lea [rip + f], adrp + add), fn(...) a 64-bit unsigned address;
     local_addrs.cl: &x of a variable, which then lives in its frame slot (lea [rsp + k], add x29);
     global_views.cl, global_consts.cl: x86 reads a global array used at constant places at
-    [rip + G + k] (views.globals_at); elem_addrs.cl: &p[i], the address of an element."""
+    [rip + G + k] (views.globals_at); elem_addrs.cl: &p[i], the address of an element;
+    local_arrays.cl: var t: [T; N] in the frame; ptr_copies.cl: var p = ptr<T>(a), a copy;
+    widened_returns.cl: a returned value goes through indexed twice (u64(i64(r)) is r)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

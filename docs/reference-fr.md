@@ -8544,6 +8544,10 @@ fonction, son adresse dans le registre de l'argument ; `&G`, le pointeur ; une c
 son `.LstrN`. Sur x86, un tableau lu seulement à des indices constants est lu sans son pointeur
 (`views.globals_at`) : `T[k]` devient `u64@&T[8k]`, à `[rip + T + 8k]`. `&p[i]` est l'adresse de
 l'élément (`lea [p + i*8]`, `add x9, p, i, lsl #3`).
+Un tableau local `var t: [T; N]` d'entiers vit dans le cadre, après les cases (x86 : aligné sur
+32 octets ou sur son élément, `[rsp + k]` ; aarch64 : sur 16 octets, `[x29, #k]`) ; `t` et `&t`
+sont son adresse. `ptr<T>(e)` n'est aucune instruction, et `var p = ptr<T>(a)` une copie qui peut
+prendre le registre de `a`. `cl_clone3`, que std.thread appelle, est un builtin comme `syscall`.
 `&f`, `f` une fonction, est son adresse (`lea [rip + f]`, `adrp` + `add :lo12:f`) ; un type
 `fn(...)` est une adresse de 64 bits sans signe. Un appel par une variable `fn` est refusé.
 `&x`, `x` une variable entière, la met dans sa case du cadre (`lea [rsp + k]`, `add x29, #k`) :
