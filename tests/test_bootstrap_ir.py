@@ -135,7 +135,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     (comptime._literals), even in a function never reached (mods/texts.cl);
     global_arrays.cl: global arrays through a pointer of the same name set at the entry (lea [rip + G],
     adrp + add :lo12:G), G given to a function as its address, &G the pointer, a string its .LstrN;
-    fn_addrs.cl: &f of a function (lea [rip + f], adrp + add), fn(...) a 64-bit unsigned address."""
+    fn_addrs.cl: &f of a function (lea [rip + f], adrp + add), fn(...) a 64-bit unsigned address;
+    local_addrs.cl: &x of a variable, which then lives in its frame slot (lea [rsp + k], add x29)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

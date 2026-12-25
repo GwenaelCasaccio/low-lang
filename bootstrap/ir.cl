@@ -299,6 +299,7 @@ struct C {
     frame: u64              // sub rsp, frame (0 : les variables en mémoire sous rsp, la red zone)
     abi: [u64; 64]          // par paramètre : son registre d'arrivée (System V)
     vmoved: [u64; 64]       // 1 : un paramètre copié hors de ce registre à l'entrée, placé comme une variable
+    vaddr: [u64; 64]        // 1 : &x quelque part (exprs.address_taken) : x vit dans sa case
     moves: [u64; 6]         // ces paramètres, dans l'ordre de leurs copies (entry_moves)
     nmoves: u64
     debug: u64              // ir FICHIER -v : chaque allocation, sur stderr
@@ -416,6 +417,10 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     c[0].seg[c[0].nv] = NIL
     c[0].declared[c[0].nv] = NONE
     c[0].vglob[c[0].nv] = NONE
+    c[0].vaddr[c[0].nv] = 0
+    if (vw_addressed(p, get(p, c[0].f, 5), name, 1)) {
+        c[0].vaddr[c[0].nv] = 1
+    }
     c[0].nv += 1
 }
 
@@ -451,6 +456,7 @@ fn add_alias(c: ptr<C>, name: u64, rc: u64, param: u64) {
     c[0].seg[c[0].nv] = NIL
     c[0].declared[c[0].nv] = NONE
     c[0].vglob[c[0].nv] = NONE
+    c[0].vaddr[c[0].nv] = 0
     c[0].nv += 1
 }
 
@@ -1447,6 +1453,27 @@ fn in_names(p: ptr<P>, chain: u64, t: u64) -> bool {
 }
 
 // a avant b, octet par octet (sorted de Python sur des textes UTF-8)
+// le texte b dans le texte a
+fn text_has(p: ptr<P>, a: u64, b: u64) -> bool {
+    var x: slice<u8> = text_of(p, a)
+    var y: slice<u8> = text_of(p, b)
+    if (y.len > x.len) {
+        return 0
+    }
+    for (var i: u64 = 0; i + y.len <= x.len; i += 1) {
+        var same: u64 = 1
+        for (var j: u64 = 0; j < y.len && same == 1; j += 1) {
+            if (x[i + j] != y[j]) {
+                same = 0
+            }
+        }
+        if (same == 1) {
+            return 1
+        }
+    }
+    return 0
+}
+
 fn text_before(p: ptr<P>, a: u64, b: u64) -> bool {
     var x: slice<u8> = text_of(p, a)
     var y: slice<u8> = text_of(p, b)
@@ -5101,7 +5128,7 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
         return reads(c, get(p, e, 4)) | reads(c, get(p, e, 5))
     }
-    if (kd == N_NOT || kd == N_CONVERT) {
+    if (kd == N_NOT || kd == N_CONVERT || kd == N_REF) {
         return reads(c, get(p, e, 4))
     }
     if (kd == N_INDEX) {                       // la base, puis l'indice (exprs._names)
@@ -6227,6 +6254,9 @@ fn allocate(c: ptr<C>, free_params: u64) {
             if (c[0].abi[v] == R_CX && off_count(c, v)) {
                 moved_out = 1
             }
+            if (c[0].vaddr[v] == 1) {
+                moved_out = 1                  // &x : copié dans sa case à l'entrée
+            }
             if (free_params == 1 || moved_out == 1) {
                 // un appel écrirait son registre (ou tous copiés à l'entrée) : placé comme une variable
                 c[0].vmoved[v] = 1
@@ -6279,7 +6309,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     }
     var wanted: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE) {
+        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE && c[0].vaddr[v] == 0) {
             wanted += 1
         }
     }
@@ -6324,7 +6354,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     var order: [u64; 64]
     var n: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE) {
+        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE && c[0].vaddr[v] == 0) {
             order[n] = v
             n += 1
         }
@@ -6659,6 +6689,11 @@ fn put_expr(p: ptr<P>, e: u64) {
     if (kd == N_ADDROF) {                      // &nom (str(s.AddrOf))
         put_byte(p, '&')
         put_ref(p, get(p, e, 2))
+        return
+    }
+    if (kd == N_REF) {                         // &x, &p[i] (str(s.Ref))
+        put_byte(p, '&')
+        put_expr(p, get(p, e, 4))
         return
     }
     if (kd == N_NAME) {
@@ -7851,6 +7886,27 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     }
     if (kd == N_ADDROF) {                      // lea t, [rip + nom]
         emit2(c, "lea", reg_op(p, t, 64), node(p, O_MEM, 0, G_RIP, get(p, e, 2), 0, NONE, 0))
+        return
+    }
+    if (kd == N_REF && get(p, get(p, e, 4), 0) == N_NAME) {   // &x : le lea de sa case (gen_ref)
+        var xv: u64 = vindex(c, get(p, get(p, e, 4), 2))
+        if (xv == NONE || c[0].slot[xv] == NONE || c[0].vglob[xv] != NONE) {
+            unsupported("&x d'une variable sans case")
+        }
+        var nm: u64 = mark(p)
+        put_str(p, "'")
+        put_ref(p, c[0].vname[xv])
+        put_str(p, "' vit en mémoire : son adresse est prise, chaque lecture est un chargement")
+        var note: u64 = since(p, nm)
+        if (!text_has(p, c[0].origin, note)) {
+            var om: u64 = mark(p)
+            put_ref(p, c[0].origin)
+            put_str(p, "  [")
+            put_ref(p, note)
+            put_byte(p, ']')
+            c[0].origin = since(p, om)
+        }
+        emit2(c, "lea", reg_op(p, t, 64), mem_op(p, 4, NONE, 1, c[0].slot[xv], 0))
         return
     }
     unsupported("une expression hors du premier jalon")
@@ -10238,6 +10294,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     c[0].out = NIL
     c[0].line = get(p, st, 1)
     c[0].origin = stmt_text(p, st)
+    var stmt_origin: u64 = c[0].origin           // le call : l'origine de l'instruction, sans les notes des arguments
     var m: ptr<M> = c[0].m
     var g: u64 = fn_index(m, p, get(p, call, 2))
     if (g == NONE) {
@@ -10380,7 +10437,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (g >= m[0].n) {
             set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
         }
-        var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, c[0].origin, P_NONE)
+        var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, stmt_origin, P_NONE)
         c[0].out = append(p, c[0].out, ci)
     }
     c[0].temps = c[0].temps & (ga[0].loaded ^ 0xFFFFFFFFFFFFFFFF)
@@ -12143,10 +12200,18 @@ fn entry_move(c: ptr<C>, v: u64, d: u64, s: u64, swap: u64) -> u64 {
     var mo: u64 = mark(p)
     put_str(p, "'")
     put_ref(p, c[0].vname[v])
-    put_str(p, "' : copié hors de ")
     var an: slice<u8> = reg64(c[0].abi[v])
-    put_str(p, an)
-    put_str(p, ", écrit plus loin (appel ou div)")
+    if (c[0].vaddr[v] == 1) {
+        put_str(p, "' : son adresse est prise (&")
+        put_ref(p, c[0].vname[v])
+        put_str(p, ") : copié de ")
+        put_str(p, an)
+        put_str(p, " dans la pile")
+    } else {
+        put_str(p, "' : copié hors de ")
+        put_str(p, an)
+        put_str(p, ", écrit plus loin (appel ou div)")
+    }
     var origin: u64 = since(p, mo)
     var m: slice<u8> = "mov"
     if (swap == 1) {
@@ -13957,6 +14022,15 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         put_ref(p, get(p, e, 2))
         a_emit3(c, "add", a_reg(c, ra), a_reg(c, ra), a_lab(c, since(p, lm)))
         return a_val(ra, dest)
+    }
+    if (get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_NAME) {   // &x : sa case, x29 + son décalage
+        var xv: u64 = vindex(c, get(p, get(p, e, 4), 2))
+        if (xv == NONE || c[0].slot[xv] == NONE || c[0].vglob[xv] != NONE) {
+            unsupported("&x d'une variable sans case (aarch64)")
+        }
+        var rx: u64 = a_dest(c, dest)
+        a_emit3(c, "add", a_reg(c, rx), a_reg(c, AR + 29), a_imm(c, a_slot(c, c[0].slot[xv])))
+        return a_val(rx, dest)
     }
     var t: u64 = t0
     if (t == NONE) {
@@ -16047,7 +16121,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
         c[0].vreg[v] = NONE
         if (leaf == 1 && c[0].vparam[v] == 1 && np < 8) {
             taken = taken | (1 << np)
-            if (!(c[0].has_ret == 1 && np == 0)) {
+            if (!(c[0].has_ret == 1 && np == 0) && c[0].vaddr[v] == 0) {
                 home[v] = AR + np
                 nhome += 1
             }
@@ -16070,7 +16144,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
     }
     var count: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vglob[v] == NONE) {
+        if (c[0].vglob[v] == NONE && c[0].vaddr[v] == 0) {
             count += 1
         }
     }
@@ -16079,7 +16153,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
         var ranked: [u64; 64]
         var nr: u64 = 0
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
-            if (c[0].vglob[v] != NONE) {
+            if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1) {
                 continue
             }
             var i: u64 = nr
@@ -16098,7 +16172,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
     var saved_next: u64 = 19
     var temps_next: u64 = 15
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vglob[v] != NONE || ((allowed >> v) & 1) == 0) {
+        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1 || ((allowed >> v) & 1) == 0) {
             continue
         }
         if (leaf == 1) {
@@ -16132,7 +16206,7 @@ fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
     var ch: [u64; 64]
     for (var i: u64 = 0; i < names.len; i += 1) {
         var v: u64 = names[i]
-        if (c[0].vglob[v] != NONE) {           // une globale : à son adresse, jamais dans un registre
+        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1) {   // une globale, &x : en mémoire, jamais dans un registre
             continue
         }
         var busy: u64 = 0
@@ -16219,7 +16293,7 @@ fn a_assign(c: ptr<C>, spare: u64) {
             }
         }
         for (var v: u64 = 0; v < c[0].nv; v += 1) { // arg_homes
-            if (c[0].aarr[v] != NONE && (results & (1 << (c[0].aarr[v] - AR))) == 0) {
+            if (c[0].aarr[v] != NONE && (results & (1 << (c[0].aarr[v] - AR))) == 0 && c[0].vaddr[v] == 0) {
                 c[0].aints[c[0].naints] = c[0].aarr[v]
                 c[0].naints += 1
             }
