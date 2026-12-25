@@ -17278,6 +17278,24 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
 }
 
 // modules.reached : les fonctions et les globales importées que rien du fichier n'atteint, ôtées ;
+// après gather_module, p ne tient que le dernier module lu (un import relit p) : ses fonctions,
+// structs et globales redeviennent celles du module k, ses imports fusionnés (comme reached_only,
+// sans le tri de ce qu'il atteint), pour les passes d'avant reached_only
+fn merged_view(p: ptr<P>, l: ptr<L>, k: u64) {
+    vec_init(u64, &p[0].functions)
+    for (var j: u64 = l[0].f0[k]; j < l[0].f1[k]; j += 1) {
+        vec_push_or_exit(u64, &p[0].functions, &p[0].heap, vget(&l[0].fns, j))
+    }
+    vec_init(u64, &p[0].structs)
+    for (var j: u64 = l[0].s0[k]; j < l[0].s1[k]; j += 1) {
+        vec_push_or_exit(u64, &p[0].structs, &p[0].heap, vget(&l[0].sts, j))
+    }
+    vec_init(u64, &p[0].globals)
+    for (var j: u64 = l[0].g0[k]; j < l[0].g1[k]; j += 1) {
+        vec_push_or_exit(u64, &p[0].globals, &p[0].heap, vget(&l[0].gls, j))
+    }
+}
+
 // les restantes dans p.functions et p.globals, leur module dans gm
 fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64>>) {
     var f0: u64 = l[0].f0[k]
@@ -17423,6 +17441,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     var main_tk: slice<u64> = p.tk
     var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
+    merged_view(&p, &ld, km)                   // le fichier et ses imports, pas le dernier module lu
+    p.path = slice(name, len)                  // les erreurs des passes : celles du fichier
+    p.src = slice(src, u64(n))
+    p.tk = main_tk
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
     bool_all(&p, &ld)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>

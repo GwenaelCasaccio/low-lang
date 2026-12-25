@@ -356,6 +356,18 @@ def test_null_errors_are_pythons(tmp_path: Path, x86_ir: list[str], source: Path
     assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
 
 
+@pytest.mark.parametrize("source", NULL_ERRORS[:4], ids=lambda s: s.stem)
+def test_null_errors_are_pythons_in_files_with_imports(tmp_path: Path, x86_ir: list[str], source: Path) -> None:
+    """The same, in a file that imports a module: the error names the file, not the module read last."""
+    (tmp_path / "lib1.cl").write_text("fn helper(n: u64) -> u64 {\n    return n + 1\n}\n")
+    path = tmp_path / "e.cl"
+    path.write_text("import lib1\n\n" + source.read_text())
+    with pytest.raises(parser.ParseError) as e:
+        parser.parse(path.read_text(), base=path.parent)
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
+    assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
+
+
 VIEWS = [
     "fn f(p: ptr<u64>) -> u64 {\n    var d: ptr<u64> = p\n    return d[1]\n}\n",
     "fn f(p: ptr<u64>, i: u64) -> u64 {\n    var d: ptr<u64> = &p[i]\n    return d[1]\n}\n",
