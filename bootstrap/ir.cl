@@ -1888,9 +1888,115 @@ fn comptime_all(p: ptr<P>) {
     }
 }
 
+// --- threads.rewrite : scope { } -> un bloc, sa liste de threads, un defer qui les attend ---------
+//
+// scope { body } devient if (1 == 1) { var scopeL.threads: ptr<u64> = 0 ; defer {
+// thread_join_all(scopeL.threads) } ; body } (threads._block) ; le defer est sur la ligne de la fin.
+
+fn th_has(p: ptr<P>, head: u64, kind: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == kind) {
+            return 1
+        }
+        if (kd == N_IF && (th_has(p, get(p, k, 5), kind) || th_has(p, get(p, k, 6), kind))) {
+            return 1
+        }
+        if ((kd == N_WHILE || kd == N_LOOP) && th_has(p, get(p, k, 5), kind)) {
+            return 1
+        }
+        if ((kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) && th_has(p, get(p, k, 6), kind)) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && th_has(p, get(p, k, 4), kind)) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (th_has(p, get(p, am, 5), kind)) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn th_scope(p: ptr<P>, sc: u64) -> u64 {
+    var body: u64 = get(p, sc, 4)
+    if (th_has(p, body, N_SPAWN)) {
+        unsupported("spawn (threads.spawn : thread_make, thread_start, pas encore)")
+    }
+    if (th_has(p, body, N_SCOPE)) {
+        unsupported("un scope dans un scope")
+    }
+    var ln: u64 = get(p, sc, 1)
+    var m: u64 = mark(p)
+    put_str(p, "scope")
+    put_number(p, ln)
+    put_str(p, ".threads")
+    var head: u64 = since(p, m)
+    var decl: u64 = node(p, N_VARDECL, ln, head, word_ref(p, "ptr<u64>"), imm(p, 0), 0, 0)
+    var arg: u64 = node(p, N_NAME, 0, head, 0, 0, 0, 0)
+    var call: u64 = node(p, N_FNCALL, 0, word_ref(p, "thread_join_all"), 0, arg, 0, 0)
+    var cs: u64 = node(p, N_CALLSTMT, get(p, sc, 5), 0, 0, call, 0, 0)
+    var join: u64 = node(p, N_DEFER, ln, 0, 0, cs, 0, 0)
+    set(p, decl, 7, join)
+    set(p, join, 7, body)
+    var cond: u64 = node(p, N_COND, ln, word_ref(p, "=="), 0, imm(p, 1), imm(p, 1), 0)
+    return node(p, N_IF, ln, NIL, 0, cond, decl, NIL)
+}
+
+fn th_block(p: ptr<P>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_SCOPE) {
+            k = th_scope(p, k)
+        } else if (kd == N_SPAWN) {
+            unsupported("spawn hors d'un scope")
+        } else if (kd == N_IF) {
+            set(p, k, 5, th_block(p, get(p, k, 5)))
+            set(p, k, 6, th_block(p, get(p, k, 6)))
+        } else if (kd == N_WHILE || kd == N_LOOP) {
+            set(p, k, 5, th_block(p, get(p, k, 5)))
+        } else if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
+            set(p, k, 6, th_block(p, get(p, k, 6)))
+        } else if (kd == N_DEFER) {
+            set(p, k, 4, th_block(p, get(p, k, 4)))
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                set(p, am, 5, th_block(p, get(p, am, 5)))
+                am = get(p, am, 7)
+            }
+        }
+        out = append(p, out, k)
+        k = next
+    }
+    return out
+}
+
+// sur l.fns : tous les modules (p ne tient que le dernier lu)
+fn threads_all(p: ptr<P>, l: ptr<L>) {
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (th_has(p, get(p, fs[j], 5), N_SCOPE) || th_has(p, get(p, fs[j], 5), N_SPAWN)) {
+            set(p, fs[j], 5, th_block(p, get(p, fs[j], 5)))
+        }
+    }
+}
+
 // defer.rewrite : chaque fonction avec ses defers copiés avant les sorties
-fn defer_all(p: ptr<P>) {
-    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+fn defer_all(p: ptr<P>, l: ptr<L>) {
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)       // tous les modules : p ne tient que le dernier lu
     for (var j: u64 = 0; j < fs.len; j += 1) {
         var fnode: u64 = fs[j]
         var body: u64 = get(p, fnode, 5)
@@ -10912,8 +11018,34 @@ fn sf_inside(p: ptr<P>, f: u64, ln: u64) -> bool {
     return 0
 }
 
+// un appel qui pourrait être brut (unsafes._Raw) : slice(p, n), une fonction @unsafe, une
+// fonction dont un paramètre ptr porte un contrat (p: ptr<T> { p.len >= n }) ; les autres non
+fn sf_call(p: ptr<P>, m: ptr<M>, k: u64) -> bool {
+    var name: slice<u8> = text_of(p, get(p, k, 2))
+    if (word_is(name, "slice")) {
+        return 1
+    }
+    var g: u64 = fn_index(m, p, get(p, k, 2))
+    if (g == NONE) {
+        return 0                               // un builtin (atomic_load, syscall...) : jamais @unsafe
+    }
+    var gf: u64 = m[0].fnode[g]
+    var ga: u64 = get(p, gf, 6)
+    if (ga != NIL && ga != NONE && (get(p, ga, 5) & F_UNSAFE) != 0) {
+        return 1
+    }
+    var prm: u64 = get(p, gf, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 6) != NIL && kt_starts(p, get(p, prm, 3), "ptr")) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return 0
+}
+
 // une opération qui pourrait être brute (unsafes._Raw), hors de unsafe
-fn sf_raw(p: ptr<P>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
+fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var at: u64 = ln
@@ -10928,8 +11060,8 @@ fn sf_raw(p: ptr<P>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
             raw = 1
         }
-        if (kd == N_FNCALL) {
-            raw = 1                            // slice(p, n), un @unsafe, un contrat : pas encore distingués
+        if (kd == N_FNCALL && sf_call(p, m, k)) {
+            raw = 1
         }
         if (raw == 1 && !sf_inside(p, f, at)) {
             return 1
@@ -10940,19 +11072,19 @@ fn sf_raw(p: ptr<P>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
-                if (sf_raw(p, f, get(p, k, fd), at, 0)) {
+                if (sf_raw(p, m, f, get(p, k, fd), at, 0)) {
                     return 1
                 }
             } else if (((rr >> (fd + 8)) & 1) != 0) {
-                if (sf_raw(p, f, get(p, k, fd), at, 1)) {
+                if (sf_raw(p, m, f, get(p, k, fd), at, 1)) {
                     return 1
                 }
             }
         }
-        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, f, get(p, k, 6), at, 1)) {
+        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, m, f, get(p, k, 6), at, 1)) {
             return 1
         }
-        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, f, get(p, k, 4), at, 1)) {
+        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, m, f, get(p, k, 4), at, 1)) {
             return 1
         }
         if (chain == 0) {
@@ -10963,12 +11095,12 @@ fn sf_raw(p: ptr<P>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
     return 0
 }
 
-fn safety_check(p: ptr<P>, f: u64) {
+fn safety_check(p: ptr<P>, m: ptr<M>, f: u64) {
     var a: u64 = get(p, f, 6)
     if ((get(p, a, 5) & F_SAFE_PTR) == 0 || (get(p, a, 5) & F_UNSAFE) != 0 || get(p, get(p, a, 6), 4) != NONE) {
         return                                 // pas sous @safety, ou admise (@unsafe, @trusted)
     }
-    if (sf_raw(p, f, get(p, f, 5), get(p, f, 1), 1)) {
+    if (sf_raw(p, m, f, get(p, f, 5), get(p, f, 1), 1)) {
         unsupported("@safety(ptr) : une opération sur pointeur hors de unsafe, son avertissement (unsafes.py) : pas encore")
     }
 }
@@ -12512,7 +12644,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
     vw_scan(p, f, body, body, 1, m[0].a64)     // views.fold : pas encore
-    safety_check(p, f)                         // unsafes.warnings : pas encore
+    safety_check(p, m, f)                       // unsafes.warnings : pas encore
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
 }
 
@@ -17056,7 +17188,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
     comptime_all(&p)                           // comptime.decide : la branche choisie seule
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
-    defer_all(&p)                              // defer.rewrite : avant toute autre passe
+    threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
+    defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
     instantiate_all(&p, &ld, km)
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
