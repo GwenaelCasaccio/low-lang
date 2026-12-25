@@ -1710,6 +1710,1202 @@ fn defer_all(p: ptr<P>) {
     }
 }
 
+// --- ?ptr<T> (nulls.py) : testé avant usage, puis un ptr<T> partout -------------------------------
+// Les ensembles de variables testées non nulles : une chaîne de N_PAIR (a nom, c suivant), NIL vide ;
+// NONE : un point que rien n'atteint (le None de nulls._Body.block).
+
+struct NB {
+    fname: u64              // ce que montrent les erreurs : le nom de la fonction, ou test « nom »
+    ftest: u64              // 1 : un test (fname est le nom du test)
+    ret: u64                // le type du résultat, ou NONE
+    kinds: u64              // N_PAIR (a nom, b type, c suivant), la dernière déclaration en tête
+    body: u64               // le corps (taken : &x)
+    line: u64
+    wk: u64                 // où va la valeur donnée (nl_where) : wk, wa, wb
+    wa: u64
+    wb: u64
+}
+
+fn ks_has(p: ptr<P>, s: u64, t: u64) -> bool {
+    if (s == NONE) {
+        return 0
+    }
+    var k: u64 = s
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+        k = get(p, k, 4)
+    }
+    return 0
+}
+
+fn ks_add(p: ptr<P>, s: u64, t: u64) -> u64 {
+    if (ks_has(p, s, t)) {
+        return s
+    }
+    return node(p, N_PAIR, 0, t, 0, s, 0, 0)
+}
+
+fn ks_without(p: ptr<P>, s: u64, t: u64) -> u64 {
+    if (s == NONE || !ks_has(p, s, t)) {
+        return s
+    }
+    var out: u64 = NIL
+    var k: u64 = s
+    while (k != NIL) {
+        if (!same_text(p, get(p, k, 2), t)) {
+            out = node(p, N_PAIR, 0, get(p, k, 2), 0, out, 0, 0)
+        }
+        k = get(p, k, 4)
+    }
+    return out
+}
+
+fn ks_union(p: ptr<P>, a: u64, b: u64) -> u64 {
+    var out: u64 = a
+    var k: u64 = b
+    while (k != NIL) {
+        out = ks_add(p, out, get(p, k, 2))
+        k = get(p, k, 4)
+    }
+    return out
+}
+
+fn ks_inter(p: ptr<P>, a: u64, b: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = a
+    while (k != NIL) {
+        if (ks_has(p, b, get(p, k, 2))) {
+            out = node(p, N_PAIR, 0, get(p, k, 2), 0, out, 0, 0)
+        }
+        k = get(p, k, 4)
+    }
+    return out
+}
+
+// nulls._meet : None d'un côté, l'autre
+fn ks_meet(p: ptr<P>, a: u64, b: u64) -> u64 {
+    if (a == NONE) {
+        return b
+    }
+    if (b == NONE) {
+        return a
+    }
+    return ks_inter(p, a, b)
+}
+
+// t affecté ou déclaré dans ces nœuds (nulls._assigned)
+fn na_assigned(p: ptr<P>, e: u64, t: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+        if (kd == N_ASSIGN) {
+            var tg: u64 = get(p, k, 4)
+            if (get(p, tg, 0) == N_NAME && same_text(p, get(p, tg, 2), t)) {
+                return 1
+            }
+            if (get(p, tg, 0) == N_VALUES) {
+                var it: u64 = get(p, tg, 4)
+                while (it != NIL) {
+                    if (get(p, it, 0) == N_NAME && same_text(p, get(p, it, 2), t)) {
+                        return 1
+                    }
+                    it = get(p, it, 7)
+                }
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (na_assigned(p, get(p, k, fd), t, 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (na_assigned(p, get(p, k, fd), t, 1)) {
+                    return 1
+                }
+            }
+        }
+        if ((kd == N_FOREACH || kd == N_CFOR) && na_assigned(p, get(p, k, 6), t, 1)) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && na_assigned(p, get(p, k, 4), t, 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// known moins ce que body affecte
+fn ks_minus_assigned(p: ptr<P>, s: u64, body: u64) -> u64 {
+    if (s == NONE) {
+        return s
+    }
+    var out: u64 = NIL
+    var k: u64 = s
+    while (k != NIL) {
+        if (!na_assigned(p, body, get(p, k, 2), 1)) {
+            out = node(p, N_PAIR, 0, get(p, k, 2), 0, out, 0, 0)
+        }
+        k = get(p, k, 4)
+    }
+    return out
+}
+
+// &t quelque part (nulls._taken : un store par là peut remettre 0)
+fn nl_taken(p: ptr<P>, e: u64, t: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_REF && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), t)) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (nl_taken(p, get(p, k, fd), t, 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (nl_taken(p, get(p, k, fd), t, 1)) {
+                    return 1
+                }
+            }
+        }
+        if ((kd == N_FOREACH || kd == N_CFOR) && nl_taken(p, get(p, k, 6), t, 1)) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && nl_taken(p, get(p, k, 4), t, 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// --- les types ---------------------------------------------------------------------------------
+
+fn kt_starts(p: ptr<P>, k: u64, w: slice<u8>) -> bool {
+    if (k == NONE || k == NIL) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, k)
+    if (t.len < w.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < w.len; j += 1) {
+        if (t[j] != w[j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
+fn nl_nullable(p: ptr<P>, k: u64) -> bool {
+    return kt_starts(p, k, "?ptr<")
+}
+
+fn nl_strict(p: ptr<P>, k: u64) -> bool {
+    return kt_starts(p, k, "ptr<") || kt_starts(p, k, "slice<")
+}
+
+// une partie d'un texte : [from, to) de r
+fn sub_ref(r: u64, from: u64, to: u64) -> u64 {
+    return (((r >> 24) + from) << 24) | (to - from)
+}
+
+fn nb_var(p: ptr<P>, nb: ptr<NB>, t: u64) -> u64 {
+    var k: u64 = nb[0].kinds
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), t)) {
+            return get(p, k, 3)
+        }
+        k = get(p, k, 4)
+    }
+    return NONE
+}
+
+fn nl_struct(p: ptr<P>, name: u64) -> u64 {
+    var ss: slice<u64> = vec_slice(u64, &p[0].structs)
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        if (same_text(p, get(p, ss[j], 2), name)) {
+            return ss[j]
+        }
+    }
+    return NIL
+}
+
+// nulls._Body.field : le type du champ name (a.b) d'une valeur de type kind
+fn nl_field(p: ptr<P>, kind: u64, name: u64) -> u64 {
+    if (kind == NONE || name == NONE || name == NIL) {
+        return kind
+    }
+    var nt: slice<u8> = text_of(p, name)
+    var from: u64 = 0
+    var k: u64 = kind
+    while (from <= nt.len) {
+        var to: u64 = from
+        while (to < nt.len && nt[to] != '.') {
+            to += 1
+        }
+        var part: u64 = sub_ref(name, from, to)
+        var kt: slice<u8> = text_of(p, k)
+        var st: u64 = k
+        if (!kt_starts(p, k, "ptr<") && !kt_starts(p, k, "?ptr<")) {
+            for (var j: u64 = 0; j < kt.len; j += 1) {
+                if (kt[j] == '<') {
+                    st = sub_ref(k, 0, j)
+                    break
+                }
+            }
+        }
+        var sn: u64 = nl_struct(p, st)
+        if (sn == NIL) {
+            sn = nl_struct(p, k)
+        }
+        if (sn == NIL) {
+            return NONE
+        }
+        var found: u64 = NONE
+        var fl: u64 = get(p, sn, 4)
+        while (fl != NIL) {
+            if (same_text(p, get(p, fl, 2), part)) {
+                found = get(p, fl, 3)
+                break
+            }
+            fl = get(p, fl, 7)
+        }
+        if (found == NONE) {
+            return NONE
+        }
+        k = found
+        from = to + 1
+        nt = text_of(p, name)
+    }
+    return k
+}
+
+// nulls._Body.pointee
+fn nl_pointee(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE) {
+        return NONE
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (kt.len == 0) {
+        return NONE
+    }
+    if (kt[kt.len - 1] == '>') {
+        if (kt_starts(p, kind, "?ptr<")) {
+            return sub_ref(kind, 5, kt.len - 1)
+        }
+        if (kt_starts(p, kind, "ptr<")) {
+            return sub_ref(kind, 4, kt.len - 1)
+        }
+        if (kt_starts(p, kind, "slice<")) {
+            return sub_ref(kind, 6, kt.len - 1)
+        }
+    }
+    if (kt[0] == '[') {                        // [T; n] : T
+        var semi: u64 = NONE
+        for (var j: u64 = 1; j + 1 < kt.len; j += 1) {
+            if (kt[j] == ';') {
+                semi = j
+            }
+        }
+        if (semi == NONE) {
+            return NONE
+        }
+        var a: u64 = 1
+        var b: u64 = semi
+        while (a < b && kt[a] == ' ') {
+            a += 1
+        }
+        while (b > a && kt[b - 1] == ' ') {
+            b -= 1
+        }
+        return sub_ref(kind, a, b)
+    }
+    return NONE
+}
+
+// le type de la variable t (a.b : un champ), ?ptr testé : ptr
+fn nl_name_kind(p: ptr<P>, nb: ptr<NB>, t: u64, known: u64) -> u64 {
+    var nt: slice<u8> = text_of(p, t)
+    var dot: u64 = NONE
+    for (var j: u64 = 0; j < nt.len; j += 1) {
+        if (nt[j] == '.') {
+            dot = j
+            break
+        }
+    }
+    if (dot == NONE) {
+        var kind: u64 = nb_var(p, nb, t)
+        if (nl_nullable(p, kind) && ks_has(p, known, t)) {
+            var kl: u64 = kind & 0xFFFFFF
+            return sub_ref(kind, 1, kl)        // ptr<T> : le ? ôté
+        }
+        return kind
+    }
+    var root: u64 = sub_ref(t, 0, dot)
+    return nl_field(p, nb_var(p, nb, root), sub_ref(t, dot + 1, nt.len))
+}
+
+fn nl_sig(p: ptr<P>, l: ptr<L>, name: u64) -> u64 {
+    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (same_text(p, get(p, fs[j], 2), name)) {
+            return fs[j]
+        }
+    }
+    for (var i: u64 = 0; i < l[0].exs.len; i += 1) {
+        var e: u64 = vget(&l[0].exs, i)
+        if (same_text(p, get(p, e, 2), name)) {
+            return e
+        }
+    }
+    return NIL
+}
+
+// nulls._Body.kind
+fn nl_kind(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, e: u64, known: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        return nl_name_kind(p, nb, get(p, e, 2), known)
+    }
+    if (kd == N_INDEX) {
+        return nl_field(p, nl_pointee(p, nl_name_kind(p, nb, get(p, e, 2), known)), get(p, e, 3))
+    }
+    if (kd == N_CHAINED) {
+        return nl_field(p, nl_pointee(p, nl_kind(p, l, nb, get(p, e, 4), known)), get(p, e, 2))
+    }
+    if (kd == N_FNCALL) {
+        var sg: u64 = nl_sig(p, l, get(p, e, 2))
+        if (sg != NIL) {
+            return get(p, sg, 3)
+        }
+        return NONE
+    }
+    if (kd == N_CONVERT) {
+        return get(p, e, 2)
+    }
+    if (kd == N_REF) {
+        var inner: u64 = nl_kind(p, l, nb, get(p, e, 4), known)
+        var m: u64 = mark(p)
+        put_str(p, "ptr<")
+        if (inner == NONE) {
+            put_byte(p, '?')
+        } else {
+            put_ref(p, inner)
+        }
+        put_byte(p, '>')
+        return since(p, m)
+    }
+    return NONE
+}
+
+// nulls._zero : 0, ptr<T>(0)
+fn nl_zero(p: ptr<P>, e: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM && get(p, e, 2) == 0) {
+        return 1
+    }
+    if (kd == N_CONVERT && kt_starts(p, get(p, e, 2), "ptr")) {
+        var a: u64 = get(p, e, 4)
+        if (get(p, a, 0) == N_IMM && get(p, a, 2) == 0) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// --- les erreurs (NullError : FICHIER:L:1: erreur: ...) ---------------------------------------
+
+fn nl_fail(p: ptr<P>, nb: ptr<NB>, m: u64) {
+    var msg: slice<u8> = text_of(p, since(p, m))
+    refuse_line(p, nb[0].line, msg)
+}
+
+// où va la valeur : 0 un texte (a), 1 une expression (a), 2 f(... p ...) (a f, b p), 3 le résultat
+fn nl_where(p: ptr<P>, nb: ptr<NB>) {
+    var wk: u64 = nb[0].wk
+    var wa: u64 = nb[0].wa
+    var wb: u64 = nb[0].wb
+    if (wk == 0) {
+        put_ref(p, wa)
+    } else if (wk == 1) {
+        put_expr(p, wa)
+    } else if (wk == 2) {
+        put_ref(p, wa)
+        put_str(p, "(... ")
+        put_ref(p, wb)
+        put_str(p, " ...)")
+    } else {
+        put_str(p, "le résultat de ")
+        if (nb[0].ftest == 1) {
+            put_str(p, "test « ")
+            put_ref(p, nb[0].fname)
+            put_str(p, " »")
+        } else {
+            put_ref(p, nb[0].fname)
+        }
+    }
+}
+
+// nulls._Body.given : e va là où un wanted (ptr, slice) est voulu
+fn nl_given(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, wanted: u64, e: u64, known: u64) {
+    if (!nl_strict(p, wanted)) {
+        return
+    }
+    if (nl_zero(p, e)) {
+        var m: u64 = mark(p)
+        nl_where(p, nb)
+        put_str(p, " est un ")
+        put_ref(p, wanted)
+        put_str(p, ", jamais nul : 0 n'y va pas. Déclare-le ?")
+        if (kt_starts(p, wanted, "slice<")) {
+            var wl: u64 = wanted & 0xFFFFFF
+            put_str(p, "ptr<")
+            put_ref(p, sub_ref(wanted, 6, wl))
+        } else {
+            put_ref(p, wanted)
+        }
+        put_str(p, " (testé avant usage), ou garde une adresse alignée jamais lue (ptr<T>(align_of(T)))")
+        nl_fail(p, nb, m)
+    }
+    if (nl_nullable(p, nl_kind(p, l, nb, e, known))) {
+        var m2: u64 = mark(p)
+        put_expr(p, e)
+        put_str(p, " peut être nul et ")
+        nl_where(p, nb)
+        put_str(p, " est un ")
+        put_ref(p, wanted)
+        put_str(p, " : teste-le avant (if (")
+        put_expr(p, e)
+        put_str(p, " != 0) { ... })")
+        nl_fail(p, nb, m2)
+    }
+}
+
+// nulls._Body.indexed : base, la variable t (expr NIL) ou l'expression expr
+fn nl_indexed(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, t: u64, expr: u64, known: u64) {
+    var kind: u64 = NONE
+    if (expr == NIL) {
+        kind = nl_name_kind(p, nb, t, known)
+    } else {
+        kind = nl_kind(p, l, nb, expr, known)
+    }
+    if (!nl_nullable(p, kind)) {
+        return
+    }
+    var m: u64 = mark(p)
+    var plain: u64 = 0
+    if (expr == NIL) {
+        put_ref(p, t)
+        var tt: slice<u8> = text_of(p, t)
+        plain = 1
+        for (var j: u64 = 0; j < tt.len; j += 1) {
+            if (tt[j] == '.') {
+                plain = 0
+            }
+        }
+    } else {
+        put_expr(p, expr)
+    }
+    put_str(p, " peut être nul")
+    if (expr == NIL && nl_taken(p, nb[0].body, t, 1)) {
+        put_str(p, " (son adresse est prise : jamais tenu pour testé)")
+    }
+    put_str(p, " : ")
+    if (plain == 1) {
+        put_str(p, "teste-le avant : if (")
+        put_ref(p, t)
+        put_str(p, " != 0) { ... }, ou if (")
+        put_ref(p, t)
+        put_str(p, " == 0) { return ... }")
+    } else {
+        put_str(p, "range-le dans une variable et teste-la (un champ peut changer entre deux lectures)")
+    }
+    nl_fail(p, nb, m)
+}
+
+// nulls._Body.narrow : (connus si c tient, connus sinon) dans tw[0], tw[1]
+fn nl_narrow(p: ptr<P>, nb: ptr<NB>, c: u64, tw: ptr<u64>) {
+    tw[0] = NIL
+    tw[1] = NIL
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_COND) {
+        var op: slice<u8> = text_of(p, get(p, c, 2))
+        var eq: u64 = 2
+        if (word_is(op, "==")) {
+            eq = 1
+        }
+        if (word_is(op, "!=")) {
+            eq = 0
+        }
+        if (eq == 2) {
+            return
+        }
+        var side: u64 = NIL
+        if (nl_zero(p, get(p, c, 4))) {
+            side = get(p, c, 5)
+        } else if (nl_zero(p, get(p, c, 5))) {
+            side = get(p, c, 4)
+        }
+        if (side == NIL) {
+            return
+        }
+        if (get(p, side, 0) == N_CONVERT) {
+            side = get(p, side, 4)
+        }
+        if (get(p, side, 0) != N_NAME) {
+            return
+        }
+        var t: u64 = get(p, side, 2)
+        if (!nl_nullable(p, nb_var(p, nb, t)) || nl_taken(p, nb[0].body, t, 1)) {
+            return
+        }
+        var v: u64 = node(p, N_PAIR, 0, t, 0, NIL, 0, 0)
+        if (eq == 0) {
+            tw[0] = v
+        } else {
+            tw[1] = v
+        }
+        return
+    }
+    if (kd == N_BOOLOP) {
+        var a: [u64; 2]
+        var b: [u64; 2]
+        nl_narrow(p, nb, get(p, c, 4), &a[0])
+        nl_narrow(p, nb, get(p, c, 5), &b[0])
+        var op: slice<u8> = text_of(p, get(p, c, 2))
+        if (word_is(op, "&&")) {
+            tw[0] = ks_union(p, a[0], b[0])
+            tw[1] = ks_inter(p, a[1], b[1])
+        } else {
+            tw[0] = ks_inter(p, a[0], b[0])
+            tw[1] = ks_union(p, a[1], b[1])
+        }
+        return
+    }
+    if (kd == N_NOT) {
+        var x: [u64; 2]
+        nl_narrow(p, nb, get(p, c, 4), &x[0])
+        tw[0] = x[1]
+        tw[1] = x[0]
+    }
+}
+
+// nulls._Body.cond
+fn nl_cond(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, c: u64, known: u64) {
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_BOOLOP) {
+        nl_cond(p, l, nb, get(p, c, 4), known)
+        var tw: [u64; 2]
+        nl_narrow(p, nb, get(p, c, 4), &tw[0])
+        var op: slice<u8> = text_of(p, get(p, c, 2))
+        if (word_is(op, "&&")) {
+            nl_cond(p, l, nb, get(p, c, 5), ks_union(p, known, tw[0]))
+        } else {
+            nl_cond(p, l, nb, get(p, c, 5), ks_union(p, known, tw[1]))
+        }
+        return
+    }
+    if (kd == N_NOT) {
+        nl_cond(p, l, nb, get(p, c, 4), known)
+        return
+    }
+    if (kd == N_COND) {
+        nl_expr(p, l, nb, get(p, c, 4), known, 0)
+        nl_expr(p, l, nb, get(p, c, 5), known, 0)
+        return
+    }
+    nl_expr(p, l, nb, c, known, 0)
+}
+
+// nulls._Body.expr (chain : la suite de la liste aussi)
+fn nl_expr(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, e: u64, known: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        nl_one(p, l, nb, k, known)
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn nl_one(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, e: u64, known: u64) {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_INDEX) {
+        nl_indexed(p, l, nb, get(p, e, 2), NIL, known)
+        nl_expr(p, l, nb, get(p, e, 4), known, 0)
+        return
+    }
+    if (kd == N_CHAINED) {
+        nl_indexed(p, l, nb, NIL, get(p, e, 4), known)
+        nl_expr(p, l, nb, get(p, e, 4), known, 0)
+        nl_expr(p, l, nb, get(p, e, 5), known, 0)
+        return
+    }
+    if (kd == N_CONVERT && nl_strict(p, get(p, e, 2))) {
+        var arg: u64 = get(p, e, 4)
+        if (nl_nullable(p, nl_kind(p, l, nb, arg, known))) {
+            var m: u64 = mark(p)
+            put_ref(p, get(p, e, 2))
+            put_byte(p, '(')
+            put_expr(p, arg)
+            put_str(p, ") : ")
+            put_expr(p, arg)
+            put_str(p, " peut être nul, teste-le avant (if (")
+            put_expr(p, arg)
+            put_str(p, " != 0) { ... })")
+            nl_fail(p, nb, m)
+        }
+    }
+    if (kd == N_FNCALL) {
+        var sg: u64 = nl_sig(p, l, get(p, e, 2))
+        if (sg != NIL) {
+            var prm: u64 = get(p, sg, 4)
+            var a: u64 = get(p, e, 4)
+            while (prm != NIL && a != NIL) {
+                nb[0].wk = 2
+                nb[0].wa = get(p, e, 2)
+                nb[0].wb = get(p, prm, 2)
+                nl_given(p, l, nb, get(p, prm, 3), a, known)
+                prm = get(p, prm, 7)
+                a = get(p, a, 7)
+            }
+        }
+    }
+    if (kd == N_REF) {                         // une adresse : la base n'est pas lue
+        var tg: u64 = get(p, e, 4)
+        if (get(p, tg, 0) == N_INDEX) {
+            nl_indexed(p, l, nb, get(p, tg, 2), NIL, known)
+            nl_expr(p, l, nb, get(p, tg, 4), known, 0)
+        } else if (get(p, tg, 0) == N_CHAINED) {
+            nl_expr(p, l, nb, tg, known, 0)
+        }
+        return
+    }
+    if (kd == N_BOOLOP || kd == N_NOT || kd == N_COND) {
+        nl_cond(p, l, nb, e, known)
+        return
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        return
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            nl_expr(p, l, nb, get(p, e, fd), known, 0)
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            nl_expr(p, l, nb, get(p, e, fd), known, 1)
+        }
+    }
+}
+
+// nulls._Body.bind
+fn nl_bind(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, t: u64, value: u64, known: u64) -> u64 {
+    if (!nl_nullable(p, nb_var(p, nb, t)) || nl_taken(p, nb[0].body, t, 1)) {
+        return ks_without(p, known, t)
+    }
+    var have: u64 = nl_kind(p, l, nb, value, known)
+    if (nl_strict(p, have) && !nl_zero(p, value)) {
+        return ks_add(p, known, t)
+    }
+    return ks_without(p, known, t)
+}
+
+// nulls._breaks : un break de cette boucle (pas d'une boucle intérieure)
+fn nl_breaks(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_BREAK) {
+            return 1
+        }
+        if (kd == N_IF && (nl_breaks(p, get(p, k, 5)) || nl_breaks(p, get(p, k, 6)))) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (nl_breaks(p, get(p, am, 5))) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && nl_breaks(p, get(p, k, 4))) {
+            return 1
+        }
+        if (kd == N_CFOR && nl_breaks(p, get(p, k, 6))) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// nulls._Body.loop : step, le pas d'un for (lu après le corps)
+fn nl_loop(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, known: u64, body: u64, step: u64, c: u64, first: u64) -> u64 {
+    var entry: u64 = ks_minus_assigned(p, known, body)
+    if (step != NIL) {
+        entry = ks_minus_assigned(p, entry, step)
+    }
+    var tw: [u64; 2]
+    tw[0] = NIL
+    tw[1] = NIL
+    if (c != NIL) {
+        nl_narrow(p, nb, c, &tw[0])
+    }
+    if (c != NIL && first == 1) {
+        nl_cond(p, l, nb, c, entry)
+    }
+    var inside: u64 = entry
+    if (first == 1) {
+        inside = ks_union(p, entry, tw[0])
+    }
+    var after: u64 = nl_block(p, l, nb, body, inside)
+    if (step != NIL && after != NONE) {
+        nl_stmt(p, l, nb, step, after)
+    }
+    if (c != NIL && first == 0) {
+        nl_cond(p, l, nb, c, entry)
+    }
+    if (nl_breaks(p, body)) {
+        return entry
+    }
+    return ks_union(p, entry, tw[1])
+}
+
+fn nl_block(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, head: u64, known: u64) -> u64 {
+    var kn: u64 = known
+    var k: u64 = head
+    while (k != NIL) {
+        if (kn == NONE) {
+            if (get(p, k, 0) == N_LABEL) {
+                kn = NIL
+                kn = nl_stmt(p, l, nb, k, kn)
+            }
+        } else {
+            kn = nl_stmt(p, l, nb, k, kn)
+        }
+        k = get(p, k, 7)
+    }
+    return kn
+}
+
+fn nl_stmt(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, x: u64, known: u64) -> u64 {
+    if (get(p, x, 1) != 0) {
+        nb[0].line = get(p, x, 1)
+    }
+    var kd: u64 = get(p, x, 0)
+    if (kd == N_VARDECL) {
+        var name: u64 = get(p, x, 2)
+        nb[0].kinds = node(p, N_PAIR, 0, name, get(p, x, 3), nb[0].kinds, 0, 0)
+        var init: u64 = get(p, x, 4)
+        if (init == NIL) {
+            return ks_without(p, known, name)
+        }
+        nl_expr(p, l, nb, init, known, 0)
+        nb[0].wk = 0
+        nb[0].wa = name
+        nb[0].wb = 0
+        nl_given(p, l, nb, get(p, x, 3), init, known)
+        return nl_bind(p, l, nb, name, init, known)
+    }
+    if (kd == N_ASSIGN) {
+        var target: u64 = get(p, x, 4)
+        var value: u64 = get(p, x, 5)
+        var op: slice<u8> = text_of(p, get(p, x, 2))
+        nl_expr(p, l, nb, value, known, 0)
+        if (get(p, target, 0) == N_VALUES) {
+            var out: u64 = known
+            var it: u64 = get(p, target, 4)
+            while (it != NIL) {
+                if (get(p, it, 0) != N_NAME) {
+                    nl_expr(p, l, nb, it, known, 0)
+                } else {
+                    out = ks_without(p, out, get(p, it, 2))
+                }
+                it = get(p, it, 7)
+            }
+            return out
+        }
+        if (get(p, target, 0) != N_NAME || op.len != 0) {
+            nl_expr(p, l, nb, target, known, 0)
+        }
+        if (op.len == 0) {
+            nb[0].wk = 1
+            nb[0].wa = target
+            nb[0].wb = 0
+            nl_given(p, l, nb, nl_kind(p, l, nb, target, NIL), value, known)
+        }
+        if (get(p, target, 0) == N_NAME) {
+            var tt: slice<u8> = text_of(p, get(p, target, 2))
+            var dotted: u64 = 0
+            for (var j: u64 = 0; j < tt.len; j += 1) {
+                if (tt[j] == '.') {
+                    dotted = 1
+                }
+            }
+            if (dotted == 0) {
+                if (op.len == 0) {
+                    return nl_bind(p, l, nb, get(p, target, 2), value, known)
+                }
+                return ks_without(p, known, get(p, target, 2))
+            }
+        }
+        return known
+    }
+    if (kd == N_CALLSTMT) {
+        var call: u64 = get(p, x, 4)
+        nl_expr(p, l, nb, call, known, 0)
+        if (get(p, call, 0) == N_FNCALL) {
+            var sg: u64 = nl_sig(p, l, get(p, call, 2))
+            if (sg != NIL && get(p, sg, 3) != NONE) {
+                var rt: slice<u8> = text_of(p, get(p, sg, 3))
+                if (word_is(rt, "noreturn")) {
+                    return NONE
+                }
+            }
+        }
+        return known
+    }
+    if (kd == N_RETURN) {
+        var value: u64 = get(p, x, 4)
+        if (value != NIL) {
+            nl_expr(p, l, nb, value, known, 0)
+            if (get(p, value, 0) != N_VALUES) {
+                nb[0].wk = 3
+                nb[0].wa = 0
+                nb[0].wb = 0
+                nl_given(p, l, nb, nb[0].ret, value, known)
+            }
+        }
+        return NONE
+    }
+    if (kd == N_IF) {
+        if ((get(p, x, 3) & 4) != 0) {
+            return nl_block(p, l, nb, get(p, x, 5), known)
+        }
+        var c: u64 = get(p, x, 4)
+        nl_cond(p, l, nb, c, known)
+        var tw: [u64; 2]
+        nl_narrow(p, nb, c, &tw[0])
+        var a: u64 = nl_block(p, l, nb, get(p, x, 5), ks_union(p, known, tw[0]))
+        var b: u64 = nl_block(p, l, nb, get(p, x, 6), ks_union(p, known, tw[1]))
+        return ks_meet(p, a, b)
+    }
+    if (kd == N_WHILE) {
+        return nl_loop(p, l, nb, known, get(p, x, 5), NIL, get(p, x, 4), 1)
+    }
+    if (kd == N_LOOP) {
+        return nl_loop(p, l, nb, known, get(p, x, 5), NIL, get(p, x, 4), 0)
+    }
+    if (kd == N_FOR) {
+        var after: u64 = known
+        if (get(p, x, 2) != NIL) {
+            after = nl_stmt(p, l, nb, get(p, x, 2), known)
+        }
+        if (after == NONE) {
+            return NONE
+        }
+        return nl_loop(p, l, nb, after, get(p, x, 6), get(p, x, 5), get(p, x, 4), 1)
+    }
+    if (kd == N_FOREACH) {
+        nl_expr(p, l, nb, get(p, x, 4), known, 0)
+        nl_expr(p, l, nb, get(p, x, 5), known, 0)
+        return nl_loop(p, l, nb, known, get(p, x, 6), NIL, NIL, 1)
+    }
+    if (kd == N_MATCH) {
+        nl_expr(p, l, nb, get(p, x, 4), known, 0)
+        var am: u64 = get(p, x, 5)
+        if (am == NIL) {
+            return known
+        }
+        var out: u64 = NONE
+        var first: u64 = 1
+        while (am != NIL) {
+            var end: u64 = nl_block(p, l, nb, get(p, am, 5), known)
+            if (first == 1) {
+                out = end
+            } else {
+                out = ks_meet(p, out, end)
+            }
+            first = 0
+            am = get(p, am, 7)
+        }
+        return out
+    }
+    if (kd == N_CFOR) {
+        return nl_block(p, l, nb, get(p, x, 6), ks_minus_assigned(p, known, get(p, x, 6)))
+    }
+    if (kd == N_SCOPE) {
+        return nl_block(p, l, nb, get(p, x, 4), known)
+    }
+    if (kd == N_DEFER) {
+        nl_block(p, l, nb, get(p, x, 4), NIL)
+        return known
+    }
+    if (kd == N_BREAK || kd == N_CONTINUE || kd == N_GOTO) {
+        return NONE
+    }
+    if (kd == N_LABEL) {
+        return NIL
+    }
+    if (kd == N_INSTR) {
+        var mt: slice<u8> = text_of(p, get(p, x, 2))
+        if (word_is(mt, "ud2") || word_is(mt, "jmp") || word_is(mt, "ret") || word_is(mt, "brk")) {
+            return NONE
+        }
+        var out2: u64 = known
+        var op2: u64 = get(p, x, 4)
+        while (op2 != NIL) {
+            if (get(p, op2, 0) == N_NAME) {
+                out2 = ks_without(p, out2, get(p, op2, 2))
+            }
+            op2 = get(p, op2, 7)
+        }
+        return out2
+    }
+    if (kd == N_CLET) {
+        return known
+    }
+    nl_expr(p, l, nb, x, known, 0)
+    return known
+}
+
+// ?ptr<T> écrit ptr<T> (nulls._erase_text), dans un texte de type
+fn nl_erased(p: ptr<P>, k: u64) -> u64 {
+    if (k == NONE || k == NIL) {
+        return k
+    }
+    var t: slice<u8> = text_of(p, k)
+    var has: u64 = 0
+    for (var j: u64 = 0; j + 4 < t.len; j += 1) {
+        if (t[j] == '?' && t[j + 1] == 'p' && t[j + 2] == 't' && t[j + 3] == 'r' && t[j + 4] == '<') {
+            has = 1
+        }
+    }
+    if (has == 0) {
+        return k
+    }
+    var start: u64 = k >> 24
+    var len: u64 = k & 0xFFFFFF
+    var m: u64 = mark(p)
+    for (var i: u64 = 0; i < len; i += 1) {
+        var tx: slice<u8> = vec_slice(u8, &p[0].text)
+        var c: u8 = tx[start + i]
+        var skip: u64 = 0
+        if (c == '?' && i + 4 < len) {
+            if (tx[start + i + 1] == 'p' && tx[start + i + 2] == 't' && tx[start + i + 3] == 'r' && tx[start + i + 4] == '<') {
+                skip = 1
+            }
+        }
+        if (skip == 0) {
+            put_byte(p, c)
+        }
+    }
+    return since(p, m)
+}
+
+// chaque type écrit dans ces nœuds : ?ptr< ôté
+fn nl_erase(p: ptr<P>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL || kd == N_PARAM || kd == N_FUNCTION || kd == N_GLOBAL) {
+            set(p, k, 3, nl_erased(p, get(p, k, 3)))
+        }
+        if (kd == N_CONVERT) {
+            set(p, k, 2, nl_erased(p, get(p, k, 2)))
+        }
+        if (kd == N_CLET && get(p, k, 5) != NONE) {
+            set(p, k, 5, nl_erased(p, get(p, k, 5)))
+        }
+        if (kd == N_FUNCTION) {
+            nl_erase(p, get(p, k, 4), 1)
+            nl_erase(p, get(p, k, 5), 1)
+        }
+        if (kd == N_STRUCT) {
+            nl_erase(p, get(p, k, 4), 1)
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                nl_erase(p, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                nl_erase(p, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_FOREACH || kd == N_CFOR) {
+            nl_erase(p, get(p, k, 6), 1)
+        }
+        if (kd == N_SCOPE || kd == N_DEFER) {
+            nl_erase(p, get(p, k, 4), 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// un ?ptr< dans un type du programme (nulls._mentions, sur les types)
+fn nl_mentions(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var kt: u64 = NONE
+        if (kd == N_VARDECL || kd == N_PARAM || kd == N_FUNCTION || kd == N_GLOBAL) {
+            kt = get(p, k, 3)
+        }
+        if (kd == N_CONVERT) {
+            kt = get(p, k, 2)
+        }
+        if (kt != NONE && kt != NIL && nl_erased(p, kt) != kt) {
+            return 1
+        }
+        if (kd == N_FUNCTION && (nl_mentions(p, get(p, k, 4), 1) || nl_mentions(p, get(p, k, 5), 1))) {
+            return 1
+        }
+        if (kd == N_STRUCT && nl_mentions(p, get(p, k, 4), 1)) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (nl_mentions(p, get(p, k, fd), 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (nl_mentions(p, get(p, k, fd), 1)) {
+                    return 1
+                }
+            }
+        }
+        if ((kd == N_FOREACH || kd == N_CFOR) && nl_mentions(p, get(p, k, 6), 1)) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && nl_mentions(p, get(p, k, 4), 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// nulls.check : chaque fonction et chaque test, puis ?ptr<T> écrit ptr<T>
+fn nulls_all(p: ptr<P>, l: ptr<L>) {
+    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+    var ss: slice<u64> = vec_slice(u64, &p[0].structs)
+    var any: u64 = 0
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (nl_mentions(p, fs[j], 0)) {
+            any = 1
+        }
+    }
+    for (var j: u64 = 0; j < gs.len; j += 1) {
+        if (nl_mentions(p, gs[j], 0)) {
+            any = 1
+        }
+    }
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        if (nl_mentions(p, ss[j], 0)) {
+            any = 1
+        }
+    }
+    for (var i: u64 = 0; i < l[0].exs.len; i += 1) {
+        if (nl_mentions(p, vget(&l[0].exs, i), 0)) {
+            any = 1
+        }
+    }
+    for (var i: u64 = 0; i < l[0].tst.len; i += 1) {
+        if (nl_mentions(p, get(p, vget(&l[0].tst, i), 5), 1)) {
+            any = 1
+        }
+    }
+    if (any == 0) {
+        return
+    }
+    var outside: u64 = NIL                     // les globales scalaires
+    for (var j: u64 = 0; j < gs.len; j += 1) {
+        if (get(p, gs[j], 4) == NONE) {
+            outside = node(p, N_PAIR, 0, get(p, gs[j], 2), get(p, gs[j], 3), outside, 0, 0)
+        }
+    }
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        var nb: NB
+        nb.fname = get(p, fs[j], 2)
+        nb.ftest = 0
+        nb.ret = get(p, fs[j], 3)
+        nb.kinds = outside
+        var pr: u64 = get(p, fs[j], 4)
+        while (pr != NIL) {
+            nb.kinds = node(p, N_PAIR, 0, get(p, pr, 2), get(p, pr, 3), nb.kinds, 0, 0)
+            pr = get(p, pr, 7)
+        }
+        nb.body = get(p, fs[j], 5)
+        nb.line = 0
+        nl_block(p, l, &nb, nb.body, NIL)
+    }
+    for (var i: u64 = 0; i < l[0].tst.len; i += 1) {
+        var tn: u64 = vget(&l[0].tst, i)
+        var nt: NB
+        nt.fname = get(p, tn, 2)
+        nt.ftest = 1
+        nt.ret = NONE
+        nt.kinds = outside
+        nt.body = get(p, tn, 5)
+        nt.line = 0
+        nl_block(p, l, &nt, nt.body, NIL)
+    }
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        nl_erase(p, fs[j], 0)
+    }
+    for (var j: u64 = 0; j < gs.len; j += 1) {
+        nl_erase(p, gs[j], 0)
+    }
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        nl_erase(p, ss[j], 0)
+    }
+    for (var i: u64 = 0; i < l[0].exs.len; i += 1) {
+        nl_erase(p, vget(&l[0].exs, i), 0)
+    }
+    for (var i: u64 = 0; i < l[0].tst.len; i += 1) {
+        nl_erase(p, get(p, vget(&l[0].tst, i), 5), 1)
+    }
+}
+
 // comptime N = v (parser.settle) : un nombre, visible jusqu'à la fin du bloc ; l'instruction s'en va
 fn clet_value(p: ptr<P>, k: u64) -> u64 {
     var v: u64 = fold_consts(p, get(p, k, 4))
@@ -14478,6 +15674,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     ld.ns = 0
     var main_tk: slice<u64> = p.tk
     var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
+    nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     defer_all(&p)                              // defer.rewrite : avant toute autre passe
     instantiate_all(&p, &ld, km)
     annotate_matches(&p, &ld)
