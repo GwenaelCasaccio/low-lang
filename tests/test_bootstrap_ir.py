@@ -124,7 +124,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     x86/defers.cl: defer in functions written in instructions, copied before the written ret;
     nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>;
     unsafe.cl: unsafe { }, @unsafe, @trusted, @safety(ptr) with no raw operation outside: nothing in the IR;
-    x86/atomics.cl: atomic_load / store / add / swap, fence, pause; an index temporary held to the end."""
+    atomics.cl: atomic_load / store / add / swap, fence, pause (x86: lock, an index temporary held to the end;
+    aarch64: LSE, the address alone in a register)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
