@@ -12797,6 +12797,9 @@ fn a_call(c: ptr<C>, call: u64) {
     var p: ptr<P> = c[0].p
     a_forget(c, NONE)
     var g: u64 = fn_index(c[0].m, p, get(p, call, 2))
+    if (g == NONE) {                           // syscall, ou une fonction inconnue (l'erreur de Python)
+        unsupported("un appel d'une fonction hors du module")
+    }
     extern_call_checked(p, c[0].m, g)
     var args: u64 = get(p, call, 4)
     var pend_dest: [u64; 8]
@@ -15138,6 +15141,7 @@ fn arg_is(a: ptr<u8>, word: slice<u8>) -> bool {
 // gls (avec leur module, NONE pour celles du fichier), celles de ses imports fusionnées après
 struct L {
     lib: u64                // --lib : le dossier de la bibliothèque (un texte, / au bout), ou NONE
+    a64: u64                // 1 : la cible aarch64, connue avant les imports (variants.select)
     gen: Vec<u64>           // les structs et unions génériques (leurs instances sont faites à l'usage)
     made: u64               // les instances faites
     fns: Vec<u64>
@@ -15437,10 +15441,108 @@ fn same_signature(p: ptr<P>, a: u64, b: u64) -> bool {
 }
 
 // le fichier que p vient de lire (son chemin path) : ses imports lus, puis sa liste fusionnée
+// fn f() for x86_64 : les variantes de la fonction, ou NIL
+fn variant_of(p: ptr<P>, f: u64) -> u64 {
+    var k: u64 = p[0].only
+    while (k != NIL) {
+        if (get(p, k, 2) == get(p, f, 6)) {
+            return get(p, k, 3)
+        }
+        k = get(p, k, 7)
+    }
+    return NIL
+}
+
+// 1 : une variante pour la cible, -1 : pour l'autre, 0 : sans for (variants._score, sans les cœurs)
+fn variant_score(p: ptr<P>, f: u64, a64: u64) -> u64 {
+    var v: u64 = variant_of(p, f)
+    if (v == NIL) {
+        return 0
+    }
+    var out: u64 = 0 - 1
+    while (v != NIL) {
+        var w: slice<u8> = text_of(p, get(p, v, 2))
+        if ((a64 == 1 && word_is(w, "aarch64")) || (a64 == 0 && word_is(w, "x86_64"))) {
+            out = 1
+        }
+        v = get(p, v, 7)
+    }
+    return out
+}
+
+// variants.select : pour chaque nom, la définition que la cible compile
+fn select_variants(p: ptr<P>, l: ptr<L>) {
+    if (p[0].only == NIL) {
+        return
+    }
+    var k: u64 = p[0].only
+    while (k != NIL) {
+        var v: u64 = get(p, k, 3)
+        var seen: u64 = 0
+        while (v != NIL) {
+            var w: slice<u8> = text_of(p, get(p, v, 2))
+            var bit: u64 = 0
+            if (word_is(w, "x86_64")) {
+                bit = 1
+            } else if (word_is(w, "aarch64")) {
+                bit = 2
+            } else {
+                unsupported("une variante pour un cœur (fn f() for golden_cove), ou un nom inconnu")
+            }
+            if ((seen & bit) != 0) {
+                unsupported("deux fois la même cible dans un for")
+            }
+            seen = seen | bit
+            v = get(p, v, 7)
+        }
+        k = get(p, k, 7)
+    }
+    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    var keep: Vec<u64>
+    vec_init(u64, &keep)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        var name: u64 = get(p, fs[j], 2)
+        var variants: u64 = 0
+        var generic: u64 = 0
+        var best: u64 = NONE                   // le premier au meilleur score
+        var bscore: u64 = 0 - 2
+        for (var i: u64 = 0; i < fs.len; i += 1) {
+            if (same_text(p, get(p, fs[i], 2), name)) {
+                var sc: u64 = variant_score(p, fs[i], l[0].a64)
+                if (sc == 0) {
+                    generic += 1
+                } else {
+                    variants += 1
+                }
+                if (!same_signature(p, fs[i], fs[j])) {
+                    unsupported("des variantes de signatures différentes")
+                }
+                if (((sc + 2) & 0xFF) > ((bscore + 2) & 0xFF)) {
+                    bscore = sc
+                    best = i
+                }
+            }
+        }
+        if (generic > 1 && variants > 0) {
+            unsupported("une fonction définie deux fois sans for")
+        }
+        if (variants == 0 || (best == j && bscore != 0 - 1)) {
+            vec_push_or_exit(u64, &keep, &p[0].heap, fs[j])
+        }
+    }
+    var ks: slice<u64> = vec_slice(u64, &keep)
+    for (var j: u64 = 0; j < ks.len; j += 1) {
+        fs[j] = ks[j]
+    }
+    p[0].functions.len = ks.len
+    p[0].only = NIL
+}
+
 fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     if (p[0].impls.len + p[0].interfaces.len + p[0].schedules.len != 0) {
         unsupported("des interfaces ou des schedules")
     }
+    select_variants(p, l)
     var ens: slice<u64> = vec_slice(u64, &p[0].enums)
     for (var j: u64 = 0; j < ens.len; j += 1) {    // modules._merge : ceux des imports après
         vec_push_or_exit(u64, &l[0].ens, &p[0].heap, ens[j])
@@ -16577,6 +16679,26 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.gen)
     ld.nm = 0
     ld.ns = 0
+    ld.a64 = 0                                 // la cible : --target, sinon la ligne `target` du fichier
+    if (p.target != NONE) {
+        var t0: slice<u8> = text_of(&p, p.target)
+        if (word_is(t0, "aarch64")) {
+            ld.a64 = 1
+        }
+    }
+    var written: u64 = ld.a64
+    var na0: u64 = u64(argc)
+    for (var k0: u64 = 2; k0 + 1 < na0; k0 += 1) {
+        if (arg_is(argv[k0], "--target")) {
+            ld.a64 = 0
+            if (arg_is(argv[k0 + 1], "aarch64")) {
+                ld.a64 = 1
+            }
+            if (p.target != NONE && ld.a64 != written) {   // target.resolve : l'erreur de Python
+                unsupported("--target contraire à la ligne target du fichier")
+            }
+        }
+    }
     var main_tk: slice<u64> = p.tk
     var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>

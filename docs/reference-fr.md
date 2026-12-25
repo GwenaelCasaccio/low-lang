@@ -8509,6 +8509,10 @@ i64. x86-64 : le `mov` d'un load ou d'un store relaxed / release marqué `atomic
 jamais replié par `folds.fold_copies`. aarch64 : LSE (`ldadd*`, `swp*`, `ldapr`, `ldar`, `stlr`,
 `dmb`, `yield`), l'adresse seule dans un registre. Refusés : `cas` (un bool), `rc_inc`, `rc_dec`,
 `lock(m[i]) { }`.
+`fn f() for x86_64` / `for aarch64` (`variants.select`) : pour chaque nom, la variante de la cible,
+sinon la définition sans `for`. Refusés : une variante pour un cœur (`for golden_cove`), des
+signatures différentes, `--target` contraire à la ligne `target` du fichier, l'appel d'une fonction
+inconnue (`syscall` compris, pas encore) : sur aarch64, il était abaissé en `bl` sans un mot.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

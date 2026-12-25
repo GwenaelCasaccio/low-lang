@@ -125,7 +125,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>;
     unsafe.cl: unsafe { }, @unsafe, @trusted, @safety(ptr) with no raw operation outside: nothing in the IR;
     atomics.cl: atomic_load / store / add / swap, fence, pause (x86: lock, an index temporary held to the end;
-    aarch64: LSE, the address alone in a register)."""
+    aarch64: LSE, the address alone in a register);
+    variants.cl: fn f() for x86_64 / for aarch64, the target's definition kept (variants.select)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
