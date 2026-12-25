@@ -1561,13 +1561,22 @@ fn defer_same(p: ptr<P>, e: u64, exits: u64) -> bool {
     return 0
 }
 
+// return tail f(x) : le mode tail (pas inline ni noinline, au même champ)
+fn tail_call(p: ptr<P>, e: u64) -> bool {
+    if (get(p, e, 0) != N_FNCALL || get(p, e, 3) == 0) {
+        return 0
+    }
+    var mt: slice<u8> = text_of(p, get(p, e, 3))
+    return word_is(mt, "tail")
+}
+
 fn defer_ret(p: ptr<P>, fnode: u64, st: u64, scopes: u64) -> u64 {
     var exits: u64 = defer_unwind(p, scopes, 0)
     if (exits == NIL) {
         return st
     }
     var v: u64 = get(p, st, 4)
-    if (v != NIL && get(p, v, 0) == N_FNCALL && get(p, v, 3) != 0) {
+    if (v != NIL && tail_call(p, v)) {
         refuse_line(p, get(p, st, 1), "return tail sous un defer : le defer devrait passer après l'appel, qui ne revient pas")
     }
     if (v == NIL) {
