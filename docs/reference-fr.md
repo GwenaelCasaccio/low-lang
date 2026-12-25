@@ -8522,6 +8522,11 @@ que rax, rcx et r11 sur x86 : un cadre seulement pour des variables en mémoire.
 `break` ou `continue`, la suite n'est pas compilée. Refusés : une condition que les const ne
 décident pas (une variable, un type, `size_of`), une fonction générique, un comptime local ou un
 `defer` dans la branche.
+Les `bool` (variables, paramètres, résultats) : un octet, 0 ou 1, comme un `u8`, jamais étendu sur
+aarch64 (`normalize`). Écrits de 0, 1, d'un bool ou de l'appel d'une fonction bool ; lus par
+`if (b)`, `b == 1`, `b != 0`, passés à un paramètre bool, rendus. Refusés : `b = x < y` (`setcc`,
+puis `boolflags.py`, pas encore), un bool dans un calcul ou converti, un type qui en contient un
+(`ptr<bool>`, un champ, une globale).
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
