@@ -146,6 +146,9 @@ struct P {
     extra: u64              // une seconde table (nœud, valeur) : options d'un for, longueur d'un paramètre, -> r: { }
     impls: Vec<u64>
     uarch: u64              // uarch golden_cove, ou NONE
+    sized: u64              // ir.cl : l'instruction dont les expressions ont un size_of (exprs.fold_constant)
+    fn_sized: u64           // ir.cl : des size_of remplacés dans la fonction
+    known_ifs: u64          // ir.cl : des if de test connu (exprs._decided)
     // une variable par bloc (scopes.py) : les noms pris dans la fonction, ceux visibles, les renommés
     taken: Vec<u64>
     visible: Vec<u64>       // des noms, et NONE pour chaque bloc ouvert

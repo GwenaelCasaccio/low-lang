@@ -114,7 +114,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     statements before the match, a declaration as an assignment, and the dispatch: one table per copy
     on x86-64, the same table on aarch64; break, return, && in the test, while (1)); goto.cl: goto (v) [...]
     to labels (no live ranges: on x86-64 every variable overlaps the others, pos=-1; on aarch64 one
-    register each in declaration order), with a call, in a loop (dispatch=1)."""
+    register each in declaration order), with a call, in a loop (dispatch=1); sizes.cl: size_of(T) and
+    align_of(T) as numbers, n * 1 and x + 0 folded in their statement, blocks included."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

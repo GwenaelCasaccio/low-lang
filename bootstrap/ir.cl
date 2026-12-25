@@ -760,6 +760,160 @@ fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64, module: u64) {
     write_str(w, ")\n")
 }
 
+// size_of(T), align_of(T) (exprs.size_and_align) : un entier, un pointeur, f32, f64 ou une struct
+fn size_align(p: ptr<P>, kind: u64, want_align: bool) -> u64 {
+    var st: u64 = struct_named(p, kind)
+    if (st != NONE) {
+        if (!want_align) {
+            return struct_size(p, st)
+        }
+        var align: u64 = 1
+        var fl: u64 = get(p, st, 4)
+        while (fl != NIL) {
+            var sz: u64 = field_size(p, get(p, fl, 3))
+            if (sz > align) {
+                align = sz
+            }
+            fl = get(p, fl, 7)
+        }
+        return align
+    }
+    var b: u64 = int_bits(p, kind)
+    if (b != 0) {
+        return b >> 3
+    }
+    var k: slice<u8> = text_of(p, kind)
+    if (word_is(k, "f32")) {
+        return 4
+    }
+    if (word_is(k, "f64") || word_is(k, "ptr")) {
+        return 8
+    }
+    if (word_is(k, "bool")) {
+        return 1
+    }
+    unsupported("size_of d'un type hors des entiers, des pointeurs et des structs")
+    return 0
+}
+
+fn is_size_call(p: ptr<P>, e: u64) -> bool {
+    if (get(p, e, 0) != N_FNCALL) {
+        return 0
+    }
+    var nm: slice<u8> = text_of(p, get(p, e, 2))
+    return word_is(nm, "size_of") || word_is(nm, "align_of")
+}
+
+// un size_of(T) ou align_of(T) dans cette expression
+fn size_in(p: ptr<P>, e: u64) -> bool {
+    if (e == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (is_size_call(p, e)) {
+        return 1
+    }
+    if (kd == N_FNCALL || kd == N_VALUES) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            if (size_in(p, a)) {
+                return 1
+            }
+            a = get(p, a, 7)
+        }
+        return 0
+    }
+    if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP || kd == N_RANGE) {
+        return size_in(p, get(p, e, 4)) || size_in(p, get(p, e, 5))
+    }
+    if (kd == N_NOT || kd == N_CONVERT || kd == N_INDEX || kd == N_REF) {
+        return size_in(p, get(p, e, 4))
+    }
+    if (kd == N_CHAINED) {
+        return size_in(p, get(p, e, 4)) || size_in(p, get(p, e, 5))
+    }
+    return 0
+}
+
+// un test que exprs._known_test décide : deux nombres comparés
+fn known_test(p: ptr<P>, e: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_COND) {
+        return get(p, get(p, e, 4), 0) == N_IMM && get(p, e, 5) != NIL && get(p, get(p, e, 5), 0) == N_IMM
+    }
+    if (kd == N_NOT) {
+        return known_test(p, get(p, e, 4))
+    }
+    if (kd == N_BOOLOP) {
+        return known_test(p, get(p, e, 4)) || known_test(p, get(p, e, 5))
+    }
+    return 0
+}
+
+// exprs.fold_constant sur deux nombres dont l'un vient d'un size_of : + - * / % << >> & |, les
+// opérandes et le résultat de 0 à 2^63 ; sinon l'opération reste
+fn sized_op(p: ptr<P>, e: u64, op: slice<u8>, lhs: u64, rhs: u64) -> u64 {
+    var a: u64 = get(p, lhs, 2)
+    var b: u64 = get(p, rhs, 2)
+    var r: u64 = 0
+    var ok: bool = 0
+    if (get(p, lhs, 3) == 0 && get(p, rhs, 3) == 0 && (a >> 63) == 0 && (b >> 63) == 0) {
+        ok = 1
+    }
+    if (ok) {
+        if (word_is(op, "+")) {
+            r = a + b
+        } else if (word_is(op, "-")) {
+            ok = 0
+            if (a >= b) {
+                ok = 1
+            }
+            r = a - b
+        } else if (word_is(op, "*")) {
+            ok = 1
+            if (b != 0 && a > (0x7FFFFFFFFFFFFFFF / b)) {
+                ok = 0
+            }
+            r = a * b
+        } else if (word_is(op, "/")) {
+            ok = 0
+            if (b != 0) {
+                ok = 1
+                r = a / b
+            }
+        } else if (word_is(op, "%")) {
+            ok = 0
+            if (b != 0) {
+                ok = 1
+                r = a % b
+            }
+        } else if (word_is(op, "<<")) {
+            ok = 0
+            if (b < 64 && (a == 0 || (b < 63 && (a >> (63 - b)) == 0))) {
+                ok = 1
+                r = a << b
+            }
+        } else if (word_is(op, ">>")) {
+            r = 0
+            if (b < 64) {
+                r = a >> b
+            }
+        } else if (word_is(op, "&")) {
+            r = a & b
+        } else if (word_is(op, "|")) {
+            r = a | b
+        } else {
+            ok = 0
+        }
+    }
+    if (ok && (r >> 63) == 0) {
+        var out: u64 = imm_node(p, r, 0)
+        set(p, out, 6, 1)
+        return out
+    }
+    return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), 0, lhs, rhs, 0)
+}
+
 fn fold_consts(p: ptr<P>, e: u64) -> u64 {
     var kd: u64 = get(p, e, 0)
     if (kd == N_NAME) {                        // une const entière : son nombre (comptime._operand)
@@ -784,6 +938,20 @@ fn fold_consts(p: ptr<P>, e: u64) -> u64 {
     if (kd == N_INDEX) {
         return node(p, N_INDEX, get(p, e, 1), get(p, e, 2), get(p, e, 3), fold_consts(p, get(p, e, 4)), 0, 0)
     }
+    if (is_size_call(p, e)) {                  // exprs.fold_sizes : un nombre
+        var ty: u64 = get(p, e, 4)
+        if (ty == NIL || get(p, ty, 7) != NIL || get(p, ty, 0) != N_NAME) {
+            unsupported("size_of d'autre chose qu'un nom de type")
+        }
+        if (p[0].sized == 0) {
+            unsupported("size_of dans une instruction hors du premier jalon")
+        }
+        p[0].fn_sized += 1
+        var sname: slice<u8> = text_of(p, get(p, e, 2))
+        var sv: u64 = imm_node(p, size_align(p, get(p, ty, 2), word_is(sname, "align_of")), 0)
+        set(p, sv, 6, 1)                       // venu d'un size_of : exprs.fold_constant seulement
+        return sv
+    }
     if (kd == N_FNCALL) {                      // comptime : les arguments
         var args: u64 = NIL
         var a: u64 = get(p, e, 4)
@@ -802,6 +970,19 @@ fn fold_consts(p: ptr<P>, e: u64) -> u64 {
     var lhs: u64 = fold_consts(p, get(p, e, 4))
     var rhs: u64 = fold_consts(p, get(p, e, 5))
     var op: slice<u8> = text_of(p, get(p, e, 2))
+    if (p[0].sized > 0 && get(p, rhs, 0) == N_IMM && get(p, rhs, 3) == 0) {
+        // exprs.fold_constant : n * 1, x << 0, x - 0, x + 0 : la gauche seule
+        var rv: u64 = get(p, rhs, 2)
+        if ((word_is(op, "*") && rv == 1) || (rv == 0 && (word_is(op, "<<") || word_is(op, ">>") || word_is(op, "-") || word_is(op, "+")))) {
+            if (get(p, lhs, 0) == N_IMM) {     // fait après le parseur : plus replié comme une constante
+                set(p, lhs, 6, 1)
+            }
+            return lhs
+        }
+    }
+    if (get(p, lhs, 0) == N_IMM && get(p, rhs, 0) == N_IMM && (get(p, lhs, 6) == 1 || get(p, rhs, 6) == 1)) {
+        return sized_op(p, e, op, lhs, rhs)
+    }
     if (get(p, lhs, 0) == N_IMM && get(p, rhs, 0) == N_IMM && plain_op(op)) {
         var neg: u64 = get(p, lhs, 3) | get(p, rhs, 3)
         var by_zero: u64 = 0
@@ -912,10 +1093,54 @@ fn move_expects(p: ptr<P>, from: u64, to: u64) {
     }
 }
 
+// les expressions propres d'une instruction (sans ses blocs) ont un size_of : exprs.fold_sizes
+// replie alors les constantes de toute l'instruction, ses blocs compris
+fn own_size(p: ptr<P>, k: u64) -> bool {
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_ASSIGN) {
+        return size_in(p, get(p, k, 4)) || size_in(p, get(p, k, 5))
+    }
+    if (kd == N_IF || kd == N_WHILE || kd == N_LOOP || kd == N_VARDECL || kd == N_RETURN) {
+        return size_in(p, get(p, k, 4))
+    }
+    if (kd == N_CALLSTMT || kd == N_GOTO) {
+        return size_in(p, get(p, k, 4))
+    }
+    if (kd == N_MATCH) {
+        if (size_in(p, get(p, k, 4))) {
+            return 1
+        }
+        var am: u64 = get(p, k, 5)
+        while (am != NIL) {
+            var x: u64 = get(p, am, 4)
+            while (x != NIL) {
+                if (size_in(p, x)) {
+                    return 1
+                }
+                x = get(p, x, 7)
+            }
+            am = get(p, am, 7)
+        }
+    }
+    if (kd == N_FOR) {
+        var init: u64 = get(p, k, 2)
+        var step: u64 = get(p, k, 5)
+        if (size_in(p, get(p, k, 4)) || (init != NIL && own_size(p, init)) || (step != NIL && own_size(p, step))) {
+            unsupported("size_of dans l'en-tête d'un for")
+        }
+    }
+    return 0
+}
+
 fn front_block(p: ptr<P>, head: u64) -> u64 {
     var k: u64 = head
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
+        var own: u64 = 0
+        if (own_size(p, k)) {
+            own = 1
+            p[0].sized += 1
+        }
         if (kd == N_WHILE) {
             var thr: u64 = 0                   // @threaded (2, 1) : chaque bras recopie le dispatch
             if (get(p, k, 2) == 2 && get(p, k, 3) == 1) {
@@ -936,6 +1161,7 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
                 set(p, k, 4, wc)
                 set(p, k, 5, front_block(p, get(p, k, 5)))
                 set(p, k, 6, NIL)
+                p[0].sized -= own
                 k = get(p, k, 7)
                 continue
             }
@@ -966,6 +1192,9 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
             continue
         } else if (kd == N_IF) {
             set(p, k, 4, fold_consts(p, get(p, k, 4)))
+            if (known_test(p, get(p, k, 4))) {
+                p[0].known_ifs += 1
+            }
             set(p, k, 5, front_block(p, get(p, k, 5)))
             set(p, k, 6, front_block(p, get(p, k, 6)))
         } else if (kd == N_LOOP) {
@@ -1031,6 +1260,7 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
         } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_INSTR && kd != N_LABEL) {
             unsupported("une instruction hors du premier jalon")
         }
+        p[0].sized -= own
         k = get(p, k, 7)
     }
     return head
@@ -9344,7 +9574,13 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     if (get(p, f, 3) != NONE) {
         m[0].has_ret[j] = 1
     }
+    p[0].sized = 0
+    p[0].fn_sized = 0
+    p[0].known_ifs = 0
     var body: u64 = front_block(p, get(p, f, 5))
+    if (p[0].fn_sized > 0 && p[0].known_ifs > 0) {
+        unsupported("un if décidé par une taille (exprs._decided)")
+    }
     if (raw_fn(p, f, body)) {                  // écrite : ni types, ni hoisting
         set(p, f, 5, body)
         return

@@ -8462,6 +8462,10 @@ une boucle. Une fonction qui en contient n'a pas de durées de vie (`live_ranges
 x86-64 toutes ses variables se chevauchent, traversent chaque appel, sans position (`pos=-1`) ; sur
 aarch64 chacune prend un registre dans l'ordre des déclarations (`declare`, sans `fn.shared`).
 `labels H = [...] else d` (la table absolue partagée) reste refusé.
+`size_of(T)` et `align_of(T)` (un entier, un pointeur, `bool`, `f32`, `f64`, une struct) deviennent
+des nombres (`exprs.fold_sizes`) ; l'instruction qui en contient replie ses constantes, ses blocs
+compris (`n * 1`, `x << 0`, `x + 0` : la gauche seule). Refusés : dans l'en-tête d'un `for`, et une
+fonction qui en a et dont un `if` compare deux nombres (`exprs._decided` le déciderait).
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
