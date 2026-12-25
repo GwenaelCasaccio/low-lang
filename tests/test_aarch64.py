@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import codegen, fuzz, parser, sema, testing
-from cpu_lang.ir import Program
+from cpu_lang.ir import Program, RegOp
 from cpu_lang.target import AARCH64, TARGETS, X86_64, TargetError, select
 from cpu_lang.uarch import NEOVERSE_N2
 
@@ -552,3 +552,87 @@ def test_no_udiv_by_a_constant(tmp_path: Path) -> None:
     outcomes, _, _ = testing.run(path, target="aarch64")
     assert outcomes
     assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
+
+
+KEPT_ACROSS_CALL = """struct S {
+    a: u64
+    b: u64
+}
+
+fn g(x: u64) -> u64 {
+    return x + 1
+}
+
+fn f(p: ptr<S>, k: u64) {
+    p[k].b = 0 - (p[k].b + (g(p[k].a) >> 3) * p[k].a)
+}
+
+test "kept" {
+    var buf: [u64; 4]
+    buf[2] = 10
+    buf[3] = 5
+    f(ptr<S>(u64(&buf[0])), 1)
+    assert(buf[3] == 0 - 15)
+}
+"""
+
+
+def test_an_address_kept_by_the_arguments_is_forgotten_after_the_call() -> None:
+    """#792: p[k].a computed as an argument keeps p + k*16 in x9; the call may write x9, so p[k].b
+    after it computes its address again instead of reading [x9, #8]."""
+    program, diags = sema.analyze(parser.parse(KEPT_ACROSS_CALL), target=AARCH64)
+    assert not diags, diags
+    body = next(f for f in program.functions if f.name == "f").body
+    instrs = [i for i in body if hasattr(i, "operands")]
+    after = instrs[[i.mnemonic for i in instrs].index("bl") + 1 :]
+    first = next(
+        i for i in after if RegOp("x9") in i.operands or any(getattr(o, "base", None) == "x9" for o in i.operands)
+    )
+    assert first.operands[0] == RegOp("x9") and first.mnemonic != "str", first.source  # written before it is read
+
+
+@needs_qemu
+def test_an_address_kept_across_a_call_runs_under_qemu(tmp_path: Path) -> None:
+    path = tmp_path / "a.cl"
+    path.write_text(KEPT_ACROSS_CALL)
+    for target in ("aarch64", "x86_64"):
+        outcomes, diags, _ = testing.run(path, target=target)
+        assert not diags and outcomes and all(o.ok for o in outcomes), (target, outcomes)
+
+
+FAR_FIELD = (
+    "struct W {\n"
+    + "".join(f"    f{i}: u64\n" for i in range(4200))
+    + """}
+
+fn put(s: ptr<W>, g: u64) {
+    s[g].f4100 = 5
+    s[g].f4099 = s[g].f1 + s[g].f4100
+}
+
+test "far" {
+    var buf: [u64; 4200]
+    buf[1] = 7
+    put(ptr<W>(u64(&buf[0])), 0)
+    assert(buf[4100] == 5)
+    assert(buf[4099] == 12)
+}
+"""
+)
+
+
+def test_a_field_past_32_kib_gets_its_address_in_a_register() -> None:
+    """#794: ldr holds 4095 accesses (32760 bytes for 8); f4100 is at 32800, so the address goes in
+    a register of its own (add #32768, add #32) and the access is [x11]."""
+    text = _asm(FAR_FIELD)
+    put = text[text.index("put:") :]
+    assert "#32768" in put and "#32800]" not in put, put[:600]
+
+
+@needs_qemu
+def test_a_field_past_32_kib_runs_under_qemu(tmp_path: Path) -> None:
+    path = tmp_path / "a.cl"
+    path.write_text(FAR_FIELD)
+    for target in ("aarch64", "x86_64"):
+        outcomes, diags, _ = testing.run(path, target=target)
+        assert not diags and outcomes and all(o.ok for o in outcomes), (target, outcomes)
