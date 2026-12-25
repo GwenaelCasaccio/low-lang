@@ -1,7 +1,8 @@
 // ?ptr<T> (nulls.check) : testé avant usage (if, while, &&, ||, !, un return), puis un ptr<T>
 
 fn f1(p: ?ptr<u64>) -> u64 {
-    var q: ?ptr<u64> = p
+    var q: ?ptr<u64> = 0
+    q = p
     if (q != 0) {
         return q[0]
     }

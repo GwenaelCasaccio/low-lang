@@ -1710,6 +1710,322 @@ fn defer_all(p: ptr<P>) {
     }
 }
 
+// --- views.py : un pointeur qui ne nomme qu'une place d'un autre (var e: ptr<f32> = ptr<f32>(u64(p) + 16),
+// var d: ptr<u64> = p, &p[i]) est replié dans les accès par Python (views.fold, views.aliases sur
+// aarch64) : pas encore ici, refusé plutôt qu'abaissé autrement (_candidates, un sur-ensemble)
+
+// ptr<T>, T un nombre (views._scalar)
+fn scalar_ptr(p: ptr<P>, kind: u64) -> bool {
+    var el: u64 = ptr_elem(p, kind)
+    if (el == NONE) {
+        return 0
+    }
+    if (int_bits(p, el) != 0) {
+        return 1
+    }
+    var et: slice<u8> = text_of(p, el)
+    return word_is(et, "f32") || word_is(et, "f64") || word_is(et, "bool")
+}
+
+// combien de fois t est écrit dans ces instructions (views._candidates : une déclaration avec valeur 1,
+// sans valeur ou sur un paramètre 2, une affectation 1)
+fn vw_writes(p: ptr<P>, e: u64, t: u64, param: u64, chain: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), t)) {
+            if (get(p, k, 4) != NIL && param == 0) {
+                n += 1
+            } else {
+                n += 2
+            }
+        }
+        if (kd == N_ASSIGN) {
+            var tg: u64 = get(p, k, 4)
+            if (get(p, tg, 0) == N_NAME && same_text(p, get(p, tg, 2), t)) {
+                n += 1
+            }
+            if (get(p, tg, 0) == N_VALUES) {
+                var it: u64 = get(p, tg, 4)
+                while (it != NIL) {
+                    if (get(p, it, 0) == N_NAME && same_text(p, get(p, it, 2), t)) {
+                        n += 1
+                    }
+                    it = get(p, it, 7)
+                }
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                n += vw_writes(p, get(p, k, fd), t, param, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                n += vw_writes(p, get(p, k, fd), t, param, 1)
+            }
+        }
+        if (kd == N_FOREACH) {
+            n += vw_writes(p, get(p, k, 6), t, param, 1)
+        }
+        if (chain == 0) {
+            return n
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+// &t quelque part (exprs.address_taken)
+fn vw_addressed(p: ptr<P>, e: u64, t: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_REF && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), t)) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (vw_addressed(p, get(p, k, fd), t, 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (vw_addressed(p, get(p, k, fd), t, 1)) {
+                    return 1
+                }
+            }
+        }
+        if ((kd == N_FOREACH || kd == N_CFOR) && vw_addressed(p, get(p, k, 6), t, 1)) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && vw_addressed(p, get(p, k, 4), t, 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// le type de t : la dernière déclaration (dans tout le corps), sinon le paramètre ; NONE
+fn vw_kind(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
+    var found: u64 = NONE
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), t)) {
+            found = get(p, k, 3)
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            var inner: u64 = NONE
+            if (((rr >> fd) & 1) != 0) {
+                inner = vw_kind(p, get(p, k, fd), t, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                inner = vw_kind(p, get(p, k, fd), t, 1)
+            }
+            if (inner != NONE) {
+                found = inner
+            }
+        }
+        if (chain == 0) {
+            return found
+        }
+        k = get(p, k, 7)
+    }
+    return found
+}
+
+fn vw_param(p: ptr<P>, f: u64, t: u64) -> u64 {
+    var pr: u64 = get(p, f, 4)
+    while (pr != NIL) {
+        if (same_text(p, get(p, pr, 2), t)) {
+            return pr
+        }
+        pr = get(p, pr, 7)
+    }
+    return NIL
+}
+
+// t écrit une fois, jamais par &t, déclaré au niveau du corps ou paramètre : fixed & top
+fn vw_fixed_top(p: ptr<P>, f: u64, body: u64, t: u64) -> bool {
+    var prm: u64 = vw_param(p, f, t)
+    var isp: u64 = 0
+    if (prm != NIL) {
+        isp = 1
+    }
+    var w: u64 = isp + vw_writes(p, body, t, isp, 1)
+    if (w != 1 || vw_addressed(p, body, t, 1)) {
+        return 0
+    }
+    if (isp == 1) {
+        return 1
+    }
+    var k: u64 = body
+    while (k != NIL) {
+        if (get(p, k, 0) == N_VARDECL && same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn vw_kind_of(p: ptr<P>, f: u64, body: u64, t: u64) -> u64 {
+    var kd: u64 = vw_kind(p, body, t, 1)
+    if (kd != NONE) {
+        return kd
+    }
+    var prm: u64 = vw_param(p, f, t)
+    if (prm != NIL) {
+        return get(p, prm, 3)
+    }
+    return NONE
+}
+
+// u64(p) dans une suite de BinOp : le nom p (views._integers), NONE s'il n'y en a pas un seul
+fn vw_root(p: ptr<P>, e: u64, count: ptr<u64>) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_CONVERT && get(p, get(p, e, 4), 0) == N_NAME) {
+        var ct: slice<u8> = text_of(p, get(p, e, 2))
+        if (word_is(ct, "u64")) {
+            count[0] += 1
+            return get(p, get(p, e, 4), 2)
+        }
+    }
+    if (kd == N_BINOP) {
+        var a: u64 = vw_root(p, get(p, e, 4), count)
+        var b: u64 = vw_root(p, get(p, e, 5), count)
+        if (a != NONE) {
+            return a
+        }
+        return b
+    }
+    return NONE
+}
+
+// une déclaration que views._view lirait comme root + index * scale + disp : refusée
+fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64) {
+    var kind: u64 = get(p, k, 3)
+    var init: u64 = get(p, k, 4)
+    if (init == NIL || !scalar_ptr(p, kind)) {
+        return
+    }
+    if (!vw_fixed_top_any(p, f, body, get(p, k, 2))) {
+        return
+    }
+    if (get(p, init, 0) == N_CONVERT && same_text(p, get(p, init, 2), kind)) {
+        init = get(p, init, 4)
+    }
+    var root: u64 = NONE
+    var ik: u64 = get(p, init, 0)
+    if (ik == N_NAME) {
+        root = get(p, init, 2)
+    } else if (ik == N_REF && get(p, get(p, init, 4), 0) == N_INDEX && get(p, get(p, init, 4), 3) == NONE) {
+        root = get(p, get(p, init, 4), 2)
+    } else {
+        var count: u64 = 0
+        root = vw_root(p, init, &count)
+        if (count != 1) {
+            return
+        }
+    }
+    if (root == NONE || !scalar_ptr(p, vw_kind_of(p, f, body, root))) {
+        return
+    }
+    if (!vw_fixed_top(p, f, body, root)) {
+        return
+    }
+    if (a64 == 0 && vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
+        return                                 // (aarch64 : views.aliases la fond quand même)
+    }
+    unsupported("un pointeur qui ne nomme qu'une place d'un autre (views.py) : pas encore")
+}
+
+// t lue ailleurs que comme base d'un accès t[i] (views._Uses.refused : le nom seul)
+fn vw_bare(p: ptr<P>, e: u64, t: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME && same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (vw_bare(p, get(p, k, fd), t, 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (vw_bare(p, get(p, k, fd), t, 1)) {
+                    return 1
+                }
+            }
+        }
+        if ((kd == N_FOREACH || kd == N_CFOR) && vw_bare(p, get(p, k, 6), t, 1)) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && vw_bare(p, get(p, k, 4), t, 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// la vue elle-même : écrite une fois, jamais par &, où qu'elle soit déclarée (fixed)
+fn vw_fixed_top_any(p: ptr<P>, f: u64, body: u64, t: u64) -> bool {
+    if (vw_param(p, f, t) != NIL) {
+        return 0
+    }
+    if (vw_writes(p, body, t, 0, 1) != 1) {
+        return 0
+    }
+    return !vw_addressed(p, body, t, 1)
+}
+
+fn vw_scan(p: ptr<P>, f: u64, body: u64, e: u64, chain: u64, a64: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            vw_decl(p, f, body, k, a64)
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                vw_scan(p, f, body, get(p, k, fd), 0, a64)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                vw_scan(p, f, body, get(p, k, fd), 1, a64)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
 // --- ?ptr<T> (nulls.py) : testé avant usage, puis un ptr<T> partout -------------------------------
 // Les ensembles de variables testées non nulles : une chaîne de N_PAIR (a nom, c suivant), NIL vide ;
 // NONE : un point que rien n'atteint (le None de nulls._Body.block).
@@ -1861,43 +2177,6 @@ fn ks_minus_assigned(p: ptr<P>, s: u64, body: u64) -> u64 {
         k = get(p, k, 4)
     }
     return out
-}
-
-// &t quelque part (nulls._taken : un store par là peut remettre 0)
-fn nl_taken(p: ptr<P>, e: u64, t: u64, chain: u64) -> bool {
-    var k: u64 = e
-    while (k != NIL && k != NONE) {
-        var kd: u64 = get(p, k, 0)
-        if (kd == N_REF && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), t)) {
-            return 1
-        }
-        var rr: u64 = child_roles(kd)
-        if (rr == NONE) {
-            rr = 0
-        }
-        for (var fd: u64 = 2; fd < 7; fd += 1) {
-            if (((rr >> fd) & 1) != 0) {
-                if (nl_taken(p, get(p, k, fd), t, 0)) {
-                    return 1
-                }
-            } else if (((rr >> (fd + 8)) & 1) != 0) {
-                if (nl_taken(p, get(p, k, fd), t, 1)) {
-                    return 1
-                }
-            }
-        }
-        if ((kd == N_FOREACH || kd == N_CFOR) && nl_taken(p, get(p, k, 6), t, 1)) {
-            return 1
-        }
-        if ((kd == N_SCOPE || kd == N_DEFER) && nl_taken(p, get(p, k, 4), t, 1)) {
-            return 1
-        }
-        if (chain == 0) {
-            return 0
-        }
-        k = get(p, k, 7)
-    }
-    return 0
 }
 
 // --- les types ---------------------------------------------------------------------------------
@@ -2229,7 +2508,7 @@ fn nl_indexed(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, t: u64, expr: u64, known: u64) 
         put_expr(p, expr)
     }
     put_str(p, " peut être nul")
-    if (expr == NIL && nl_taken(p, nb[0].body, t, 1)) {
+    if (expr == NIL && vw_addressed(p, nb[0].body, t, 1)) {
         put_str(p, " (son adresse est prise : jamais tenu pour testé)")
     }
     put_str(p, " : ")
@@ -2278,7 +2557,7 @@ fn nl_narrow(p: ptr<P>, nb: ptr<NB>, c: u64, tw: ptr<u64>) {
             return
         }
         var t: u64 = get(p, side, 2)
-        if (!nl_nullable(p, nb_var(p, nb, t)) || nl_taken(p, nb[0].body, t, 1)) {
+        if (!nl_nullable(p, nb_var(p, nb, t)) || vw_addressed(p, nb[0].body, t, 1)) {
             return
         }
         var v: u64 = node(p, N_PAIR, 0, t, 0, NIL, 0, 0)
@@ -2423,7 +2702,7 @@ fn nl_one(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, e: u64, known: u64) {
 
 // nulls._Body.bind
 fn nl_bind(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, t: u64, value: u64, known: u64) -> u64 {
-    if (!nl_nullable(p, nb_var(p, nb, t)) || nl_taken(p, nb[0].body, t, 1)) {
+    if (!nl_nullable(p, nb_var(p, nb, t)) || vw_addressed(p, nb[0].body, t, 1)) {
         return ks_without(p, known, t)
     }
     var have: u64 = nl_kind(p, l, nb, value, known)
@@ -11535,6 +11814,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     kinds_collect(p, &hs, body)
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
+    vw_scan(p, f, body, body, 1, m[0].a64)     // views.fold : pas encore
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
 }
 

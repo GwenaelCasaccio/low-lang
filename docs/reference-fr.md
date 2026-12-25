@@ -8496,6 +8496,10 @@ Refusé : un corps avec une instruction qu'`ir.cl` ne copie pas encore (for each
 (`if (p != 0)`, `while`, `&&`, `||`, `!`, un `return` plus tôt, une variable dont l'adresse est prise
 jamais tenue pour testée), puis écrit `ptr<T>` partout ; ses erreurs écrites comme Python
 (`FICHIER:L:1: erreur: ...`), et 0 donné à un `ptr<T>` aussi, dès qu'un `?ptr` est écrit quelque part.
+Refusé aussi : un pointeur qui ne nomme qu'une place d'un autre (`var d: ptr<u64> = p`,
+`var d: ptr<u64> = &p[i]`, `var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)`, chacun écrit une fois) :
+Python le replie dans les accès (`views.fold`, `views.aliases` sur aarch64), pas encore `ir.cl`. Sur x86-64, un
+tel pointeur lu aussi comme une valeur (`d == p`, `g(d)`) n'est pas replié (`views._Uses`) : abaissé.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
