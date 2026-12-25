@@ -1,12 +1,13 @@
 """The semantic analysis of cpu-lang written in cpu-lang 0 (bootstrap/ir.cl, #251): the IR of
 `cpu-lang ir`, byte for byte. First milestone: functions on integers (u8..u64, i8..i64, conversions;
 parameters, variables, + - * / % & | ^ << >>, if / else, while, for, break, continue, return, calls to the
-module's functions, pointers p[i]), on x86-64 and on aarch64 (`--target aarch64`); anything else is
-refused (exit code 3), never lowered differently."""
+module's functions, pointers p[i], functions written in instructions), on x86-64 and on aarch64
+(`--target aarch64`); anything else is refused (exit code 3), never lowered differently."""
 
 from __future__ import annotations
 
 import random
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,11 +15,14 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from cpu_lang import isa
 from cpu_lang.cli import app
 from cpu_lang.target import AARCH64, X86_64
 
 ROOT = Path(__file__).parent.parent
 FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir").glob("*.cl"))
+# x86-64: the same files, and its own (instructions written by hand)
+X86_FILES = FILES + sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "x86").glob("*.cl"))
 # aarch64: the same files, and its own
 A64_FILES = FILES + sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "aarch64").glob("*.cl"))
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
@@ -95,12 +99,17 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     of a p[i] (the dividend loaded into rax, a 64-bit divisor read in place, a narrow one extended into a
     temporary; rax and rdx taken before the addresses, #755); externs.cl: externs (a call writes every
     caller-saved register, its label is a C symbol, the names listed after the globals, the file's
-    first; the same extern in an imported module once, #756)."""
+    first; the same extern in an imported module once, #756); profiles.cl: @branch (taken, pattern) in
+    the BranchInfo of the jump, signed comparisons, a signed and an unsigned variable compared (a
+    warning, before the IR, as the warnings of every function: sorted by line); x86/asm.cl: functions
+    written in instructions (parameters and variables pinned to registers, vectors, vzeroupper before
+    ret when ymm is used, an implicit ret), the warnings of _Fn.track (a register read before it is
+    written, a callee-saved register written without being saved)."""
     runner = _build(tmp_path, target)
-    for path in FILES:
+    for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)
-        assert got.stdout.decode() == _want(path), path.name
+        assert got.stderr.decode() + got.stdout.decode() == _want(path), path.name
 
 
 @needs_cc
@@ -123,7 +132,7 @@ def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
     for path in A64_FILES:
         got = subprocess.run([*x86_ir, str(path), "--target", "aarch64"], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)
-        assert got.stdout.decode() == _want(path, "--target", "aarch64"), path.name
+        assert got.stderr.decode() + got.stdout.decode() == _want(path, "--target", "aarch64"), path.name
 
 
 OPS = ["+", "-", "*", "&", "|", "^", "<<", ">>"]
@@ -219,7 +228,7 @@ def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], ta
             assert got.stderr.startswith(b"ir : "), got.stderr
             continue
         assert got.returncode == 0, (seed, got.stderr)
-        assert got.stdout.decode() == res.output, seed
+        assert got.stderr.decode() + got.stdout.decode() == res.output, seed
         lowered += 1
     assert lowered >= 30
 
@@ -233,3 +242,28 @@ def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> N
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr
     assert got.stdout == b""
+
+
+_GPR = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] + [f"r{i}" for i in range(8, 16)]
+_SEM_BITS = [
+    *("dest_written", "dest_read", "writes_flags", "reads_flags", "zero_idiom"),
+    *("ones_idiom", "address_only", "branch", "src_written"),
+]
+
+
+def _sem_code(sem: isa.Semantics) -> int:
+    code = sum(1 << k for k, name in enumerate(_SEM_BITS) if getattr(sem, name))
+    code |= sum(1 << (9 + a) for a in sem.arity)
+    code |= sum(1 << (16 + _GPR.index(r)) for r in sem.implicit_reads)
+    return code | sum(1 << (32 + _GPR.index(r)) for r in sem.implicit_writes)
+
+
+def test_the_instruction_table_of_ir_cl_is_isa_s() -> None:
+    """isa_table() in ir.cl: isa.TABLE written out (mnemonic=hex bits, in any order), what x_instr and raw_track
+    read for an instruction written by hand. Regenerate it from here when isa.TABLE changes."""
+    want = {m: f"{_sem_code(sem):x}" for m, sem in isa.TABLE.items() if " " not in m}
+    source = (ROOT / "bootstrap" / "ir.cl").read_text()
+    match = re.search(r'fn isa_table\(\) -> slice<u8> \{\n    return "([^"]*)"', source)
+    assert match is not None
+    got = dict(entry.split("=") for entry in match.group(1).split(",") if entry)
+    assert got == want  # the order does not matter (the conditional jumps come from a set)
