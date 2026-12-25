@@ -8517,6 +8517,11 @@ inconnue : sur aarch64, elle était abaissée en `bl` sans un mot.
 variables entières, dans les registres du noyau (x86 : rax, rdi, rsi, rdx, r10, r8, r9, puis
 `syscall` ; aarch64 : x8, x0..x5, puis `svc #0`), `reads=[...]` sur l'instruction. Le noyau n'écrit
 que rax, rcx et r11 sur x86 : un cadre seulement pour des variables en mémoire.
+`comptime if` (`comptime.decide`) : la condition, des comparaisons de const entières liées par
+`&&`, `||` et `!`, choisit la branche, qui reste seule à sa place ; si elle finit par `return`,
+`break` ou `continue`, la suite n'est pas compilée. Refusés : une condition que les const ne
+décident pas (une variable, un type, `size_of`), une fonction générique, un comptime local ou un
+`defer` dans la branche.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

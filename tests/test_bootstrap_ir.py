@@ -127,7 +127,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     atomics.cl: atomic_load / store / add / swap, fence, pause (x86: lock, an index temporary held to the end;
     aarch64: LSE, the address alone in a register);
     variants.cl: fn f() for x86_64 / for aarch64, the target's definition kept (variants.select);
-    syscall.cl: the syscall builtin, its arguments in the kernel's registers, reads=[...]."""
+    syscall.cl: the syscall builtin, its arguments in the kernel's registers, reads=[...];
+    comptime_if.cl: comptime if decided by the consts, the chosen branch alone (comptime.decide)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

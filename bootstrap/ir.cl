@@ -1703,6 +1703,191 @@ fn defer_block(p: ptr<P>, fnode: u64, head: u64, outer: u64, loop: u64) -> u64 {
     return out
 }
 
+// --- comptime.decide : comptime if (c) { } décidé par les const, sa branche seule reste ----------
+
+// un côté d'une condition comptime : son nombre (valeur, négatif) ; sinon refusé (un type aussi)
+fn ct_number(p: ptr<P>, e: u64, neg: ptr<u64>) -> u64 {
+    var v: u64 = fold_consts(p, e)
+    if (get(p, v, 0) != N_IMM) {
+        unsupported("comptime if : une condition que les const ne décident pas")
+    }
+    neg[0] = get(p, v, 3)
+    return get(p, v, 2)
+}
+
+// a < b sur des nombres signés ou non (comptime : des entiers Python)
+fn ct_less(a: u64, an: u64, b: u64, bn: u64) -> bool {
+    if (an != bn) {
+        return an == 1
+    }
+    if (an == 1) {
+        return i64(a) < i64(b)
+    }
+    return a < b
+}
+
+fn ct_holds(p: ptr<P>, c: u64) -> bool {
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_NOT) {
+        return !ct_holds(p, get(p, c, 4))
+    }
+    if (kd == N_BOOLOP) {
+        var op: slice<u8> = text_of(p, get(p, c, 2))
+        var l: bool = ct_holds(p, get(p, c, 4))
+        if (word_is(op, "&&")) {
+            if (!l) {
+                return 0
+            }
+            return ct_holds(p, get(p, c, 5))
+        }
+        if (l) {
+            return 1
+        }
+        return ct_holds(p, get(p, c, 5))
+    }
+    if (kd != N_COND) {
+        unsupported("comptime if : une condition d'une autre forme")
+    }
+    var lhs: u64 = get(p, c, 4)
+    var rhs: u64 = get(p, c, 5)
+    var an: u64 = 0
+    var bn: u64 = 0
+    var a: u64 = ct_number(p, lhs, &an)
+    var b: u64 = ct_number(p, rhs, &bn)
+    var op: slice<u8> = text_of(p, get(p, c, 2))
+    var eq: bool = 0
+    if (a == b && an == bn) {
+        eq = 1
+    }
+    if (word_is(op, "==")) {
+        return eq
+    }
+    if (word_is(op, "!=")) {
+        return !eq
+    }
+    if (word_is(op, "<")) {
+        return ct_less(a, an, b, bn)
+    }
+    if (word_is(op, ">")) {
+        return ct_less(b, bn, a, an)
+    }
+    if (word_is(op, "<=")) {
+        return !ct_less(b, bn, a, an)
+    }
+    return !ct_less(a, an, b, bn)
+}
+
+// une instruction qui finit la branche : ce qui suit n'est pas compilé (comptime._leaves)
+fn ct_leaves(p: ptr<P>, st: u64) -> bool {
+    var kd: u64 = get(p, st, 0)
+    return kd == N_RETURN || kd == N_BREAK || kd == N_CONTINUE
+}
+
+fn ct_block(p: ptr<P>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF && get(p, k, 3) == 2) {
+            var branch: u64 = get(p, k, 6)
+            if (ct_holds(p, get(p, k, 4))) {
+                branch = get(p, k, 5)
+            }
+            branch = ct_block(p, branch)
+            var b: u64 = branch
+            var last: u64 = NIL
+            while (b != NIL) {
+                if (get(p, b, 0) == N_CLET || get(p, b, 0) == N_DEFER) {
+                    unsupported("comptime if : un comptime local ou un defer dans la branche")
+                }
+                last = b
+                b = get(p, b, 7)
+            }
+            out = append(p, out, branch)
+            if (last != NIL && ct_leaves(p, last)) {
+                var r: u64 = next
+                while (r != NIL) {
+                    if (get(p, r, 0) == N_MODE || get(p, r, 0) == N_OPTMODE) {
+                        unsupported("comptime if : une branche qui sort avant la fin d'un mode")
+                    }
+                    r = get(p, r, 7)
+                }
+                return out
+            }
+            k = next
+            continue
+        }
+        if (kd == N_IF) {
+            set(p, k, 5, ct_block(p, get(p, k, 5)))
+            set(p, k, 6, ct_block(p, get(p, k, 6)))
+        } else if (kd == N_WHILE || kd == N_LOOP) {
+            set(p, k, 5, ct_block(p, get(p, k, 5)))
+        } else if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
+            set(p, k, 6, ct_block(p, get(p, k, 6)))
+        } else if (kd == N_SCOPE || kd == N_DEFER) {
+            set(p, k, 4, ct_block(p, get(p, k, 4)))
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                set(p, am, 5, ct_block(p, get(p, am, 5)))
+                am = get(p, am, 7)
+            }
+        }
+        out = append(p, out, k)
+        k = next
+    }
+    return out
+}
+
+fn ct_scan(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF && (get(p, k, 3) == 2 || ct_scan(p, get(p, k, 5)) || ct_scan(p, get(p, k, 6)))) {
+            return 1
+        }
+        if ((kd == N_WHILE || kd == N_LOOP) && ct_scan(p, get(p, k, 5))) {
+            return 1
+        }
+        if ((kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) && ct_scan(p, get(p, k, 6))) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && ct_scan(p, get(p, k, 4))) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (ct_scan(p, get(p, am, 5))) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// comptime.decide : avant toute autre passe (parser.expand_module)
+fn comptime_all(p: ptr<P>) {
+    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (ct_scan(p, get(p, fs[j], 5))) {
+            var prm: u64 = get(p, fs[j], 4)
+            while (prm != NIL) {
+                if (get(p, prm, 4) != 0) {
+                    unsupported("comptime if dans une fonction générique")
+                }
+                prm = get(p, prm, 7)
+            }
+            set(p, fs[j], 5, ct_block(p, get(p, fs[j], 5)))
+        }
+    }
+}
+
 // defer.rewrite : chaque fonction avec ses defers copiés avant les sorties
 fn defer_all(p: ptr<P>) {
     var fs: slice<u64> = vec_slice(u64, &p[0].functions)
@@ -16869,6 +17054,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     var main_tk: slice<u64> = p.tk
     var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
+    comptime_all(&p)                           // comptime.decide : la branche choisie seule
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     defer_all(&p)                              // defer.rewrite : avant toute autre passe
     instantiate_all(&p, &ld, km)
