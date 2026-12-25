@@ -8536,12 +8536,14 @@ les fonctions et nomment le fichier dans leurs erreurs.
 tableaux const `.LstrN` (`comptime._literals`), même dans les fonctions jamais atteintes ; une chaîne
 lue par une fonction abaissée reste refusée. Sous `@safety(ptr)`, seuls comptent comme bruts les
 appels que `unsafes.py` compte : `slice(p, n)`, une fonction `@unsafe`, une fonction dont un
-paramètre `ptr` porte un contrat.
+paramètre `ptr` porte un contrat ; `p[0]`, `a[i]` d'un tableau (local ou global) et `&x` ne sont
+pas bruts, `p[i]` d'un pointeur l'est.
 Un tableau global lu par une fonction lui donne un pointeur du même nom, posé à l'entrée
 (`comptime._with_globals` : `lea G, [G]`, `adrp` + `add :lo12:G` sur aarch64) ; `G` donné à une
 fonction, son adresse dans le registre de l'argument ; `&G`, le pointeur ; une chaîne, l'adresse de
-son `.LstrN`. Sur x86, un tableau lu seulement à des indices constants (`views.globals_at` :
-`[rip + G + k]`) est refusé, pas encore écrit.
+son `.LstrN`. Sur x86, un tableau lu seulement à des indices constants est lu sans son pointeur
+(`views.globals_at`) : `T[k]` devient `u64@&T[8k]`, à `[rip + T + 8k]`. `&p[i]` est l'adresse de
+l'élément (`lea [p + i*8]`, `add x9, p, i, lsl #3`).
 `&f`, `f` une fonction, est son adresse (`lea [rip + f]`, `adrp` + `add :lo12:f`) ; un type
 `fn(...)` est une adresse de 64 bits sans signe. Un appel par une variable `fn` est refusé.
 `&x`, `x` une variable entière, la met dans sa case du cadre (`lea [rsp + k]`, `add x29, #k`) :
