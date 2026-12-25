@@ -8473,6 +8473,11 @@ l'union sans tag (deux variantes, une seule valeur, pointeur, slice, bool ou enu
 `enums._with_niche`), l'union par valeur dans une variable, le bras de `match` qui lit une variante
 qu'il ne traite pas (une erreur pour sema), et sur x86-64 deux variantes d'une même base lues dans
 une instruction (`exprs.Lowerer.mem_types` charge la même adresse avec le type de la dernière).
+`struct Pair(comptime T: type)` et `union Maybe(comptime T: type)` : chaque `Pair<u32>` écrit dans un
+type (paramètres, variables, conversions, résultats, globales, champs, `size_of`) devient l'instance
+`Pair__u32`, faite une fois, ses champs substitués (`generics._union_instances`), le plus intérieur
+d'abord (`ptr<Box<Pair<u8>>>`). Refusés : un paramètre numérique (`comptime N: u64`), un nom générique
+sans ses types, un argument qui n'est pas un type, plus de 64 instances.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

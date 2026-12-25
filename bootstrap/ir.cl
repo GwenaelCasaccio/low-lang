@@ -1513,7 +1513,7 @@ fn struct_named(p: ptr<P>, name: u64) -> u64 {
 }
 
 // enums._with_niche : deux variantes, une seule valeur, un pointeur, une slice, un bool ou une enum
-fn union_niche(p: ptr<P>, st: u64) -> bool {
+fn union_niche(p: ptr<P>, st: u64, uname: u64) -> bool {
     var payload: u64 = get(p, get(p, st, 4), 7)
     if (payload == NIL || get(p, payload, 7) != NIL) {
         return 0
@@ -1521,7 +1521,7 @@ fn union_niche(p: ptr<P>, st: u64) -> bool {
     var nvar: u64 = 0
     var ens: slice<u64> = vec_slice(u64, &p[0].enums)
     for (var j: u64 = 0; j < ens.len; j += 1) {
-        if (get(p, ens[j], 5) != NONE && same_text(p, get(p, ens[j], 5), get(p, st, 2))) {
+        if (get(p, ens[j], 5) != NONE && same_text(p, get(p, ens[j], 5), uname)) {
             var vr: u64 = get(p, ens[j], 4)
             while (vr != NIL) {
                 nvar += 1
@@ -12393,6 +12393,8 @@ fn arg_is(a: ptr<u8>, word: slice<u8>) -> bool {
 // gls (avec leur module, NONE pour celles du fichier), celles de ses imports fusionnées après
 struct L {
     lib: u64                // --lib : le dossier de la bibliothèque (un texte, / au bout), ou NONE
+    gen: Vec<u64>           // les structs et unions génériques (leurs instances sont faites à l'usage)
+    made: u64               // les instances faites
     fns: Vec<u64>
     fmod: Vec<u64>
     gls: Vec<u64>
@@ -12716,10 +12718,18 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     vec_init(u64, &own_s)
     var ss: slice<u64> = vec_slice(u64, &p[0].structs)
     for (var j: u64 = 0; j < ss.len; j += 1) {
-        if (get(p, ss[j], 5) != NIL) {
-            unsupported("une union ou une struct générique")
+        if (get(p, ss[j], 5) != NIL) {         // générique : des instances à l'usage (generics.py)
+            var tp: u64 = get(p, ss[j], 5)
+            while (tp != NIL) {
+                if (get(p, tp, 3) != NONE) {
+                    unsupported("une struct générique à paramètre numérique (comptime N: u64)")
+                }
+                tp = get(p, tp, 7)
+            }
+            vec_push_or_exit(u64, &l[0].gen, &p[0].heap, ss[j])
+            continue
         }
-        if (get(p, ss[j], 3) == 1 && union_niche(p, ss[j])) {
+        if (get(p, ss[j], 3) == 1 && union_niche(p, ss[j], get(p, ss[j], 2))) {
             unsupported("une union sans tag (enums._with_niche : la valeur libre d'un pointeur, d'un bool, d'une enum)")
         }
         vec_push_or_exit(u64, &own_s, &p[0].heap, ss[j])
@@ -12800,6 +12810,314 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     l[0].g1[k] = l[0].gls.len
     l[0].s1[k] = l[0].sts.len
     return k
+}
+
+// --- generics._union_instances : Pair<u32> écrit dans un type devient l'instance Pair__u32 ----
+
+// la struct générique dont le nom commence s en i, suivi de '<' (pas précédé de [A-Za-z0-9_])
+fn generic_head(p: ptr<P>, l: ptr<L>, s: slice<u8>, i: u64) -> u64 {
+    if (i > 0 && (word_char(s[i - 1]) && s[i - 1] != '.')) {
+        return NONE
+    }
+    for (var j: u64 = 0; j < l[0].gen.len; j += 1) {
+        var g: u64 = vget(&l[0].gen, j)
+        var name: slice<u8> = text_of(p, get(p, g, 2))
+        var end: u64 = i + name.len
+        if (end < s.len && s[end] == '<' && bytes_same(s[i..end], name)) {
+            return g
+        }
+    }
+    return NONE
+}
+
+// un nom générique seul (pas précédé de [\w.], pas suivi de [\w<.]) : Python le refuse
+fn bare_generic(p: ptr<P>, l: ptr<L>, s: slice<u8>) -> bool {
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        if (i > 0 && (word_char(s[i - 1]) || s[i - 1] == '.')) {
+            continue
+        }
+        for (var j: u64 = 0; j < l[0].gen.len; j += 1) {
+            var g: u64 = vget(&l[0].gen, j)
+            var name: slice<u8> = text_of(p, get(p, g, 2))
+            var end: u64 = i + name.len
+            if (end <= s.len && bytes_same(s[i..end], name)) {
+                if (end == s.len || !(word_char(s[end]) || s[end] == '<' || s[end] == '.')) {
+                    return 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+// le texte r où chaque G<args> (le plus intérieur d'abord) est remplacé par son instance
+fn inst_kind(p: ptr<P>, l: ptr<L>, r: u64, ln: u64) -> u64 {
+    var cur: u64 = r
+    var rounds: u64 = 0
+    while (1 == 1) {
+        var s: slice<u8> = text_of(p, cur)
+        var at: u64 = NONE
+        var g: u64 = NONE
+        for (var i: u64 = 0; i < s.len && at == NONE; i += 1) {
+            g = generic_head(p, l, s, i)
+            if (g != NONE) {
+                at = i
+            }
+        }
+        if (at == NONE) {
+            if (bare_generic(p, l, s)) {
+                unsupported("une struct générique nommée sans ses types (une erreur pour generics)")
+            }
+            return cur
+        }
+        rounds += 1
+        if (rounds > 64) {
+            unsupported("un type générique trop imbriqué")
+        }
+        var gname: slice<u8> = text_of(p, get(p, g, 2))
+        var open: u64 = at + gname.len + 1
+        var depth: u64 = 1
+        var end: u64 = open
+        while (depth > 0) {
+            if (end >= s.len) {
+                unsupported("un '<' sans '>' (une erreur pour generics)")
+            }
+            if (s[end] == '<') {
+                depth += 1
+            } else if (s[end] == '>') {
+                depth -= 1
+            }
+            end += 1
+        }
+        var args: [u64; 8]
+        var na: u64 = 0
+        var d: u64 = 0
+        var start: u64 = open
+        for (var k: u64 = open; k < end; k += 1) {
+            var c: u8 = ','
+            if (k < end - 1) {
+                c = s[k]
+            }
+            if (c == '<') {
+                d += 1
+            } else if (c == '>') {
+                d -= 1
+            }
+            if (c == ',' && d == 0) {
+                if (na == 8) {
+                    unsupported("plus de 8 types à une struct générique")
+                }
+                var a0: u64 = start
+                var a1: u64 = k
+                while (a0 < a1 && s[a0] == ' ') {
+                    a0 += 1
+                }
+                while (a1 > a0 && s[a1 - 1] == ' ') {
+                    a1 -= 1
+                }
+                var am: u64 = mark(p)
+                for (var q: u64 = a0; q < a1; q += 1) {
+                    put_byte(p, s[q])
+                }
+                args[na] = inst_kind(p, l, since(p, am), ln)
+                na += 1
+                start = k + 1
+            }
+        }
+        var made: u64 = instance_of(p, l, g, &args[0], na, ln)
+        s = text_of(p, cur)
+        var m: u64 = mark(p)
+        for (var q: u64 = 0; q < at; q += 1) {
+            put_byte(p, s[q])
+        }
+        put_ref(p, made)
+        for (var q: u64 = end; q < s.len; q += 1) {
+            put_byte(p, s[q])
+        }
+        cur = since(p, m)
+    }
+    return cur
+}
+
+// un argument de type : un mot connu (entier, bool, f32, f64, ptr, une struct, une enum), ou composé
+fn type_arg(p: ptr<P>, l: ptr<L>, a: u64) -> bool {
+    var s: slice<u8> = text_of(p, a)
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        if (!word_char(s[i])) {
+            return 1
+        }
+    }
+    if (int_bits(p, a) != 0 || struct_named(p, a) != NONE) {
+        return 1
+    }
+    if (word_is(s, "bool") || word_is(s, "f32") || word_is(s, "f64") || word_is(s, "ptr")) {
+        return 1
+    }
+    for (var j: u64 = 0; j < l[0].ens.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].ens, j), 2), a)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// les mots P (paramètres de g) du texte k remplacés par leurs types (ni précédés de [\w.] ni suivis de \w)
+fn substituted(p: ptr<P>, g: u64, args: ptr<u64>, k: u64) -> u64 {
+    var s: slice<u8> = text_of(p, k)
+    var m: u64 = mark(p)
+    var i: u64 = 0
+    while (i < s.len) {
+        var hit: u64 = NONE
+        var hlen: u64 = 0
+        if (i == 0 || !(word_char(s[i - 1]) || s[i - 1] == '.')) {
+            var pn: u64 = get(p, g, 5)
+            var r: u64 = 0
+            while (pn != NIL) {
+                var name: slice<u8> = text_of(p, get(p, pn, 2))
+                var end: u64 = i + name.len
+                if (end <= s.len && bytes_same(s[i..end], name) && (end == s.len || !word_char(s[end]))) {
+                    hit = r
+                    hlen = name.len
+                }
+                r += 1
+                pn = get(p, pn, 7)
+            }
+        }
+        if (hit != NONE) {
+            put_ref(p, args[hit])
+            i += hlen
+        } else {
+            put_byte(p, s[i])
+            i += 1
+        }
+    }
+    return since(p, m)
+}
+
+// l'instance G__a_b de g (faite une fois) : ses champs, les paramètres remplacés
+fn instance_of(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, ln: u64) -> u64 {
+    var np: u64 = 0
+    var pn: u64 = get(p, g, 5)
+    while (pn != NIL) {
+        np += 1
+        pn = get(p, pn, 7)
+    }
+    if (np != na) {
+        unsupported("une struct générique avec trop ou trop peu de types (une erreur pour generics)")
+    }
+    var m: u64 = mark(p)
+    put_ref(p, get(p, g, 2))
+    put_str(p, "__")
+    for (var j: u64 = 0; j < na; j += 1) {
+        if (!type_arg(p, l, args[j])) {
+            unsupported("un argument de struct générique qui n'est pas un type (une erreur pour generics)")
+        }
+        if (j > 0) {
+            put_byte(p, '_')
+        }
+        var a: slice<u8> = text_of(p, args[j])
+        var lo: u64 = 0
+        var hi: u64 = a.len
+        while (lo < hi && (!word_char(a[lo]) || a[lo] == '_')) {
+            lo += 1
+        }
+        while (hi > lo && (!word_char(a[hi - 1]) || a[hi - 1] == '_')) {
+            hi -= 1
+        }
+        var gap: bool = 0
+        for (var q: u64 = lo; q < hi; q += 1) {
+            if (word_char(a[q])) {
+                if (gap) {
+                    put_byte(p, '_')
+                }
+                gap = 0
+                put_byte(p, a[q])
+            } else {
+                gap = 1
+            }
+        }
+    }
+    var name: u64 = since(p, m)
+    var have: u64 = struct_named(p, name)
+    if (have != NONE) {
+        return name
+    }
+    if (l[0].made == 64) {
+        unsupported("plus de 64 instances de structs génériques")
+    }
+    l[0].made += 1
+    var st: u64 = node(p, N_STRUCT, get(p, g, 1), name, get(p, g, 3), NIL, NIL, 0)
+    vec_push_or_exit(u64, &p[0].structs, &p[0].heap, st)   // déjà là : une union qui se contient
+    vec_push_or_exit(u64, &l[0].sts, &p[0].heap, st)
+    var fields: u64 = NIL
+    var f: u64 = get(p, g, 4)
+    while (f != NIL) {
+        var k: u64 = get(p, f, 3)
+        var fname: slice<u8> = text_of(p, get(p, f, 2))
+        if (!word_is(fname, "tag")) {
+            k = inst_kind(p, l, substituted(p, g, args, k), ln)
+        }
+        fields = append(p, fields, node(p, N_PARAM, 0, get(p, f, 2), k, 0, 0, 0))
+        f = get(p, f, 7)
+    }
+    set(p, st, 4, fields)
+    if (get(p, st, 3) == 1 && union_niche(p, st, get(p, g, 2))) {
+        unsupported("une union sans tag (enums._with_niche : la valeur libre d'un pointeur, d'un bool, d'une enum)")
+    }
+    return name
+}
+
+fn template_field(p: ptr<P>, l: ptr<L>, k: u64) -> bool {
+    for (var j: u64 = 0; j < l[0].gen.len; j += 1) {
+        var f: u64 = get(p, vget(&l[0].gen, j), 4)
+        while (f != NIL) {
+            if (f == k) {
+                return 1
+            }
+            f = get(p, f, 7)
+        }
+    }
+    return 0
+}
+
+fn has_angle(p: ptr<P>, r: u64) -> bool {
+    var s: slice<u8> = text_of(p, r)
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        if (s[i] == '<') {
+            return 1
+        }
+    }
+    return 0
+}
+
+// generics._union_instances : chaque type du module (paramètres, variables, conversions, résultats,
+// globales, champs, comptime) et chaque nom avec '<' (size_of(Pair<u32>)) récrits
+fn instantiate_all(p: ptr<P>, l: ptr<L>, km: u64) {
+    l[0].made = 0
+    if (l[0].gen.len == 0) {
+        return
+    }
+    if (l[0].s1[km] != l[0].sts.len) {
+        unsupported("des structs génériques et des imports dans cet ordre")
+    }
+    var n: u64 = p[0].nodes.len / NW
+    for (var k: u64 = 0; k < n; k += 1) {
+        var kd: u64 = get(p, k, 0)
+        var at: u64 = 0
+        if (kd == N_VARDECL || kd == N_PARAM || kd == N_FUNCTION || kd == N_GLOBAL) {
+            at = 3
+        } else if (kd == N_CONVERT) {
+            at = 2
+        } else if (kd == N_CLET) {
+            at = 5
+        } else if (kd == N_NAME && has_angle(p, get(p, k, 2))) {
+            at = 2
+        }
+        if (at != 0 && get(p, k, at) != NONE && !(kd == N_PARAM && template_field(p, l, k))) {
+            set(p, k, at, inst_kind(p, l, get(p, k, at), get(p, k, 1)))
+        }
+    }
+    l[0].s1[km] = l[0].sts.len                 // les instances : des structs du module principal
 }
 
 // enums._Checker.match, avant que les types soient remplacés : le match sur une variable de type
@@ -13501,10 +13819,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.sts)
     vec_init(u64, &ld.exs)
     vec_init(u64, &ld.ens)
+    vec_init(u64, &ld.gen)
     ld.nm = 0
     ld.ns = 0
     var main_tk: slice<u64> = p.tk
     var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
+    instantiate_all(&p, &ld, km)
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
     p.path = slice(name, len)
