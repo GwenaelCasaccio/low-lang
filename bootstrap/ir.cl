@@ -174,6 +174,15 @@ const MAXV = 64         // variables par fonction (un mot de bits par position)
 
 // le module : ses fonctions, dans l'ordre où sema les abaisse (les appelées d'abord) et ce
 // qu'un appel à chacune écrit, connu une fois qu'elle est abaissée (sema : writes, written)
+// la suite de M (chaque fonction) : à part, M dépasserait 32 Kio
+struct MX {
+    sown: [u64; 256]        // stacks.own_bytes : la pile que la fonction prend elle-même
+    sloop: [u64; 256]       // 1 : une boucle dans son IR
+    scalls: [u64; 256]      // les fonctions qu'elle appelle (N_PAIR a nom, c suivant) ; NONE : par un registre
+    sneed: [u64; 256]       // stacks.needs : NONE pas encore, NONE - 1 en cours
+    alias: [u64; 256]       // aarch64 : views.aliases de la fonction (N_PAIR a nom, b racine, c suivant), NIL
+}
+
 struct M {
     n: u64                  // les fonctions du module ; de n à ne, ses externs (pas de corps)
     sysg: u64               // syscall(n, ...) : le builtin (exprs.SYSCALL), le dernier de ne ; NONE sinon
@@ -188,6 +197,8 @@ struct M {
     rank: [u64; 256]        // sa place dans l'ordre d'abaissement
     writes: [u64; 256]      // les registres qu'un appel écrit (bits), une fois abaissée
     state: [u64; 256]
+    nsort: u64              // les avertissements triés (sema : diags.sort) ; stacks.check vient après
+    x: ptr<MX>              // la suite, à part : un champ de M au-delà de 32 Kio (ldr aarch64, #794)
     a64: u64                // 1 : la cible aarch64 (--target aarch64, ou la ligne `target aarch64`)
     nmw: u64                // les avertissements du module : ligne, message, fonction (rendus avant l'IR)
     mwl: [u64; 512]
@@ -389,6 +400,13 @@ fn vindex(c: ptr<C>, name: u64) -> u64 {
         if (same_text(p, c[0].vname[k], name)) {
             return k
         }
+    }
+    var a: u64 = c[0].m[0].x[0].alias[c[0].me]     // aarch64 : un alias (views.aliases) est sa racine
+    while (a != NIL) {
+        if (same_text(p, get(p, a, 2), name)) {
+            return vindex(c, get(p, a, 3))
+        }
+        a = get(p, a, 4)
     }
     return NONE
 }
@@ -2376,20 +2394,301 @@ fn th_has(p: ptr<P>, head: u64, kind: u64) -> bool {
     return 0
 }
 
-fn th_scope(p: ptr<P>, sc: u64) -> u64 {
-    var body: u64 = get(p, sc, 4)
-    if (th_has(p, body, N_SPAWN)) {
-        unsupported("spawn (threads.spawn : thread_make, thread_start, pas encore)")
+// la fonction du programme nommée t (l.fns), ou NONE ; at : sa place
+fn l_fn(p: ptr<P>, l: ptr<L>, t: u64, at: ptr<u64>) -> u64 {
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (same_text(p, get(p, fs[j], 2), t)) {
+            at[0] = j
+            return fs[j]
+        }
     }
+    return NONE
+}
+
+fn th_name(p: ptr<P>, a: slice<u8>, ln: u64, b: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, a)
+    put_number(p, ln)
+    put_str(p, b)
+    return since(p, m)
+}
+
+// threads._wrapper : fn __spawn_f(a0: u64, ..., a5: u64) { f(T0(a0), ...) }, après toutes les fonctions
+fn th_wrapper(p: ptr<P>, l: ptr<L>, f: u64, at: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "__spawn_")
+    put_ref(p, get(p, f, 2))
+    var name: u64 = since(p, m)
+    var where: u64 = 0
+    if (l_fn(p, l, name, &where) != NONE) {
+        return name
+    }
+    var ln: u64 = get(p, f, 1)
+    var u64k: u64 = word_ref(p, "u64")
+    var params: u64 = NIL
+    var args: u64 = NIL
+    var fp: u64 = get(p, f, 4)
+    for (var k: u64 = 0; k < 6; k += 1) {
+        var pn: u64 = th_name(p, "a", k, "")
+        params = append(p, params, node(p, N_PARAM, ln, pn, u64k, 0, 0, 0))
+        if (fp != NIL) {
+            var arg: u64 = node(p, N_NAME, 0, pn, 0, 0, 0, 0)
+            if (!same_text(p, get(p, fp, 3), u64k)) {
+                arg = node(p, N_CONVERT, 0, get(p, fp, 3), 0, arg, 0, 0)
+            }
+            args = append(p, args, arg)
+            fp = get(p, fp, 7)
+        }
+    }
+    var call: u64 = node(p, N_FNCALL, 0, get(p, f, 2), 0, args, 0, 0)
+    var body: u64 = node(p, N_CALLSTMT, ln, 0, 0, call, 0, 0)
+    var attrs: u64 = node(p, N_FATTR, 0, NIL, NIL, NIL, 0, node(p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
+    var w: u64 = node(p, N_FUNCTION, ln, name, NONE, params, body, attrs)
+    vec_push_or_exit(u64, &l[0].fns, &p[0].heap, w)
+    vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, vget(&l[0].fmod, at))
+    return name
+}
+
+fn th_integer(p: ptr<P>, k: u64) -> bool {
+    var t: slice<u8> = text_of(p, k)
+    return word_is(t, "u8") || word_is(t, "u16") || word_is(t, "u32") || word_is(t, "u64") || word_is(t, "i8") || word_is(t, "i16") || word_is(t, "i32") || word_is(t, "i64")
+}
+
+// threads._Rewriter.spawn : le bloc qui fait et lance le thread ; ce que Python refuse, refusé ici
+fn th_spawn(p: ptr<P>, l: ptr<L>, spn: u64, head: u64) -> u64 {
+    var ln: u64 = get(p, spn, 1)
+    var lx: slice<u64> = vec_slice(u64, &l[0].exs)
+    if (lx.len > 0) {
+        unsupported("spawn dans un programme qui appelle la libc (threads.spawn : refusé)")
+    }
+    var at: u64 = 0
+    if (l_fn(p, l, word_ref(p, "thread_make"), &at) == NONE || l_fn(p, l, word_ref(p, "thread_start"), &at) == NONE || l_fn(p, l, word_ref(p, "thread_join_all"), &at) == NONE) {
+        unsupported("spawn sans import std.thread")
+    }
+    var ssize: u64 = NONE
+    var op: u64 = get(p, spn, 5)
+    while (op != NIL) {
+        var on: slice<u8> = text_of(p, get(p, op, 2))
+        if (!word_is(on, "stack")) {
+            unsupported("spawn : une option autre que stack (pin : pas encore)")
+        }
+        ssize = get(p, op, 3)
+        op = get(p, op, 7)
+    }
+    if (ssize == NONE || get(p, ssize, 0) != N_IMM) {
+        unsupported("spawn : stack absent ou pas un nombre écrit")
+    }
+    var call: u64 = get(p, spn, 4)
+    var f: u64 = l_fn(p, l, get(p, call, 2), &at)
+    if (f == NONE || get(p, f, 3) != NONE) {
+        unsupported("spawn d'autre chose qu'une fonction du programme sans résultat")
+    }
+    var np: u64 = 0
+    var fp: u64 = get(p, f, 4)
+    while (fp != NIL) {
+        if (!th_integer(p, get(p, fp, 3)) && !kt_starts(p, get(p, fp, 3), "ptr<")) {
+            unsupported("spawn : un paramètre ni entier ni pointeur")
+        }
+        np += 1
+        fp = get(p, fp, 7)
+    }
+    var na: u64 = 0
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        na += 1
+        a = get(p, a, 7)
+    }
+    if (np > 6 || na != np) {
+        unsupported("spawn : plus de six paramètres, ou pas autant d'arguments")
+    }
+    var wname: u64 = th_wrapper(p, l, f, at)
+    vec_push_or_exit(u64, &l[0].sps, &p[0].heap, node(p, N_PAIR, ln, get(p, f, 2), ssize, ln, 0, 0))
+    var u64k: u64 = word_ref(p, "u64")
+    var out: u64 = NIL
+    var words: [u64; 6]
+    for (var k: u64 = 0; k < 6; k += 1) {
+        words[k] = NONE
+    }
+    fp = get(p, f, 4)
+    a = get(p, call, 4)
+    for (var k: u64 = 0; k < np; k += 1) {
+        var an: u64 = a
+        a = get(p, a, 7)
+        set(p, an, 7, NIL)
+        var pk: u64 = get(p, fp, 3)
+        fp = get(p, fp, 7)
+        var ak: u64 = get(p, an, 0)
+        if ((ak == N_NAME || ak == N_IMM) && same_text(p, pk, u64k)) {
+            words[k] = an
+            continue
+        }
+        var temp: u64 = th_name(p, "spawn", ln, ".a")
+        var tm: u64 = mark(p)
+        put_ref(p, temp)
+        put_number(p, k)
+        temp = since(p, tm)
+        out = append(p, out, node(p, N_VARDECL, ln, temp, pk, an, 0, 0))
+        var tn: u64 = node(p, N_NAME, 0, temp, 0, 0, 0, 0)
+        if (!same_text(p, pk, u64k)) {
+            tn = node(p, N_CONVERT, 0, u64k, 0, tn, 0, 0)
+        }
+        words[k] = tn
+    }
+    var t: u64 = th_name(p, "spawn", ln, ".t")
+    var a1: u64 = node(p, N_NAME, 0, head, 0, 0, 0, 0)
+    var a2: u64 = node(p, N_IMM, get(p, ssize, 1), get(p, ssize, 2), get(p, ssize, 3), get(p, ssize, 4), get(p, ssize, 5), get(p, ssize, 6))
+    var a3: u64 = node(p, N_REF, 0, 0, 0, node(p, N_NAME, 0, wname, 0, 0, 0, 0), 0, 0)
+    set(p, a1, 7, a2)
+    set(p, a2, 7, a3)
+    var make: u64 = node(p, N_FNCALL, 0, word_ref(p, "thread_make"), 0, a1, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, t, word_ref(p, "ptr<u64>"), make, 0, 0))
+    for (var k: u64 = 0; k < 6; k += 1) {
+        var word: u64 = words[k]
+        if (word == NONE) {
+            word = imm(p, 0)
+        }
+        var ix: u64 = node(p, N_INDEX, 0, t, NONE, imm(p, k), 0, 0)
+        out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, ix, word, 0))
+    }
+    var start: u64 = node(p, N_FNCALL, 0, word_ref(p, "thread_start"), 0, node(p, N_NAME, 0, t, 0, 0, 0, 0), 0, 0)
+    out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, node(p, N_NAME, 0, head, 0, 0, 0, 0), start, 0))
+    var cond: u64 = node(p, N_COND, ln, word_ref(p, "=="), 0, imm(p, 1), imm(p, 1), 0)
+    return node(p, N_IF, ln, NIL, 4, cond, out, NIL)
+}
+
+// x déclarée dans un bloc à l'intérieur de head (depth > 0 : pas au niveau du scope)
+fn th_nested_decl(p: ptr<P>, head: u64, x: u64, depth: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && depth > 0 && same_text(p, get(p, k, 2), x)) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && th_nested_decl(p, get(p, k, fd), x, depth + 1)) {
+                return 1
+            }
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (th_nested_decl(p, get(p, am, 5), x, depth + 1)) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn th_dotted(p: ptr<P>, x: u64) -> bool {
+    var xt: slice<u8> = text_of(p, x)
+    for (var i: u64 = 0; i < xt.len; i += 1) {
+        if (xt[i] == '.') {
+            return 1
+        }
+    }
+    return 0
+}
+
+// threads._lends, en plus prudent : ce qu'un spawn prête (&x, &x[i], x) déclaré dans un bloc du
+// scope, ou un defer dans un scope qui prête : refusés (Python refuse une partie de ces cas)
+fn th_lends(p: ptr<P>, scope_body: u64, head: u64) {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_SPAWN) {
+            var a: u64 = get(p, get(p, k, 4), 4)
+            while (a != NIL) {
+                var x: u64 = NONE
+                if (get(p, a, 0) == N_NAME) {
+                    x = get(p, a, 2)
+                } else if (get(p, a, 0) == N_REF && get(p, get(p, a, 4), 0) == N_NAME) {
+                    x = get(p, get(p, a, 4), 2)
+                } else if (get(p, a, 0) == N_REF && get(p, get(p, a, 4), 0) == N_INDEX) {
+                    x = get(p, get(p, a, 4), 2)
+                }
+                if (x != NONE) {
+                    if (th_dotted(p, x) || th_nested_decl(p, scope_body, x, 0)) {
+                        unsupported("spawn : il prête une variable d'un bloc du scope (threads._lends)")
+                    }
+                    if (th_has(p, scope_body, N_DEFER)) {
+                        unsupported("spawn : un defer dans un scope qui prête une variable (threads._lends)")
+                    }
+                }
+                a = get(p, a, 7)
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                th_lends(p, scope_body, get(p, k, fd))
+            }
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                th_lends(p, scope_body, get(p, am, 5))
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// les spawns du corps d'un scope (map_nodes : à toute profondeur hors d'un autre scope)
+fn th_spawns(p: ptr<P>, l: ptr<L>, body: u64, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = body
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_SPAWN) {
+            k = th_spawn(p, l, k, head)
+        } else if (kd == N_IF) {
+            set(p, k, 5, th_spawns(p, l, get(p, k, 5), head))
+            set(p, k, 6, th_spawns(p, l, get(p, k, 6), head))
+        } else if (kd == N_WHILE || kd == N_LOOP) {
+            set(p, k, 5, th_spawns(p, l, get(p, k, 5), head))
+        } else if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
+            set(p, k, 6, th_spawns(p, l, get(p, k, 6), head))
+        } else if (kd == N_DEFER || kd == N_SSTACK) {
+            set(p, k, 4, th_spawns(p, l, get(p, k, 4), head))
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                set(p, am, 5, th_spawns(p, l, get(p, am, 5), head))
+                am = get(p, am, 7)
+            }
+        }
+        out = append(p, out, k)
+        k = next
+    }
+    return out
+}
+
+fn th_scope(p: ptr<P>, l: ptr<L>, sc: u64) -> u64 {
+    var body: u64 = get(p, sc, 4)
     if (th_has(p, body, N_SCOPE)) {
         unsupported("un scope dans un scope")
     }
     var ln: u64 = get(p, sc, 1)
-    var m: u64 = mark(p)
-    put_str(p, "scope")
-    put_number(p, ln)
-    put_str(p, ".threads")
-    var head: u64 = since(p, m)
+    var head: u64 = th_name(p, "scope", ln, ".threads")
+    if (th_has(p, body, N_SPAWN)) {
+        th_lends(p, body, body)
+        body = th_spawns(p, l, body, head)
+    }
     var decl: u64 = node(p, N_VARDECL, ln, head, word_ref(p, "ptr<u64>"), imm(p, 0), 0, 0)
     var arg: u64 = node(p, N_NAME, 0, head, 0, 0, 0, 0)
     var call: u64 = node(p, N_FNCALL, 0, word_ref(p, "thread_join_all"), 0, arg, 0, 0)
@@ -2401,7 +2700,7 @@ fn th_scope(p: ptr<P>, sc: u64) -> u64 {
     return node(p, N_IF, ln, NIL, 4, cond, decl, NIL)   // block=True : sans test
 }
 
-fn th_block(p: ptr<P>, head: u64) -> u64 {
+fn th_block(p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
     var out: u64 = NIL
     var k: u64 = head
     while (k != NIL) {
@@ -2409,22 +2708,22 @@ fn th_block(p: ptr<P>, head: u64) -> u64 {
         set(p, k, 7, NIL)
         var kd: u64 = get(p, k, 0)
         if (kd == N_SCOPE) {
-            k = th_scope(p, k)
+            k = th_scope(p, l, k)
         } else if (kd == N_SPAWN) {
             unsupported("spawn hors d'un scope")
         } else if (kd == N_IF) {
-            set(p, k, 5, th_block(p, get(p, k, 5)))
-            set(p, k, 6, th_block(p, get(p, k, 6)))
+            set(p, k, 5, th_block(p, l, get(p, k, 5)))
+            set(p, k, 6, th_block(p, l, get(p, k, 6)))
         } else if (kd == N_WHILE || kd == N_LOOP) {
-            set(p, k, 5, th_block(p, get(p, k, 5)))
+            set(p, k, 5, th_block(p, l, get(p, k, 5)))
         } else if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
-            set(p, k, 6, th_block(p, get(p, k, 6)))
+            set(p, k, 6, th_block(p, l, get(p, k, 6)))
         } else if (kd == N_DEFER) {
-            set(p, k, 4, th_block(p, get(p, k, 4)))
+            set(p, k, 4, th_block(p, l, get(p, k, 4)))
         } else if (kd == N_MATCH) {
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
-                set(p, am, 5, th_block(p, get(p, am, 5)))
+                set(p, am, 5, th_block(p, l, get(p, am, 5)))
                 am = get(p, am, 7)
             }
         }
@@ -2442,10 +2741,21 @@ fn threads_all(p: ptr<P>, l: ptr<L>) {
             unsupported("un spawn ou un parallel for dans un test (threads.rewrite : ses fonctions __spawn_f, pas encore)")
         }
     }
-    var fs: slice<u64> = vec_slice(u64, &l[0].fns)
-    for (var j: u64 = 0; j < fs.len; j += 1) {
-        if (th_has(p, get(p, fs[j], 5), N_SCOPE) || th_has(p, get(p, fs[j], 5), N_SPAWN)) {
-            set(p, fs[j], 5, th_block(p, get(p, fs[j], 5)))
+    var fs0: slice<u64> = vec_slice(u64, &l[0].fns)
+    var nf: u64 = fs0.len                      // les __spawn_f s'ajoutent au bout
+    for (var j: u64 = 0; j < nf; j += 1) {
+        var fj: u64 = vget(&l[0].fns, j)
+        if (th_has(p, get(p, fj, 5), N_SCOPE) || th_has(p, get(p, fj, 5), N_SPAWN)) {
+            if (th_has(p, get(p, fj, 5), N_SPAWN) && vget(&l[0].fmod, j) != NONE) {
+                unsupported("un spawn dans un module importé (son avertissement nomme son fichier)")
+            }
+            set(p, fj, 5, th_block(p, l, get(p, fj, 5)))
+        }
+    }
+    var fs1: slice<u64> = vec_slice(u64, &l[0].fns)
+    for (var i: u64 = 0; i < l[0].nm; i += 1) {   // la vue fusionnée finissait au bout : les __spawn_f en sont
+        if (l[0].f1[i] == nf) {
+            l[0].f1[i] = fs1.len
         }
     }
 }
@@ -2704,7 +3014,7 @@ fn vw_offset(p: ptr<P>, init: u64) -> bool {
 }
 
 // une déclaration que views._view lirait comme root + index * scale + disp : refusée
-fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64) {
+fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
     var kind: u64 = get(p, k, 3)
     var init: u64 = get(p, k, 4)
     if (init == NIL || !scalar_ptr(p, kind)) {
@@ -2738,6 +3048,10 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64) {
     if (vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
         if (a64 == 0 || vw_offset(p, init)) {  // aarch64 : views.aliases fond celles sans décalage
             return                             // (u64(p) + c, c != 0 : un décalage, pas un alias)
+        }
+        if (ik == N_NAME && !th_has(p, body, N_INSTR) && !th_has(p, body, N_LABEL) && !th_has(p, body, N_GOTO)) {
+            als[0] = node(p, N_PAIR, 0, get(p, k, 2), root, als[0], 0, 0)   // views.aliases : d -> root
+            return
         }
     }
     unsupported("un pointeur qui ne nomme qu'une place d'un autre (views.py) : pas encore")
@@ -2791,12 +3105,57 @@ fn vw_fixed_top_any(p: ptr<P>, f: u64, body: u64, t: u64) -> bool {
     return !vw_addressed(p, body, t, 1)
 }
 
-fn vw_scan(p: ptr<P>, f: u64, body: u64, e: u64, chain: u64, a64: u64) {
+fn vw_aliased(p: ptr<P>, als: u64, t: u64) -> bool {
+    var k: u64 = als
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+        k = get(p, k, 4)
+    }
+    return 0
+}
+
+// views._undeclared : les déclarations des alias retirées, à toute profondeur
+fn vw_undeclared(p: ptr<P>, head: u64, als: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && vw_aliased(p, als, get(p, k, 2))) {
+            k = next
+            continue
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                set(p, k, fd, vw_undeclared(p, get(p, k, fd), als))
+            }
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                set(p, am, 5, vw_undeclared(p, get(p, am, 5), als))
+                am = get(p, am, 7)
+            }
+        }
+        out = append(p, out, k)
+        k = next
+    }
+    return out
+}
+
+fn vw_scan(p: ptr<P>, f: u64, body: u64, e: u64, chain: u64, a64: u64, als: ptr<u64>) {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
         if (kd == N_VARDECL) {
-            vw_decl(p, f, body, k, a64)
+            vw_decl(p, f, body, k, a64, als)
         }
         var rr: u64 = child_roles(kd)
         if (rr == NONE) {
@@ -2804,9 +3163,9 @@ fn vw_scan(p: ptr<P>, f: u64, body: u64, e: u64, chain: u64, a64: u64) {
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
-                vw_scan(p, f, body, get(p, k, fd), 0, a64)
+                vw_scan(p, f, body, get(p, k, fd), 0, a64, als)
             } else if (((rr >> (fd + 8)) & 1) != 0) {
-                vw_scan(p, f, body, get(p, k, fd), 1, a64)
+                vw_scan(p, f, body, get(p, k, fd), 1, a64, als)
             }
         }
         if (chain == 0) {
@@ -13454,11 +13813,87 @@ fn flush_warnings(c: ptr<C>) {
     }
 }
 
+// stacks.needs : la pile de g et de ce qu'il appelle ; ce que Python ne calcule pas (un appel par un
+// registre, la libc, une récursion) est refusé plutôt qu'averti
+fn stack_need(p: ptr<P>, m: ptr<M>, g: u64) -> u64 {
+    if (g == NONE) {
+        unsupported("spawn : la pile ne se calcule pas (un appel hors du programme)")
+    }
+    if (g == m[0].cloneg) {                    // stacks.OWN
+        if (m[0].a64 == 1) {
+            return 0
+        }
+        return 8
+    }
+    if (g >= m[0].n || m[0].x[0].scalls[g] == NONE) {
+        unsupported("spawn : la pile ne se calcule pas (un extern, un appel par un registre)")
+    }
+    if (m[0].x[0].sneed[g] == NONE - 1) {
+        unsupported("spawn : la pile ne se calcule pas (une récursion)")
+    }
+    if (m[0].x[0].sneed[g] != NONE) {
+        return m[0].x[0].sneed[g]
+    }
+    m[0].x[0].sneed[g] = NONE - 1
+    var deepest: u64 = 0
+    var k: u64 = m[0].x[0].scalls[g]
+    while (k != NIL) {
+        var got: u64 = stack_need(p, m, fn_index(m, p, get(p, k, 2)))
+        if (got > deepest) {
+            deepest = got
+        }
+        k = get(p, k, 4)
+    }
+    m[0].x[0].sneed[g] = m[0].x[0].sown[g] + deepest
+    return m[0].x[0].sneed[g]
+}
+
+// stacks.check : chaque spawn contre la pile de sa fonction ; après les avertissements triés
+fn stack_check(p: ptr<P>, m: ptr<M>, l: ptr<L>) {
+    m[0].nsort = m[0].nmw
+    var sps: slice<u64> = vec_slice(u64, &l[0].sps)
+    for (var j: u64 = 0; j < sps.len; j += 1) {
+        var site: u64 = sps[j]
+        var fname: u64 = get(p, site, 2)
+        var wm: u64 = mark(p)
+        put_str(p, "__spawn_")
+        put_ref(p, fname)
+        var wg: u64 = fn_index(m, p, since(p, wm))
+        if (wg == NONE) {
+            continue
+        }
+        var fg: u64 = fn_index(m, p, fname)
+        if (fg != NONE && fg < m[0].n && m[0].x[0].scalls[fg] == NIL && m[0].x[0].sloop[fg] == 0) {
+            var mk: u64 = mark(p)
+            put_str(p, "spawn ")
+            put_ref(p, fname)
+            put_str(p, " : ")
+            put_ref(p, fname)
+            put_str(p, " n'a ni boucle ni appel, quelques cycles ; créer et attendre un thread en coûte environ 11 µs (mmap, clone3, futex, munmap ; i7-1260P, Golden Cove)")
+            if (m[0].nmw == 512) {
+                unsupported("plus de 512 avertissements")
+            }
+            m[0].mwl[m[0].nmw] = get(p, site, 1)
+            m[0].mwm[m[0].nmw] = since(p, mk)
+            m[0].mwf[m[0].nmw] = NONE
+            m[0].nmw += 1
+        }
+        var need: u64 = stack_need(p, m, wg)
+        var given: u64 = get(p, get(p, site, 3), 2)
+        if (given < need + 64) {               // TOP : la fonction, six arguments, un mot vide
+            unsupported("spawn : stack trop petit (stacks.check : une erreur)")
+        }
+    }
+}
+
 // avant l'IR, comme report.print_diagnostics : sur x86, triés par ligne (sema : diags.sort) ; sur
 // aarch64, dans l'ordre des fonctions du module (lower_module)
 fn print_warnings(p: ptr<P>, m: ptr<M>) {
     var order: [u64; 512]
-    var n: u64 = m[0].nmw
+    var n: u64 = m[0].nsort
+    for (var j: u64 = n; j < m[0].nmw; j += 1) {
+        order[j] = j                           // stacks.check : à la suite, dans l'ordre des spawns
+    }
     for (var j: u64 = 0; j < n; j += 1) {
         var key: u64 = m[0].mwl[j]
         if (m[0].a64 == 1) {
@@ -13478,7 +13913,7 @@ fn print_warnings(p: ptr<P>, m: ptr<M>) {
         }
         order[i] = j
     }
-    for (var j: u64 = 0; j < n; j += 1) {
+    for (var j: u64 = 0; j < m[0].nmw; j += 1) {
         var k: u64 = order[j]
         var mk: u64 = mark(p)
         put_str(p, p[0].path)
@@ -13685,6 +14120,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         ir = with_entry_moves(c, ir)
     }
     if (shown == 0) {
+        stack_info(c, ir)
         m[0].writes[me] = written_by(c, ir)
         c[0].pushed = 0xFFFF                   // sema : fn.pushed |= alloc.saved, sauvés par le prologue
         track_function(c, ir, 1)
@@ -13841,6 +14277,11 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
 // une fonction du module : son corps récrit une fois pour toutes (while, conditions finies par ||)
 fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     m[0].fnode[j] = f
+    m[0].x[0].alias[j] = NIL
+    m[0].x[0].scalls[j] = NONE                      // pas encore lue (stack_info) : inconnue
+    m[0].x[0].sown[j] = 0
+    m[0].x[0].sloop[j] = 0
+    m[0].x[0].sneed[j] = NONE
     m[0].state[j] = 0
     m[0].writes[j] = POOL_BITS
     var n: u64 = 0
@@ -13893,7 +14334,12 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     kinds_collect(p, &hs, body)
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
-    vw_scan(p, f, body, body, 1, m[0].a64)     // views.fold : pas encore
+    var als: u64 = NIL                          // aarch64, views.aliases : d -> root, sans déclaration
+    vw_scan(p, f, body, body, 1, m[0].a64, &als)  // views.fold : pas encore
+    m[0].x[0].alias[j] = als
+    if (als != NIL) {
+        body = vw_undeclared(p, body, als)
+    }
     safety_check(p, m, f)                       // unsafes.warnings : pas encore
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
 }
@@ -13901,6 +14347,11 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
 // un extern : ses paramètres et son résultat ; un appel écrit tous les caller-saved
 fn prepare_extern(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     m[0].fnode[j] = f
+    m[0].x[0].alias[j] = NIL
+    m[0].x[0].scalls[j] = NONE
+    m[0].x[0].sown[j] = 0
+    m[0].x[0].sloop[j] = 0
+    m[0].x[0].sneed[j] = NONE
     m[0].fmod[j] = NONE
     m[0].state[j] = 2
     m[0].writes[j] = POOL_BITS
@@ -13973,6 +14424,81 @@ fn order_calls(p: ptr<P>, m: ptr<M>, head: u64, rank: ptr<u64>) {
 
 // les registres qu'un appel à la fonction écrit : ceux qu'elle écrit, ses appels compris, moins
 // ceux qu'elle sauve par push et pop (calls.written_by)
+// stacks.own_bytes, stacks._callees, une IrLoop : ce que stacks.check lit de l'IR d'une fonction
+fn stack_scan(c: ptr<C>, head: u64, red: ptr<u64>) {
+    var p: ptr<P> = c[0].p
+    var m: ptr<M> = c[0].m
+    var me: u64 = c[0].me
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == I_LOOP) {
+            m[0].x[0].sloop[me] = 1
+            stack_scan(c, get(p, k, 4), red)
+        } else if (instr_kind(p, k)) {
+            var o: u64 = get(p, k, 4)
+            if (mnemonic_is(p, k, "call") || mnemonic_is(p, k, "bl") || mnemonic_is(p, k, "blr")) {
+                if (o != NIL && get(p, o, 0) == O_LABEL && m[0].x[0].scalls[me] != NONE) {
+                    m[0].x[0].scalls[me] = node(p, N_PAIR, 0, get(p, o, 2), 0, m[0].x[0].scalls[me], 0, 0)
+                } else {
+                    m[0].x[0].scalls[me] = NONE
+                }
+            }
+            if (m[0].a64 == 1) {
+                var o3: u64 = NIL
+                if (o != NIL && get(p, o, 7) != NIL) {
+                    o3 = get(p, get(p, o, 7), 7)
+                }
+                if (mnemonic_is(p, k, "stp") && o3 != NIL && get(p, o3, 7) == NIL && get(p, o3, 0) == O_MEM && get(p, o3, 4) == 2) {
+                    m[0].x[0].sown[me] += 0 - get(p, o3, 3)
+                } else if (mnemonic_is(p, k, "sub") && o != NIL && get(p, o, 0) == O_REG && get(p, o, 2) == A_SP) {
+                    var last: u64 = o
+                    while (get(p, last, 7) != NIL) {
+                        last = get(p, last, 7)
+                    }
+                    if (get(p, last, 0) == O_IMM) {
+                        m[0].x[0].sown[me] += get(p, last, 2)
+                    }
+                }
+            } else {
+                if (mnemonic_is(p, k, "push")) {
+                    m[0].x[0].sown[me] += 8
+                } else if (mnemonic_is(p, k, "sub") && o != NIL && get(p, o, 7) != NIL && get(p, get(p, o, 7), 7) == NIL && get(p, o, 0) == O_REG && get(p, o, 2) == R_SP) {
+                    var o2: u64 = get(p, o, 7)
+                    if (get(p, o2, 0) == O_IMM) {
+                        m[0].x[0].sown[me] += get(p, o2, 2)
+                    }
+                }
+                var op: u64 = o
+                while (op != NIL) {           // la zone rouge sous rsp qu'elle écrit
+                    if (get(p, op, 0) == O_MEM && get(p, op, 2) == R_SP && get(p, op, 5) == NONE && (get(p, op, 3) >> 63) != 0) {
+                        var below: u64 = 0 - get(p, op, 3)
+                        if (below > red[0]) {
+                            red[0] = below
+                        }
+                    }
+                    op = get(p, op, 7)
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn stack_info(c: ptr<C>, ir: u64) {
+    var m: ptr<M> = c[0].m
+    var me: u64 = c[0].me
+    m[0].x[0].sown[me] = 0
+    if (m[0].a64 == 0) {
+        m[0].x[0].sown[me] = 8                      // l'adresse de retour que l'appel a poussée
+    }
+    m[0].x[0].sloop[me] = 0
+    m[0].x[0].scalls[me] = NIL
+    var red: u64 = 0
+    stack_scan(c, ir, &red)
+    m[0].x[0].sown[me] += red
+}
+
 fn written_by(c: ptr<C>, head: u64) -> u64 {
     var pushed: u64 = 0
     var popped: u64 = 0
@@ -14591,8 +15117,12 @@ fn a_call(c: ptr<C>, call: u64) {
             at = a_type(c, a)
         }
         var lives: u64 = 0
-        if (is_kind(p, a, N_NAME)) {
-            var v: u64 = vindex(c, get(p, a, 2))
+        var la: u64 = a                        // _lives_in : un pointeur vu comme un autre type aussi
+        while (is_kind(p, la, N_CONVERT) && kt_starts(p, get(p, la, 2), "ptr<")) {
+            la = get(p, la, 4)
+        }
+        if (is_kind(p, la, N_NAME)) {
+            var v: u64 = vindex(c, get(p, la, 2))
             if (v != NONE && c[0].vreg[v] == dest) {
                 lives = 1
             }
@@ -16899,6 +17429,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
         unsupported("plus de registre libre pour un résultat intermédiaire")
     }
     if (shown == 0) {                          // la première passe : les avertissements seulement
+        stack_info(c, c[0].out)
         flush_warnings(c)
         return
     }
@@ -16982,6 +17513,7 @@ struct L {
     nm: u64
     stack: [u64; 64]        // ceux en cours de lecture : un import circulaire
     ns: u64
+    sps: Vec<u64>           // les spawns récrits (threads.rewrite : module.spawns) : N_PAIR a fonction, b stack, c ligne
     names: Vec<u64>         // ce que nomme une fonction (mentions)
     calls: Vec<u64>
     locals: Vec<u64>
@@ -18513,6 +19045,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.exs)
     vec_init(u64, &ld.ens)
     vec_init(u64, &ld.gen)
+    vec_init(u64, &ld.sps)
     ld.nm = 0
     ld.ns = 0
     ld.a64 = 0                                 // la cible : --target, sinon la ligne `target` du fichier
@@ -18570,6 +19103,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     var ms: M
     var m: ptr<M> = &ms
+    var mx: MX
+    m[0].x = &mx
     m[0].n = fns.len
     m[0].ne = fns.len + exs.len
     m[0].nmw = 0
@@ -18639,6 +19174,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             }
         }
     }
+    stack_check(&p, m, &ld)
     print_warnings(&p, m)
     for (var j: u64 = 0; j < fns.len; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
