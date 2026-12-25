@@ -8450,6 +8450,11 @@ Sur aarch64, comme `aarch64.py` : `cmp` + `b.eq` par valeur, ou `cmp` + `b.hi` p
 La valeur peut être une expression sans appel (`match (ops[pc])`, `match (a + b)`) : sur x86-64,
 calculée dans un temporaire étendu à 64 bits avant l'aiguillage. `match (x & m)`, avec
 `m = 2^n - 1` : une table de `2^n` entrées, sans `cmp` ni borne.
+`@threaded while` (la boucle finit par le match) : après chaque bras, le test de la boucle recopié
+(sortie s'il est faux, `loop_test=1`), les instructions avant le match (une déclaration devient
+l'affectation de sa valeur) et l'aiguillage ; sur x86-64 une table par copie (`_table0`...), sur
+aarch64 la même table lue par un autre `br`. Un aiguillage à court de registre fait recommencer
+l'allocation avec plus de registres gardés libres, comme `sema`.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
