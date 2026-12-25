@@ -140,7 +140,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     global_views.cl, global_consts.cl: x86 reads a global array used at constant places at
     [rip + G + k] (views.globals_at); elem_addrs.cl: &p[i], the address of an element;
     local_arrays.cl: var t: [T; N] in the frame; ptr_copies.cl: var p = ptr<T>(a), a copy;
-    widened_returns.cl: a returned value goes through indexed twice (u64(i64(r)) is r)."""
+    widened_returns.cl: a returned value goes through indexed twice (u64(i64(r)) is r); aliases.cl:
+    on aarch64 var d = p read as a value has no declaration, d is p (views.aliases)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -289,7 +290,10 @@ STD_FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "std").glob("
 def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, target: str) -> None:
     """std/scope.cl: scope { } without spawn (threads.rewrite), scopeL.threads = 0 on entry and
     thread_join_all at each exit (a defer), the block itself without a test (block=True); std.thread
-    imported (--lib: where ir.cl finds std.*), its strings (.LstrN) kept though their functions are not."""
+    imported (--lib: where ir.cl finds std.*), its strings (.LstrN) kept though their functions are not;
+    thread_calls.cl: std.thread called by hand; spawn.cl, spawn_calls.cl, spawn_narrow.cl: spawn written
+    as thread_make + six words + thread_start, __spawn_f last, the stack checked (stacks.check: the
+    warning of a spawned function with neither loop nor call, after the sorted ones)."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
