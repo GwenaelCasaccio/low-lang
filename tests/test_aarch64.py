@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import codegen, fuzz, parser, sema, testing
-from cpu_lang.ir import Program, RegOp
+from cpu_lang.ir import IrInstr, Program, RegOp
 from cpu_lang.target import AARCH64, TARGETS, X86_64, TargetError, select
 from cpu_lang.uarch import NEOVERSE_N2
 
@@ -583,7 +583,7 @@ def test_an_address_kept_by_the_arguments_is_forgotten_after_the_call() -> None:
     program, diags = sema.analyze(parser.parse(KEPT_ACROSS_CALL), target=AARCH64)
     assert not diags, diags
     body = next(f for f in program.functions if f.name == "f").body
-    instrs = [i for i in body if hasattr(i, "operands")]
+    instrs = [i for i in body if isinstance(i, IrInstr)]
     after = instrs[[i.mnemonic for i in instrs].index("bl") + 1 :]
     first = next(
         i for i in after if RegOp("x9") in i.operands or any(getattr(o, "base", None) == "x9" for o in i.operands)
