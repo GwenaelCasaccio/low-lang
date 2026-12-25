@@ -2272,7 +2272,7 @@ fn th_has(p: ptr<P>, head: u64, kind: u64) -> bool {
         if ((kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) && th_has(p, get(p, k, 6), kind)) {
             return 1
         }
-        if ((kd == N_SCOPE || kd == N_DEFER) && th_has(p, get(p, k, 4), kind)) {
+        if ((kd == N_SCOPE || kd == N_DEFER || kd == N_SSTACK) && th_has(p, get(p, k, 4), kind)) {
             return 1
         }
         if (kd == N_MATCH) {
@@ -2349,6 +2349,12 @@ fn th_block(p: ptr<P>, head: u64) -> u64 {
 
 // sur l.fns : tous les modules (p ne tient que le dernier lu)
 fn threads_all(p: ptr<P>, l: ptr<L>) {
+    var ts: slice<u64> = vec_slice(u64, &l[0].tst)   // un test n'est pas abaissé, mais ses spawns et
+    for (var j: u64 = 0; j < ts.len; j += 1) {        // ses parallel for font des fonctions (__spawn_f)
+        if (th_has(p, get(p, ts[j], 5), N_SPAWN) || th_has(p, get(p, ts[j], 5), N_PARALLEL)) {
+            unsupported("un spawn ou un parallel for dans un test (threads.rewrite : ses fonctions __spawn_f, pas encore)")
+        }
+    }
     var fs: slice<u64> = vec_slice(u64, &l[0].fns)
     for (var j: u64 = 0; j < fs.len; j += 1) {
         if (th_has(p, get(p, fs[j], 5), N_SCOPE) || th_has(p, get(p, fs[j], 5), N_SPAWN)) {

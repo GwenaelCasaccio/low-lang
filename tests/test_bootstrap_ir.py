@@ -289,6 +289,20 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     assert got.stderr.decode() + got.stdout.decode() == _want(source, "--target", target), source.name
 
 
+def test_a_spawn_in_a_test_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
+    """A test is not lowered, but threads.rewrite makes a function of each function it spawns
+    (__spawn_f): refused until spawns are written, never left out of the output."""
+    lib = ROOT / "src" / "cpu_lang" / "lib"
+    path = tmp_path / "t.cl"
+    path.write_text(
+        "import std.thread\n\nfn work(p: ptr<u64>) {\n    p[0] = 1\n}\n\n"
+        'test "t" {\n    var x: u64 = 0\n    scope {\n        spawn(stack = 16384) work(&x)\n    }\n}\n'
+    )
+    got = subprocess.run([*x86_ir, str(path), "--lib", str(lib)], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:200]
+    assert got.stderr.startswith(b"ir : "), got.stderr
+
+
 IMPORTED_BOOL_ERRORS = [
     "fn f(n: u8) -> bool {\n    var c: bool = n\n    return c\n}\n",
     "fn f() -> bool {\n    return 2\n}\n",
