@@ -8527,8 +8527,9 @@ aarch64 (`normalize`). Écrits de 0, 1, d'un bool ou de l'appel d'une fonction b
 `if (b)`, `b == 1`, `b != 0`, passés à un paramètre bool, rendus. Refusés : `b = x < y` (`setcc`,
 puis `boolflags.py`, pas encore), un bool dans un calcul ou converti, un type qui en contient un
 (`ptr<bool>`, un champ, une globale).
-Ces deux passes (`comptime if`, les bool) parcourent les fonctions, globales et structs de tous les
-modules : après les imports, `p` ne tient que le dernier module lu.
+Après les imports, `p` ne tenait que le dernier module lu : il reprend le fichier et ses imports
+fusionnés (`merged_view`) avant les passes (`comptime if`, bool, `?ptr`), qui voient ainsi toutes
+les fonctions et nomment le fichier dans leurs erreurs.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
