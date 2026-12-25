@@ -7403,7 +7403,7 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
         quoted_ref(p, w, get(p, n, 5))
     }
     var first: u64 = get(p, n, 4)
-    if (kd == I_INSTR && first != NIL && get(p, first, 0) == O_REG && get(p, first, 5) != 0 && mnemonic_is(p, n, "jmp")) {
+    if (kd == I_INSTR && first != NIL && get(p, first, 0) == O_REG && get(p, first, 5) != 0 && (mnemonic_is(p, n, "jmp") || mnemonic_is(p, n, "br"))) {
         write_str(w, " table=")
         dump_table(p, w, get(p, first, 5))
     }
@@ -7422,6 +7422,24 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
         write_str(w, " dispatch_part=1")
     }
     write_byte(w, ')')
+}
+
+// tables=[...] d'une fonction qui a des tables de sauts
+fn dump_tables(c: ptr<C>, w: ptr<Writer>) {
+    var p: ptr<P> = c[0].p
+    if (c[0].tables == NIL) {
+        return
+    }
+    write_str(w, " tables=[")
+    var tb: u64 = c[0].tables
+    while (tb != NIL) {
+        if (tb != c[0].tables) {
+            write_byte(w, ' ')
+        }
+        dump_table(p, w, get(p, tb, 2))
+        tb = get(p, tb, 7)
+    }
+    write_byte(w, ']')
 }
 
 // (JumpTable ".Lf_match0_table" [".Lf_match0_arm0" ...] "rdi")
@@ -8948,18 +8966,7 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     }
     write_str(w, "]) body=")
     dump_nodes(p, w, ir)
-    if (c[0].tables != NIL) {
-        write_str(w, " tables=[")
-        var tb: u64 = c[0].tables
-        while (tb != NIL) {
-            if (tb != c[0].tables) {
-                write_byte(w, ' ')
-            }
-            dump_table(p, w, get(p, tb, 2))
-            tb = get(p, tb, 7)
-        }
-        write_byte(w, ']')
-    }
+    dump_tables(c, w)
     fn_module(p, w, m[0].fmod[me])
     write_str(w, ")\n")
 }
@@ -10822,6 +10829,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_place(c, end)
     } else if (kd == N_LOOP) {
         a_loop(c, st)
+    } else if (kd == N_MATCH) {
+        a_match(c, st)
     } else if (kd == N_CALLSTMT) {
         a_call(c, get(p, st, 4))
     } else if (kd == N_BREAK || kd == N_CONTINUE) {
@@ -10847,6 +10856,149 @@ fn label_ret(c: ptr<C>) -> u64 {
     return since(p, m)
 }
 
+// match (aarch64.py) : l'aiguillage (dispatch), puis chaque bras sous son label, b vers la fin
+fn a_match(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var end: u64 = a_label(c, "endmatch")
+    var arms: [u64; 256]
+    var arm_labels: [u64; 256]
+    var na: u64 = 0
+    var default: u64 = end
+    var a: u64 = get(p, st, 5)
+    while (a != NIL) {
+        if (na == 256) {
+            unsupported("un match de plus de 256 bras")
+        }
+        arms[na] = a
+        arm_labels[na] = a_label(c, "arm")
+        if (get(p, a, 4) == NIL && default == end) {
+            default = arm_labels[na]
+        }
+        na += 1
+        a = get(p, a, 7)
+    }
+    var vals: [u64; 1024]
+    var varm: [u64; 1024]
+    var nv: u64 = 0
+    for (var j: u64 = 0; j < na; j += 1) {
+        var x: u64 = get(p, arms[j], 4)
+        while (x != NIL) {
+            if (nv == 1024) {
+                unsupported("un match de plus de 1024 valeurs")
+            }
+            var i: u64 = nv
+            while (i > 0 && imm_key(p, vals[i - 1]) > imm_key(p, x)) {
+                vals[i] = vals[i - 1]
+                varm[i] = varm[i - 1]
+                i -= 1
+            }
+            if (i > 0 && imm_key(p, vals[i - 1]) == imm_key(p, x)) {
+                unsupported("un match dont une valeur apparaît deux fois")
+            }
+            vals[i] = x
+            varm[i] = j
+            nv += 1
+            x = get(p, x, 7)
+        }
+    }
+    var start: u64 = last_of(p, c[0].out)
+    var value: u64 = get(p, st, 4)
+    var om: u64 = mark(p)
+    put_str(p, "match (")
+    put_expr(p, value)
+    put_byte(p, ')')
+    c[0].origin = since(p, om)
+    var t: u64 = a_type(c, value)
+    if (t == NONE) {
+        t = a_u64(c)
+    }
+    var v: u64 = a_value(c, value, t, NONE)
+    var lo: u64 = 0
+    var hi: u64 = 0
+    var span: u64 = 0
+    if (nv > 0) {
+        lo = get(p, vals[0], 2)
+        hi = get(p, vals[nv - 1], 2)
+        span = hi - lo + 1
+    }
+    var sparse: u64 = 0
+    if (nv < MIN_TABLE || span > 2 * nv) {
+        sparse = 1
+    }
+    if (sparse == 1) {
+        for (var x: u64 = 0; x < nv; x += 1) {
+            var kv: u64 = vals[x]
+            if (get(p, kv, 3) == 0 && get(p, kv, 2) < 4096) {
+                a_emit2(c, "cmp", a_reg(c, v & 0xFFFF), a_imm(c, get(p, kv, 2)))
+            } else {
+                var cv: u64 = a_value(c, kv, t, NONE)
+                a_emit2(c, "cmp", a_reg(c, v & 0xFFFF), a_reg(c, cv & 0xFFFF))
+                a_release(c, cv)
+            }
+            a_emit(c, "b.eq", a_lab(c, arm_labels[varm[x]]))
+        }
+        a_emit(c, "b", a_lab(c, default))
+        a_release(c, v)
+    } else {
+        var idx: u64 = v
+        if (lo != 0) {
+            a_release(c, v)
+            idx = a_temp(c) | A_T
+            if ((lo >> 63) == 0 && lo < 4096) {
+                a_emit3(c, "sub", a_reg(c, idx & 0xFFFF), a_reg(c, v & 0xFFFF), a_imm(c, lo))
+            } else {
+                a_constant(c, 0 - lo, A_X16)
+                a_emit3(c, "add", a_reg(c, idx & 0xFFFF), a_reg(c, v & 0xFFFF), a_reg(c, A_X16))
+            }
+        }
+        if (span - 1 < 4096) {
+            a_emit2(c, "cmp", a_reg(c, idx & 0xFFFF), a_imm(c, span - 1))
+        } else {
+            a_constant(c, span - 1, A_X16)
+            a_emit2(c, "cmp", a_reg(c, idx & 0xFFFF), a_reg(c, A_X16))
+        }
+        a_emit(c, "b.hi", a_lab(c, default))   // non signé : sous lo, c'est au-dessus de la table aussi
+        var targets: u64 = NIL
+        var at: u64 = 0
+        for (var x: u64 = 0; x < span; x += 1) {
+            var goes: u64 = default
+            if (at < nv && get(p, vals[at], 2) == lo + x) {
+                goes = arm_labels[varm[at]]
+                at += 1
+            }
+            targets = append(p, targets, node(p, O_LABEL, 0, goes, 0, 0, 0, 0))
+        }
+        var tlabel: u64 = a_label(c, "table")
+        var tb: u64 = node(p, I_TABLE, 0, tlabel, 0, targets, idx & 0xFFFF, 0)
+        c[0].tables = append(p, c[0].tables, node(p, N_NAME, 0, tb, 0, 0, 0, 0))
+        var lm: u64 = mark(p)
+        put_str(p, ":lo12:")
+        put_ref(p, tlabel)
+        var lo12: u64 = since(p, lm)
+        a_emit2(c, "adrp", a_reg(c, A_X16), a_lab(c, tlabel))
+        a_emit3(c, "add", a_reg(c, A_X16), a_reg(c, A_X16), a_lab(c, lo12))
+        a_emit2(c, "ldrsw", a_reg(c, A_X16 + 1), mem_op(p, A_X16, idx & 0xFFFF, 4, 0, 0))
+        a_emit3(c, "add", a_reg(c, A_X16), a_reg(c, A_X16), a_reg(c, A_X16 + 1))
+        var jop: u64 = a_reg(c, A_X16)
+        set(p, jop, 5, tb)
+        c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, "br"), word_ref(p, "br x16"), jop, c[0].origin, P_NONE))
+        a_release(c, idx)
+    }
+    if (start == NIL) {
+        mark_dispatch(p, c[0].out, NIL)
+    } else {
+        mark_dispatch(p, get(p, start, 7), NIL)
+    }
+    for (var j: u64 = 0; j < na; j += 1) {
+        a_place(c, arm_labels[j])
+        a_block(c, get(p, arms[j], 5))
+        var before: u64 = last_of(p, c[0].out)
+        a_branch(c, end)
+        mark_dispatch(p, get(p, before, 7), NIL)
+    }
+    a_place(c, end)
+}
+
 // un IrLoop : son corps, puis le test qui revient à son début
 fn a_loop(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
@@ -10863,6 +11015,19 @@ fn a_loop(c: ptr<C>, st: u64) {
     c[0].depth += 1
     a_block(c, get(p, st, 5))
     c[0].depth -= 1
+    var src_last: u64 = last_of(p, get(p, st, 5))
+    var switch: u64 = 0
+    if (src_last != NIL && get(p, src_last, 0) == N_MATCH) {
+        switch = 1
+        var first: u64 = c[0].out
+        while (first != NIL && !(instr_kind(p, first) && is_dispatch(p, first))) {
+            first = get(p, first, 7)
+        }
+        if (first != NIL) {
+            mark_dispatch(p, c[0].out, first)
+        }
+    }
+    var tail_from: u64 = last_of(p, c[0].out)
     a_place(c, step)
     a_block(c, get(p, st, 6))
     var cond: u64 = get(p, st, 4)
@@ -10878,6 +11043,13 @@ fn a_loop(c: ptr<C>, st: u64) {
         a_branch(c, top)
     } else {
         a_jump(c, cond, top, 1, 0)
+    }
+    if (switch == 1) {                         // ... et le latch et le test
+        if (tail_from == NIL) {
+            mark_dispatch(p, c[0].out, NIL)
+        } else {
+            mark_dispatch(p, get(p, tail_from, 7), NIL)
+        }
     }
     var inner: u64 = c[0].out
     c[0].out = outer
@@ -11144,6 +11316,7 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     var p: ptr<P> = c[0].p
     var f: u64 = c[0].f
     c[0].ndg = 0                               // ceux d'une tentative manquée ne restent pas
+    c[0].tables = NIL
     a_assign(c, spare)
     var end: u64 = a_slot(c, c[0].aslots)
     var frame: u64 = (end + 15) / 16 * 16
@@ -11262,6 +11435,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     }
     write_str(w, " body=")
     dump_nodes(p, w, c[0].out)
+    dump_tables(c, w)
     fn_module(p, w, c[0].m[0].fmod[c[0].me])
     write_str(w, ")\n")
 }

@@ -106,8 +106,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     ret when ymm is used, an implicit ret), the warnings of _Fn.track (a register read before it is
     written, a callee-saved register written without being saved); enums.cl: enums (their constants
     folded, the enum type replaced by its base everywhere, one from an imported module, mods/colors.cl);
-    x86/match.cl: match (a jump table for dense values, tables= on the function, compares otherwise,
-    the enum annotation, dispatch_part, break / continue / return in an arm)."""
+    match.cl: match (a jump table for dense values, tables= on the function, compares otherwise,
+    the enum annotation, dispatch_part, break / continue / return in an arm; on aarch64 adrp / add
+    / ldrsw / br, b.eq per value, b to the end after each arm)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
