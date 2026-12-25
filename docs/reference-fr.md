@@ -8482,6 +8482,9 @@ Des éléments pointeurs (`n[0].next`, `q[2]` d'un `ptr<ptr<u8>>`) lus et écrit
 64 bits. `p[i].next[j].x` : le pointeur de chaque maillon chargé d'abord dans sa variable
 (`var __c12_0: ptr<Node> = p[i].next`, `_Hoister.chain`), dans une expression, un test (calculé avant,
 comme un appel : refusé après `&&` / `||` s'il n'est pas le premier terme) ou une cible.
+`comptime N = v` (ou `comptime N: u32 = v`) dans une fonction : un nombre, visible jusqu'à la fin de
+son bloc, replié comme une `const` (`parser.settle`) ; l'instruction s'en va, les positions ne la
+comptent pas. Refusés : une valeur qui n'est pas un nombre entier, ou qui ne tient pas dans son type.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
