@@ -11603,6 +11603,10 @@ fn wg_walk(p: ptr<P>, f: u64, e: u64, chain: u64, used: ptr<Vec<u64>>) {
             rr = 0
             if (kd == N_FOREACH || kd == N_CFOR) {
                 rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
+                rr = 1 << 4
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
             } else if (kd != N_LABEL && kd != N_MODE && kd != N_ADDROF) {
                 unsupported("un tableau global, et une instruction que son parcours ne connaît pas (comptime._with_globals)")
             }
