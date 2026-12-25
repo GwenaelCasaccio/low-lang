@@ -8537,6 +8537,11 @@ tableaux const `.LstrN` (`comptime._literals`), même dans les fonctions jamais 
 lue par une fonction abaissée reste refusée. Sous `@safety(ptr)`, seuls comptent comme bruts les
 appels que `unsafes.py` compte : `slice(p, n)`, une fonction `@unsafe`, une fonction dont un
 paramètre `ptr` porte un contrat.
+Un tableau global lu par une fonction lui donne un pointeur du même nom, posé à l'entrée
+(`comptime._with_globals` : `lea G, [G]`, `adrp` + `add :lo12:G` sur aarch64) ; `G` donné à une
+fonction, son adresse dans le registre de l'argument ; `&G`, le pointeur ; une chaîne, l'adresse de
+son `.LstrN`. Sur x86, un tableau lu seulement à des indices constants (`views.globals_at` :
+`[rip + G + k]`) est refusé, pas encore écrit.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

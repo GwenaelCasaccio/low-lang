@@ -47,6 +47,7 @@ const TEMPREG = 0x10000
 const A_SYM = 6            // la taille d'un O_MEM aarch64 sur une globale : [xN, :lo12:nom], le déplacement est le nom
 const G_RIP = 0xFFFE       // la base d'un O_MEM sur une globale : [rip + nom], le déplacement est le nom
 const I_SLOT = 205       // dans une expression : une variable en mémoire, sa case (a variable)
+const N_ADDROF = 220     // l'adresse d'un symbole (comptime : AddrOf) : a son nom ; lea [rip + nom], adrp + :lo12:
 const I_TABLE = 207      // la table de sauts d'un match (JumpTable) : a étiquette, c cibles (O_LABEL), d registre de l'indice
 // dispatch_part (un match : son aiguillage, ses sauts de fin de bras) : dans e, la pos, ce bit en
 // plus ; P_NONE_D, P_LOOP_D : sans pos ou -1, marqués
@@ -400,8 +401,8 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     if (vindex(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
     }
-    if (global_named(p, name) != NONE) {
-        unsupported("une variable qui porte le nom d'une globale")
+    if (global_named(p, name) != NONE && get(p, global_named(p, name), 4) == NONE) {
+        unsupported("une variable qui porte le nom d'une globale")   // un tableau : son pointeur, ou caché
     }
     if (c[0].nv == MAXV) {
         unsupported("plus de 64 variables")
@@ -1168,7 +1169,7 @@ fn own_size(p: ptr<P>, k: u64) -> bool {
 
 // les champs fils d'un nœud : bit f, un nœud seul au champ f ; bit f + 8, une liste ; NONE : pas encore
 fn child_roles(kd: u64) -> u64 {
-    if (kd == N_NAME || kd == N_IMM || kd == N_STR || kd == N_FLOAT || kd == N_BREAK || kd == N_CONTINUE) {
+    if (kd == N_NAME || kd == N_IMM || kd == N_STR || kd == N_ADDROF || kd == N_FLOAT || kd == N_BREAK || kd == N_CONTINUE) {
         return 0
     }
     if (kd == N_MTERM) {
@@ -1809,7 +1810,7 @@ fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
         }
         return
     }
-    if (kd == N_IMM || kd == N_STR || kd == N_FLOAT) {
+    if (kd == N_IMM || kd == N_STR || kd == N_ADDROF || kd == N_FLOAT) {
         return
     }
     if (kd == N_FNCALL) {
@@ -5084,7 +5085,7 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
         return 0
     }
     var kd: u64 = get(p, e, 0)
-    if (kd == N_IMM) {
+    if (kd == N_IMM || kd == N_ADDROF) {
         return 0
     }
     if (kd == N_NAME) {
@@ -6652,6 +6653,11 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ']')
         return
     }
+    if (kd == N_ADDROF) {                      // &nom (str(s.AddrOf))
+        put_byte(p, '&')
+        put_ref(p, get(p, e, 2))
+        return
+    }
     if (kd == N_NAME) {
         put_ref(p, get(p, e, 2))
         return
@@ -7838,6 +7844,10 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     if (kd == N_CONVERT) {
         c[0].cvt_at = get(p, e, 3)
         convert_int(c, get(p, e, 2), get(p, e, 4), t)
+        return
+    }
+    if (kd == N_ADDROF) {                      // lea t, [rip + nom]
+        emit2(c, "lea", reg_op(p, t, 64), node(p, O_MEM, 0, G_RIP, get(p, e, 2), 0, NONE, 0))
         return
     }
     unsupported("une expression hors du premier jalon")
@@ -11399,14 +11409,25 @@ fn plain_attrs(p: ptr<P>, a: u64) -> bool {
 
 struct LS {
     texts: Vec<u64>
+    names: Vec<u64>         // .LstrN de chaque texte
     unknown: u64
+    swap: u64               // 1 : chaque N_STR devient N_ADDROF de son .LstrN
 }
 
 fn ls_expr(p: ptr<P>, ls: ptr<LS>, e: u64, chain: u64) {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_STR) {
+        if (kd == N_STR && ls[0].swap == 1) {
+            for (var i: u64 = 0; i < ls[0].texts.len; i += 1) {
+                if (same_text(p, vget(&ls[0].texts, i), get(p, k, 2))) {
+                    set(p, k, 0, N_ADDROF)
+                    set(p, k, 2, vget(&ls[0].names, i))
+                    kd = N_ADDROF
+                    break
+                }
+            }
+        } else if (kd == N_STR) {
             if (!has_text(p, &ls[0].texts, get(p, k, 2))) {
                 vec_push_or_exit(u64, &ls[0].texts, &p[0].heap, get(p, k, 2))
             }
@@ -11420,7 +11441,7 @@ fn ls_expr(p: ptr<P>, ls: ptr<LS>, e: u64, chain: u64) {
                 rr = 1 << 4
             } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
                 rr = 1 << 12
-            } else if (kd != N_LABEL && kd != N_MODE) {
+            } else if (kd != N_LABEL && kd != N_MODE && kd != N_ADDROF) {
                 ls[0].unknown = kd
             }
         }
@@ -11444,7 +11465,9 @@ fn ls_expr(p: ptr<P>, ls: ptr<LS>, e: u64, chain: u64) {
 fn strings_all(p: ptr<P>, l: ptr<L>, km: u64) {
     var ls: LS
     vec_init(u64, &ls.texts)
+    vec_init(u64, &ls.names)
     ls.unknown = 0
+    ls.swap = 0
     for (var j: u64 = l[0].f0[km]; j < l[0].f1[km]; j += 1) {
         ls_expr(p, &ls, get(p, vget(&l[0].fns, j), 5), 1)
     }
@@ -11469,8 +11492,263 @@ fn strings_all(p: ptr<P>, l: ptr<L>, km: u64) {
         var g: u64 = node(p, N_GLOBAL, 0, name, word_ref(p, "u8"), bytes.len + 1, values, 1)
         vec_push_or_exit(u64, &l[0].gls, &p[0].heap, g)
         vec_push_or_exit(u64, &l[0].gmod, &p[0].heap, NONE)
+        vec_push_or_exit(u64, &ls.names, &p[0].heap, name)
     }
     l[0].g1[km] = l[0].gls.len
+    for (var j: u64 = l[0].f0[km]; j < l[0].f1[km]; j += 1) {   // "texte" : &.LstrN
+        ls.swap = 1
+        ls_expr(p, &ls, get(p, vget(&l[0].fns, j), 5), 1)
+    }
+}
+
+// --- comptime._with_globals : un tableau global lu par la fonction, un pointeur du même nom posé à
+// l'entrée (var G: ptr<T> = &G) ; donné tel quel à une fonction, f(G), son adresse dans le registre
+// de l'argument ; &G, le pointeur. Un paramètre ou une variable du même nom cache la globale.
+
+fn wg_array(p: ptr<P>, name: u64) -> u64 {
+    var g: u64 = global_named(p, name)
+    if (g == NONE || get(p, g, 4) == NONE) {
+        return NONE                            // pas un tableau (count None : un scalaire, une const)
+    }
+    return g
+}
+
+// les noms que la fonction déclare (paramètres, variables), hors le pointeur d'un tableau global
+fn wg_local(p: ptr<P>, e: u64, name: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), name)) {
+            var init: u64 = get(p, k, 4)
+            if (init == NIL || get(p, init, 0) != N_ADDROF || !same_text(p, get(p, init, 2), name)) {
+                return 1
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (wg_local(p, get(p, k, fd), name, 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (wg_local(p, get(p, k, fd), name, 1)) {
+                    return 1
+                }
+            }
+        }
+        if (kd == N_MATCH && wg_local(p, get(p, k, 5), name, 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn wg_hidden(p: ptr<P>, f: u64, name: u64) -> bool {
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (same_text(p, get(p, prm, 2), name)) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return wg_local(p, get(p, f, 5), name, 1)
+}
+
+// un tableau global visible (pas caché) : son nœud, NONE sinon
+fn wg_visible(p: ptr<P>, f: u64, name: u64) -> u64 {
+    var g: u64 = wg_array(p, name)
+    if (g == NONE || wg_hidden(p, f, name)) {
+        return NONE
+    }
+    return g
+}
+
+// f(G) : &G dans l'argument ; puis &G : le pointeur G ; used : les tableaux nommés (comptime.used_names)
+fn wg_walk(p: ptr<P>, f: u64, e: u64, chain: u64, used: ptr<Vec<u64>>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL) {
+            var a: u64 = get(p, k, 4)
+            while (a != NIL) {
+                if (get(p, a, 0) == N_NAME && wg_visible(p, f, get(p, a, 2)) != NONE) {
+                    set(p, a, 0, N_ADDROF)
+                }
+                a = get(p, a, 7)
+            }
+        }
+        if (kd == N_REF && get(p, get(p, k, 4), 0) == N_NAME && wg_visible(p, f, get(p, get(p, k, 4), 2)) != NONE) {
+            set(p, k, 0, N_NAME)               // &G : le nom du pointeur
+            set(p, k, 2, get(p, get(p, k, 4), 2))
+            set(p, k, 4, 0)
+            kd = N_NAME
+        }
+        if ((kd == N_NAME || kd == N_INDEX) && wg_visible(p, f, get(p, k, 2)) != NONE) {
+            if (!has_text(p, used, get(p, k, 2))) {
+                vec_push_or_exit(u64, used, &p[0].heap, get(p, k, 2))
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
+                rr = 1 << 4
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            } else if (kd != N_LABEL && kd != N_MODE && kd != N_ADDROF) {
+                unsupported("un tableau global, et une instruction que son parcours ne connaît pas (comptime._with_globals)")
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                wg_walk(p, f, get(p, k, fd), 0, used)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                wg_walk(p, f, get(p, k, fd), 1, used)
+            }
+        }
+        if (kd == N_MATCH) {
+            wg_walk(p, f, get(p, k, 5), 1, used)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// un indice sans variable : des nombres, des const (views.globals_at le replie)
+fn wg_constant(p: ptr<P>, e: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        return 1
+    }
+    if (kd == N_NAME) {
+        var g: u64 = global_named(p, get(p, e, 2))
+        return g != NONE && const_value(p, g) != NIL
+    }
+    if (kd == N_BINOP) {
+        return wg_constant(p, get(p, e, 4)) && wg_constant(p, get(p, e, 5))
+    }
+    return 0
+}
+
+// le pointeur x : lu tel quel (bare), lu à un indice variable (varying) ; les accès x[k] comptés
+struct WG {
+    bare: u64
+    varying: u64
+    seen: u64
+}
+
+fn wg_uses(p: ptr<P>, e: u64, x: u64, chain: u64, w: ptr<WG>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_INDEX && same_text(p, get(p, k, 2), x)) {
+            w[0].seen += 1
+            if (get(p, k, 3) != NONE || !wg_constant(p, get(p, k, 4))) {
+                w[0].varying = 1
+            }
+        } else if (kd == N_NAME && same_text(p, get(p, k, 2), x)) {
+            w[0].bare = 1
+        } else if (kd == N_VARDECL && same_text(p, get(p, k, 2), x) && get(p, get(p, k, 4), 0) != N_ADDROF) {
+            w[0].bare = 1                      // redéclarée : pas repliée
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                wg_uses(p, get(p, k, fd), x, 0, w)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                wg_uses(p, get(p, k, fd), x, 1, w)
+            }
+        }
+        if (kd == N_MATCH) {
+            wg_uses(p, get(p, k, 5), x, 1, w)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// x86 : views.globals_at replie le pointeur d'un tableau global lu seulement à des indices constants
+// ([rip + G + k]) ; pas encore écrit, refusé
+fn globals_at_checked(p: ptr<P>, f: u64) {
+    var k: u64 = get(p, f, 5)
+    while (k != NIL && get(p, k, 0) == N_VARDECL && get(p, get(p, k, 4), 0) == N_ADDROF) {
+        var w: WG
+        w.bare = 0
+        w.varying = 0
+        w.seen = 0
+        wg_uses(p, get(p, k, 7), get(p, k, 2), 1, &w)
+        if (w.bare == 0 && w.varying == 0 && w.seen > 0) {
+            unsupported("un tableau global lu seulement à des indices constants (views.globals_at : [rip + G + k]) : pas encore")
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// avant tout le reste (comptime.expand) : les pointeurs des tableaux globaux en tête du corps
+fn with_globals(p: ptr<P>, f: u64) {
+    var any: u64 = 0
+    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+    for (var j: u64 = 0; j < gs.len; j += 1) {
+        if (get(p, gs[j], 4) != NONE) {
+            any = 1
+        }
+    }
+    var body: u64 = get(p, f, 5)
+    if (any == 0 || body == NIL) {
+        return
+    }
+    var used: Vec<u64>
+    vec_init(u64, &used)
+    wg_walk(p, f, body, 1, &used)
+    var first: u64 = get(p, body, 1)
+    var head: u64 = NIL
+    for (var j: u64 = 0; j < gs.len; j += 1) {       // dans l'ordre des globales
+        var name: u64 = get(p, gs[j], 2)
+        var nt: slice<u8> = text_of(p, name)
+        if (get(p, gs[j], 4) == NONE || !has_text(p, &used, name) || (nt.len > 1 && nt[0] == '.' && nt[1] == 'L')) {
+            continue
+        }
+        if (global_named(p, name) != gs[j]) {
+            continue                           // une autre du même nom, plus tôt
+        }
+        var m: u64 = mark(p)
+        put_str(p, "ptr<")
+        put_ref(p, get(p, gs[j], 3))
+        put_byte(p, '>')
+        var kind: u64 = since(p, m)
+        var init: u64 = node(p, N_ADDROF, 0, name, 0, 0, 0, 0)
+        head = append(p, head, node(p, N_VARDECL, first, name, kind, init, 0, 0))
+    }
+    if (head != NIL) {
+        var last: u64 = head
+        while (get(p, last, 7) != NIL) {
+            last = get(p, last, 7)
+        }
+        set(p, last, 7, body)
+        set(p, f, 5, head)
+    }
 }
 
 // --- @safety(ptr) (unsafes.warnings) : un avertissement par opération brute hors de unsafe ---------
@@ -13088,6 +13366,10 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     p[0].fn_sized = 0
     p[0].known_ifs = 0
     p[0].clets = NIL
+    with_globals(p, f)                         // comptime._with_globals : var G: ptr<T> = &G
+    if (m[0].a64 == 0) {
+        globals_at_checked(p, f)
+    }
     var body: u64 = front_block(p, get(p, f, 5))
     if (p[0].fn_sized > 0 && p[0].known_ifs > 0) {
         unsupported("un if décidé par une taille (exprs._decided)")
@@ -13621,6 +13903,15 @@ fn a_u64_name(c: ptr<C>, e: u64) -> u64 {
 
 fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    if (get(p, e, 0) == N_ADDROF) {            // adrp pour sa page, add de :lo12:nom
+        var ra: u64 = a_dest(c, dest)
+        a_emit2(c, "adrp", a_reg(c, ra), a_lab(c, get(p, e, 2)))
+        var lm: u64 = mark(p)
+        put_str(p, ":lo12:")
+        put_ref(p, get(p, e, 2))
+        a_emit3(c, "add", a_reg(c, ra), a_reg(c, ra), a_lab(c, since(p, lm)))
+        return a_val(ra, dest)
+    }
     var t: u64 = t0
     if (t == NONE) {
         t = a_type(c, e)
