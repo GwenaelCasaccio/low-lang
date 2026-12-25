@@ -917,6 +917,14 @@ fn sized_op(p: ptr<P>, e: u64, op: slice<u8>, lhs: u64, rhs: u64) -> u64 {
 fn fold_consts(p: ptr<P>, e: u64) -> u64 {
     var kd: u64 = get(p, e, 0)
     if (kd == N_NAME) {                        // une const entière : son nombre (comptime._operand)
+        var lc: u64 = p[0].clets               // comptime N = v du bloc, avant les const du module
+        while (lc != NIL) {
+            if (same_text(p, get(p, lc, 2), get(p, e, 2))) {
+                var lv: u64 = get(p, lc, 3)
+                return imm_node(p, get(p, lv, 2), get(p, lv, 3))
+            }
+            lc = get(p, lc, 7)
+        }
         var g: u64 = global_named(p, get(p, e, 2))
         if (g != NONE && const_value(p, g) != NIL) {
             var cv: u64 = const_value(p, g)
@@ -1132,10 +1140,54 @@ fn own_size(p: ptr<P>, k: u64) -> bool {
     return 0
 }
 
+// comptime N = v (parser.settle) : un nombre, visible jusqu'à la fin du bloc ; l'instruction s'en va
+fn clet_value(p: ptr<P>, k: u64) -> u64 {
+    var v: u64 = fold_consts(p, get(p, k, 4))
+    if (get(p, v, 0) != N_IMM) {
+        unsupported("un comptime local qui n'est pas un nombre entier")
+    }
+    var ty: u64 = get(p, k, 5)
+    if (ty != NONE) {
+        var b: u64 = int_bits(p, ty)
+        if (b == 0 || ptr_elem(p, ty) != NONE) {
+            unsupported("un comptime local d'un type hors des entiers")
+        }
+        var neg: u64 = get(p, v, 3)
+        var x: u64 = get(p, v, 2)
+        if (unsigned_kind(p, ty)) {
+            if (neg != 0 || (b < 64 && (x >> b) != 0)) {
+                unsupported("un comptime local qui ne tient pas dans son type (une erreur pour comptime)")
+            }
+        } else if (b < 64) {
+            var half: u64 = 1 << (b - 1)
+            if ((neg == 0 && x >= half) || (neg != 0 && (0 - x) > half)) {
+                unsupported("un comptime local qui ne tient pas dans son type (une erreur pour comptime)")
+            }
+        }
+    }
+    return v
+}
+
 fn front_block(p: ptr<P>, head: u64) -> u64 {
     var k: u64 = head
+    var prev: u64 = NIL
+    var scope: u64 = p[0].clets                // les comptime de ce bloc s'en vont à sa fin
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
+        if (kd == N_CLET) {
+            var cv: u64 = clet_value(p, k)
+            var clt: u64 = node(p, N_PAIR, 0, get(p, k, 2), cv, 0, 0, 0)
+            set(p, clt, 7, p[0].clets)
+            p[0].clets = clt
+            var after: u64 = get(p, k, 7)
+            if (prev == NIL) {
+                head = after
+            } else {
+                set(p, prev, 7, after)
+            }
+            k = after
+            continue
+        }
         var own: u64 = 0
         if (own_size(p, k)) {
             own = 1
@@ -1162,6 +1214,7 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
                 set(p, k, 5, front_block(p, get(p, k, 5)))
                 set(p, k, 6, NIL)
                 p[0].sized -= own
+                prev = k
                 k = get(p, k, 7)
                 continue
             }
@@ -1261,8 +1314,10 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
             unsupported("une instruction hors du premier jalon")
         }
         p[0].sized -= own
+        prev = k
         k = get(p, k, 7)
     }
+    p[0].clets = scope
     return head
 }
 
@@ -9686,6 +9741,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     p[0].sized = 0
     p[0].fn_sized = 0
     p[0].known_ifs = 0
+    p[0].clets = NIL
     var body: u64 = front_block(p, get(p, f, 5))
     if (p[0].fn_sized > 0 && p[0].known_ifs > 0) {
         unsupported("un if décidé par une taille (exprs._decided)")
@@ -13207,7 +13263,9 @@ fn note_mixed(p: ptr<P>, l: ptr<L>, f: u64, a: u64, b: u64) {
     for (var i: u64 = 0; i < n; i += 2) {
         for (var j: u64 = i + 2; j < n; j += 2) {
             if (same_text(p, rd[i], rd[j]) && !same_text(p, rd[i + 1], rd[j + 1])) {
-                p[0].mixed = node(p, N_PAIR, 0, f, 0, 0, 0, p[0].mixed)
+                var mx: u64 = node(p, N_PAIR, 0, f, 0, 0, 0, 0)
+                set(p, mx, 7, p[0].mixed)
+                p[0].mixed = mx
                 return
             }
         }
