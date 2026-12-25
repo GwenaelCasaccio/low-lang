@@ -93,7 +93,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     *8 on x86-64; add with lsl or madd through x16 on aarch64, the address kept for the next statement
     when the size is a power of 2), a displacement too large in a register; memdiv.cl: a division by or
     of a p[i] (the dividend loaded into rax, a 64-bit divisor read in place, a narrow one extended into a
-    temporary; rax and rdx taken before the addresses, #755)."""
+    temporary; rax and rdx taken before the addresses, #755); externs.cl: externs (a call writes every
+    caller-saved register, its label is a C symbol, the names listed after the globals, the file's
+    first; the same extern in an imported module once, #756)."""
     runner = _build(tmp_path, target)
     for path in FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
