@@ -124,6 +124,7 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     x86/defers.cl: defer in functions written in instructions, copied before the written ret;
     nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>;
     unsafe.cl: unsafe { }, @unsafe, @trusted, @safety(ptr) with no raw operation outside: nothing in the IR."""
+    nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
