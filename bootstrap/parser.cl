@@ -195,6 +195,24 @@ fn refuse_line(p: ptr<P>, ln: u64, msg: slice<u8>) {
     sys_exit_group(1)
 }
 
+// une erreur du transformeur au lexème at : FICHIER:L:C: erreur: msg (meta.line, meta.column)
+fn refuse_at(p: ptr<P>, at: u64, msg: slice<u8>) {
+    var tk: slice<u64> = p[0].tk
+    var out: [u8; 4096]
+    var w: Writer
+    writer_init(&w, 1, out[..])
+    write_str(&w, p[0].path)
+    write_byte(&w, ':')
+    write_u64(&w, tk[at * 5 + 3])
+    write_byte(&w, ':')
+    write_u64(&w, tk[at * 5 + 4])
+    write_str(&w, ": erreur: ")
+    write_str(&w, msg)
+    write_byte(&w, '\n')
+    writer_flush(&w)
+    sys_exit_group(1)
+}
+
 // les mots-clés de la grammaire, ceux de parser.reserved_words() (test_bootstrap_parse.py)
 fn reserved(s: slice<u8>) -> bool {
     var words: slice<u8> = "align as assert assume async await barrier before bounds break check comptime const continue copy defer distinct do else enum extern fn for frozen gen global goto guarded_by if impl import in in_register inline interface labels layout local lock lock_order lower match mut noalias noinline on overflow parallel per ptr publishes return schedule scope shared signed spawn sstack stack struct target test tls type type_of uarch union unroll unsafe until var while yield"
@@ -1119,7 +1137,104 @@ fn atomic_arity(t: slice<u8>) -> u64 {
 }
 
 // un nom, et ce qui le suit collé : name[i], name[i].f, name[a..b], name(...)
+fn is_mode(p: ptr<P>) -> bool {
+    return is(p, "inline") || is(p, "noinline")
+}
+
+// inline f(a), noinline f(a) (CALL_MODE NAME "(" ...) : l'appel, son mode au champ 3 ; lark lit le
+// mode dès qu'il le voit, puis veut un nom, puis ( (mode_call)
+fn mode_call(p: ptr<P>) -> u64 {
+    var at: u64 = p[0].at
+    var mode: u64 = source_ref(p, at, at + 1)
+    next(p)
+    if (kind(p) != T_NAME) {
+        fail(p)
+    }
+    var name: u64 = dotted(p)
+    if (!is(p, "(")) {
+        fail(p)
+    }
+    next(p)
+    var c: u64 = call(p, name)
+    if (get(p, c, 0) != N_FNCALL) {
+        var m: u64 = mark(p)
+        put_str(p, text_of(p, mode))
+        put_byte(p, ' ')
+        put_str(p, text_of(p, name))
+        put_str(p, "(...) : pas une fonction du programme")
+        var msg: slice<u8> = text_of(p, since(p, m))
+        refuse_at(p, at, msg)
+    }
+    set(p, c, 3, mode)
+    return c
+}
+
+// le mnémonique d'une instruction : le lexème courant, en minuscules
+fn mnemonic_here(p: ptr<P>) -> u64 {
+    var s: slice<u8> = text_of(p, source_ref(p, p[0].at, p[0].at + 1))
+    var m: u64 = mark(p)
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        var c: u8 = s[j]
+        if (c >= 'A' && c <= 'Z') {
+            c = c + 32
+        }
+        put_byte(p, c)
+    }
+    next(p)
+    return since(p, m)
+}
+
+fn instr_operands(p: ptr<P>) -> u64 {
+    var ops: u64 = NIL
+    if (kind(p) != T_NL && !is(p, "}")) {
+        while (1 == 1) {
+            ops = append(p, ops, asm_operand(p))
+            if (!accept(p, ",")) {
+                break
+            }
+        }
+    }
+    return ops
+}
+
+// une instruction qui commence par inline / noinline : un appel (mode_call_stmt) si le nom est suivi
+// de (, sinon une instruction (mode_instr), call seulement
+fn mode_stmt(p: ptr<P>, ln: u64) -> u64 {
+    var at: u64 = p[0].at
+    if (kind_at(p, at + 1) == T_NAME && call_ahead_at(p, at + 1)) {
+        var c: u64 = mode_call(p)
+        if (is(p, "?") || (kind(p) == T_OP && !is(p, "}"))) {
+            fail(p)
+        }
+        return node(p, N_CALLSTMT, ln, 0, 0, c, 0, 0)
+    }
+    var mode: u64 = source_ref(p, at, at + 1)
+    next(p)
+    if (kind(p) != T_NAME) {
+        fail(p)
+    }
+    var written: u64 = source_ref(p, p[0].at, p[0].at + 1)
+    var mnemonic: u64 = mnemonic_here(p)
+    var ops: u64 = instr_operands(p)
+    var mt: slice<u8> = text_of(p, mnemonic)
+    if (!word_is(mt, "call")) {
+        var m: u64 = mark(p)
+        put_str(p, text_of(p, mode))
+        put_byte(p, ' ')
+        put_str(p, text_of(p, written))
+        put_str(p, " : seulement devant un call (")
+        put_str(p, text_of(p, mode))
+        put_str(p, " call f)")
+        var msg: slice<u8> = text_of(p, since(p, m))
+        refuse_at(p, at, msg)
+    }
+    return node(p, N_INSTR, ln, mnemonic, mode, ops, 0, 0)
+}
+
 fn named(p: ptr<P>) -> u64 {
+    if (is_mode(p)) {
+        return mode_call(p)
+    }
     var first: u64 = p[0].at
     var name: u64 = dotted(p)
     if (is(p, "[") && glued(p, p[0].at - 1)) {
@@ -1433,26 +1548,8 @@ fn simple_stmt(p: ptr<P>) -> u64 {
         return node(p, N_LABEL, ln, label, 0, 0, 0, 0)
     }
     if (is_instr(p)) {                         // xor i, i : une instruction
-        var s: slice<u8> = text_of(p, source_ref(p, p[0].at, p[0].at + 1))
-        var m: u64 = mark(p)
-        for (var j: u64 = 0; j < s.len; j += 1) {
-            var c: u8 = s[j]
-            if (c >= 'A' && c <= 'Z') {
-                c = c + 32
-            }
-            put_byte(p, c)
-        }
-        var mnemonic: u64 = since(p, m)
-        next(p)
-        var ops: u64 = NIL
-        if (kind(p) != T_NL && !is(p, "}")) {
-            while (1 == 1) {
-                ops = append(p, ops, asm_operand(p))
-                if (!accept(p, ",")) {
-                    break
-                }
-            }
-        }
+        var mnemonic: u64 = mnemonic_here(p)
+        var ops: u64 = instr_operands(p)
         return node(p, N_INSTR, ln, mnemonic, 0, ops, 0, 0)
     }
     return assignment(p, ln)
@@ -1494,6 +1591,11 @@ fn asm_operand(p: ptr<P>) -> u64 {
         return node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0)
     }
     var neg: u64 = 0
+    if (is(p, "-=") || is(p, "->") || is(p, "--")) {
+        p[0].tk[p[0].at * 5 + 1] += 1          // lark lit « - » seul (l'opérande -INT), puis échoue après
+        p[0].tk[p[0].at * 5 + 4] += 1
+        fail(p)
+    }
     if (accept(p, "-")) {
         neg = 1
     }
@@ -2245,7 +2347,9 @@ fn statement_core(p: ptr<P>) -> u64 {
                     if (accept(p, "return")) {
                         st = return_stmt(p, ln)
                     } else {
-                        if (call_ahead(p) && !is(p, "break") && !is(p, "continue")) {
+                        if (is_mode(p)) {       // inline f(x), noinline call f
+                            st = mode_stmt(p, ln)
+                        } else if (call_ahead(p) && !is(p, "break") && !is(p, "continue")) {
                             var name: u64 = dotted(p)
                             next(p)
                             var e: u64 = call(p, name)
@@ -2577,6 +2681,14 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
             return 1
         }
         var cln: u64 = line(p)
+        if (is_mode(p)) {                      // defer inline f(x) (mode_call_stmt)
+            var mc: u64 = mode_call(p)
+            if (is(p, "?")) {
+                fail(p)
+            }
+            out[0] = node(p, N_DEFER, ln, 0, 0, node(p, N_CALLSTMT, cln, 0, 0, mc, 0, 0), 0, 0)
+            return 1
+        }
         if (kind(p) != T_NAME) {
             fail(p)
         }
@@ -3140,7 +3252,11 @@ fn expectation(p: ptr<P>, ln: u64) -> u64 {
 
 // un nom pointé suivi de ( : un appel (T.drop(x), f(x))
 fn call_ahead(p: ptr<P>) -> bool {
-    var k: u64 = p[0].at
+    return call_ahead_at(p, p[0].at)
+}
+
+fn call_ahead_at(p: ptr<P>, from: u64) -> bool {
+    var k: u64 = from
     while (kind_at(p, k) == T_NAME && is_at(p, k + 1, ".") && kind_at(p, k + 2) == T_NAME) {
         k += 2
     }

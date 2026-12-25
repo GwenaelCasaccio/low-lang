@@ -561,6 +561,10 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         list(p, w, c)
         space(w)
         write_u64(w, ln)
+        if (b != 0) {                          // inline call f : son mode
+            write_str(w, " mode=")
+            text(p, w, b)
+        }
     }
     if (kd == N_LABEL) {
         open(w, "Label ")

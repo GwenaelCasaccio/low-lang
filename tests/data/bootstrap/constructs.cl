@@ -46,6 +46,10 @@ fn f(s: slice<u8>, c: Color, p: ptr<u64>) -> u64 {
     defer g(t)
     defer g(t)?
     defer m.h(t)
+    defer inline g(t)
+    inline g(t)
+    noinline g(t)
+    t = inline g(t) + noinline m.h(1)
     defer {
         g(1)
         g(2)
