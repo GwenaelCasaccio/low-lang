@@ -119,7 +119,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     at 0, every variant at one aligned offset, a match on p[i].tag noted "union U : n/n variantes";
     generics.cl: struct Pair(comptime T: type), Pair<u32> in a type replaced by the instance Pair__u32;
     chains.cl: pointer elements read and written, p[i].next[j].x with each link loaded into a variable;
-    clets.cl: comptime N = v in a function, a number folded like a const until the end of its block."""
+    clets.cl: comptime N = v in a function, a number folded like a const until the end of its block;
+    defers.cl: defer bodies copied before each exit of their block, return values kept in defer.rN."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
