@@ -184,6 +184,8 @@ struct Arms {
     nv: u64
     labels: ptr<u64>
     default: u64
+    what: u64               // 0 : match, 1 : goto
+    jump: u64               // 1 : le saut indirect d'un goto dans une boucle (dispatch)
 }
 
 struct A {
@@ -287,6 +289,7 @@ struct C {
     divs: Vec<u64>          // les positions des divisions (rax et rdx y sont pris)
     turns: Vec<u64>         // (position, comptes) des rotations par une variable (rcx y compte)
     calling: u64            // 1 : la fonction appelle (les variables vivantes à un appel le traversent)
+    nolive: u64             // 1 : un goto, pas de durées de vie (live_ranges None) : toutes vivantes partout
     clobbered: u64          // les registres que ses appels écrivent (bits)
     caller: [u64; 9]        // les registres caller-saved, ceux qu'aucun appel n'écrit d'abord
     spare: u64              // le registre de la variable qui reçoit le résultat, prêtable pendant les arguments
@@ -485,7 +488,7 @@ fn globals_used(c: ptr<C>, head: u64) {
     var k: u64 = head
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_VARDECL || kd == N_RETURN || kd == N_CALLSTMT) {
+        if (kd == N_VARDECL || kd == N_RETURN || kd == N_CALLSTMT || kd == N_GOTO) {
             globals_in(c, get(p, k, 4))
         } else if (kd == N_ASSIGN) {
             globals_in(c, get(p, k, 4))
@@ -1019,7 +1022,13 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
                 unsupported("une instruction hors du premier jalon")
             }
             set(p, k, 4, fold_consts(p, get(p, k, 4)))
-        } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_INSTR) {
+        } else if (kd == N_GOTO) {
+            var gv: u64 = fold_consts(p, get(p, k, 4))
+            if (has_call(p, gv)) {
+                unsupported("un goto sur un appel")
+            }
+            set(p, k, 4, gv)
+        } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_INSTR && kd != N_LABEL) {
             unsupported("une instruction hors du premier jalon")
         }
         k = get(p, k, 7)
@@ -2071,7 +2080,9 @@ fn visit(c: ptr<C>, head: u64) {
                 visit(c, get(p, am, 5))
                 am = get(p, am, 7)
             }
-        } else if (kd != N_BREAK && kd != N_CONTINUE) {
+        } else if (kd == N_GOTO) {             // sans durées de vie ensuite (nolive)
+            touch(c, at, reads(c, get(p, k, 4)), 0)
+        } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_LABEL) {
             unsupported("une instruction hors du premier jalon")
         }
         c[0].npos += 1
@@ -2491,6 +2502,9 @@ fn sources_of(c: ptr<C>, v: u64) -> u64 {
 
 // toutes deux vivantes quelque part en même temps (exactement)
 fn overlap(c: ptr<C>, a: u64, b: u64) -> bool {
+    if (c[0].nolive == 1) {
+        return 1
+    }
     if (same_value(c, a, b)) {
         return 0
     }
@@ -2568,6 +2582,9 @@ fn turn_counts(c: ptr<C>, e: u64) -> u64 {
 
 // vivante à une rotation par une autre variable : mieux hors de rcx, où rol veut le compte (off_count)
 fn off_count(c: ptr<C>, v: u64) -> bool {
+    if (c[0].nolive == 1) {
+        return 0
+    }
     var s: slice<u64> = vec_slice(u64, &c[0].turns)
     for (var j: u64 = 0; j < s.len; j += 2) {
         if ((vget(&c[0].taken, s[j]) & (1 << v)) != 0 && s[j + 1] != (1 << v)) {
@@ -2579,6 +2596,9 @@ fn off_count(c: ptr<C>, v: u64) -> bool {
 
 // le compte d'une rotation par une variable (allocate : counting)
 fn counting(c: ptr<C>, v: u64) -> bool {
+    if (c[0].nolive == 1) {
+        return 0
+    }
     var s: slice<u64> = vec_slice(u64, &c[0].turns)
     for (var j: u64 = 0; j < s.len; j += 2) {
         if ((s[j + 1] & (1 << v)) != 0) {
@@ -2591,6 +2611,12 @@ fn counting(c: ptr<C>, v: u64) -> bool {
 // vivante à une division : rax et rdx, que div écrit (allocate : at_div)
 fn at_div(c: ptr<C>, v: u64) -> u64 {
     var s: slice<u64> = vec_slice(u64, &c[0].divs)
+    if (c[0].nolive == 1) {
+        if (s.len > 0) {
+            return (1 << R_AX) | (1 << R_DX)
+        }
+        return 0
+    }
     for (var j: u64 = 0; j < s.len; j += 1) {
         if ((vget(&c[0].taken, s[j]) & (1 << v)) != 0) {
             return (1 << R_AX) | (1 << R_DX)
@@ -2602,6 +2628,12 @@ fn at_div(c: ptr<C>, v: u64) -> u64 {
 // vivante avant et après un appel : les registres que ces appels écrivent (allocate : crossed)
 fn crossed(c: ptr<C>, v: u64) -> u64 {
     var out: u64 = 0
+    if (c[0].nolive == 1) {                    // vivante partout : à travers chaque appel
+        if (c[0].calling == 1) {
+            return c[0].clobbered | (1 << 63)
+        }
+        return 0
+    }
     var s: slice<u64> = vec_slice(u64, &c[0].calls)
     for (var j: u64 = 0; j < s.len; j += 2) {
         var at: u64 = s[j]
@@ -2864,7 +2896,7 @@ fn usage(c: ptr<C>, head: u64, w: u64) {
         if (kd == N_ASSIGN) {
             count_names(c, get(p, k, 4), w)
             count_names(c, get(p, k, 5), w)
-        } else if (kd == N_VARDECL || kd == N_RETURN || kd == N_CALLSTMT) {
+        } else if (kd == N_VARDECL || kd == N_RETURN || kd == N_CALLSTMT || kd == N_GOTO) {
             count_names(c, get(p, k, 4), w)
         } else if (kd == N_LOOP) {
             usage(c, get(p, k, 5), w * 8)
@@ -2947,6 +2979,9 @@ fn find_greedy(c: ptr<C>, head: u64) {
 // les temporaires voulus à la fois là où v est vivante (allocate : needs_free)
 fn needs_free(c: ptr<C>, v: u64) -> u64 {
     var most: u64 = 1
+    if (c[0].nolive == 1) {                    // greedy : vide sans durées de vie
+        return 1
+    }
     var s: slice<u64> = vec_slice(u64, &c[0].greedy)
     for (var j: u64 = 0; j + 1 < s.len; j += 2) {
         if ((vget(&c[0].taken, s[j]) & (1 << v)) != 0 && s[j + 1] > most) {
@@ -3193,7 +3228,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: u64, poo
                 put = 1
             }
         }
-        if (put == 0 || !same_value(c, x, last)) {
+        if (put == 0 || c[0].nolive == 1 || !same_value(c, x, last)) {
             continue
         }
         var clash: u64 = 0
@@ -5676,7 +5711,7 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
     }
     if (vreg == NONE) {
         var vm: u64 = mark(p)
-        put_str(p, "match (")
+        put_str(p, what_word(ar))
         put_expr(p, value)
         put_byte(p, ')')
         c[0].origin = since(p, vm)
@@ -5707,6 +5742,9 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
     if (nv >= MIN_TABLE && span <= 2 * nv && span <= MAX_TABLE) {
         dense = 1
     }
+    if (ar[0].what == 1) {                     // un goto : toujours la table
+        dense = 1
+    }
     var v: u64 = reg_op(p, vreg, 64)
     if (dense == 1) {
         var entries: u64 = masked_entries(p, value)
@@ -5720,7 +5758,7 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
             }
         }
         var om: u64 = mark(p)
-        put_str(p, "match (")
+        put_str(p, what_word(ar))
         put_expr(p, value)
         put_str(p, ")  [table de sauts : ")
         put_number(p, span)
@@ -5774,7 +5812,8 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
         var tb: u64 = node(p, I_TABLE, 0, tlabel, 0, targets, idx, 0)
         var jop: u64 = reg_op(p, start, 64)
         set(p, jop, 5, tb)
-        c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, "jmp"), word_ref(p, "jmp <table du match>"), jop, c[0].origin, P_NONE))
+        set(p, jop, 6, ar[0].jump)             // dispatch=1 : un goto dans une boucle
+        c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, "jmp"), jmp_text(p, ar), jop, c[0].origin, P_NONE))
         c[0].tables = append(p, c[0].tables, node(p, N_NAME, 0, tb, 0, 0, 0, 0))
         release(c, start)
         release(c, offset)
@@ -5783,7 +5822,7 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
         }
     } else {
         var om2: u64 = mark(p)
-        put_str(p, "match (")
+        put_str(p, what_word(ar))
         put_expr(p, value)
         put_str(p, ")  [")
         put_number(p, nv)
@@ -5830,6 +5869,95 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
         }
     }
     return out
+}
+
+fn what_word(ar: ptr<Arms>) -> slice<u8> {
+    if (ar[0].what == 1) {
+        return "goto ("
+    }
+    return "match ("
+}
+
+fn jmp_text(p: ptr<P>, ar: ptr<Arms>) -> u64 {
+    if (ar[0].what == 1) {
+        return word_ref(p, "jmp <table du goto>")
+    }
+    return word_ref(p, "jmp <table du match>")
+}
+
+// .Lf_nom : une étiquette de la fonction (sema._Fn.label)
+fn user_label(c: ptr<C>, name: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: u64 = mark(p)
+    put_str(p, ".L")
+    put_ref(p, c[0].fname)
+    put_byte(p, '_')
+    put_ref(p, name)
+    return since(p, m)
+}
+
+// goto (v) [a, b] (sema._lower_goto) : l'aiguillage d'un match dont les bras sont des étiquettes ;
+// une valeur hors de la liste continue après le goto
+fn lower_goto(c: ptr<C>, st: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var k: u64 = c[0].if_count
+    c[0].if_count += 1
+    var base: u64 = label_ref(c, "goto", k)
+    var after: u64 = suffixed(p, base, "_end")
+    var vals: [u64; 256]
+    var varm: [u64; 256]
+    var targets: [u64; 256]
+    var n: u64 = 0
+    var x: u64 = get(p, st, 5)
+    while (x != NIL) {
+        if (n == 256) {
+            unsupported("un goto vers plus de 256 étiquettes")
+        }
+        vals[n] = node(p, N_IMM, 0, n, 0, 0, 0, 0)
+        varm[n] = n
+        targets[n] = user_label(c, get(p, x, 2))
+        n += 1
+        x = get(p, x, 7)
+    }
+    var ar: Arms
+    ar.vals = &vals[0]
+    ar.varm = &varm[0]
+    ar.nv = n
+    ar.labels = &targets[0]
+    ar.default = after
+    ar.what = 1
+    ar.jump = 0
+    if (c[0].depth > 0) {
+        ar.jump = 1
+    }
+    var out: u64 = match_dispatch(c, st, &ar, suffixed(p, base, "_table"), NONE)
+    mark_dispatch(p, out, NIL)
+    return append(p, out, ir_label(c, after))
+}
+
+// une instruction goto quelque part dans ces instructions
+fn has_goto(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_GOTO) {
+            return 1
+        }
+        if ((kd == N_IF || kd == N_LOOP) && (has_goto(p, get(p, k, 5)) || has_goto(p, get(p, k, 6)))) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (has_goto(p, get(p, am, 5))) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
 }
 
 // match (x & m), m = 2^n - 1 : 2^n entrées, sans borne à vérifier (syntax.masked_entries) ; 0 sinon
@@ -5924,6 +6052,8 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
     ar.nv = nv
     ar.labels = &arm_labels[0]
     ar.default = default
+    ar.what = 0
+    ar.jump = 0
     var out: u64 = match_dispatch(c, st, &ar, tlabel, NONE)
     mark_dispatch(p, out, NIL)
     for (var j: u64 = 0; j < na; j += 1) {
@@ -6939,7 +7069,11 @@ fn lower_block(c: ptr<C>, head: u64) -> u64 {
     while (k != NIL) {
         var nxt: u64 = get(p, k, 7)
         var pos: u64 = vget(&c[0].pos, k)
-        out = append(p, out, lower_stmt(c, k, pos, pos))
+        var tagpos: u64 = pos
+        if (c[0].nolive == 1) {                // sans durées de vie : aucune position (-1)
+            tagpos = P_LOOP
+        }
+        out = append(p, out, lower_stmt(c, k, pos, tagpos))
         k = nxt
     }
     return out
@@ -7019,6 +7153,11 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
     } else if (kd == N_MATCH) {
         focus(c, get(p, k, 4))
         got = lower_match(c, k)
+    } else if (kd == N_GOTO) {
+        focus(c, get(p, k, 4))
+        got = lower_goto(c, k)
+    } else if (kd == N_LABEL) {
+        got = ir_label(c, user_label(c, get(p, k, 2)))
     } else if (kd == N_LOOP) {
         got = lower_loop(c, k)
     } else {
@@ -7608,6 +7747,9 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
     if (kd == I_INSTR && first != NIL && get(p, first, 0) == O_REG && get(p, first, 5) != 0 && (mnemonic_is(p, n, "jmp") || mnemonic_is(p, n, "br"))) {
         write_str(w, " table=")
         dump_table(p, w, get(p, first, 5))
+        if (get(p, first, 6) == 1) {
+            write_str(w, " dispatch=1")
+        }
     }
     if (first != NIL && get(p, first, 0) == O_LABEL && get(p, first, 5) == 1) {
         write_str(w, " loop_test=1")
@@ -9011,6 +9153,14 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     var start: u64 = flow(c, body, NONE, NONE, NONE)
     edge(c, 0, start)
     liveness(c)
+    c[0].nolive = 0
+    if (has_goto(p, body)) {                   // live_ranges : None (un goto), plus de positions
+        c[0].nolive = 1
+        var pn: slice<u64> = vec_slice(u64, &c[0].pos)
+        for (var j: u64 = 0; j < pn.len; j += 1) {
+            pn[j] = NONE
+        }
+    }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         c[0].weight[v] = 0
     }
@@ -10972,7 +11122,7 @@ fn a_statement(c: ptr<C>, st: u64) {
     } else if (kd != N_ASSIGN || !is_kind(p, get(p, st, 4), N_INDEX)) {
         a_forget(c, NONE)
     }
-    if (kd == N_IF || kd == N_LOOP) {
+    if (kd == N_IF || kd == N_LOOP || kd == N_GOTO || kd == N_LABEL) {
         c[0].origin = word_ref(p, "")
     } else {
         c[0].origin = a_stmt_text(p, st)
@@ -11038,6 +11188,10 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_loop(c, st)
     } else if (kd == N_MATCH) {
         a_match(c, st)
+    } else if (kd == N_LABEL) {
+        a_place(c, user_label(c, get(p, st, 2)))
+    } else if (kd == N_GOTO) {
+        a_goto(c, st)
     } else if (kd == N_CALLSTMT) {
         a_call(c, get(p, st, 4))
     } else if (kd == N_BREAK || kd == N_CONTINUE) {
@@ -11165,6 +11319,7 @@ fn a_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, origin: u64, shared: u64) -> u6
         a_emit3(c, "add", a_reg(c, A_X16), a_reg(c, A_X16), a_reg(c, A_X16 + 1))
         var jop: u64 = a_reg(c, A_X16)
         set(p, jop, 5, tb)
+        set(p, jop, 6, ar[0].jump)
         c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, "br"), word_ref(p, "br x16"), jop, c[0].origin, P_NONE))
         a_release(c, idx)
     }
@@ -11237,6 +11392,8 @@ fn a_match(c: ptr<C>, st: u64) {
     ar.nv = nv
     ar.labels = &arm_labels[0]
     ar.default = default
+    ar.what = 0
+    ar.jump = 0
     var shared: u64 = a_dispatch(c, st, &ar, since(p, om), NIL)
     if (start == NIL) {
         mark_dispatch(p, c[0].out, NIL)
@@ -11297,6 +11454,50 @@ fn a_thread(c: ptr<C>, st: u64, loop: u64, exit: u64, ar: ptr<Arms>, shared: u64
     put_str(p, ") ; copie après le bras ")
     put_number(p, j)
     a_dispatch(c, st, ar, since(p, om), shared)
+}
+
+// goto (v) [a, b] (aarch64.py) : l'aiguillage vers des étiquettes ; une valeur hors de la liste continue après
+fn a_goto(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var after: u64 = a_label(c, "goto")
+    var vals: [u64; 256]
+    var varm: [u64; 256]
+    var targets: [u64; 256]
+    var n: u64 = 0
+    var x: u64 = get(p, st, 5)
+    while (x != NIL) {
+        if (n == 256) {
+            unsupported("un goto vers plus de 256 étiquettes")
+        }
+        vals[n] = node(p, N_IMM, 0, n, 0, 0, 0, 0)
+        varm[n] = n
+        targets[n] = user_label(c, get(p, x, 2))
+        n += 1
+        x = get(p, x, 7)
+    }
+    var ar: Arms
+    ar.vals = &vals[0]
+    ar.varm = &varm[0]
+    ar.nv = n
+    ar.labels = &targets[0]
+    ar.default = after
+    ar.what = 1
+    ar.jump = 0
+    if (c[0].depth > 0) {
+        ar.jump = 1
+    }
+    var start: u64 = last_of(p, c[0].out)
+    var om: u64 = mark(p)
+    put_str(p, "goto (")
+    put_expr(p, get(p, st, 4))
+    put_byte(p, ')')
+    a_dispatch(c, st, &ar, since(p, om), NIL)
+    if (start == NIL) {
+        mark_dispatch(p, c[0].out, NIL)
+    } else {
+        mark_dispatch(p, get(p, start, 7), NIL)
+    }
+    a_place(c, after)
 }
 
 // un IrLoop : son corps, puis le test qui revient à son début
@@ -11379,6 +11580,9 @@ fn a_loop(c: ptr<C>, st: u64) {
 
 // vivantes quelque part en même temps ; `var b = a`, a morte là : le même registre
 fn a_meet(c: ptr<C>, a: u64, b: u64) -> bool {
+    if (c[0].nolive == 1) {                    // sans durées de vie (un goto) : chacune son registre
+        return 1
+    }
     var lo: u64 = 0
     var hi: u64 = 0
     var n: u64 = pieces_meet(c, a, b, &lo, &hi)
@@ -11453,6 +11657,9 @@ fn a_choices(c: ptr<C>, v: u64, out: slice<u64>) -> u64 {
 
 // vivante avant et après un appel (par le flot)
 fn a_across(c: ptr<C>, v: u64) -> bool {
+    if (c[0].nolive == 1) {
+        return c[0].calling == 1
+    }
     var s: slice<u64> = vec_slice(u64, &c[0].calls)
     for (var j: u64 = 0; j < s.len; j += 2) {
         if ((vget(&c[0].came, s[j]) & vget(&c[0].goes, s[j]) & (1 << v)) != 0) {
@@ -11460,6 +11667,98 @@ fn a_across(c: ptr<C>, v: u64) -> bool {
         }
     }
     return 0
+}
+
+// sans durées de vie (aarch64.py declare, fn.shared None) : dans l'ordre des déclarations, une feuille
+// prend le registre d'arrivée d'un paramètre, puis x8, x7... (leaf_pool), puis x15, x14 (spare) ;
+// sinon x19, x20... ; trop de variables : les plus utilisées d'abord (_register_choice), la pile
+fn a_fallback(c: ptr<C>, spare: u64) {
+    var leaf: u64 = 1 - c[0].calling
+    var home: [u64; 64]
+    var pool: [u64; 16]
+    var npool: u64 = 0
+    var nhome: u64 = 0
+    var taken: u64 = 0
+    var np: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        home[v] = NONE
+        c[0].vreg[v] = NONE
+        if (leaf == 1 && c[0].vparam[v] == 1 && np < 8) {
+            taken = taken | (1 << np)
+            if (!(c[0].has_ret == 1 && np == 0)) {
+                home[v] = AR + np
+                nhome += 1
+            }
+            np += 1
+        }
+    }
+    var spare_left: u64 = 0
+    if (leaf == 1) {
+        for (var r: u64 = 0; r < 9; r += 1) {  // arg_gpr puis x8, sans ceux des paramètres ni du résultat
+            if ((taken & (1 << r)) == 0 && !(c[0].has_ret == 1 && r == 0)) {
+                pool[npool] = AR + r
+                npool += 1
+            }
+        }
+        spare_left = spare
+    }
+    var gprs: u64 = 10
+    if (leaf == 1) {
+        gprs = 10 + nhome + npool + spare
+    }
+    var count: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vglob[v] == NONE) {
+            count += 1
+        }
+    }
+    var allowed: u64 = 0xFFFFFFFFFFFFFFFF
+    if (count > gprs) {                        // les plus utilisées, les premières déclarées à égalité
+        var ranked: [u64; 64]
+        var nr: u64 = 0
+        for (var v: u64 = 0; v < c[0].nv; v += 1) {
+            if (c[0].vglob[v] != NONE) {
+                continue
+            }
+            var i: u64 = nr
+            while (i > 0 && c[0].weight[ranked[i - 1]] < c[0].weight[v]) {
+                ranked[i] = ranked[i - 1]
+                i -= 1
+            }
+            ranked[i] = v
+            nr += 1
+        }
+        allowed = 0
+        for (var i: u64 = 0; i < gprs && i < nr; i += 1) {
+            allowed = allowed | (1 << ranked[i])
+        }
+    }
+    var saved_next: u64 = 19
+    var temps_next: u64 = 15
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vglob[v] != NONE || ((allowed >> v) & 1) == 0) {
+            continue
+        }
+        if (leaf == 1) {
+            var reg: u64 = home[v]
+            if (reg == NONE && npool > 0) {
+                npool -= 1
+                reg = pool[npool]
+            } else if (reg == NONE && spare_left > 0) {
+                spare_left -= 1
+                reg = AR + temps_next
+                temps_next -= 1
+            }
+            if (reg != NONE) {
+                c[0].vreg[v] = reg
+                continue
+            }
+        }
+        if (saved_next < 29) {
+            c[0].vreg[v] = AR + saved_next
+            saved_next += 1
+        }
+    }
 }
 
 // un registre à chacune, dans cet ordre ; les variables qui n'en ont pas eu (bits)
@@ -11566,7 +11865,12 @@ fn a_assign(c: ptr<C>, spare: u64) {
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         order[v] = v
     }
-    var failed: u64 = a_color(c, order[0..c[0].nv])
+    var failed: u64 = 0
+    if (c[0].nolive == 1) {                    // sans durées de vie (un goto) : fn.shared None, declare
+        a_fallback(c, spare)
+    } else {
+        failed = a_color(c, order[0..c[0].nv])
+    }
     if (failed != 0) {                         // les plus utilisées d'abord
         for (var i: u64 = 1; i < c[0].nv; i += 1) {
             var x: u64 = order[i]

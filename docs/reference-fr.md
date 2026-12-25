@@ -8455,6 +8455,13 @@ calculée dans un temporaire étendu à 64 bits avant l'aiguillage. `match (x & 
 l'affectation de sa valeur) et l'aiguillage ; sur x86-64 une table par copie (`_table0`...), sur
 aarch64 la même table lue par un autre `br`. Un aiguillage à court de registre fait recommencer
 l'allocation avec plus de registres gardés libres, comme `sema`.
+`goto (v) [a, b]` et `goto (v) H` (`labels H = [...]` sans `else`) : les étiquettes de la fonction
+(`.Lf_nom`), l'aiguillage d'un match vers elles, une valeur hors de la liste continuant après ; sur
+x86-64 toujours une table, sur aarch64 la règle du match ; `dispatch=1` sur le saut indirect dans
+une boucle. Une fonction qui en contient n'a pas de durées de vie (`live_ranges` rend None) : sur
+x86-64 toutes ses variables se chevauchent, traversent chaque appel, sans position (`pos=-1`) ; sur
+aarch64 chacune prend un registre dans l'ordre des déclarations (`declare`, sans `fn.shared`).
+`labels H = [...] else d` (la table absolue partagée) reste refusé.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
