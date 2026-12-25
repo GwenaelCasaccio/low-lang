@@ -2251,9 +2251,121 @@ fn comptime_all(p: ptr<P>, l: ptr<L>) {
     }
 }
 
+// --- threads.rewrite : scope { } -> un bloc, sa liste de threads, un defer qui les attend ---------
+//
+// scope { body } devient if (1 == 1) { var scopeL.threads: ptr<u64> = 0 ; defer {
+// thread_join_all(scopeL.threads) } ; body } (threads._block) ; le defer est sur la ligne de la fin.
+
+fn th_has(p: ptr<P>, head: u64, kind: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == kind) {
+            return 1
+        }
+        if (kd == N_IF && (th_has(p, get(p, k, 5), kind) || th_has(p, get(p, k, 6), kind))) {
+            return 1
+        }
+        if ((kd == N_WHILE || kd == N_LOOP) && th_has(p, get(p, k, 5), kind)) {
+            return 1
+        }
+        if ((kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) && th_has(p, get(p, k, 6), kind)) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER || kd == N_SSTACK) && th_has(p, get(p, k, 4), kind)) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (th_has(p, get(p, am, 5), kind)) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn th_scope(p: ptr<P>, sc: u64) -> u64 {
+    var body: u64 = get(p, sc, 4)
+    if (th_has(p, body, N_SPAWN)) {
+        unsupported("spawn (threads.spawn : thread_make, thread_start, pas encore)")
+    }
+    if (th_has(p, body, N_SCOPE)) {
+        unsupported("un scope dans un scope")
+    }
+    var ln: u64 = get(p, sc, 1)
+    var m: u64 = mark(p)
+    put_str(p, "scope")
+    put_number(p, ln)
+    put_str(p, ".threads")
+    var head: u64 = since(p, m)
+    var decl: u64 = node(p, N_VARDECL, ln, head, word_ref(p, "ptr<u64>"), imm(p, 0), 0, 0)
+    var arg: u64 = node(p, N_NAME, 0, head, 0, 0, 0, 0)
+    var call: u64 = node(p, N_FNCALL, 0, word_ref(p, "thread_join_all"), 0, arg, 0, 0)
+    var cs: u64 = node(p, N_CALLSTMT, get(p, sc, 5), 0, 0, call, 0, 0)
+    var join: u64 = node(p, N_DEFER, ln, 0, 0, cs, 0, 0)
+    set(p, decl, 7, join)
+    set(p, join, 7, body)
+    var cond: u64 = node(p, N_COND, ln, word_ref(p, "=="), 0, imm(p, 1), imm(p, 1), 0)
+    return node(p, N_IF, ln, NIL, 4, cond, decl, NIL)   // block=True : sans test
+}
+
+fn th_block(p: ptr<P>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_SCOPE) {
+            k = th_scope(p, k)
+        } else if (kd == N_SPAWN) {
+            unsupported("spawn hors d'un scope")
+        } else if (kd == N_IF) {
+            set(p, k, 5, th_block(p, get(p, k, 5)))
+            set(p, k, 6, th_block(p, get(p, k, 6)))
+        } else if (kd == N_WHILE || kd == N_LOOP) {
+            set(p, k, 5, th_block(p, get(p, k, 5)))
+        } else if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
+            set(p, k, 6, th_block(p, get(p, k, 6)))
+        } else if (kd == N_DEFER) {
+            set(p, k, 4, th_block(p, get(p, k, 4)))
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                set(p, am, 5, th_block(p, get(p, am, 5)))
+                am = get(p, am, 7)
+            }
+        }
+        out = append(p, out, k)
+        k = next
+    }
+    return out
+}
+
+// sur l.fns : tous les modules (p ne tient que le dernier lu)
+fn threads_all(p: ptr<P>, l: ptr<L>) {
+    var ts: slice<u64> = vec_slice(u64, &l[0].tst)   // un test n'est pas abaissé, mais ses spawns et
+    for (var j: u64 = 0; j < ts.len; j += 1) {        // ses parallel for font des fonctions (__spawn_f)
+        if (th_has(p, get(p, ts[j], 5), N_SPAWN) || th_has(p, get(p, ts[j], 5), N_PARALLEL)) {
+            unsupported("un spawn ou un parallel for dans un test (threads.rewrite : ses fonctions __spawn_f, pas encore)")
+        }
+    }
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (th_has(p, get(p, fs[j], 5), N_SCOPE) || th_has(p, get(p, fs[j], 5), N_SPAWN)) {
+            set(p, fs[j], 5, th_block(p, get(p, fs[j], 5)))
+        }
+    }
+}
+
 // defer.rewrite : chaque fonction avec ses defers copiés avant les sorties
-fn defer_all(p: ptr<P>) {
-    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+fn defer_all(p: ptr<P>, l: ptr<L>) {
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)       // tous les modules : p ne tient que le dernier lu
     for (var j: u64 = 0; j < fs.len; j += 1) {
         var fnode: u64 = fs[j]
         var body: u64 = get(p, fnode, 5)
@@ -2487,6 +2599,23 @@ fn vw_root(p: ptr<P>, e: u64, count: ptr<u64>) -> u64 {
     return NONE
 }
 
+// u64(p) + c ou u64(p) - c, c une constante non nulle : une vue décalée (views.aliases n'en veut pas)
+fn vw_offset(p: ptr<P>, init: u64) -> bool {
+    if (get(p, init, 0) != N_BINOP) {
+        return 0
+    }
+    var op: slice<u8> = text_of(p, get(p, init, 2))
+    if (!word_is(op, "+") && !word_is(op, "-")) {
+        return 0
+    }
+    var lhs: u64 = get(p, init, 4)
+    var rhs: u64 = get(p, init, 5)
+    if (get(p, lhs, 0) != N_CONVERT || get(p, get(p, lhs, 4), 0) != N_NAME) {
+        return 0
+    }
+    return get(p, rhs, 0) == N_IMM && get(p, rhs, 2) != 0
+}
+
 // une déclaration que views._view lirait comme root + index * scale + disp : refusée
 fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64) {
     var kind: u64 = get(p, k, 3)
@@ -2519,8 +2648,10 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64) {
     if (!vw_fixed_top(p, f, body, root)) {
         return
     }
-    if (a64 == 0 && vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
-        return                                 // (aarch64 : views.aliases la fond quand même)
+    if (vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
+        if (a64 == 0 || vw_offset(p, init)) {  // aarch64 : views.aliases fond celles sans décalage
+            return                             // (u64(p) + c, c != 0 : un décalage, pas un alias)
+        }
     }
     unsupported("un pointeur qui ne nomme qu'une place d'un autre (views.py) : pas encore")
 }
@@ -8652,6 +8783,9 @@ fn lower_if(c: ptr<C>, st: u64) -> u64 {
     var cond: u64 = normalize(p, get(p, st, 4), 0)
     var then: u64 = get(p, st, 5)
     var orelse: u64 = get(p, st, 6)
+    if (get(p, st, 3) == 4 && orelse == NIL) {  // un bloc à part (scope, comptime if, { }) : sans test
+        return append(p, lower_block(c, then), ir_label(c, end_label))
+    }
     branch_checked(c, st, cond)
     if (orelse == NIL && then != NIL && get(p, then, 7) == NIL && c[0].depth > 0) {
         var only: u64 = get(p, then, 0)
@@ -11258,6 +11392,87 @@ fn plain_attrs(p: ptr<P>, a: u64) -> bool {
     return get(p, more, 5) == NIL
 }
 
+// --- comptime._literals : "texte" dans une expression, un tableau const anonyme .LstrN (ses octets,
+// puis 0), un seul par texte ; pour toutes les fonctions du fichier et de ses imports, atteintes ou
+// non (avant le tri de reached_only). Un genre de nœud que le parcours ne connaît pas : refusé (une
+// chaîne cachée dedans changerait les numéros).
+
+struct LS {
+    texts: Vec<u64>
+    unknown: u64
+}
+
+fn ls_expr(p: ptr<P>, ls: ptr<LS>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_STR) {
+            if (!has_text(p, &ls[0].texts, get(p, k, 2))) {
+                vec_push_or_exit(u64, &ls[0].texts, &p[0].heap, get(p, k, 2))
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
+                rr = 1 << 4
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            } else if (kd != N_LABEL && kd != N_MODE) {
+                ls[0].unknown = kd
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                ls_expr(p, ls, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                ls_expr(p, ls, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_MATCH) {                   // ses bras (N_ARM : valeurs, corps)
+            ls_expr(p, ls, get(p, k, 5), 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn strings_all(p: ptr<P>, l: ptr<L>, km: u64) {
+    var ls: LS
+    vec_init(u64, &ls.texts)
+    ls.unknown = 0
+    for (var j: u64 = l[0].f0[km]; j < l[0].f1[km]; j += 1) {
+        ls_expr(p, &ls, get(p, vget(&l[0].fns, j), 5), 1)
+    }
+    if (ls.texts.len == 0) {
+        return
+    }
+    if (ls.unknown != 0) {
+        unsupported("des chaînes, et une instruction que leur parcours ne connaît pas (comptime._literals)")
+    }
+    for (var i: u64 = 0; i < ls.texts.len; i += 1) {
+        var text: u64 = vget(&ls.texts, i)
+        var bytes: slice<u8> = text_of(p, text)
+        var values: u64 = NIL
+        for (var j: u64 = 0; j < bytes.len; j += 1) {
+            values = append(p, values, node(p, N_IMM, 0, u64(bytes[j]), 0, 0, 0, 0))
+        }
+        values = append(p, values, node(p, N_IMM, 0, 0, 0, text + 1, 0, 0))
+        var m: u64 = mark(p)
+        put_str(p, ".Lstr")
+        put_number(p, i)
+        var name: u64 = since(p, m)
+        var g: u64 = node(p, N_GLOBAL, 0, name, word_ref(p, "u8"), bytes.len + 1, values, 1)
+        vec_push_or_exit(u64, &l[0].gls, &p[0].heap, g)
+        vec_push_or_exit(u64, &l[0].gmod, &p[0].heap, NONE)
+    }
+    l[0].g1[km] = l[0].gls.len
+}
+
 // --- @safety(ptr) (unsafes.warnings) : un avertissement par opération brute hors de unsafe ---------
 // Pas encore écrits : une fonction sous @safety où une opération pourrait en être une est refusée.
 
@@ -11275,8 +11490,34 @@ fn sf_inside(p: ptr<P>, f: u64, ln: u64) -> bool {
     return 0
 }
 
+// un appel qui pourrait être brut (unsafes._Raw) : slice(p, n), une fonction @unsafe, une
+// fonction dont un paramètre ptr porte un contrat (p: ptr<T> { p.len >= n }) ; les autres non
+fn sf_call(p: ptr<P>, m: ptr<M>, k: u64) -> bool {
+    var name: slice<u8> = text_of(p, get(p, k, 2))
+    if (word_is(name, "slice")) {
+        return 1
+    }
+    var g: u64 = fn_index(m, p, get(p, k, 2))
+    if (g == NONE) {
+        return 0                               // un builtin (atomic_load, syscall...) : jamais @unsafe
+    }
+    var gf: u64 = m[0].fnode[g]
+    var ga: u64 = get(p, gf, 6)
+    if (ga != NIL && ga != NONE && (get(p, ga, 5) & F_UNSAFE) != 0) {
+        return 1
+    }
+    var prm: u64 = get(p, gf, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 6) != NIL && kt_starts(p, get(p, prm, 3), "ptr")) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return 0
+}
+
 // une opération qui pourrait être brute (unsafes._Raw), hors de unsafe
-fn sf_raw(p: ptr<P>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
+fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var at: u64 = ln
@@ -11291,8 +11532,8 @@ fn sf_raw(p: ptr<P>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
             raw = 1
         }
-        if (kd == N_FNCALL) {
-            raw = 1                            // slice(p, n), un @unsafe, un contrat : pas encore distingués
+        if (kd == N_FNCALL && sf_call(p, m, k)) {
+            raw = 1
         }
         if (raw == 1 && !sf_inside(p, f, at)) {
             return 1
@@ -11303,19 +11544,19 @@ fn sf_raw(p: ptr<P>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
-                if (sf_raw(p, f, get(p, k, fd), at, 0)) {
+                if (sf_raw(p, m, f, get(p, k, fd), at, 0)) {
                     return 1
                 }
             } else if (((rr >> (fd + 8)) & 1) != 0) {
-                if (sf_raw(p, f, get(p, k, fd), at, 1)) {
+                if (sf_raw(p, m, f, get(p, k, fd), at, 1)) {
                     return 1
                 }
             }
         }
-        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, f, get(p, k, 6), at, 1)) {
+        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, m, f, get(p, k, 6), at, 1)) {
             return 1
         }
-        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, f, get(p, k, 4), at, 1)) {
+        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, m, f, get(p, k, 4), at, 1)) {
             return 1
         }
         if (chain == 0) {
@@ -11326,12 +11567,12 @@ fn sf_raw(p: ptr<P>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
     return 0
 }
 
-fn safety_check(p: ptr<P>, f: u64) {
+fn safety_check(p: ptr<P>, m: ptr<M>, f: u64) {
     var a: u64 = get(p, f, 6)
     if ((get(p, a, 5) & F_SAFE_PTR) == 0 || (get(p, a, 5) & F_UNSAFE) != 0 || get(p, get(p, a, 6), 4) != NONE) {
         return                                 // pas sous @safety, ou admise (@unsafe, @trusted)
     }
-    if (sf_raw(p, f, get(p, f, 5), get(p, f, 1), 1)) {
+    if (sf_raw(p, m, f, get(p, f, 5), get(p, f, 1), 1)) {
         unsupported("@safety(ptr) : une opération sur pointeur hors de unsafe, son avertissement (unsafes.py) : pas encore")
     }
 }
@@ -12875,7 +13116,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
     vw_scan(p, f, body, body, 1, m[0].a64)     // views.fold : pas encore
-    safety_check(p, f)                         // unsafes.warnings : pas encore
+    safety_check(p, m, f)                       // unsafes.warnings : pas encore
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
 }
 
@@ -14947,6 +15188,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         } else {
             a_branch(c, label_ret(c))
         }
+    } else if (kd == N_IF && get(p, st, 3) == 4 && get(p, st, 6) == NIL) {
+        a_block(c, get(p, st, 5))              // un bloc à part : sans test, sans étiquette
     } else if (kd == N_IF) {
         var other: u64 = a_label(c, "else")
         var end: u64 = a_label(c, "end")
@@ -17448,7 +17691,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
     bool_all(&p, &ld)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
-    defer_all(&p)                              // defer.rewrite : avant toute autre passe
+    threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
+    defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
+    strings_all(&p, &ld, km)                   // comptime._literals : les .LstrN
     instantiate_all(&p, &ld, km)
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)

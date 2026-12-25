@@ -8530,6 +8530,13 @@ puis `boolflags.py`, pas encore), un bool dans un calcul ou converti, un type qu
 Après les imports, `p` ne tenait que le dernier module lu : il reprend le fichier et ses imports
 fusionnés (`merged_view`) avant les passes (`comptime if`, bool, `?ptr`), qui voient ainsi toutes
 les fonctions et nomment le fichier dans leurs erreurs.
+`scope { }` sans spawn est réécrit comme `threads.rewrite` : `scopeL.threads = 0` à l'entrée,
+`thread_join_all` à chaque sortie (un `defer`), le bloc lui-même sans test (`block=True`, comme un
+`comptime if` ou un `{ }`). Les chaînes des fonctions du fichier et de ses imports deviennent les
+tableaux const `.LstrN` (`comptime._literals`), même dans les fonctions jamais atteintes ; une chaîne
+lue par une fonction abaissée reste refusée. Sous `@safety(ptr)`, seuls comptent comme bruts les
+appels que `unsafes.py` compte : `slice(p, n)`, une fonction `@unsafe`, une fonction dont un
+paramètre `ptr` porte un contrat.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

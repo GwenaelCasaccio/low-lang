@@ -130,7 +130,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     syscall.cl: the syscall builtin, its arguments in the kernel's registers, reads=[...];
     comptime_if.cl: comptime if decided by the consts, the chosen branch alone (comptime.decide);
     bools.cl: bool variables, parameters and results, like a u8 (never extended on aarch64);
-    imported_passes.cl: a file with imports, its comptime if decided and its bools checked."""
+    imported_passes.cl: a file with imports, its comptime if decided and its bools checked;
+    strings.cl: "texte" in the functions of the file and its imports, a const array .LstrN each
+    (comptime._literals), even in a function never reached (mods/texts.cl)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -268,6 +270,37 @@ def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> N
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr
     assert got.stdout == b""
+
+
+STD_FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "std").glob("*.cl"))
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("source", STD_FILES, ids=lambda s: s.stem)
+def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, target: str) -> None:
+    """std/scope.cl: scope { } without spawn (threads.rewrite), scopeL.threads = 0 on entry and
+    thread_join_all at each exit (a defer), the block itself without a test (block=True); std.thread
+    imported (--lib: where ir.cl finds std.*), its strings (.LstrN) kept though their functions are not."""
+    lib = ROOT / "src" / "cpu_lang" / "lib"
+    args = [str(source), "--target", target, "--lib", str(lib)]
+    got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 0, (source.name, got.stderr)
+    assert got.stderr.decode() + got.stdout.decode() == _want(source, "--target", target), source.name
+
+
+def test_a_spawn_in_a_test_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
+    """A test is not lowered, but threads.rewrite makes a function of each function it spawns
+    (__spawn_f): refused until spawns are written, never left out of the output."""
+    lib = ROOT / "src" / "cpu_lang" / "lib"
+    path = tmp_path / "t.cl"
+    path.write_text(
+        "import std.thread\n\nfn work(p: ptr<u64>) {\n    p[0] = 1\n}\n\n"
+        'test "t" {\n    var x: u64 = 0\n    scope {\n        spawn(stack = 16384) work(&x)\n    }\n}\n'
+    )
+    got = subprocess.run([*x86_ir, str(path), "--lib", str(lib)], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:200]
+    assert got.stderr.startswith(b"ir : "), got.stderr
 
 
 IMPORTED_BOOL_ERRORS = [
