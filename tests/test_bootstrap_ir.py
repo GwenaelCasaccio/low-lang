@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang import isa
+from cpu_lang import isa, parser
 from cpu_lang.cli import app
 from cpu_lang.target import AARCH64, X86_64
 
@@ -120,7 +120,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     generics.cl: struct Pair(comptime T: type), Pair<u32> in a type replaced by the instance Pair__u32;
     chains.cl: pointer elements read and written, p[i].next[j].x with each link loaded into a variable;
     clets.cl: comptime N = v in a function, a number folded like a const until the end of its block;
-    defers.cl: defer bodies copied before each exit of their block, return values kept in defer.rN."""
+    defers.cl: defer bodies copied before each exit of their block, return values kept in defer.rN;
+    x86/defers.cl: defer in functions written in instructions, copied before the written ret."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -283,3 +284,29 @@ def test_the_instruction_table_of_ir_cl_is_isa_s() -> None:
     assert match is not None
     got = dict(entry.split("=") for entry in match.group(1).split(",") if entry)
     assert got == want  # the order does not matter (the conditional jumps come from a set)
+
+
+DEFER_ERRORS = [
+    "fn f(x: u64) -> u64 {\n    defer {\n        return 1\n    }\n    return x\n}\n",
+    "fn f(x: u64) -> u64 {\n    defer {\n        var t: u64 = 1\n    }\n    return x\n}\n",
+    "fn f(x: u64) -> u64 {\n    while (x > 1) {\n        defer {\n            break\n        }\n    }\n"
+    "    return x\n}\n",
+    "fn f(x: u64) -> u64 {\n    defer {\n        defer g(1)\n    }\n    return x\n}\n",
+    "fn f(x: u64) -> u64 {\n    defer {\n        g(1)\n    }\n    defer {\n        g(zz + b)\n    }\n"
+    "    var zz: u64 = 1\n    var b: u64 = 2\n    return x\n}\n",
+    "fn f(x: u64) -> u64 {\n    defer g(1)\n    return tail g(x)\n}\n",
+    "fn f(x: u64) {\n    defer g(x)\n    goto (x) [a, b]\na:\n    return\nb:\n    return\n}\n",
+]
+
+
+@needs_cc
+@pytest.mark.parametrize("k", range(len(DEFER_ERRORS)))
+def test_defer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], k: int) -> None:
+    """What defer.py refuses (a return or a declaration in the body, a name declared after the
+    defer, return tail, a goto in the function...): the same message, FILE:L:1: erreur: ..."""
+    path = tmp_path / "e.cl"
+    path.write_text("fn g(x: u64) -> u64 {\n    return x\n}\n\n" + DEFER_ERRORS[k])
+    with pytest.raises(parser.ParseError) as e:
+        parser.parse(path.read_text(), base=path.parent)
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
+    assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
