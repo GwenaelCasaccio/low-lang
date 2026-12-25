@@ -10272,15 +10272,101 @@ fn collect(c: ptr<C>, head: u64) {
 
 // N_FATTR sans rien : ni @data, ni @hot, ni drapeaux, ni N_FATTR2 rempli
 // sans attribut qui change l'IR : @data (les valeurs du simulateur) n'en change rien
+// @unsafe, @trusted, unsafe { } : rien dans l'IR (unsafes.py ne fait que les compter), sans @safety
 fn plain_attrs(p: ptr<P>, a: u64) -> bool {
-    if (get(p, a, 4) != NIL || get(p, a, 5) != 0) {
+    var flags: u64 = get(p, a, 5)
+    if ((flags & F_UNSAFE) != 0) {
+        flags = flags - F_UNSAFE
+    }
+    if ((flags & F_SAFE_PTR) != 0) {
+        flags = flags - F_SAFE_PTR
+    }
+    if (get(p, a, 4) != NIL || flags != 0) {
         return 0
     }
     var more: u64 = get(p, a, 6)
-    if (get(p, more, 2) != NONE || get(p, more, 3) != NONE || get(p, more, 4) != NONE) {
+    if (get(p, more, 2) != NONE || get(p, more, 3) != NONE) {
         return 0
     }
-    return get(p, more, 5) == NIL && get(p, more, 6) == NIL
+    return get(p, more, 5) == NIL
+}
+
+// --- @safety(ptr) (unsafes.warnings) : un avertissement par opération brute hors de unsafe ---------
+// Pas encore écrits : une fonction sous @safety où une opération pourrait en être une est refusée.
+
+const F_SAFE_PTR = 1048576     // la fonction vient d'un fichier qui déclare @safety(ptr)
+
+// la ligne dans un bloc unsafe de la fonction (unsafes.inside)
+fn sf_inside(p: ptr<P>, f: u64, ln: u64) -> bool {
+    var k: u64 = get(p, get(p, get(p, f, 6), 6), 6)
+    while (k != NIL) {
+        if (get(p, k, 2) <= ln && ln <= get(p, k, 3)) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// une opération qui pourrait être brute (unsafes._Raw), hors de unsafe
+fn sf_raw(p: ptr<P>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var at: u64 = ln
+        if (get(p, k, 1) != 0) {
+            at = get(p, k, 1)
+        }
+        var kd: u64 = get(p, k, 0)
+        var raw: u64 = 0
+        if (kd == N_INDEX || kd == N_CHAINED || kd == N_RANGE || kd == N_REF) {
+            raw = 1
+        }
+        if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
+            raw = 1
+        }
+        if (kd == N_FNCALL) {
+            raw = 1                            // slice(p, n), un @unsafe, un contrat : pas encore distingués
+        }
+        if (raw == 1 && !sf_inside(p, f, at)) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (sf_raw(p, f, get(p, k, fd), at, 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (sf_raw(p, f, get(p, k, fd), at, 1)) {
+                    return 1
+                }
+            }
+        }
+        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, f, get(p, k, 6), at, 1)) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, f, get(p, k, 4), at, 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn safety_check(p: ptr<P>, f: u64) {
+    var a: u64 = get(p, f, 6)
+    if ((get(p, a, 5) & F_SAFE_PTR) == 0 || (get(p, a, 5) & F_UNSAFE) != 0 || get(p, get(p, a, 6), 4) != NONE) {
+        return                                 // pas sous @safety, ou admise (@unsafe, @trusted)
+    }
+    if (sf_raw(p, f, get(p, f, 5), get(p, f, 1), 1)) {
+        unsupported("@safety(ptr) : une opération sur pointeur hors de unsafe, son avertissement (unsafes.py) : pas encore")
+    }
 }
 
 fn ends(p: ptr<P>, head: u64) -> bool {
@@ -11815,6 +11901,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
     vw_scan(p, f, body, body, 1, m[0].a64)     // views.fold : pas encore
+    safety_check(p, f)                         // unsafes.warnings : pas encore
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
 }
 
@@ -14866,6 +14953,12 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     var gs: slice<u64> = vec_slice(u64, &p[0].globals)
     var ts: slice<u64> = vec_slice(u64, &p[0].tests)
     var ims: slice<u64> = vec_slice(u64, &p[0].imports)
+    if (p[0].safety == 1) {                    // @safety(ptr) : chaque fonction du fichier
+        for (var j: u64 = 0; j < fs.len; j += 1) {
+            var fa: u64 = get(p, fs[j], 6)
+            set(p, fa, 5, get(p, fa, 5) | F_SAFE_PTR)
+        }
+    }
     if (ims.len > 64) {
         unsupported("plus de 64 imports")
     }

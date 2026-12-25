@@ -8500,6 +8500,9 @@ Refusé aussi : un pointeur qui ne nomme qu'une place d'un autre (`var d: ptr<u6
 `var d: ptr<u64> = &p[i]`, `var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)`, chacun écrit une fois) :
 Python le replie dans les accès (`views.fold`, `views.aliases` sur aarch64), pas encore `ir.cl`. Sur x86-64, un
 tel pointeur lu aussi comme une valeur (`d == p`, `g(d)`) n'est pas replié (`views._Uses`) : abaissé.
+`unsafe { }`, `@unsafe`, `@trusted` : rien dans l'IR (`unsafes.py` les compte pour `check`). Sous
+`@safety(ptr)`, une fonction où une opération pourrait être brute hors de `unsafe` (un accès, une
+conversion en pointeur, un appel) est refusée : ses avertissements ne sont pas encore écrits.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
