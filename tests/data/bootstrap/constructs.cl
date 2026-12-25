@@ -44,6 +44,8 @@ fn f(s: slice<u8>, c: Color, p: ptr<u64>) -> u64 {
         t += 1
     } while (t < 10)
     defer g(t)
+    defer g(t)?
+    defer m.h(t)
     defer {
         g(1)
         g(2)
