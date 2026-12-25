@@ -8478,6 +8478,10 @@ type (paramètres, variables, conversions, résultats, globales, champs, `size_o
 `Pair__u32`, faite une fois, ses champs substitués (`generics._union_instances`), le plus intérieur
 d'abord (`ptr<Box<Pair<u8>>>`). Refusés : un paramètre numérique (`comptime N: u64`), un nom générique
 sans ses types, un argument qui n'est pas un type, plus de 64 instances.
+Des éléments pointeurs (`n[0].next`, `q[2]` d'un `ptr<ptr<u8>>`) lus et écrits comme des entiers de
+64 bits. `p[i].next[j].x` : le pointeur de chaque maillon chargé d'abord dans sa variable
+(`var __c12_0: ptr<Node> = p[i].next`, `_Hoister.chain`), dans une expression, un test (calculé avant,
+comme un appel : refusé après `&&` / `||` s'il n'est pas le premier terme) ou une cible.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

@@ -1280,7 +1280,7 @@ fn needs_stmt(p: ptr<P>, e: u64) -> bool {
         return 0
     }
     var kd: u64 = get(p, e, 0)
-    if (kd == N_FNCALL || is_div(p, e)) {
+    if (kd == N_FNCALL || kd == N_CHAINED || is_div(p, e)) {
         return 1
     }
     if (kd == N_BINOP) {
@@ -1862,7 +1862,30 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
     if (kd == N_INDEX) {
         return hoist_index(p, h, e, line, pre)
     }
+    if (kd == N_CHAINED) {
+        return hoist_chain(p, h, e, line, pre)
+    }
     return e
+}
+
+// p[i].next[j].x (_Hoister.chain) : le pointeur de chaque maillon chargé d'abord dans sa variable,
+// var __c12_0: ptr<Node> = p[i].next, puis __c12_0[j].x
+fn hoist_chain(p: ptr<P>, h: ptr<H>, e: u64, line: u64, pre: ptr<u64>) -> u64 {
+    var first: u64 = get(p, e, 4)
+    if (is_kind(p, first, N_CHAINED)) {
+        first = hoist_chain(p, h, first, line, pre)
+    }
+    var inner: u64 = hoist_expr(p, h, first, line, 0, NONE, pre)
+    if (is_kind(p, inner, N_REF)) {
+        unsupported("un maillon de chaîne qui est un tableau (son adresse)")
+    }
+    var kind: u64 = kind_of_field(p, h, inner)
+    if (kind == NONE || ptr_elem(p, kind) == NONE) {
+        unsupported("un maillon de chaîne qui n'est pas un ptr<T> (une erreur pour sema)")
+    }
+    var held: u64 = hoisted_name(p, h, inner, kind, NONE, line, pre)
+    var idx: u64 = node(p, N_INDEX, get(p, e, 1), get(p, held, 2), get(p, e, 2), get(p, e, 5), 0, 0)
+    return hoist_index(p, h, idx, line, pre)
 }
 
 // a[idx[i]], a[i * j] : un indice qu'une adresse ne tient pas, calculé avant, seul ; k de e + k
@@ -1982,6 +2005,9 @@ fn split(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u
     }
     if (kd == N_INDEX) {
         return hoist_index(p, h, e, line, pre)
+    }
+    if (kd == N_CHAINED) {
+        return hoist_chain(p, h, e, line, pre)
     }
     return e
 }
@@ -2124,8 +2150,8 @@ fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
             var held: u64 = NONE
             var target: u64 = get(p, k, 4)
             var elem: u64 = 0
-            if (is_kind(p, target, N_INDEX)) {
-                elem = 1
+            if (is_kind(p, target, N_INDEX) || is_kind(p, target, N_CHAINED)) {
+                elem = 1                       // p[i].next[0].v = x : la chaîne chargée avant (calls)
             }
             if (is_kind(p, get(p, k, 5), N_FNCALL) && (op.len != 0 || elem == 1)) {
                 // p[i] = f(x), s += f(x) : l'appel d'abord, dans une variable, puis le store
@@ -2137,8 +2163,8 @@ fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
                 if (elem == 1) {
                     set(p, k, 4, hoist_expr(p, h, target, line, 0, NONE, &pre))
                 }
-                if (is_kind(p, target, N_NAME) || elem == 1) {
-                    held = kind_of_field(p, h, target)
+                if (is_kind(p, target, N_NAME) || is_kind(p, target, N_INDEX)) {
+                    held = kind_of_field(p, h, target)   // une chaîne : Kinds.of n'en sait rien
                 }
                 set(p, k, 5, hoist_expr(p, h, get(p, k, 5), line, top, held, &pre))
             }
@@ -4565,7 +4591,7 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
     } else if (elem != NONE) {
         stride[0] = int_bits(p, elem) >> 3
     }
-    if (elem == NONE || int_bits(p, elem) == 0 || ptr_elem(p, elem) != NONE) {
+    if (elem == NONE || int_bits(p, elem) == 0) {
         unsupported("un accès p[i] hors d'une variable ptr<entier>")
     }
     return elem
