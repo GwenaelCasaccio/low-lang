@@ -110,7 +110,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     the enum annotation, dispatch_part, break / continue / return in an arm; on aarch64 adrp / add
     / ldrsw / br, b.eq per value, b to the end after each arm); match_values.cl: match on an
     expression (a[i], a + b, a signed difference: computed into a temporary on x86-64), x & 7 (a table
-    without a bound)."""
+    without a bound); threaded.cl: @threaded while (after each arm the loop test, loop_test=1, the
+    statements before the match, a declaration as an assignment, and the dispatch: one table per copy
+    on x86-64, the same table on aarch64; break, return, && in the test, while (1))."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

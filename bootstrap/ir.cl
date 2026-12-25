@@ -176,6 +176,16 @@ struct M {
 }
 
 // les arguments d'un appel, chargés comme une copie parallèle (exprs._load_register_args)
+// les bras d'un match : ses valeurs triées, le bras de chacune, les labels, le défaut (moins de
+// 8 paramètres par fonction : aarch64 ne passe pas encore d'arguments sur la pile)
+struct Arms {
+    vals: ptr<u64>
+    varm: ptr<u64>
+    nv: u64
+    labels: ptr<u64>
+    default: u64
+}
+
 struct A {
     np: u64
     pd: [u64; 6]            // le registre de chaque argument
@@ -227,6 +237,10 @@ struct C {
     returned: u64           // à un return : les variables qu'il lit (bits), NONE sinon
     if_count: u64
     tables: u64             // les tables de sauts des match (des N_NAME dont a est l'I_TABLE)
+    thr_match: u64          // @threaded : le match qui finit la boucle (NONE sinon), sa boucle, son numéro, sa profondeur
+    thr_loop: u64
+    thr_k: u64
+    thr_d: u64
     loop_count: u64
     line: u64               // la ligne de l'instruction abaissée
     origin: u64             // son texte (str(stmt)), ou NONE
@@ -900,22 +914,29 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
         if (kd == N_WHILE) {
-            if (get(p, k, 2) != 0 || get(p, k, 3) != 0) {
-                unsupported("while avec @vectorize, @threaded ou unroll")
+            var thr: u64 = 0                   // @threaded (2, 1) : chaque bras recopie le dispatch
+            if (get(p, k, 2) == 2 && get(p, k, 3) == 1) {
+                thr = 1
+                var tl: u64 = last_of(p, get(p, k, 5))
+                if (tl == NIL || get(p, tl, 0) != N_MATCH) {
+                    unsupported("@threaded sans match à la fin de la boucle (une erreur pour le parseur)")
+                }
+            } else if (get(p, k, 2) != 0 || get(p, k, 3) != 0) {
+                unsupported("while avec @vectorize ou unroll")
             }
             var wc: u64 = fold_consts(p, get(p, k, 4))
             var always: bool = a_always(p, wc)  // while (1) : rien à tester d'abord
             if (always) {
                 set(p, k, 0, N_LOOP)
                 set(p, k, 2, 0)
-                set(p, k, 3, 0)
+                set(p, k, 3, thr)
                 set(p, k, 4, wc)
                 set(p, k, 5, front_block(p, get(p, k, 5)))
                 set(p, k, 6, NIL)
                 k = get(p, k, 7)
                 continue
             }
-            var loop: u64 = node(p, N_LOOP, get(p, k, 1), 0, 0, wc, front_block(p, get(p, k, 5)), 0)
+            var loop: u64 = node(p, N_LOOP, get(p, k, 1), 0, thr, wc, front_block(p, get(p, k, 5)), 0)
             move_expects(p, k, loop)
             set(p, k, 0, N_IF)                 // le nœud devient le if : il garde sa place dans la liste
             set(p, k, 2, 0)
@@ -5584,10 +5605,11 @@ const MIN_TABLE = 4
 const MAX_TABLE = 4096
 
 // un temporaire de l'aiguillage ; aucun : refusé (Python : une erreur, pas une reprise)
-fn match_temp(c: ptr<C>) -> u64 {
+// sans registre libre : shortage (temp), l'aiguillage est abandonné et sema recommence
+fn match_temp(c: ptr<C>, taken: ptr<u64>) -> u64 {
     var r: u64 = temp(c)
-    if (c[0].short == 1) {
-        unsupported("plus de registre libre pour l'aiguillage d'un match")
+    if (c[0].short == 0) {
+        taken[0] = taken[0] | (1 << r)
     }
     return r
 }
@@ -5602,6 +5624,212 @@ fn match_jump(c: ptr<C>, mn: slice<u8>, target: u64, text: u64) {
     var p: ptr<P> = c[0].p
     var lab: u64 = node(p, O_LABEL, 0, target, 0, 0, 0, 0)
     c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, mn), text, lab, c[0].origin, P_NONE))
+}
+
+// l'aiguillage d'un match (exprs.lower_match_dispatch) : vers arm_labels[varm[x]] pour vals[x],
+// sinon default ; copy : le bras après lequel il est recopié (@threaded), NONE sinon
+fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var vals: ptr<u64> = ar[0].vals
+    var varm: ptr<u64> = ar[0].varm
+    var nv: u64 = ar[0].nv
+    var arm_labels: ptr<u64> = ar[0].labels
+    var default: u64 = ar[0].default
+    var taken: u64 = 0                         // les temporaires de l'aiguillage : rendus même après un échec (finally)
+    var saved_w32: u64 = c[0].w32
+    c[0].w32 = 0
+    c[0].line = get(p, st, 1)
+    var value: u64 = get(p, st, 4)
+    var note: u64 = mark(p)
+    if (copy != NONE) {                        // @threaded : la copie après un bras
+        put_str(p, " ; copie du dispatch après le bras ")
+        put_number(p, copy)
+        put_str(p, " (@threaded)")
+    }
+    if (get(p, st, 2) != 0) {                  // ; Op : 5/6 variantes
+        var en: u64 = get(p, st, 2) - 1
+        var total: u64 = 0
+        var vr: u64 = get(p, en, 4)
+        while (vr != NIL) {
+            total += 1
+            vr = get(p, vr, 7)
+        }
+        put_str(p, " ; ")
+        put_ref(p, get(p, en, 2))
+        put_str(p, " : ")
+        put_number(p, total - get(p, st, 3))
+        put_byte(p, '/')
+        put_number(p, total)
+        put_str(p, " variantes")
+    }
+    var notes: u64 = since(p, note)
+    var out0: u64 = c[0].out
+    c[0].out = NIL
+    // une variable dans un registre : lue là ; sinon calculée dans un temporaire (_load)
+    var vreg: u64 = NONE
+    var vtemp: u64 = NONE
+    if (is_kind(p, value, N_NAME)) {
+        var vv: u64 = var_of(c, value)
+        if (c[0].vreg[vv] != NONE && c[0].vreg[vv] < NREG) {
+            vreg = c[0].vreg[vv]
+        }
+    }
+    if (vreg == NONE) {
+        var vm: u64 = mark(p)
+        put_str(p, "match (")
+        put_expr(p, value)
+        put_byte(p, ')')
+        c[0].origin = since(p, vm)
+        vtemp = match_temp(c, &taken)
+        vreg = vtemp
+        var src: u64 = word_ref(p, "u64")
+        if (!is_kind(p, value, N_IMM)) {
+            src = x_source(c, value)
+        }
+        if (x_signed(p, src)) {
+            c[0].xty = word_ref(p, "i64")
+        } else {
+            c[0].xty = word_ref(p, "u64")
+        }
+        x_check(c, value, c[0].xty)
+        gen_typed(c, unspill(c, x_indexed(c, value)), vtemp)
+        release_index_temps(c)
+    }
+    var lo: u64 = 0
+    var hi: u64 = 0
+    var span: u64 = 0
+    if (nv > 0) {
+        lo = get(p, vals[0], 2)
+        hi = get(p, vals[nv - 1], 2)
+        span = hi - lo + 1
+    }
+    var dense: u64 = 0
+    if (nv >= MIN_TABLE && span <= 2 * nv && span <= MAX_TABLE) {
+        dense = 1
+    }
+    var v: u64 = reg_op(p, vreg, 64)
+    if (dense == 1) {
+        var entries: u64 = masked_entries(p, value)
+        var bounded: u64 = 0
+        if (entries != 0 && (lo >> 63) == 0 && (hi < entries || (lo == 0 && entries <= span))) {
+            bounded = 1
+            if (hi < entries) {
+                lo = 0
+                hi = entries - 1
+                span = entries
+            }
+        }
+        var om: u64 = mark(p)
+        put_str(p, "match (")
+        put_expr(p, value)
+        put_str(p, ")  [table de sauts : ")
+        put_number(p, span)
+        put_str(p, " entrées, 1 saut indirect")
+        put_ref(p, notes)
+        if (bounded == 1) {
+            put_str(p, " ; valeur masquée : sans borne")
+        }
+        put_byte(p, ']')
+        c[0].origin = since(p, om)
+        var idx: u64 = vreg
+        var t1: u64 = NONE
+        if (lo != 0) {
+            idx = match_temp(c, &taken)
+            t1 = idx
+            emit2(c, "mov", reg_op(p, idx, 64), reg_op(p, vreg, 64))
+            if ((lo >> 63) == 0) {
+                emit2(c, "sub", reg_op(p, idx, 64), imm_op(p, lo, 0))
+            } else {
+                emit2(c, "add", reg_op(p, idx, 64), imm_op(p, 0 - lo, 0))
+            }
+        }
+        if (bounded == 0) {
+            emit2(c, "cmp", reg_op(p, idx, 64), imm_op(p, span - 1, 0))
+            var jm: u64 = mark(p)
+            put_str(p, "ja <match: hors table, ")
+            var dt: slice<u8> = text_of(p, default)
+            var us: u64 = dt.len
+            while (us > 0 && dt[us - 1] != '_') {
+                us -= 1
+            }
+            put_str(p, dt[us..dt.len])
+            put_byte(p, '>')
+            match_jump(c, "ja", default, since(p, jm))
+        }
+        var targets: u64 = NIL
+        var at: u64 = 0
+        for (var x: u64 = 0; x < span; x += 1) {
+            var goes: u64 = default
+            if (at < nv && get(p, vals[at], 2) == lo + x) {
+                goes = arm_labels[varm[at]]
+                at += 1
+            }
+            targets = append(p, targets, node(p, O_LABEL, 0, goes, 0, 0, 0, 0))
+        }
+        var start: u64 = match_temp(c, &taken)
+        var offset: u64 = match_temp(c, &taken)
+        emit2(c, "lea", reg_op(p, start, 64), node(p, O_MEM, 0, G_RIP, tlabel, 0, NONE, 0))
+        emit2(c, "movsxd", reg_op(p, offset, 64), mem_op(p, start, idx, 4, 0, 3))
+        emit2(c, "add", reg_op(p, start, 64), reg_op(p, offset, 64))
+        var tb: u64 = node(p, I_TABLE, 0, tlabel, 0, targets, idx, 0)
+        var jop: u64 = reg_op(p, start, 64)
+        set(p, jop, 5, tb)
+        c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, "jmp"), word_ref(p, "jmp <table du match>"), jop, c[0].origin, P_NONE))
+        c[0].tables = append(p, c[0].tables, node(p, N_NAME, 0, tb, 0, 0, 0, 0))
+        release(c, start)
+        release(c, offset)
+        if (t1 != NONE) {
+            release(c, t1)
+        }
+    } else {
+        var om2: u64 = mark(p)
+        put_str(p, "match (")
+        put_expr(p, value)
+        put_str(p, ")  [")
+        put_number(p, nv)
+        put_str(p, " comparaison(s) : valeurs dispersées")
+        put_ref(p, notes)
+        put_byte(p, ']')
+        c[0].origin = since(p, om2)
+        var wides: u64 = 0
+        for (var x: u64 = 0; x < nv; x += 1) {
+            var kv: u64 = vals[x]
+            if (fits32(p, kv)) {
+                emit2(c, "cmp", reg_op(p, vreg, 64), imm_op(p, get(p, kv, 2), get(p, kv, 3)))
+            } else {
+                var wide: u64 = match_temp(c, &taken)
+                raw2(c, "mov", reg_op(p, wide, 64), imm_op(p, get(p, kv, 2), get(p, kv, 3)))
+                emit2(c, "cmp", reg_op(p, vreg, 64), reg_op(p, wide, 64))
+                wides = wides | (1 << wide)        // rendus à la fin, comme Python (finally)
+            }
+            var em: u64 = mark(p)
+            put_str(p, "je <match: ")
+            put_signed(p, get(p, kv, 2), get(p, kv, 3))
+            put_byte(p, '>')
+            match_jump(c, "je", arm_labels[varm[x]], since(p, em))
+        }
+        match_jump(c, "jmp", default, word_ref(p, "jmp <match: aucune valeur>"))
+        for (var r: u64 = 0; r < NREG; r += 1) {
+            if (((wides >> r) & 1) == 1) {
+                release(c, r)
+            }
+        }
+    }
+    if (vtemp != NONE) {
+        release(c, vtemp)
+    }
+    c[0].w32 = saved_w32
+    var out: u64 = c[0].out
+    c[0].out = out0
+    if (c[0].short == 1) {                     // la ligne notée : une autre tentative
+        c[0].short = 0
+        for (var r: u64 = 0; r < NREG; r += 1) {
+            if (((taken >> r) & 1) == 1) {
+                release(c, r)
+            }
+        }
+    }
+    return out
 }
 
 // match (x & m), m = 2^n - 1 : 2^n entrées, sans borne à vérifier (syntax.masked_entries) ; 0 sinon
@@ -5626,6 +5854,17 @@ fn masked_entries(p: ptr<P>, value: u64) -> u64 {
 
 fn lower_match(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    var thr: u64 = 0
+    var tloop: u64 = NONE
+    var tk: u64 = 0
+    var td: u64 = 0
+    if (c[0].thr_match == st) {                // @threaded : pris une fois (fn.threads.pop)
+        thr = 1
+        tloop = c[0].thr_loop
+        tk = c[0].thr_k
+        td = c[0].thr_d
+        c[0].thr_match = NONE
+    }
     var k: u64 = c[0].if_count
     c[0].if_count += 1
     var base: u64 = label_ref(c, "match", k)
@@ -5679,194 +5918,27 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
             x = get(p, x, 7)
         }
     }
-    var saved_w32: u64 = c[0].w32
-    c[0].w32 = 0
-    c[0].line = get(p, st, 1)
-    var value: u64 = get(p, st, 4)
-    var note: u64 = mark(p)
-    if (get(p, st, 2) != 0) {                  // ; Op : 5/6 variantes
-        var en: u64 = get(p, st, 2) - 1
-        var total: u64 = 0
-        var vr: u64 = get(p, en, 4)
-        while (vr != NIL) {
-            total += 1
-            vr = get(p, vr, 7)
-        }
-        put_str(p, " ; ")
-        put_ref(p, get(p, en, 2))
-        put_str(p, " : ")
-        put_number(p, total - get(p, st, 3))
-        put_byte(p, '/')
-        put_number(p, total)
-        put_str(p, " variantes")
-    }
-    var notes: u64 = since(p, note)
-    var out0: u64 = c[0].out
-    c[0].out = NIL
-    // une variable dans un registre : lue là ; sinon calculée dans un temporaire (_load)
-    var vreg: u64 = NONE
-    var vtemp: u64 = NONE
-    if (is_kind(p, value, N_NAME)) {
-        var vv: u64 = var_of(c, value)
-        if (c[0].vreg[vv] != NONE && c[0].vreg[vv] < NREG) {
-            vreg = c[0].vreg[vv]
-        }
-    }
-    if (vreg == NONE) {
-        var vm: u64 = mark(p)
-        put_str(p, "match (")
-        put_expr(p, value)
-        put_byte(p, ')')
-        c[0].origin = since(p, vm)
-        vtemp = match_temp(c)
-        vreg = vtemp
-        var src: u64 = word_ref(p, "u64")
-        if (!is_kind(p, value, N_IMM)) {
-            src = x_source(c, value)
-        }
-        if (x_signed(p, src)) {
-            c[0].xty = word_ref(p, "i64")
-        } else {
-            c[0].xty = word_ref(p, "u64")
-        }
-        x_check(c, value, c[0].xty)
-        gen_typed(c, unspill(c, x_indexed(c, value)), vtemp)
-        release_index_temps(c)
-        if (c[0].short == 1) {
-            unsupported("plus de registre libre pour l'aiguillage d'un match")
-        }
-    }
-    var lo: u64 = 0
-    var hi: u64 = 0
-    var span: u64 = 0
-    if (nv > 0) {
-        lo = get(p, vals[0], 2)
-        hi = get(p, vals[nv - 1], 2)
-        span = hi - lo + 1
-    }
-    var dense: u64 = 0
-    if (nv >= MIN_TABLE && span <= 2 * nv && span <= MAX_TABLE) {
-        dense = 1
-    }
-    var v: u64 = reg_op(p, vreg, 64)
-    if (dense == 1) {
-        var entries: u64 = masked_entries(p, value)
-        var bounded: u64 = 0
-        if (entries != 0 && (lo >> 63) == 0 && (hi < entries || (lo == 0 && entries <= span))) {
-            bounded = 1
-            if (hi < entries) {
-                lo = 0
-                hi = entries - 1
-                span = entries
-            }
-        }
-        var om: u64 = mark(p)
-        put_str(p, "match (")
-        put_expr(p, value)
-        put_str(p, ")  [table de sauts : ")
-        put_number(p, span)
-        put_str(p, " entrées, 1 saut indirect")
-        put_ref(p, notes)
-        if (bounded == 1) {
-            put_str(p, " ; valeur masquée : sans borne")
-        }
-        put_byte(p, ']')
-        c[0].origin = since(p, om)
-        var idx: u64 = vreg
-        var t1: u64 = NONE
-        if (lo != 0) {
-            idx = match_temp(c)
-            t1 = idx
-            emit2(c, "mov", reg_op(p, idx, 64), reg_op(p, vreg, 64))
-            if ((lo >> 63) == 0) {
-                emit2(c, "sub", reg_op(p, idx, 64), imm_op(p, lo, 0))
-            } else {
-                emit2(c, "add", reg_op(p, idx, 64), imm_op(p, 0 - lo, 0))
-            }
-        }
-        if (bounded == 0) {
-            emit2(c, "cmp", reg_op(p, idx, 64), imm_op(p, span - 1, 0))
-            var jm: u64 = mark(p)
-            put_str(p, "ja <match: hors table, ")
-            var dt: slice<u8> = text_of(p, default)
-            var us: u64 = dt.len
-            while (us > 0 && dt[us - 1] != '_') {
-                us -= 1
-            }
-            put_str(p, dt[us..dt.len])
-            put_byte(p, '>')
-            match_jump(c, "ja", default, since(p, jm))
-        }
-        var targets: u64 = NIL
-        var at: u64 = 0
-        for (var x: u64 = 0; x < span; x += 1) {
-            var goes: u64 = default
-            if (at < nv && get(p, vals[at], 2) == lo + x) {
-                goes = arm_labels[varm[at]]
-                at += 1
-            }
-            targets = append(p, targets, node(p, O_LABEL, 0, goes, 0, 0, 0, 0))
-        }
-        var start: u64 = match_temp(c)
-        var offset: u64 = match_temp(c)
-        emit2(c, "lea", reg_op(p, start, 64), node(p, O_MEM, 0, G_RIP, tlabel, 0, NONE, 0))
-        emit2(c, "movsxd", reg_op(p, offset, 64), mem_op(p, start, idx, 4, 0, 3))
-        emit2(c, "add", reg_op(p, start, 64), reg_op(p, offset, 64))
-        var tb: u64 = node(p, I_TABLE, 0, tlabel, 0, targets, idx, 0)
-        var jop: u64 = reg_op(p, start, 64)
-        set(p, jop, 5, tb)
-        c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, "jmp"), word_ref(p, "jmp <table du match>"), jop, c[0].origin, P_NONE))
-        c[0].tables = append(p, c[0].tables, node(p, N_NAME, 0, tb, 0, 0, 0, 0))
-        release(c, start)
-        release(c, offset)
-        if (t1 != NONE) {
-            release(c, t1)
-        }
-    } else {
-        var om2: u64 = mark(p)
-        put_str(p, "match (")
-        put_expr(p, value)
-        put_str(p, ")  [")
-        put_number(p, nv)
-        put_str(p, " comparaison(s) : valeurs dispersées")
-        put_ref(p, notes)
-        put_byte(p, ']')
-        c[0].origin = since(p, om2)
-        var wides: u64 = 0
-        for (var x: u64 = 0; x < nv; x += 1) {
-            var kv: u64 = vals[x]
-            if (fits32(p, kv)) {
-                emit2(c, "cmp", reg_op(p, vreg, 64), imm_op(p, get(p, kv, 2), get(p, kv, 3)))
-            } else {
-                var wide: u64 = match_temp(c)
-                raw2(c, "mov", reg_op(p, wide, 64), imm_op(p, get(p, kv, 2), get(p, kv, 3)))
-                emit2(c, "cmp", reg_op(p, vreg, 64), reg_op(p, wide, 64))
-                wides = wides | (1 << wide)        // rendus à la fin, comme Python (finally)
-            }
-            var em: u64 = mark(p)
-            put_str(p, "je <match: ")
-            put_signed(p, get(p, kv, 2), get(p, kv, 3))
-            put_byte(p, '>')
-            match_jump(c, "je", arm_labels[varm[x]], since(p, em))
-        }
-        match_jump(c, "jmp", default, word_ref(p, "jmp <match: aucune valeur>"))
-        for (var r: u64 = 0; r < NREG; r += 1) {
-            if (((wides >> r) & 1) == 1) {
-                release(c, r)
-            }
-        }
-    }
-    if (vtemp != NONE) {
-        release(c, vtemp)
-    }
-    c[0].w32 = saved_w32
-    var out: u64 = c[0].out
-    c[0].out = out0
+    var ar: Arms
+    ar.vals = &vals[0]
+    ar.varm = &varm[0]
+    ar.nv = nv
+    ar.labels = &arm_labels[0]
+    ar.default = default
+    var out: u64 = match_dispatch(c, st, &ar, tlabel, NONE)
     mark_dispatch(p, out, NIL)
     for (var j: u64 = 0; j < na; j += 1) {
         out = append(p, out, ir_label(c, arm_labels[j]))
         var body: u64 = lower_block(c, get(p, arms[j], 5))
         out = append(p, out, body)
+        if (thr == 1 && !last_jumps(p, body)) {
+            var tm: u64 = mark(p)
+            put_ref(p, tlabel)
+            put_number(p, j)
+            var tail: u64 = thread_tail(c, st, tloop, tk, td, &ar, since(p, tm), j)
+            mark_dispatch(p, tail, NIL)
+            out = append(p, out, tail)
+            continue
+        }
         if (j + 1 < na && !last_jumps(p, body)) {
             var lab: u64 = node(p, O_LABEL, 0, end, 0, 0, 0, 0)
             var jmp: u64 = node(p, I_INSTR, get(p, arms[j], 1), word_ref(p, "jmp"), word_ref(p, "jmp <fin du match>"), lab, NONE, P_NONE_D)
@@ -5874,6 +5946,48 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
         }
     }
     return append(p, out, ir_label(c, end))
+}
+
+// @threaded, après le bras j (sema._thread_tail) : le test de la boucle (sortie s'il est faux ; le
+// dernier saut loop_test), les instructions avant le match (une déclaration devient l'affectation de
+// sa valeur), puis l'aiguillage, sous sa propre table
+fn thread_tail(c: ptr<C>, st: u64, loop: u64, k: u64, d: u64, ar: ptr<Arms>, tlabel: u64, j: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = lower_block(c, get(p, loop, 6))  // le latch (vide pour un while)
+    c[0].at = NONE
+    c[0].origin = NONE
+    var cond: u64 = get(p, loop, 4)
+    focus(c, cond)
+    c[0].lend[d] = 1
+    var test: u64 = cond_jumps(c, normalize(p, cond, 0), label_ref(c, "end", k), 0, word_ref(p, "fin de boucle (test répliqué)"), NONE)
+    var lastj: u64 = NIL
+    var x: u64 = test
+    while (x != NIL) {
+        if (get(p, x, 0) == I_BR0 || get(p, x, 0) == I_BR1) {
+            lastj = x
+        }
+        x = get(p, x, 7)
+    }
+    if (lastj != NIL) {
+        set(p, get(p, lastj, 4), 5, 1)         // loop_test, sur l'opérande label
+    }
+    out = append(p, out, test)
+    var s: u64 = get(p, loop, 5)
+    while (s != NIL && s != st) {
+        if (get(p, s, 0) == N_VARDECL) {
+            if (get(p, s, 4) != NIL) {
+                var name: u64 = node(p, N_NAME, get(p, s, 1), get(p, s, 2), 0, 0, 0, 0)
+                var asg: u64 = node(p, N_ASSIGN, get(p, s, 1), word_ref(p, ""), 0, name, get(p, s, 4), 0)
+                out = append(p, out, lower_stmt(c, asg, NONE, P_LOOP))
+            }
+        } else {
+            var pos: u64 = vget(&c[0].pos, s)
+            out = append(p, out, lower_stmt(c, s, pos, pos))
+        }
+        s = get(p, s, 7)
+    }
+    // l'aiguillage : fn.pos laissé par la dernière instruction recopiée, sans _focus
+    return append(p, out, match_dispatch(c, st, ar, tlabel, j))
 }
 
 fn suffixed(p: ptr<P>, r: u64, s: slice<u8>) -> u64 {
@@ -5896,11 +6010,27 @@ fn lower_loop(c: ptr<C>, st: u64) -> u64 {
     c[0].lend[d] = 0
     c[0].lnext[d] = 0
     c[0].depth += 1
-    var body: u64 = lower_block(c, get(p, st, 5))
-    c[0].depth -= 1
     var src_last: u64 = last_of(p, get(p, st, 5))
+    var threaded: u64 = 0
+    var saved_m: u64 = c[0].thr_match
+    var saved_l: u64 = c[0].thr_loop
+    var saved_k: u64 = c[0].thr_k
+    var saved_d: u64 = c[0].thr_d
+    if (get(p, st, 3) == 1 && src_last != NIL && get(p, src_last, 0) == N_MATCH) {
+        threaded = 1
+        c[0].thr_match = src_last
+        c[0].thr_loop = st
+        c[0].thr_k = k
+        c[0].thr_d = d
+    }
+    var body: u64 = lower_block(c, get(p, st, 5))
+    c[0].thr_match = saved_m
+    c[0].thr_loop = saved_l
+    c[0].thr_k = saved_k
+    c[0].thr_d = saved_d
+    c[0].depth -= 1
     var switch: u64 = 0
-    if (src_last != NIL && get(p, src_last, 0) == N_MATCH) {
+    if (threaded == 0 && src_last != NIL && get(p, src_last, 0) == N_MATCH) {
         switch = 1
     }
     if (switch == 1) {                              // une boucle de match : d'un bras au suivant, ce qui précède le match aussi
@@ -6808,92 +6938,98 @@ fn lower_block(c: ptr<C>, head: u64) -> u64 {
     var k: u64 = head
     while (k != NIL) {
         var nxt: u64 = get(p, k, 7)
-        var kd: u64 = get(p, k, 0)
         var pos: u64 = vget(&c[0].pos, k)
-        c[0].at = pos
-        c[0].xty = word_ref(p, "u64")          // chaque instruction : u64 sauf ce qu'elle déclare
-        c[0].w32 = 0
-        if (kd == N_LOOP) {
-            c[0].at = NONE
-        }
-        c[0].returned = NONE
-        if (kd == N_RETURN) {
-            c[0].returned = reads(c, get(p, k, 4))
-        }
-        var got: u64 = NIL
-        if (kd == N_INSTR) {
-            got = x_instr(c, k)
-        } else if (kd == N_VARDECL && c[0].raw == 1) {
-            var av: u64 = vindex(c, get(p, k, 2))   // var i: rax : rien à faire, le nom montre le registre
-            if (get(p, k, 4) != NIL) {
-                unsupported("une variable épinglée avec une valeur")
-            }
-            if (c[0].vreg[av] < NREG) {
-                c[0].owner[c[0].vreg[av]] = av
-            }
-        } else if (kd == N_VARDECL) {
-            var v: u64 = vindex(c, get(p, k, 2))
-            if (c[0].vreg[v] != NONE) {
-                c[0].owner[c[0].vreg[v]] = v      // declare : la variable prend son registre
-            }
-            if (call_of(p, k) != NIL) {
-                got = lower_call(c, k, get(p, k, 4), v)
-            } else if (div_of(p, k) != NIL) {
-                var dname: u64 = node(p, N_NAME, get(p, k, 1), get(p, k, 2), 0, 0, 0, 0)
-                var dv: u64 = get(p, k, 4)
-                got = lower_divide(c, k, dname, get(p, dv, 2), get(p, dv, 4), get(p, dv, 5))
-            } else if (get(p, k, 4) != NIL) {
-                var name: u64 = node(p, N_NAME, get(p, k, 1), get(p, k, 2), 0, 0, 0, 0)
-                got = lower_assign(c, k, name, word_ref(p, ""), get(p, k, 4))
-            }
-        } else if (kd == N_ASSIGN) {
-            focus(c, get(p, k, 4))
-            focus(c, get(p, k, 5))
-            if (call_of(p, k) != NIL) {
-                got = lower_call(c, k, get(p, k, 5), var_of(c, get(p, k, 4)))
-            } else if (div_of(p, k) != NIL) {
-                var aop: slice<u8> = text_of(p, get(p, k, 2))
-                if (aop.len > 0) {                   // x /= b
-                    got = lower_divide(c, k, get(p, k, 4), get(p, k, 2), get(p, k, 4), get(p, k, 5))
-                } else {
-                    var av: u64 = get(p, k, 5)
-                    got = lower_divide(c, k, get(p, k, 4), get(p, av, 2), get(p, av, 4), get(p, av, 5))
-                }
-            } else {
-                got = lower_assign(c, k, get(p, k, 4), get(p, k, 2), get(p, k, 5))
-            }
-        } else if (kd == N_CALLSTMT) {
-            focus(c, get(p, k, 4))
-            got = lower_call(c, k, get(p, k, 4), NONE)
-        } else if (kd == N_RETURN) {
-            focus_once(c, get(p, k, 4))
-            if (c[0].has_ret == 1) {             // le registre du résultat se montre lui-même
-                var o: u64 = c[0].owner[R_AX]
-                if (o == NONE || o == SELF || (c[0].returned & (1 << o)) == 0) {
-                    c[0].owner[R_AX] = SELF
-                }
-            }
-            got = lower_return(c, k)
-        } else if (kd == N_IF) {
-            focus(c, get(p, k, 4))
-            got = lower_if(c, k)
-        } else if (kd == N_MATCH) {
-            focus(c, get(p, k, 4))
-            got = lower_match(c, k)
-        } else if (kd == N_LOOP) {
-            got = lower_loop(c, k)
-        } else {
-            got = lower_break(c, k)
-        }
-        if (kd == N_LOOP) {
-            tag(p, got, P_LOOP)
-        } else {
-            tag(p, got, pos)
-        }
-        out = append(p, out, got)
+        out = append(p, out, lower_stmt(c, k, pos, pos))
         k = nxt
     }
     return out
+}
+
+// une instruction : pos, sa position pour les registres (c.at) ; tagpos, celle de ses instructions
+fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, k, 0)
+    c[0].at = pos
+    c[0].xty = word_ref(p, "u64")          // chaque instruction : u64 sauf ce qu'elle déclare
+    c[0].w32 = 0
+    if (kd == N_LOOP) {
+        c[0].at = NONE
+    }
+    c[0].returned = NONE
+    if (kd == N_RETURN) {
+        c[0].returned = reads(c, get(p, k, 4))
+    }
+    var got: u64 = NIL
+    if (kd == N_INSTR) {
+        got = x_instr(c, k)
+    } else if (kd == N_VARDECL && c[0].raw == 1) {
+        var av: u64 = vindex(c, get(p, k, 2))   // var i: rax : rien à faire, le nom montre le registre
+        if (get(p, k, 4) != NIL) {
+            unsupported("une variable épinglée avec une valeur")
+        }
+        if (c[0].vreg[av] < NREG) {
+            c[0].owner[c[0].vreg[av]] = av
+        }
+    } else if (kd == N_VARDECL) {
+        var v: u64 = vindex(c, get(p, k, 2))
+        if (c[0].vreg[v] != NONE) {
+            c[0].owner[c[0].vreg[v]] = v      // declare : la variable prend son registre
+        }
+        if (call_of(p, k) != NIL) {
+            got = lower_call(c, k, get(p, k, 4), v)
+        } else if (div_of(p, k) != NIL) {
+            var dname: u64 = node(p, N_NAME, get(p, k, 1), get(p, k, 2), 0, 0, 0, 0)
+            var dv: u64 = get(p, k, 4)
+            got = lower_divide(c, k, dname, get(p, dv, 2), get(p, dv, 4), get(p, dv, 5))
+        } else if (get(p, k, 4) != NIL) {
+            var name: u64 = node(p, N_NAME, get(p, k, 1), get(p, k, 2), 0, 0, 0, 0)
+            got = lower_assign(c, k, name, word_ref(p, ""), get(p, k, 4))
+        }
+    } else if (kd == N_ASSIGN) {
+        focus(c, get(p, k, 4))
+        focus(c, get(p, k, 5))
+        if (call_of(p, k) != NIL) {
+            got = lower_call(c, k, get(p, k, 5), var_of(c, get(p, k, 4)))
+        } else if (div_of(p, k) != NIL) {
+            var aop: slice<u8> = text_of(p, get(p, k, 2))
+            if (aop.len > 0) {                   // x /= b
+                got = lower_divide(c, k, get(p, k, 4), get(p, k, 2), get(p, k, 4), get(p, k, 5))
+            } else {
+                var av: u64 = get(p, k, 5)
+                got = lower_divide(c, k, get(p, k, 4), get(p, av, 2), get(p, av, 4), get(p, av, 5))
+            }
+        } else {
+            got = lower_assign(c, k, get(p, k, 4), get(p, k, 2), get(p, k, 5))
+        }
+    } else if (kd == N_CALLSTMT) {
+        focus(c, get(p, k, 4))
+        got = lower_call(c, k, get(p, k, 4), NONE)
+    } else if (kd == N_RETURN) {
+        focus_once(c, get(p, k, 4))
+        if (c[0].has_ret == 1) {             // le registre du résultat se montre lui-même
+            var o: u64 = c[0].owner[R_AX]
+            if (o == NONE || o == SELF || (c[0].returned & (1 << o)) == 0) {
+                c[0].owner[R_AX] = SELF
+            }
+        }
+        got = lower_return(c, k)
+    } else if (kd == N_IF) {
+        focus(c, get(p, k, 4))
+        got = lower_if(c, k)
+    } else if (kd == N_MATCH) {
+        focus(c, get(p, k, 4))
+        got = lower_match(c, k)
+    } else if (kd == N_LOOP) {
+        got = lower_loop(c, k)
+    } else {
+        got = lower_break(c, k)
+    }
+    if (kd == N_LOOP) {
+        tag(p, got, P_LOOP)
+    } else {
+        tag(p, got, tagpos)
+    }
+    return got
 }
 
 // --- mov d, s ; add d, k -> lea d, [s + k] (folds.fold_copies) ---------------------------------
@@ -7473,6 +7609,9 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
         write_str(w, " table=")
         dump_table(p, w, get(p, first, 5))
     }
+    if (first != NIL && get(p, first, 0) == O_LABEL && get(p, first, 5) == 1) {
+        write_str(w, " loop_test=1")
+    }
     var pos: u64 = get(p, n, 6)
     var marked: bool = 0
     if (is_dispatch(p, n)) {
@@ -7899,6 +8038,7 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     c[0].itemps = 0
     c[0].nsc = 0
     c[0].tables = NIL
+    c[0].thr_match = NONE
     c[0].if_count = 0
     c[0].loop_count = 0
     c[0].depth = 0
@@ -8322,6 +8462,7 @@ fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
     c[0].itemps = 0
     c[0].nsc = 0
     c[0].tables = NIL
+    c[0].thr_match = NONE
     c[0].if_count = 0
     c[0].loop_count = 0
     c[0].depth = 0
@@ -10922,58 +11063,18 @@ fn label_ret(c: ptr<C>) -> u64 {
     return since(p, m)
 }
 
-// match (aarch64.py) : l'aiguillage (dispatch), puis chaque bras sous son label, b vers la fin
-fn a_match(c: ptr<C>, st: u64) {
+// l'aiguillage d'un match (aarch64.py dispatch) ; shared : la table déjà faite (@threaded), NIL
+// sinon ; rend la table du br, NIL pour des comparaisons
+fn a_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, origin: u64, shared: u64) -> u64 {
     var p: ptr<P> = c[0].p
-    var end: u64 = a_label(c, "endmatch")
-    var arms: [u64; 256]
-    var arm_labels: [u64; 256]
-    var na: u64 = 0
-    var default: u64 = end
-    var a: u64 = get(p, st, 5)
-    while (a != NIL) {
-        if (na == 256) {
-            unsupported("un match de plus de 256 bras")
-        }
-        arms[na] = a
-        arm_labels[na] = a_label(c, "arm")
-        if (get(p, a, 4) == NIL && default == end) {
-            default = arm_labels[na]
-        }
-        na += 1
-        a = get(p, a, 7)
-    }
-    var vals: [u64; 1024]
-    var varm: [u64; 1024]
-    var nv: u64 = 0
-    for (var j: u64 = 0; j < na; j += 1) {
-        var x: u64 = get(p, arms[j], 4)
-        while (x != NIL) {
-            if (nv == 1024) {
-                unsupported("un match de plus de 1024 valeurs")
-            }
-            var i: u64 = nv
-            while (i > 0 && imm_key(p, vals[i - 1]) > imm_key(p, x)) {
-                vals[i] = vals[i - 1]
-                varm[i] = varm[i - 1]
-                i -= 1
-            }
-            if (i > 0 && imm_key(p, vals[i - 1]) == imm_key(p, x)) {
-                unsupported("un match dont une valeur apparaît deux fois")
-            }
-            vals[i] = x
-            varm[i] = j
-            nv += 1
-            x = get(p, x, 7)
-        }
-    }
-    var start: u64 = last_of(p, c[0].out)
+    var vals: ptr<u64> = ar[0].vals
+    var varm: ptr<u64> = ar[0].varm
+    var nv: u64 = ar[0].nv
+    var arm_labels: ptr<u64> = ar[0].labels
+    var default: u64 = ar[0].default
     var value: u64 = get(p, st, 4)
-    var om: u64 = mark(p)
-    put_str(p, "match (")
-    put_expr(p, value)
-    put_byte(p, ')')
-    c[0].origin = since(p, om)
+    c[0].origin = origin
+    var tb: u64 = NIL
     var t: u64 = a_type(c, value)
     if (t == NONE) {
         t = a_u64(c)
@@ -11045,9 +11146,15 @@ fn a_match(c: ptr<C>, st: u64) {
             }
             targets = append(p, targets, node(p, O_LABEL, 0, goes, 0, 0, 0, 0))
         }
-        var tlabel: u64 = a_label(c, "table")
-        var tb: u64 = node(p, I_TABLE, 0, tlabel, 0, targets, idx & 0xFFFF, 0)
-        c[0].tables = append(p, c[0].tables, node(p, N_NAME, 0, tb, 0, 0, 0, 0))
+        var tlabel: u64 = NIL
+        if (shared == NIL) {
+            tlabel = a_label(c, "table")
+            tb = node(p, I_TABLE, 0, tlabel, 0, targets, idx & 0xFFFF, 0)
+            c[0].tables = append(p, c[0].tables, node(p, N_NAME, 0, tb, 0, 0, 0, 0))
+        } else {                               // @threaded : la même table, lue par un autre br
+            tlabel = get(p, shared, 2)
+            tb = node(p, I_TABLE, 0, tlabel, 0, get(p, shared, 4), idx & 0xFFFF, 0)
+        }
         var lm: u64 = mark(p)
         put_str(p, ":lo12:")
         put_ref(p, tlabel)
@@ -11061,6 +11168,76 @@ fn a_match(c: ptr<C>, st: u64) {
         c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, "br"), word_ref(p, "br x16"), jop, c[0].origin, P_NONE))
         a_release(c, idx)
     }
+    return tb
+}
+
+// match (aarch64.py) : l'aiguillage (dispatch), puis chaque bras sous son label, b vers la fin
+fn a_match(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var thr: u64 = 0
+    var tloop: u64 = NONE
+    var tend: u64 = NIL
+    if (c[0].thr_match == st) {                // @threaded (aarch64.py threads)
+        thr = 1
+        tloop = c[0].thr_loop
+        tend = c[0].thr_k
+        c[0].thr_match = NONE
+    }
+    var end: u64 = a_label(c, "endmatch")
+    var arms: [u64; 256]
+    var arm_labels: [u64; 256]
+    var na: u64 = 0
+    var default: u64 = end
+    var a: u64 = get(p, st, 5)
+    while (a != NIL) {
+        if (na == 256) {
+            unsupported("un match de plus de 256 bras")
+        }
+        arms[na] = a
+        arm_labels[na] = a_label(c, "arm")
+        if (get(p, a, 4) == NIL && default == end) {
+            default = arm_labels[na]
+        }
+        na += 1
+        a = get(p, a, 7)
+    }
+    var vals: [u64; 1024]
+    var varm: [u64; 1024]
+    var nv: u64 = 0
+    for (var j: u64 = 0; j < na; j += 1) {
+        var x: u64 = get(p, arms[j], 4)
+        while (x != NIL) {
+            if (nv == 1024) {
+                unsupported("un match de plus de 1024 valeurs")
+            }
+            var i: u64 = nv
+            while (i > 0 && imm_key(p, vals[i - 1]) > imm_key(p, x)) {
+                vals[i] = vals[i - 1]
+                varm[i] = varm[i - 1]
+                i -= 1
+            }
+            if (i > 0 && imm_key(p, vals[i - 1]) == imm_key(p, x)) {
+                unsupported("un match dont une valeur apparaît deux fois")
+            }
+            vals[i] = x
+            varm[i] = j
+            nv += 1
+            x = get(p, x, 7)
+        }
+    }
+    var start: u64 = last_of(p, c[0].out)
+    var value: u64 = get(p, st, 4)
+    var om: u64 = mark(p)
+    put_str(p, "match (")
+    put_expr(p, value)
+    put_byte(p, ')')
+    var ar: Arms
+    ar.vals = &vals[0]
+    ar.varm = &varm[0]
+    ar.nv = nv
+    ar.labels = &arm_labels[0]
+    ar.default = default
+    var shared: u64 = a_dispatch(c, st, &ar, since(p, om), NIL)
     if (start == NIL) {
         mark_dispatch(p, c[0].out, NIL)
     } else {
@@ -11070,10 +11247,56 @@ fn a_match(c: ptr<C>, st: u64) {
         a_place(c, arm_labels[j])
         a_block(c, get(p, arms[j], 5))
         var before: u64 = last_of(p, c[0].out)
-        a_branch(c, end)
+        if (thr == 1) {
+            a_thread(c, st, tloop, tend, &ar, shared, j)
+        } else {
+            a_branch(c, end)
+        }
         mark_dispatch(p, get(p, before, 7), NIL)
     }
     a_place(c, end)
+}
+
+// @threaded, après le bras j (aarch64.py thread) : le latch, le test (sortie s'il est faux, son
+// dernier saut loop_test), les instructions avant le match, puis le dispatch par la même table
+fn a_thread(c: ptr<C>, st: u64, loop: u64, exit: u64, ar: ptr<Arms>, shared: u64, j: u64) {
+    var p: ptr<P> = c[0].p
+    a_block(c, get(p, loop, 6))
+    var start: u64 = last_of(p, c[0].out)
+    a_jump(c, get(p, loop, 4), exit, 0, 0)
+    var lastj: u64 = NIL
+    var x: u64 = c[0].out
+    if (start != NIL) {
+        x = get(p, start, 7)
+    }
+    while (x != NIL) {
+        var o: u64 = get(p, x, 4)
+        if (get(p, x, 0) != I_LABEL && o != NIL && get(p, o, 0) == O_LABEL && !mnemonic_is(p, x, "b")) {
+            lastj = x
+        }
+        x = get(p, x, 7)
+    }
+    if (lastj != NIL) {
+        set(p, get(p, lastj, 4), 5, 1)         // loop_test
+    }
+    var s: u64 = get(p, loop, 5)
+    while (s != NIL && s != st) {
+        if (get(p, s, 0) == N_VARDECL) {
+            if (get(p, s, 4) != NIL) {
+                var name: u64 = node(p, N_NAME, get(p, s, 1), get(p, s, 2), 0, 0, 0, 0)
+                a_statement(c, node(p, N_ASSIGN, get(p, s, 1), word_ref(p, ""), 0, name, get(p, s, 4), 0))
+            }
+        } else {
+            a_statement(c, s)
+        }
+        s = get(p, s, 7)
+    }
+    var om: u64 = mark(p)
+    put_str(p, "match (")
+    put_expr(p, get(p, st, 4))
+    put_str(p, ") ; copie après le bras ")
+    put_number(p, j)
+    a_dispatch(c, st, ar, since(p, om), shared)
 }
 
 // un IrLoop : son corps, puis le test qui revient à son début
@@ -11090,11 +11313,24 @@ fn a_loop(c: ptr<C>, st: u64) {
     c[0].aend[c[0].depth] = end
     c[0].astep[c[0].depth] = step
     c[0].depth += 1
-    a_block(c, get(p, st, 5))
-    c[0].depth -= 1
     var src_last: u64 = last_of(p, get(p, st, 5))
+    var threaded: u64 = 0
+    var saved_m: u64 = c[0].thr_match
+    var saved_l: u64 = c[0].thr_loop
+    var saved_k: u64 = c[0].thr_k
+    if (get(p, st, 3) == 1 && src_last != NIL && get(p, src_last, 0) == N_MATCH) {
+        threaded = 1                           // @threaded : le match recopie son dispatch après chaque bras
+        c[0].thr_match = src_last
+        c[0].thr_loop = st
+        c[0].thr_k = end
+    }
+    a_block(c, get(p, st, 5))
+    c[0].thr_match = saved_m
+    c[0].thr_loop = saved_l
+    c[0].thr_k = saved_k
+    c[0].depth -= 1
     var switch: u64 = 0
-    if (src_last != NIL && get(p, src_last, 0) == N_MATCH) {
+    if (threaded == 0 && src_last != NIL && get(p, src_last, 0) == N_MATCH) {
         switch = 1
         var first: u64 = c[0].out
         while (first != NIL && !(instr_kind(p, first) && is_dispatch(p, first))) {
@@ -11394,6 +11630,7 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     var f: u64 = c[0].f
     c[0].ndg = 0                               // ceux d'une tentative manquée ne restent pas
     c[0].tables = NIL
+    c[0].thr_match = NONE
     a_assign(c, spare)
     var end: u64 = a_slot(c, c[0].aslots)
     var frame: u64 = (end + 15) / 16 * 16
