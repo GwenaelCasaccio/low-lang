@@ -38,6 +38,8 @@ const O_IMM = 211       // a valeur (complément à deux), b négative
 const O_LABEL = 212     // a étiquette
 const O_MEM = 213       // [base + disp] : a base, b déplacement (complément à deux), c taille (0 aucune,
                         // 1 qword, 3 dword, 4 word, 5 byte) ; d indice ou NONE, e échelle (0 : une case)
+const O_READS = 214     // invisible dans les opérandes : reads=[...] (syscall : ses arguments), a premier, b fin
+                        // (dans l'ordre des registres du noyau, sys_reg)
 const I_MEM = 206        // dans une expression : a[i] abaissé, a base, b indice ou NONE, c échelle,
                          // d déplacement, e élément étroit ou NONE (exprs.index_mem) ; base et indice :
                          // une variable, ou TEMPREG | un registre temporaire
@@ -133,6 +135,20 @@ const R_DI = 7
 const NREG = 16
 
 // les registres des arguments (System V), puis ceux de l'allocateur (X86_64.pool_gpr), dans l'ordre
+// syscall(n, a1..a6) : rax, rdi, rsi, rdx, r10, r8, r9 (X86_64.syscall_regs)
+fn sys_reg(k: u64) -> u64 {
+    var order: slice<u8> = "0762a89"
+    return hex_digit(order[k])
+}
+
+const SYS_WRITES = 0xFC7        // rax rcx rdx rsi rdi r8 r9 r10 r11 (syscall_writes, syscall_regs)
+
+// aarch64 : x8, puis x0..x5 (AARCH64.syscall_regs, svc #0)
+fn a64_sys_reg(k: u64) -> u64 {
+    var order: slice<u8> = "8012345"
+    return AR + hex_digit(order[k])
+}
+
 fn abi_reg(k: u64) -> u64 {
     var order: slice<u8> = "762189"
     return hex_digit(order[k])
@@ -159,6 +175,8 @@ const MAXV = 64         // variables par fonction (un mot de bits par position)
 // qu'un appel à chacune écrit, connu une fois qu'elle est abaissée (sema : writes, written)
 struct M {
     n: u64                  // les fonctions du module ; de n à ne, ses externs (pas de corps)
+    sysg: u64               // syscall(n, ...) : le builtin (exprs.SYSCALL), le dernier de ne ; NONE sinon
+    i64_kind: u64           // le texte i64 (le type d'une constante passée à syscall)
     ne: u64
     fnode: [u64; 256]       // la fonction (N_FUNCTION)
     fmod: [u64; 256]        // le module d'où elle vient (import), NONE pour le fichier
@@ -190,11 +208,12 @@ struct Arms {
 
 struct A {
     np: u64
-    pd: [u64; 6]            // le registre de chaque argument
-    pr: [u64; 6]            // les registres qu'il lit
-    done: [u64; 6]          // 1 : chargé ou différé
-    dt: [u64; 6]            // différés : le temporaire
-    dd: [u64; 6]            // ... et le registre où il va
+    pd: [u64; 7]            // le registre de chaque argument
+    pr: [u64; 7]            // les registres qu'il lit
+    done: [u64; 7]          // 1 : chargé ou différé
+    dt: [u64; 7]            // différés : le temporaire
+    dd: [u64; 7]            // ... et le registre où il va
+                            // 7 : syscall, le numéro et six arguments
     nd: u64
     loaded: u64             // les registres déjà chargés (bits)
 }
@@ -289,6 +308,8 @@ struct C {
     divs: Vec<u64>          // les positions des divisions (rax et rdx y sont pris)
     turns: Vec<u64>         // (position, comptes) des rotations par une variable (rcx y compte)
     calling: u64            // 1 : la fonction appelle (les variables vivantes à un appel le traversent)
+    aligned: u64            // 1 : un appel qui n'est pas un syscall (rsp aligné sur 16 : un cadre)
+    kernel: u64             // 1 : la fonction fait un syscall (aarch64 : x8 en dernier, il y va)
     nolive: u64             // 1 : un goto, pas de durées de vie (live_ranges None) : toutes vivantes partout
     clobbered: u64          // les registres que ses appels écrivent (bits)
     caller: [u64; 9]        // les registres caller-saved, ceux qu'aucun appel n'écrit d'abord
@@ -336,6 +357,9 @@ fn written(c: ptr<C>, g: u64) -> u64 {
 
 // les registres qu'un appel à g écrit : les siens, rax, ses arguments (sema : call_writes)
 fn call_writes(c: ptr<C>, g: u64) -> u64 {
+    if (g == c[0].m[0].sysg) {                 // le noyau garde tout sauf rax, rcx, r11 ; ses registres
+        return SYS_WRITES
+    }
     var out: u64 = written(c, g) | 1
     for (var k: u64 = 0; k < c[0].m[0].nparams[g]; k += 1) {
         out = out | (1 << abi_reg(k))
@@ -5719,7 +5743,9 @@ fn place_memory(c: ptr<C>) {
             c[0].saved = c[0].saved | (1 << c[0].vreg[v])
         }
     }
-    if (end > 128 || c[0].calling == 1) {      // au-delà de la red zone, ou des appels : un cadre, rsp aligné sur 16 aux appels
+    // au-delà de la red zone, des variables en mémoire et un appel (syscall compris), ou des appels
+    // typés : un cadre, rsp aligné sur 16 aux appels (exprs.allocate : frame)
+    if (end > 128 || c[0].aligned == 1 || (end > 0 && c[0].calling == 1)) {
         var pushed: u64 = 0
         for (var k: u64 = 0; k < 6; k += 1) {
             if ((c[0].saved & (1 << callee_reg(k))) != 0) {
@@ -9522,25 +9548,37 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     if (g == NONE) {
         unsupported("un appel d'une fonction hors du module")
     }
-    extern_call_checked(p, m, g)
+    var kernel: u64 = 0
+    if (g == m[0].sysg) {
+        kernel = 1
+    } else {
+        extern_call_checked(p, m, g)
+    }
     var gs: A
     var ga: ptr<A> = &gs
-    var pa: [u64; 6]                           // les arguments : l'expression
+    var pa: [u64; 7]                           // les arguments : l'expression
     var np: u64 = 0
     var a: u64 = get(p, call, 4)
     var all_reads: u64 = 0
     while (a != NIL) {
-        if (np == m[0].nparams[g] || np == 6) {
+        if (kernel == 1 && np == 7) {
+            unsupported("syscall : le numéro et au plus 6 arguments")
+        }
+        if (kernel == 0 && (np == m[0].nparams[g] || np == 6)) {
             unsupported("un appel avec trop d'arguments")
         }
         pa[np] = a
         ga[0].pd[np] = abi_reg(np)
+        if (kernel == 1) {
+            ga[0].pd[np] = sys_reg(np)
+            sys_arg_checked(c, np, a)
+        }
         ga[0].pr[np] = reg_reads(c, a)
         all_reads = all_reads | reads(c, a)
         np += 1
         a = get(p, a, 7)
     }
-    if (np != m[0].nparams[g]) {
+    if (np != m[0].nparams[g] && (kernel == 0 || np == 0)) {
         unsupported("un appel avec trop peu d'arguments")
     }
     if (tv != NONE && m[0].has_ret[g] == 0) {
@@ -9628,7 +9666,16 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         ga[0].dd[ga[0].nd] = ga[0].pd[first]
         ga[0].nd += 1
     }
-    if (c[0].short == 0) {
+    if (c[0].short == 0 && kernel == 1) {
+        flush_args(c, ga)
+        var smn: u64 = word_ref(p, "syscall")
+        var sm: u64 = mark(p)
+        put_ref(p, c[0].origin)
+        put_str(p, "  [appel système : le noyau, que le simulateur ne voit pas ; rcx, r11 écrasés]")
+        var sorigin: u64 = since(p, sm)
+        var rd: u64 = node(p, O_READS, 0, 1, np, 0, 0, 0)
+        c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, smn, smn, rd, sorigin, P_NONE))
+    } else if (c[0].short == 0) {
         flush_args(c, ga)
         var cmn: u64 = word_ref(p, "call")
         var mk: u64 = mark(p)
@@ -9659,6 +9706,20 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     return c[0].out
 }
 
+// un argument variadique de syscall : une constante (un i64) ou une variable entière, en registre ou non
+fn sys_arg_checked(c: ptr<C>, k: u64, a: u64) {
+    var p: ptr<P> = c[0].p
+    if (k == 0 || get(p, a, 0) == N_IMM) {
+        return
+    }
+    if (get(p, a, 0) != N_NAME || vindex(c, get(p, a, 2)) == NONE) {
+        unsupported("un argument de syscall qui n'est ni une constante ni une variable")
+    }
+    if (int_bits(p, c[0].vkind[vindex(c, get(p, a, 2))]) == 0) {
+        unsupported("un argument de syscall qui n'est pas un entier")
+    }
+}
+
 // une autre en attente lit-elle ce registre ?
 fn pending_reads(g: ptr<A>, k: u64, r: u64) -> bool {
     for (var j: u64 = 0; j < g[0].np; j += 1) {
@@ -9674,6 +9735,13 @@ fn pending_reads(g: ptr<A>, k: u64, r: u64) -> bool {
 fn arg_typed(c: ptr<C>, fname: u64, k: u64, a: u64, d: u64) {
     var p: ptr<P> = c[0].p
     var kind: u64 = param_kind(p, c[0].m, fname, k)
+    if (k > 0 && fn_index(c[0].m, p, fname) == c[0].m[0].sysg) {   // exprs._variadic_params
+        if (get(p, a, 0) == N_IMM) {
+            kind = c[0].m[0].i64_kind
+        } else {
+            kind = c[0].vkind[vindex(c, get(p, a, 2))]
+        }
+    }
     c[0].xty = kind
     x_check(c, a, kind)
     gen_typed(c, unspill(c, x_indexed(c, a)), d)
@@ -9709,6 +9777,9 @@ fn lower_return(c: ptr<C>, st: u64) -> u64 {
     if (value != NIL && get(p, value, 0) == N_FNCALL) {
         if (c[0].has_ret == 0) {
             unsupported("return avec une valeur sans type rendu")
+        }
+        if (fn_index(c[0].m, p, get(p, value, 2)) == NONE) {
+            unsupported("un appel d'une fonction hors du module")
         }
         if (c[0].m[0].has_ret[fn_index(c[0].m, p, get(p, value, 2))] == 0) {
             unsupported("le résultat d'une fonction qui ne rend rien")
@@ -10028,6 +10099,18 @@ fn fold_copies(p: ptr<P>, head: u64) -> u64 {
 
 // la vue d'un registre plus étroite que 32 bits, ou le registre lu comme valeur (folds._register_reads)
 fn reads_reg(p: ptr<P>, n: u64, r: u64) -> bool {
+    var rd: u64 = reads_of(p, n)
+    if (rd != NIL) {                           // syscall : rax, puis ses arguments (reads)
+        if (r == R_AX) {
+            return 1
+        }
+        for (var k: u64 = get(p, rd, 2); k < get(p, rd, 3); k += 1) {
+            if (sys_reg_of(p, rd, k) == r) {
+                return 1
+            }
+        }
+        return 0
+    }
     if (mnemonic_is(p, n, "lock cmpxchg") && r == R_AX) {
         return 1
     }
@@ -10081,6 +10164,9 @@ fn writes_reg(p: ptr<P>, n: u64, r: u64) -> bool {
     if (mnemonic_is(p, n, "lock cmpxchg")) {
         return r == R_AX
     }
+    if (mnemonic_is(p, n, "syscall")) {
+        return r == R_AX || r == R_CX || r == 11
+    }
     if (mnemonic_is(p, n, "div") || mnemonic_is(p, n, "idiv") || mnemonic_is(p, n, "mul")) {
         return r == R_AX || r == R_DX          // l'opérande est lu, rdx:rax écrits
     }
@@ -10115,6 +10201,10 @@ fn through(p: ptr<P>, from: u64, d: u64, s: u64) -> u64 {
             return NIL
         }
         if (atomic_marked(p, k)) {             // folds._plain : ni atomic ni consume
+            return NIL
+        }
+        var rd: u64 = reads_of(p, k)
+        if (rd != NIL && get(p, rd, 3) > get(p, rd, 2)) {   // ni reads (syscall)
             return NIL
         }
         if (reads_reg(p, k, d) || narrow_use(p, k, d)) {
@@ -10413,11 +10503,16 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
     quoted_ref(p, w, get(p, n, 2))
     write_str(w, " [")
     var o: u64 = get(p, n, 4)
+    var rd: u64 = NIL
     while (o != NIL) {
-        if (o != get(p, n, 4)) {
-            write_byte(w, ' ')
+        if (get(p, o, 0) == O_READS) {
+            rd = o
+        } else {
+            if (o != get(p, n, 4)) {
+                write_byte(w, ' ')
+            }
+            dump_operand(p, w, o)
         }
-        dump_operand(p, w, o)
         o = get(p, o, 7)
     }
     write_str(w, "] ")
@@ -10496,7 +10591,39 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
     if (marked) {
         write_str(w, " dispatch_part=1")
     }
+    if (rd != NIL && get(p, rd, 3) > get(p, rd, 2)) {
+        write_str(w, " reads=[")
+        for (var k: u64 = get(p, rd, 2); k < get(p, rd, 3); k += 1) {
+            if (k > get(p, rd, 2)) {
+                write_byte(w, ' ')
+            }
+            write_byte(w, '"')
+            write_str(w, reg_name(sys_reg_of(p, rd, k), 64))
+            write_byte(w, '"')
+        }
+        write_byte(w, ']')
+    }
     write_byte(w, ')')
+}
+
+// le k-ième registre du noyau (O_READS : c, 1 sur aarch64)
+fn sys_reg_of(p: ptr<P>, rd: u64, k: u64) -> u64 {
+    if (get(p, rd, 4) == 1) {
+        return a64_sys_reg(k)
+    }
+    return sys_reg(k)
+}
+
+// O_READS d'une instruction, ou NIL
+fn reads_of(p: ptr<P>, n: u64) -> u64 {
+    var o: u64 = get(p, n, 4)
+    while (o != NIL) {
+        if (get(p, o, 0) == O_READS) {
+            return o
+        }
+        o = get(p, o, 7)
+    }
+    return NIL
 }
 
 // tables=[...] d'une fonction qui a des tables de sauts
@@ -11945,9 +12072,16 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     visit(c, body)
     var cl: slice<u64> = vec_slice(u64, &c[0].calls)
     c[0].calling = 0
+    c[0].aligned = 0
+    c[0].kernel = 0
     c[0].clobbered = 0
     for (var j: u64 = 0; j < cl.len; j += 2) {
         c[0].calling = 1
+        if (cl[j + 1] != c[0].m[0].sysg) {
+            c[0].aligned = 1
+        } else {
+            c[0].kernel = 1
+        }
         c[0].clobbered = c[0].clobbered | call_writes(c, cl[j + 1])
     }
     var nc: u64 = 0                            // ceux qu'aucun appel n'écrit d'abord (allocate : caller)
@@ -12295,6 +12429,8 @@ fn written_in(c: ptr<C>, head: u64, pushed: ptr<u64>, popped: ptr<u64>) -> u64 {
                 out = out | (1 << R_AX) | (1 << R_DX)   // rdx:rax, implicites
             } else if (mnemonic_is(p, k, "cqo") || mnemonic_is(p, k, "cdq")) {
                 out = out | (1 << R_DX)
+            } else if (mnemonic_is(p, k, "syscall")) {   // implicit_writes : rax, rcx, r11
+                out = out | (1 << R_AX) | (1 << R_CX) | (1 << 11)
             } else if (o != NIL && get(p, o, 0) == O_REG) {
                 var r: u64 = 1 << get(p, o, 2)
                 if (mnemonic_is(p, k, "push")) {
@@ -12800,7 +12936,12 @@ fn a_call(c: ptr<C>, call: u64) {
     if (g == NONE) {                           // syscall, ou une fonction inconnue (l'erreur de Python)
         unsupported("un appel d'une fonction hors du module")
     }
-    extern_call_checked(p, c[0].m, g)
+    var kernel: u64 = 0
+    if (g == c[0].m[0].sysg) {
+        kernel = 1
+    } else {
+        extern_call_checked(p, c[0].m, g)
+    }
     var args: u64 = get(p, call, 4)
     var pend_dest: [u64; 8]
     var pend_val: [u64; 8]
@@ -12814,7 +12955,14 @@ fn a_call(c: ptr<C>, call: u64) {
         if (ints == 8) {
             unsupported("plus de 8 arguments entiers (la pile)")
         }
+        if (kernel == 1 && ints == 7) {
+            unsupported("syscall : le numéro et au plus 6 arguments")
+        }
         var dest: u64 = AR + ints
+        if (kernel == 1) {                     // syscall : x8, puis x0...
+            dest = a64_sys_reg(ints)
+            sys_arg_checked(c, ints, a)
+        }
         var at: u64 = param_kind(p, c[0].m, get(p, call, 2), ints)
         if (at == NONE) {
             at = a_type(c, a)
@@ -12855,6 +13003,19 @@ fn a_call(c: ptr<C>, call: u64) {
     for (var k: u64 = 0; k < np; k += 1) {     // tous calculés : leurs registres peuvent être écrits
         a_emit2(c, "mov", a_reg(c, pend_dest[k]), a_reg(c, pend_val[k] & 0xFFFF))
         a_release(c, pend_val[k])
+    }
+    if (kernel == 1) {                         // le numéro dans x8, les arguments dans x0-x5 : lus par svc
+        if (ints == 0) {
+            unsupported("un appel avec trop peu d'arguments")
+        }
+        var sv: u64 = a_instr(c, I_INSTR, "svc", a_imm(c, 0))
+        set(p, get(p, sv, 4), 7, node(p, O_READS, 0, 0, ints, 1, 0, 0))
+        var sm: u64 = mark(p)
+        put_ref(p, c[0].origin)
+        put_str(p, "  [appel système : le noyau, que le simulateur ne voit pas]")
+        set(p, sv, 5, since(p, sm))
+        c[0].out = append(p, c[0].out, sv)
+        return
     }
     var lab: u64 = a_lab(c, get(p, call, 2))
     if (g != NONE && g >= c[0].m[0].n) {
@@ -14903,8 +15064,15 @@ fn a_assign(c: ptr<C>, spare: u64) {
     if (c[0].calling == 1) {                   // x8, x7..x2 : x0 et x1, les résultats arrivent là
         c[0].aints[0] = AR + 8
         c[0].naints = 1
+        if (c[0].kernel == 1) {                // un syscall : x8 en dernier, son numéro y va
+            c[0].naints = 0
+        }
         for (var j: u64 = 7; j >= 2; j -= 1) {
             c[0].aints[c[0].naints] = AR + j
+            c[0].naints += 1
+        }
+        if (c[0].kernel == 1) {
+            c[0].aints[c[0].naints] = AR + 8
             c[0].naints += 1
         }
     } else {
@@ -16731,6 +16899,18 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     m[0].nmw = 0
     for (var j: u64 = 0; j < exs.len; j += 1) {
         prepare_extern(&p, m, fns.len + j, exs[j])
+    }
+    m[0].i64_kind = word_ref(&p, "i64")
+    m[0].sysg = NONE                           // sema.front : syscall, s'il n'est pas déclaré (pas dans externs=)
+    var sname: u64 = word_ref(&p, "syscall")
+    if (fn_index(m, &p, sname) == NONE && m[0].ne < 256) {
+        var sprm: u64 = node(&p, N_PARAM, 0, word_ref(&p, "n"), word_ref(&p, "u64"), 0, 0, 0)
+        var sattr: u64 = node(&p, N_FATTR, 0, NIL, NIL, NIL, F_EXTERN | F_VARIADIC, node(&p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
+        var sfn: u64 = node(&p, N_FUNCTION, 0, sname, m[0].i64_kind, sprm, NIL, sattr)
+        m[0].sysg = m[0].ne
+        prepare_extern(&p, m, m[0].ne, sfn)
+        m[0].writes[m[0].sysg] = SYS_WRITES
+        m[0].ne += 1
     }
     m[0].a64 = 0
     if (p.target != NONE) {

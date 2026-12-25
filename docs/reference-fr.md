@@ -8512,7 +8512,11 @@ jamais replié par `folds.fold_copies`. aarch64 : LSE (`ldadd*`, `swp*`, `ldapr`
 `fn f() for x86_64` / `for aarch64` (`variants.select`) : pour chaque nom, la variante de la cible,
 sinon la définition sans `for`. Refusés : une variante pour un cœur (`for golden_cove`), des
 signatures différentes, `--target` contraire à la ligne `target` du fichier, l'appel d'une fonction
-inconnue (`syscall` compris, pas encore) : sur aarch64, il était abaissé en `bl` sans un mot.
+inconnue : sur aarch64, elle était abaissée en `bl` sans un mot.
+`syscall(n, ...)` (`exprs.SYSCALL`) : le numéro et au plus six arguments, des constantes ou des
+variables entières, dans les registres du noyau (x86 : rax, rdi, rsi, rdx, r10, r8, r9, puis
+`syscall` ; aarch64 : x8, x0..x5, puis `svc #0`), `reads=[...]` sur l'instruction. Le noyau n'écrit
+que rax, rcx et r11 sur x86 : un cadre seulement pour des variables en mémoire.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
