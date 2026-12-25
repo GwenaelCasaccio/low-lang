@@ -8424,7 +8424,9 @@ sur aarch64, `adrp` donne sa page, puis `ldr` / `str` à `:lo12:nom` (une écrit
 une rotation ne se reconnaît que sur une variable de la fonction. Les imports se lisent depuis le
 dossier du fichier qui importe, puis depuis `--lib DOSSIER` (la bibliothèque, pour `std.*`) ; leurs
 fonctions et leurs globales suivent celles du fichier, et seules restent celles qu'il atteint. Un
-import avec `as`, un enum ou un extern sont encore refusés. Une struct de champs entiers ou pointeurs
+import avec `as` est encore refusé. Une enum (pas une union) donne ses constantes (`Op.Add`,
+des globales repliées), et son type devient sa base partout (paramètres, variables, résultats,
+pointeurs, champs), comme `enums.Retype`. Une struct de champs entiers ou pointeurs
 se lit et s'écrit par un `ptr<S>` : `p[i].f` à `base + i * taille + déplacement` ; une struct d'autres
 champs, une variable struct, une union ou une struct générique sont refusées. Une division peut lire
 un `p[i]` (dividende ou diviseur). Les `extern` sont lus (ceux des imports compris, le même une
@@ -8438,6 +8440,11 @@ typées et instructions, ni sauts, labels ou appels écrits. Les avertissements 
 avant l'IR, comme ceux de sema : un registre lu avant d'avoir reçu une valeur (`_Fn.track`, sur
 toute fonction), un callee-saved écrit sans être sauvegardé, une comparaison entre entiers signé
 et non signé ; sur x86-64 triés par ligne, sur aarch64 dans l'ordre des fonctions.
+Sur x86-64, `match` sur une variable : une table de sauts pour des valeurs denses (`idx = v - lo`,
+`cmp` + `ja` vers else, `lea` / `movsxd` / `add`, `jmp` par la table, `tables=` sur la fonction),
+sinon une comparaison par valeur (`cmp` + `je`) ; chaque bras sous son label, puis `jmp` vers la
+fin. Sur une enum, l'annotation compte les variantes traitées ; `dispatch_part` marque
+l'aiguillage, et dans une boucle qui finit par le match, ce qui le précède, le latch et le test.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
