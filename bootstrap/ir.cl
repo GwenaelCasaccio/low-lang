@@ -474,7 +474,7 @@ fn globals_in(c: ptr<C>, e: u64) {
         globals_in(c, get(p, e, 5))
     } else if (kd == N_CONVERT || kd == N_NOT || kd == N_INDEX) {
         globals_in(c, get(p, e, 4))
-    } else if (kd == N_FNCALL) {
+    } else if (kd == N_FNCALL || kd == N_ATOMIC) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             globals_in(c, a)
@@ -960,7 +960,7 @@ fn fold_consts(p: ptr<P>, e: u64) -> u64 {
         set(p, sv, 6, 1)                       // venu d'un size_of : exprs.fold_constant seulement
         return sv
     }
-    if (kd == N_FNCALL) {                      // comptime : les arguments
+    if (kd == N_FNCALL || kd == N_ATOMIC) {    // comptime : les arguments
         var args: u64 = NIL
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
@@ -4413,7 +4413,23 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
         }
         return out
     }
+    if (kd == N_ATOMIC) {                      // s.misplaced_atomic : l'erreur de Python
+        unsupported("une opération atomique ailleurs que seule sur sa ligne")
+    }
     unsupported("une expression hors du premier jalon")
+    return 0
+}
+
+// ce que lisent les arguments d'une opération atomique (exprs._names)
+fn atomic_reads(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = 0
+    var a: u64 = get(p, e, 4)
+    while (a != NIL) {
+        out = out | reads(c, a)
+        a = get(p, a, 7)
+    }
+    return out
     return 0
 }
 
@@ -4469,6 +4485,20 @@ fn visit(c: ptr<C>, head: u64) {
                 touch(c, at, 1 << dv, 1)
             } else if (c[0].declared[dv] == NONE) {
                 c[0].declared[dv] = at          // sans valeur : pas vivante ; jamais utilisée, sa place est ici
+            }
+        } else if (kd == N_ASSIGN && is_kind(p, get(p, k, 5), N_ATOMIC)) {
+            var ar: u64 = atomic_reads(c, get(p, k, 5))
+            var atg: u64 = get(p, k, 4)
+            if (is_kind(p, atg, N_NAME)) {     // old = atomic_add(c[i], v) : assign
+                var atv: u64 = 1 << vindex(c, get(p, atg, 2))
+                if ((ar & atv) == 0) {
+                    touch(c, at, ar, 0)
+                    touch(c, at, atv, 1)
+                } else {
+                    touch(c, at, atv | ar, 0)
+                }
+            } else {                           // atomic_add(c[i], 1), fence() : sans résultat
+                touch(c, at, ar, 0)
             }
         } else if (kd == N_ASSIGN) {
             var target: u64 = get(p, k, 4)
@@ -5311,7 +5341,7 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
             c[0].weight[bv] += w
         }
         count_names(c, get(p, e, 4), w)
-    } else if (kd == N_FNCALL) {
+    } else if (kd == N_FNCALL || kd == N_ATOMIC) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             count_names(c, a, w)
@@ -5990,6 +6020,29 @@ fn put_expr(p: ptr<P>, e: u64) {
         }
         return
     }
+    if (kd == N_ATOMIC) {                      // str(s.Atomic) : l'ordre, sauf seq_cst et local
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '(')
+        var aa: u64 = get(p, e, 4)
+        var afirst: u64 = 1
+        while (aa != NIL) {
+            if (afirst == 0) {
+                put_str(p, ", ")
+            }
+            afirst = 0
+            put_expr(p, aa)
+            aa = get(p, aa, 7)
+        }
+        var ord: slice<u8> = text_of(p, get(p, e, 3))
+        if (!word_is(ord, "seq_cst") && !word_is(ord, "local")) {
+            if (afirst == 0) {
+                put_str(p, ", ")
+            }
+            put_ref(p, get(p, e, 3))
+        }
+        put_byte(p, ')')
+        return
+    }
     if (kd == N_NOT) {
         var inner: u64 = get(p, e, 4)
         if (get(p, inner, 0) == N_COND) {
@@ -6022,6 +6075,8 @@ fn stmt_text(p: ptr<P>, st: u64) -> u64 {
         put_ref(p, get(p, st, 2))
         put_str(p, " = ")
         put_expr(p, get(p, st, 4))
+    } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && get(p, get(p, st, 4), 4) == NIL) {
+        put_expr(p, get(p, st, 5))             // atomic_add(c[i], 1), fence() : str(Assign)
     } else if (kd == N_ASSIGN) {
         put_expr(p, get(p, st, 4))
         put_byte(p, ' ')
@@ -7419,7 +7474,7 @@ fn focus(c: ptr<C>, e: u64) {
         focus(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0))
         focus(c, get(p, e, 4))
     }
-    if (kd == N_FNCALL) {
+    if (kd == N_FNCALL || kd == N_ATOMIC) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             focus(c, a)
@@ -7463,7 +7518,7 @@ fn first_reads(c: ptr<C>, e: u64, order: ptr<u64>, n: ptr<u64>) {
     } else if (kd == N_INDEX) {
         first_reads(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0), order, n)
         first_reads(c, get(p, e, 4), order, n)
-    } else if (kd == N_FNCALL) {
+    } else if (kd == N_FNCALL || kd == N_ATOMIC) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             first_reads(c, a, order, n)
@@ -8688,6 +8743,11 @@ fn lower_assign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
 
 fn lower_assign_in(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
     var out: u64 = lower_assign_body(c, st, target, op, value)
+    if (is_kind(c[0].p, value, N_ATOMIC)) {    // exprs.Lowerer.atomic ne les rend pas : pris jusqu'au bout
+        c[0].itemps = 0
+        c[0].nsc = 0
+        return out
+    }
     release_index_temps(c)                     // ses adresses : jusqu'à la fin de l'instruction
     return out
 }
@@ -8699,6 +8759,10 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
     c[0].origin = stmt_text(p, st)
     var e: u64 = value
     var o: slice<u8> = text_of(p, op)
+    if (is_kind(p, value, N_ATOMIC)) {
+        lower_atomic(c, target, o, value)
+        return c[0].out
+    }
     if (is_kind(p, target, N_INDEX)) {
         lower_store(c, target, op, value)
         return c[0].out
@@ -8752,6 +8816,197 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
     e = unspill(c, e)
     gen_typed(c, e, reg_of(c, target))         // exprs.Lowerer.gen_typed
     return c[0].out
+}
+
+// --- les opérations atomiques (exprs.Lowerer.atomic) : x86 -------------------------------------
+
+// c[i] : son adresse, qword ; mark 1 : atomic=1 (une lecture, une écriture que les autres cœurs voient entière)
+fn atomic_cell(c: ptr<C>, cell: u64) -> u64 {
+    var mem: u64 = operand(c, unspill(c, index_mem(c, cell)))
+    set(c[0].p, mem, 4, 1)
+    return mem
+}
+
+// les registres que lit c[i] (exprs.Lowerer.reads) : sa base, les variables de son indice
+fn cell_regs(c: ptr<C>, cell: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var vs: u64 = reads(c, cell)
+    var out: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if ((vs & (1 << v)) != 0 && c[0].vreg[v] != NONE && c[0].slot[v] == NONE) {
+            out = out | (1 << c[0].vreg[v])
+        }
+    }
+    return out
+}
+
+// v (une variable, une constante, déjà déchargée) dans un opérande d'écriture : imm32, son registre, ou un temporaire
+fn atomic_value_store(c: ptr<C>, mn: slice<u8>, mem: u64, value: u64) {
+    var p: ptr<P> = c[0].p
+    if (is_kind(p, value, N_IMM) && fits32(p, value)) {
+        raw2(c, mn, mem, imm_op(p, get(p, value, 2), get(p, value, 3)))
+    } else if (is_kind(p, value, N_NAME)) {
+        raw2(c, mn, mem, reg_op(p, reg_of(c, value), 64))
+    } else {
+        var tmp: u64 = temp(c)
+        gen_int(c, value, tmp)
+        raw2(c, mn, mem, reg_op(p, tmp, 64))
+        release(c, tmp)
+    }
+}
+
+// la dernière instruction émise : atomic=1 (mark 1) ou consume=1 (mark 2), sur son opérande mémoire
+fn atomic_mark(c: ptr<C>, mark: u64) {
+    var p: ptr<P> = c[0].p
+    var last: u64 = c[0].out
+    while (last != NIL && get(p, last, 7) != NIL) {
+        last = get(p, last, 7)
+    }
+    var o: u64 = get(p, last, 4)
+    while (o != NIL) {
+        if (get(p, o, 0) == O_MEM) {
+            set(p, o, 1, mark)
+        }
+        o = get(p, o, 7)
+    }
+}
+
+fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
+    var p: ptr<P> = c[0].p
+    if (c[0].short == 1) {
+        return
+    }
+    var fname: slice<u8> = text_of(p, get(p, e, 2))
+    var ord: slice<u8> = text_of(p, get(p, e, 3))
+    var result: u64 = NIL
+    if (is_kind(p, target, N_NAME)) {
+        result = target
+    } else if (!is_kind(p, target, N_VALUES) || get(p, target, 4) != NIL) {
+        unsupported("le résultat d'une opération atomique ailleurs que dans une variable")
+    }
+    if (o.len > 0) {
+        unsupported("le résultat d'une opération atomique dans x op= ...")
+    }
+    if (get(p, e, 5) != 0) {
+        unsupported("lock(m[i]) { } : la section")
+    }
+    if (word_is(fname, "fence")) {
+        if (result != NIL) {
+            unsupported("fence() qui rend quelque chose")
+        }
+        if (word_is(ord, "seq_cst")) {         // acquire, release : x86 garde cet ordre
+            emit(c, "mfence", NIL)
+        }
+        return
+    }
+    if (word_is(fname, "pause")) {
+        if (result != NIL) {
+            unsupported("pause() qui rend quelque chose")
+        }
+        emit(c, "pause", NIL)
+        return
+    }
+    var known: u64 = 0
+    if (word_is(fname, "atomic_load") || word_is(fname, "atomic_store") || word_is(fname, "atomic_add") || word_is(fname, "atomic_swap")) {
+        known = 1
+    }
+    if (known == 0) {
+        unsupported("cette opération atomique (cas, rc_inc, rc_dec, stack_*)")
+    }
+    if (word_is(fname, "atomic_store") && result != NIL) {
+        unsupported("atomic_store qui rend quelque chose")
+    }
+    if (word_is(fname, "atomic_load") && result == NIL) {
+        unsupported("atomic_load sans variable pour son résultat")
+    }
+    var cell: u64 = get(p, e, 4)
+    if (!is_kind(p, cell, N_INDEX)) {
+        unsupported("une opération atomique sur autre chose qu'un élément c[i]")
+    }
+    var elem: u64 = index_elem(c, cell)
+    var et: slice<u8> = text_of(p, elem)
+    if (!word_is(et, "u64") && !word_is(et, "i64")) {
+        unsupported("une opération atomique sur un élément qui n'est pas u64 / i64")
+    }
+    c[0].xty = elem
+    var arg: u64 = get(p, cell, 7)
+    while (arg != NIL) {
+        if (!is_kind(p, arg, N_NAME) && !is_kind(p, arg, N_IMM)) {
+            unsupported("un argument d'opération atomique qui n'est ni une variable ni une constante")
+        }
+        x_check(c, arg, elem)
+        arg = get(p, arg, 7)
+    }
+    if (result != NIL) {
+        var rk: slice<u8> = text_of(p, c[0].vkind[var_of(c, result)])
+        if (!word_is(rk, "u64") && !word_is(rk, "i64")) {
+            unsupported("le résultat d'une opération atomique dans une variable qui n'est pas u64 / i64")
+        }
+    }
+    var mem: u64 = atomic_cell(c, cell)
+    if (word_is(fname, "atomic_load")) {
+        var home: u64 = unspill(c, result)
+        var dest: u64 = NONE
+        if (is_kind(p, home, N_NAME)) {
+            dest = reg_of(c, home)
+        } else {
+            dest = temp(c)
+        }
+        raw2(c, "mov", reg_op(p, dest, 64), mem)
+        if (word_is(ord, "consume")) {
+            atomic_mark(c, 2)
+        } else {
+            atomic_mark(c, 1)
+        }
+        if (!is_kind(p, home, N_NAME)) {
+            finish_reg(c, result, dest, 0)
+            release(c, dest)
+        }
+        return
+    }
+    var value: u64 = unspill(c, get(p, cell, 7))
+    if (word_is(fname, "atomic_store")) {
+        if (!word_is(ord, "seq_cst")) {        // relaxed, release : un mov (TSO garde l'ordre des stores)
+            atomic_value_store(c, "mov", mem, value)
+            atomic_mark(c, 1)
+            return
+        }
+        var xt: u64 = temp(c)                  // seq_cst : lock xchg, une barrière complète
+        gen_int(c, value, xt)
+        raw2(c, "lock xchg", mem, reg_op(p, xt, 64))
+        release(c, xt)
+        return
+    }
+    if (word_is(fname, "atomic_add") && result == NIL) {
+        atomic_value_store(c, "lock add", mem, value)
+        return
+    }
+    var in_place: u64 = 0
+    var rhome: u64 = NIL
+    if (result != NIL) {
+        rhome = unspill(c, result)
+        if (is_kind(p, rhome, N_NAME) && (cell_regs(c, cell) & (1 << reg_of(c, rhome))) == 0) {
+            in_place = 1
+        }
+    }
+    var dst: u64 = NONE
+    if (in_place == 1) {
+        dst = reg_of(c, rhome)
+    } else {
+        dst = temp(c)
+    }
+    gen_int(c, value, dst)
+    if (word_is(fname, "atomic_add")) {
+        raw2(c, "lock xadd", mem, reg_op(p, dst, 64))   // dst : la valeur d'avant
+    } else {
+        raw2(c, "lock xchg", mem, reg_op(p, dst, 64))
+    }
+    if (in_place == 0) {
+        if (result != NIL) {
+            finish_reg(c, result, dst, 0)
+        }
+        release(c, dst)
+    }
 }
 
 // p[i] op= value (exprs.Lowerer.assign puis store) : l'élément a son type
@@ -9641,6 +9896,9 @@ fn flags_dead(p: ptr<P>, n: u64) -> bool {
         if (mnemonic_is(p, k, "sar") || mnemonic_is(p, k, "neg") || mnemonic_is(p, k, "idiv")) {
             return 1
         }
+        if (mnemonic_is(p, k, "lock add") || mnemonic_is(p, k, "lock xadd") || mnemonic_is(p, k, "lock cmpxchg")) {
+            return 1
+        }
         k = get(p, k, 7)
     }
     return 0
@@ -9770,6 +10028,9 @@ fn fold_copies(p: ptr<P>, head: u64) -> u64 {
 
 // la vue d'un registre plus étroite que 32 bits, ou le registre lu comme valeur (folds._register_reads)
 fn reads_reg(p: ptr<P>, n: u64, r: u64) -> bool {
+    if (mnemonic_is(p, n, "lock cmpxchg") && r == R_AX) {
+        return 1
+    }
     if ((mnemonic_is(p, n, "div") || mnemonic_is(p, n, "idiv")) && (r == R_AX || r == R_DX)) {
         return 1                               // rdx:rax, implicites
     }
@@ -9813,6 +10074,13 @@ fn narrow_use(p: ptr<P>, n: u64, r: u64) -> bool {
 }
 
 fn writes_reg(p: ptr<P>, n: u64, r: u64) -> bool {
+    if (mnemonic_is(p, n, "lock xadd") || mnemonic_is(p, n, "lock xchg")) {   // src_written : l'ancienne valeur
+        var src: u64 = get(p, get(p, n, 4), 7)
+        return src != NIL && get(p, src, 0) == O_REG && get(p, src, 2) == r
+    }
+    if (mnemonic_is(p, n, "lock cmpxchg")) {
+        return r == R_AX
+    }
     if (mnemonic_is(p, n, "div") || mnemonic_is(p, n, "idiv") || mnemonic_is(p, n, "mul")) {
         return r == R_AX || r == R_DX          // l'opérande est lu, rdx:rax écrits
     }
@@ -9826,12 +10094,27 @@ fn writes_reg(p: ptr<P>, n: u64, r: u64) -> bool {
     return o != NIL && get(p, o, 0) == O_REG && get(p, o, 2) == r
 }
 
+// atomic=1 ou consume=1 (un opérande mémoire marqué)
+fn atomic_marked(p: ptr<P>, n: u64) -> bool {
+    var o: u64 = get(p, n, 4)
+    while (o != NIL) {
+        if (get(p, o, 0) == O_MEM && get(p, o, 1) != 0) {
+            return 1
+        }
+        o = get(p, o, 7)
+    }
+    return 0
+}
+
 // après mov d, s : l'instruction qui écrit d sans lire sa valeur, d lu seulement dans des adresses
 // avant elle ; NIL s'il n'y en a pas, ou si s change avant (folds._through)
 fn through(p: ptr<P>, from: u64, d: u64, s: u64) -> u64 {
     var k: u64 = from
     while (k != NIL) {
         if (get(p, k, 0) != I_INSTR || get(p, k, 5) == NONE || mnemonic_is(p, k, "jmp") || mnemonic_is(p, k, "ret") || mnemonic_is(p, k, "call")) {
+            return NIL
+        }
+        if (atomic_marked(p, k)) {             // folds._plain : ni atomic ni consume
             return NIL
         }
         if (reads_reg(p, k, d) || narrow_use(p, k, d)) {
@@ -10200,6 +10483,15 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
     } else if (pos != P_NONE && pos != P_NONE_D) {
         write_str(w, " pos=")
         write_u64(w, pos & (D_BIT ^ 0xFFFFFFFFFFFFFFFF))
+    }
+    var am: u64 = get(p, n, 4)                 // atomic=1, consume=1 : marqués sur l'opérande mémoire
+    while (kd == I_INSTR && am != NIL) {
+        if (get(p, am, 0) == O_MEM && get(p, am, 1) == 1) {
+            write_str(w, " atomic=1")
+        } else if (get(p, am, 0) == O_MEM && get(p, am, 1) == 2) {
+            write_str(w, " consume=1")
+        }
+        am = get(p, am, 7)
     }
     if (marked) {
         write_str(w, " dispatch_part=1")
@@ -13447,6 +13739,8 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
             put_str(p, " = ")
             put_expr(p, get(p, st, 4))
         }
+    } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && get(p, get(p, st, 4), 4) == NIL) {
+        put_expr(p, get(p, st, 5))             // atomic_add(c[i], 1), fence() : str(Assign)
     } else if (kd == N_ASSIGN) {
         put_expr(p, get(p, st, 4))
         put_byte(p, ' ')
@@ -14670,6 +14964,8 @@ fn mention(p: ptr<P>, l: ptr<L>, e: u64) {
     } else if (kd == N_FNCALL) {
         vec_push_or_exit(u64, &l[0].calls, &p[0].heap, get(p, e, 2))
         mention_list(p, l, get(p, e, 4))
+    } else if (kd == N_ATOMIC) {
+        mention_list(p, l, get(p, e, 4))
     } else if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP || kd == N_ASSIGN) {
         mention(p, l, get(p, e, 4))
         mention(p, l, get(p, e, 5))
@@ -15376,7 +15672,7 @@ fn union_reads(p: ptr<P>, l: ptr<L>, f: u64, e: u64, out: ptr<u64>, n: ptr<u64>)
         union_reads(p, l, f, get(p, e, 4), out, n)
         return
     }
-    if (kd == N_FNCALL || kd == N_VALUES) {
+    if (kd == N_FNCALL || kd == N_VALUES || kd == N_ATOMIC) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             union_reads(p, l, f, a, out, n)
@@ -15579,7 +15875,7 @@ fn bad_read(p: ptr<P>, e: u64, base: u64, en: u64, allowed: u64) -> bool {
         }
         return bad_read(p, get(p, e, 4), base, en, allowed)
     }
-    if (kd == N_FNCALL || kd == N_VALUES) {
+    if (kd == N_FNCALL || kd == N_VALUES || kd == N_ATOMIC) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             if (bad_read(p, a, base, en, allowed)) {
