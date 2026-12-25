@@ -115,7 +115,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     on x86-64, the same table on aarch64; break, return, && in the test, while (1)); goto.cl: goto (v) [...]
     to labels (no live ranges: on x86-64 every variable overlaps the others, pos=-1; on aarch64 one
     register each in declaration order), with a call, in a loop (dispatch=1); sizes.cl: size_of(T) and
-    align_of(T) as numbers, n * 1 and x + 0 folded in their statement, blocks included."""
+    align_of(T) as numbers, n * 1 and x + 0 folded in their statement, blocks included; unions.cl: the tag
+    at 0, every variant at one aligned offset, a match on p[i].tag noted "union U : n/n variantes"."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
