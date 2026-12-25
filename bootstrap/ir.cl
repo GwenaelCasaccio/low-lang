@@ -2106,7 +2106,21 @@ fn bl_names(p: ptr<P>, head: u64, names: u64, any: ptr<u64>) -> u64 {
 }
 
 // sur l.fns, l.gls, l.sts : après gather_module, p ne tient que le dernier module lu (un import relit p)
-fn bool_all(p: ptr<P>, l: ptr<L>) {
+fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
+    // les fonctions qu'on n'atteint pas (modules.reached) ne sont pas abaissées : leurs bool non plus ;
+    // un scope ou un spawn appellera std.thread plus tard (threads.rewrite) : alors toutes
+    var seen: [u64; 1024]
+    var all: Vec<u64>
+    vec_init(u64, &all)
+    reach_marks(p, l, km, &seen[0], &all)
+    var f0: u64 = l[0].f0[km]
+    var f1: u64 = l[0].f1[km]
+    var fs0: slice<u64> = vec_slice(u64, &l[0].fns)
+    for (var j: u64 = 0; j < fs0.len; j += 1) {
+        if (th_has(p, get(p, fs0[j], 5), N_SCOPE) || th_has(p, get(p, fs0[j], 5), N_SPAWN)) {
+            f1 = f0
+        }
+    }
     var gs: slice<u64> = vec_slice(u64, &l[0].gls)
     for (var g: u64 = 0; g < gs.len; g += 1) {
         if (bl_kind(p, get(p, gs[g], 3)) || bl_inside(p, get(p, gs[g], 3))) {
@@ -2126,6 +2140,9 @@ fn bool_all(p: ptr<P>, l: ptr<L>) {
     var fs: slice<u64> = vec_slice(u64, &l[0].fns)
     for (var j: u64 = 0; j < fs.len; j += 1) {
         var f: u64 = fs[j]
+        if (j >= f0 && j < f1 && seen[j - f0] == 0) {
+            continue
+        }
         var any: u64 = 0
         if (bl_kind(p, get(p, f, 3))) {
             any = 1
@@ -2339,19 +2356,24 @@ fn ct_scan(p: ptr<P>, head: u64) -> bool {
     return 0
 }
 
+// une fonction à paramètre comptime (generics : seules ses instances sont abaissées)
+fn generic_fn(p: ptr<P>, f: u64) -> bool {
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 4) != 0) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return 0
+}
+
 // comptime.decide : avant toute autre passe (parser.expand_module) ; sur l.fns, tous les modules
 fn comptime_all(p: ptr<P>, l: ptr<L>) {
     var fs: slice<u64> = vec_slice(u64, &l[0].fns)
     for (var j: u64 = 0; j < fs.len; j += 1) {
-        if (ct_scan(p, get(p, fs[j], 5))) {
-            var prm: u64 = get(p, fs[j], 4)
-            while (prm != NIL) {
-                if (get(p, prm, 4) != 0) {
-                    unsupported("comptime if dans une fonction générique")
-                }
-                prm = get(p, prm, 7)
-            }
-            set(p, fs[j], 5, ct_block(p, l, get(p, fs[j], 5)))
+        if (ct_scan(p, get(p, fs[j], 5)) && !generic_fn(p, fs[j])) {   // une générique : à l'instance
+            set(p, fs[j], 5, ct_block(p, l, get(p, fs[j], 5)))              // (refusée si atteinte)
         }
     }
 }
@@ -17888,9 +17910,34 @@ fn select_variants(p: ptr<P>, l: ptr<L>) {
     p[0].only = NIL
 }
 
+// le fichier vient du dossier --lib
+fn from_lib(p: ptr<P>, l: ptr<L>, path: u64) -> bool {
+    if (l[0].lib == NONE) {
+        return 0
+    }
+    var lt: slice<u8> = text_of(p, l[0].lib)
+    var pt: slice<u8> = text_of(p, path)
+    if (pt.len < lt.len) {
+        return 0
+    }
+    for (var i: u64 = 0; i < lt.len; i += 1) {
+        if (pt[i] != lt[i]) {
+            return 0
+        }
+    }
+    return 1
+}
+
 fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
-    if (p[0].impls.len + p[0].interfaces.len + p[0].schedules.len != 0) {
-        unsupported("des interfaces ou des schedules")
+    if (p[0].schedules.len != 0) {
+        unsupported("des schedules")
+    }
+    // les interfaces et les impls d'un import : leurs méthodes (Type__f) ne sont pas reprises, un
+    // appel qui les atteint est refusé (une fonction hors du module) ; celles du fichier : refusées
+    if (p[0].impls.len + p[0].interfaces.len != 0) {   // generics._impls les vérifie, atteintes ou non :
+        if (l[0].ns == 0 || !from_lib(p, l, path)) {   // celles de la bibliothèque le sont (ses tests)
+            unsupported("des interfaces hors de la bibliothèque (std)")
+        }
     }
     select_variants(p, l)
     var ens: slice<u64> = vec_slice(u64, &p[0].enums)
@@ -18925,13 +18972,14 @@ fn merged_view(p: ptr<P>, l: ptr<L>, k: u64) {
 }
 
 // les restantes dans p.functions et p.globals, leur module dans gm
-fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64>>) {
+// modules.reached : seen[j] = 1 pour chaque fonction j de la vue du module k qu'on atteint ; all :
+// les noms mentionnés (les globales gardées)
+fn reach_marks(p: ptr<P>, l: ptr<L>, k: u64, seen: ptr<u64>, all: ptr<Vec<u64>>) {
     var f0: u64 = l[0].f0[k]
     var nf: u64 = l[0].f1[k] - f0
     if (nf > 1024) {
         unsupported("plus de 1024 fonctions")
     }
-    var seen: [u64; 1024]
     var todo: [u64; 1024]
     var nt: u64 = 0
     for (var j: u64 = 0; j < nf; j += 1) {
@@ -18942,8 +18990,6 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
             nt += 1
         }
     }
-    var all: Vec<u64>
-    vec_init(u64, &all)
     while (nt > 0) {
         nt -= 1
         var f: u64 = vget(&l[0].fns, f0 + todo[nt])
@@ -18963,8 +19009,8 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
                 if (pass == 0 && has_text(p, &l[0].locals, ws[i])) {
                     continue
                 }
-                if (!has_text(p, &all, ws[i])) {
-                    vec_push_or_exit(u64, &all, &p[0].heap, ws[i])
+                if (!has_text(p, all, ws[i])) {
+                    vec_push_or_exit(u64, all, &p[0].heap, ws[i])
                 }
                 for (var j: u64 = 0; j < nf; j += 1) {
                     if (seen[j] == 0 && same_text(p, get(p, vget(&l[0].fns, f0 + j), 2), ws[i])) {
@@ -18976,6 +19022,15 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
             }
         }
     }
+}
+
+fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64>>) {
+    var f0: u64 = l[0].f0[k]
+    var nf: u64 = l[0].f1[k] - f0
+    var seen: [u64; 1024]
+    var all: Vec<u64>
+    vec_init(u64, &all)
+    reach_marks(p, l, k, &seen[0], &all)
     vec_init(u64, &p[0].functions)
     vec_init(u64, fm)
     for (var j: u64 = 0; j < nf; j += 1) {
@@ -19075,7 +19130,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.src = slice(src, u64(n))
     p.tk = main_tk
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
-    bool_all(&p, &ld)                          // les bool : comme des u8, aux formes sûres seulement
+    bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
@@ -19089,6 +19144,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var fmods: Vec<u64>
     var gmods: Vec<u64>
     reached_only(&p, &ld, km, &fmods, &gmods)
+    var rf: slice<u64> = vec_slice(u64, &p.functions)
+    for (var j: u64 = 0; j < rf.len; j += 1) {
+        if (generic_fn(&p, rf[j])) {
+            unsupported("une fonction générique atteinte (generics.instantiate : pas encore)")
+        }
+    }
     var gs: slice<u64> = vec_slice(u64, &p.globals)
     for (var g: u64 = 0; g < gs.len; g += 1) {
         check_global(&p, gs[g])
