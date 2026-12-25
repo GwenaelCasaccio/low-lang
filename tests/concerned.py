@@ -68,6 +68,8 @@ def concerned(changed: list[str]) -> Choice:
             choice.whole = path
         elif p.suffix in {".cl", ".profile"}:  # json.profile: the weights of std.json (pgo.py)
             choice.tests |= program_tests(p.stem)
+            if p.parent.name == "bootstrap":  # the self-hosted parser reads every bootstrap/*.cl
+                choice.tests.add("test_bootstrap_parse.py")
         elif path.startswith(SRC) and p.suffix == ".py":
             if inside.removesuffix(".py") not in known:
                 choice.whole = path

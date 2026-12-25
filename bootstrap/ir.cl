@@ -5612,7 +5612,7 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
     var end: u64 = suffixed(p, base, "_end")
     var tlabel: u64 = suffixed(p, base, "_table")
     var arms: [u64; 256]
-    var labels: [u64; 256]
+    var arm_labels: [u64; 256]
     var na: u64 = 0
     var default: u64 = end
     var a: u64 = get(p, st, 5)
@@ -5622,14 +5622,14 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
         }
         arms[na] = a
         if (get(p, a, 4) == NIL) {
-            labels[na] = suffixed(p, base, "_else")
-            default = labels[na]
+            arm_labels[na] = suffixed(p, base, "_else")
+            default = arm_labels[na]
         } else {
             var m: u64 = mark(p)
             put_ref(p, base)
             put_str(p, "_arm")
             put_number(p, na)
-            labels[na] = since(p, m)
+            arm_labels[na] = since(p, m)
         }
         na += 1
         a = get(p, a, 7)
@@ -5739,7 +5739,7 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
         for (var x: u64 = 0; x < span; x += 1) {
             var goes: u64 = default
             if (at < nv && get(p, vals[at], 2) == lo + x) {
-                goes = labels[varm[at]]
+                goes = arm_labels[varm[at]]
                 at += 1
             }
             targets = append(p, targets, node(p, O_LABEL, 0, goes, 0, 0, 0, 0))
@@ -5784,7 +5784,7 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
             put_str(p, "je <match: ")
             put_signed(p, get(p, kv, 2), get(p, kv, 3))
             put_byte(p, '>')
-            match_jump(c, "je", labels[varm[x]], since(p, em))
+            match_jump(c, "je", arm_labels[varm[x]], since(p, em))
         }
         match_jump(c, "jmp", default, word_ref(p, "jmp <match: aucune valeur>"))
         for (var r: u64 = 0; r < NREG; r += 1) {
@@ -5798,7 +5798,7 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
     c[0].out = out0
     mark_dispatch(p, out, NIL)
     for (var j: u64 = 0; j < na; j += 1) {
-        out = append(p, out, ir_label(c, labels[j]))
+        out = append(p, out, ir_label(c, arm_labels[j]))
         var body: u64 = lower_block(c, get(p, arms[j], 5))
         out = append(p, out, body)
         if (j + 1 < na && !last_jumps(p, body)) {
