@@ -130,7 +130,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     syscall.cl: the syscall builtin, its arguments in the kernel's registers, reads=[...];
     comptime_if.cl: comptime if decided by the consts, the chosen branch alone (comptime.decide);
     bools.cl: bool variables, parameters and results, like a u8 (never extended on aarch64);
-    imported_passes.cl: a file with imports, its comptime if decided and its bools checked."""
+    imported_passes.cl: a file with imports, its comptime if decided and its bools checked;
+    strings.cl: "texte" in the functions of the file and its imports, a const array .LstrN each
+    (comptime._literals), even in a function never reached (mods/texts.cl)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -268,6 +270,23 @@ def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> N
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr
     assert got.stdout == b""
+
+
+STD_FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "std").glob("*.cl"))
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("source", STD_FILES, ids=lambda s: s.stem)
+def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, target: str) -> None:
+    """std/scope.cl: scope { } without spawn (threads.rewrite), scopeL.threads = 0 on entry and
+    thread_join_all at each exit (a defer), the block itself without a test (block=True); std.thread
+    imported (--lib: where ir.cl finds std.*), its strings (.LstrN) kept though their functions are not."""
+    lib = ROOT / "src" / "cpu_lang" / "lib"
+    args = [str(source), "--target", target, "--lib", str(lib)]
+    got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 0, (source.name, got.stderr)
+    assert got.stderr.decode() + got.stdout.decode() == _want(source, "--target", target), source.name
 
 
 IMPORTED_BOOL_ERRORS = [

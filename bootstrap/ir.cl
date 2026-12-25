@@ -2311,7 +2311,7 @@ fn th_scope(p: ptr<P>, sc: u64) -> u64 {
     set(p, decl, 7, join)
     set(p, join, 7, body)
     var cond: u64 = node(p, N_COND, ln, word_ref(p, "=="), 0, imm(p, 1), imm(p, 1), 0)
-    return node(p, N_IF, ln, NIL, 0, cond, decl, NIL)
+    return node(p, N_IF, ln, NIL, 4, cond, decl, NIL)   // block=True : sans test
 }
 
 fn th_block(p: ptr<P>, head: u64) -> u64 {
@@ -2593,6 +2593,23 @@ fn vw_root(p: ptr<P>, e: u64, count: ptr<u64>) -> u64 {
     return NONE
 }
 
+// u64(p) + c ou u64(p) - c, c une constante non nulle : une vue décalée (views.aliases n'en veut pas)
+fn vw_offset(p: ptr<P>, init: u64) -> bool {
+    if (get(p, init, 0) != N_BINOP) {
+        return 0
+    }
+    var op: slice<u8> = text_of(p, get(p, init, 2))
+    if (!word_is(op, "+") && !word_is(op, "-")) {
+        return 0
+    }
+    var lhs: u64 = get(p, init, 4)
+    var rhs: u64 = get(p, init, 5)
+    if (get(p, lhs, 0) != N_CONVERT || get(p, get(p, lhs, 4), 0) != N_NAME) {
+        return 0
+    }
+    return get(p, rhs, 0) == N_IMM && get(p, rhs, 2) != 0
+}
+
 // une déclaration que views._view lirait comme root + index * scale + disp : refusée
 fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64) {
     var kind: u64 = get(p, k, 3)
@@ -2625,8 +2642,10 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64) {
     if (!vw_fixed_top(p, f, body, root)) {
         return
     }
-    if (a64 == 0 && vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
-        return                                 // (aarch64 : views.aliases la fond quand même)
+    if (vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
+        if (a64 == 0 || vw_offset(p, init)) {  // aarch64 : views.aliases fond celles sans décalage
+            return                             // (u64(p) + c, c != 0 : un décalage, pas un alias)
+        }
     }
     unsupported("un pointeur qui ne nomme qu'une place d'un autre (views.py) : pas encore")
 }
@@ -8758,6 +8777,9 @@ fn lower_if(c: ptr<C>, st: u64) -> u64 {
     var cond: u64 = normalize(p, get(p, st, 4), 0)
     var then: u64 = get(p, st, 5)
     var orelse: u64 = get(p, st, 6)
+    if (get(p, st, 3) == 4 && orelse == NIL) {  // un bloc à part (scope, comptime if, { }) : sans test
+        return append(p, lower_block(c, then), ir_label(c, end_label))
+    }
     branch_checked(c, st, cond)
     if (orelse == NIL && then != NIL && get(p, then, 7) == NIL && c[0].depth > 0) {
         var only: u64 = get(p, then, 0)
@@ -11362,6 +11384,87 @@ fn plain_attrs(p: ptr<P>, a: u64) -> bool {
         return 0
     }
     return get(p, more, 5) == NIL
+}
+
+// --- comptime._literals : "texte" dans une expression, un tableau const anonyme .LstrN (ses octets,
+// puis 0), un seul par texte ; pour toutes les fonctions du fichier et de ses imports, atteintes ou
+// non (avant le tri de reached_only). Un genre de nœud que le parcours ne connaît pas : refusé (une
+// chaîne cachée dedans changerait les numéros).
+
+struct LS {
+    texts: Vec<u64>
+    unknown: u64
+}
+
+fn ls_expr(p: ptr<P>, ls: ptr<LS>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_STR) {
+            if (!has_text(p, &ls[0].texts, get(p, k, 2))) {
+                vec_push_or_exit(u64, &ls[0].texts, &p[0].heap, get(p, k, 2))
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
+                rr = 1 << 4
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            } else if (kd != N_LABEL && kd != N_MODE) {
+                ls[0].unknown = kd
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                ls_expr(p, ls, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                ls_expr(p, ls, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_MATCH) {                   // ses bras (N_ARM : valeurs, corps)
+            ls_expr(p, ls, get(p, k, 5), 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn strings_all(p: ptr<P>, l: ptr<L>, km: u64) {
+    var ls: LS
+    vec_init(u64, &ls.texts)
+    ls.unknown = 0
+    for (var j: u64 = l[0].f0[km]; j < l[0].f1[km]; j += 1) {
+        ls_expr(p, &ls, get(p, vget(&l[0].fns, j), 5), 1)
+    }
+    if (ls.texts.len == 0) {
+        return
+    }
+    if (ls.unknown != 0) {
+        unsupported("des chaînes, et une instruction que leur parcours ne connaît pas (comptime._literals)")
+    }
+    for (var i: u64 = 0; i < ls.texts.len; i += 1) {
+        var text: u64 = vget(&ls.texts, i)
+        var bytes: slice<u8> = text_of(p, text)
+        var values: u64 = NIL
+        for (var j: u64 = 0; j < bytes.len; j += 1) {
+            values = append(p, values, node(p, N_IMM, 0, u64(bytes[j]), 0, 0, 0, 0))
+        }
+        values = append(p, values, node(p, N_IMM, 0, 0, 0, text + 1, 0, 0))
+        var m: u64 = mark(p)
+        put_str(p, ".Lstr")
+        put_number(p, i)
+        var name: u64 = since(p, m)
+        var g: u64 = node(p, N_GLOBAL, 0, name, word_ref(p, "u8"), bytes.len + 1, values, 1)
+        vec_push_or_exit(u64, &l[0].gls, &p[0].heap, g)
+        vec_push_or_exit(u64, &l[0].gmod, &p[0].heap, NONE)
+    }
+    l[0].g1[km] = l[0].gls.len
 }
 
 // --- @safety(ptr) (unsafes.warnings) : un avertissement par opération brute hors de unsafe ---------
@@ -15079,6 +15182,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         } else {
             a_branch(c, label_ret(c))
         }
+    } else if (kd == N_IF && get(p, st, 3) == 4 && get(p, st, 6) == NIL) {
+        a_block(c, get(p, st, 5))              // un bloc à part : sans test, sans étiquette
     } else if (kd == N_IF) {
         var other: u64 = a_label(c, "else")
         var end: u64 = a_label(c, "end")
@@ -17582,6 +17687,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
+    strings_all(&p, &ld, km)                   // comptime._literals : les .LstrN
     instantiate_all(&p, &ld, km)
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
