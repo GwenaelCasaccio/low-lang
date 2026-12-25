@@ -299,6 +299,7 @@ struct C {
     frame: u64              // sub rsp, frame (0 : les variables en mémoire sous rsp, la red zone)
     abi: [u64; 64]          // par paramètre : son registre d'arrivée (System V)
     vmoved: [u64; 64]       // 1 : un paramètre copié hors de ce registre à l'entrée, placé comme une variable
+    vaddr: [u64; 64]        // 1 : &x quelque part (exprs.address_taken) : x vit dans sa case
     moves: [u64; 6]         // ces paramètres, dans l'ordre de leurs copies (entry_moves)
     nmoves: u64
     debug: u64              // ir FICHIER -v : chaque allocation, sur stderr
@@ -416,6 +417,10 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     c[0].seg[c[0].nv] = NIL
     c[0].declared[c[0].nv] = NONE
     c[0].vglob[c[0].nv] = NONE
+    c[0].vaddr[c[0].nv] = 0
+    if (vw_addressed(p, get(p, c[0].f, 5), name, 1)) {
+        c[0].vaddr[c[0].nv] = 1
+    }
     c[0].nv += 1
 }
 
@@ -451,6 +456,7 @@ fn add_alias(c: ptr<C>, name: u64, rc: u64, param: u64) {
     c[0].seg[c[0].nv] = NIL
     c[0].declared[c[0].nv] = NONE
     c[0].vglob[c[0].nv] = NONE
+    c[0].vaddr[c[0].nv] = 0
     c[0].nv += 1
 }
 
@@ -1447,6 +1453,27 @@ fn in_names(p: ptr<P>, chain: u64, t: u64) -> bool {
 }
 
 // a avant b, octet par octet (sorted de Python sur des textes UTF-8)
+// le texte b dans le texte a
+fn text_has(p: ptr<P>, a: u64, b: u64) -> bool {
+    var x: slice<u8> = text_of(p, a)
+    var y: slice<u8> = text_of(p, b)
+    if (y.len > x.len) {
+        return 0
+    }
+    for (var i: u64 = 0; i + y.len <= x.len; i += 1) {
+        var same: u64 = 1
+        for (var j: u64 = 0; j < y.len && same == 1; j += 1) {
+            if (x[i + j] != y[j]) {
+                same = 0
+            }
+        }
+        if (same == 1) {
+            return 1
+        }
+    }
+    return 0
+}
+
 fn text_before(p: ptr<P>, a: u64, b: u64) -> bool {
     var x: slice<u8> = text_of(p, a)
     var y: slice<u8> = text_of(p, b)
@@ -4447,6 +4474,9 @@ fn int_bits(p: ptr<P>, kind: u64) -> u64 {
         return 64
     }
     var k: slice<u8> = text_of(p, kind)
+    if (k.len > 3 && k[0] == 'f' && k[1] == 'n' && k[2] == '(') {
+        return 64                              // fn(...) : une adresse de fonction (exprs.type_of)
+    }
     if (word_is(k, "u8") || word_is(k, "i8") || word_is(k, "bool")) {   // bool : 0 ou 1, un octet
         return 8
     }
@@ -4467,7 +4497,7 @@ fn unsigned_kind(p: ptr<P>, kind: u64) -> bool {
         return 0
     }
     var k: slice<u8> = text_of(p, kind)
-    return k[0] == 'u' || word_is(k, "bool")
+    return k[0] == 'u' || word_is(k, "bool") || k[0] == 'f'   // fn(...) : sans signe
 }
 
 // kind, ou le type autour quand c'est un entier plus large (conditions.wider)
@@ -5098,7 +5128,10 @@ fn reads(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
         return reads(c, get(p, e, 4)) | reads(c, get(p, e, 5))
     }
-    if (kd == N_NOT || kd == N_CONVERT) {
+    if (kd == N_NOT || kd == N_CONVERT || kd == N_REF) {
+        return reads(c, get(p, e, 4))
+    }
+    if (is_view(p, e)) {                       // T@&G[k] : aucune variable pour base
         return reads(c, get(p, e, 4))
     }
     if (kd == N_INDEX) {                       // la base, puis l'indice (exprs._names)
@@ -6224,6 +6257,9 @@ fn allocate(c: ptr<C>, free_params: u64) {
             if (c[0].abi[v] == R_CX && off_count(c, v)) {
                 moved_out = 1
             }
+            if (c[0].vaddr[v] == 1) {
+                moved_out = 1                  // &x : copié dans sa case à l'entrée
+            }
             if (free_params == 1 || moved_out == 1) {
                 // un appel écrirait son registre (ou tous copiés à l'entrée) : placé comme une variable
                 c[0].vmoved[v] = 1
@@ -6276,7 +6312,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     }
     var wanted: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE) {
+        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE && c[0].vaddr[v] == 0) {
             wanted += 1
         }
     }
@@ -6321,7 +6357,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     var order: [u64; 64]
     var n: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE) {
+        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE && c[0].vaddr[v] == 0) {
             order[n] = v
             n += 1
         }
@@ -6658,6 +6694,11 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_ref(p, get(p, e, 2))
         return
     }
+    if (kd == N_REF) {                         // &x, &p[i] (str(s.Ref))
+        put_byte(p, '&')
+        put_expr(p, get(p, e, 4))
+        return
+    }
     if (kd == N_NAME) {
         put_ref(p, get(p, e, 2))
         return
@@ -6718,6 +6759,16 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, '(')
         put_expr(p, get(p, e, 4))
         put_byte(p, ')')
+        return
+    }
+    if (is_view(p, e)) {                       // u64@&G[8] (str(s.Index), views.py)
+        var fv: slice<u8> = text_of(p, get(p, e, 3))
+        put_str(p, fv[1..fv.len])
+        put_byte(p, '@')
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '[')
+        put_expr(p, get(p, e, 4))
+        put_byte(p, ']')
         return
     }
     if (kd == N_INDEX) {
@@ -6833,6 +6884,21 @@ fn put_operand(c: ptr<C>, o: u64) {
         put_signed(p, get(p, o, 2), get(p, o, 3))
         return
     }
+    if (kd == O_MEM && get(p, o, 2) == G_RIP) {   // qword [nom], [nom + k]
+        put_size(p, get(p, o, 4))
+        put_byte(p, '[')
+        put_ref(p, get(p, o, 3))
+        var gd: u64 = get(p, o, 6)
+        if (gd != 0 && (gd >> 63) == 1) {
+            put_str(p, " - ")
+            put_number(p, 0 - gd)
+        } else if (gd != 0) {
+            put_str(p, " + ")
+            put_number(p, gd)
+        }
+        put_byte(p, ']')
+        return
+    }
     if (kd == O_MEM && get(p, o, 6) != 0) {    // exprs.Lowerer.text : [base + index*scale ± disp]
         put_size(p, get(p, o, 4))
         put_byte(p, '[')
@@ -6868,17 +6934,6 @@ fn put_operand(c: ptr<C>, o: u64) {
         return
     }
     var r: u64 = get(p, o, 2)
-    if (kd == O_MEM && r == G_RIP) {           // qword [nom]
-        if (get(p, o, 4) == 1) {
-            put_str(p, "qword ")
-        } else if (get(p, o, 4) == 3) {
-            put_str(p, "dword ")
-        }
-        put_byte(p, '[')
-        put_ref(p, get(p, o, 3))
-        put_byte(p, ']')
-        return
-    }
     var who: u64 = c[0].owner[r]
     if (kd == O_MEM) {
         if (get(p, o, 4) == 1) {
@@ -7103,6 +7158,9 @@ fn regs_read(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_CONVERT) {
         return regs_read(c, get(p, e, 4))
     }
+    if (kd == I_MEM && get(p, e, 2) == G_RIP) {
+        return 0
+    }
     if (kd == I_MEM) {
         var out: u64 = 1 << term_reg(c, get(p, e, 2))
         if (get(p, e, 3) != NONE) {
@@ -7202,6 +7260,9 @@ fn operand(c: ptr<C>, e: u64) -> u64 {
     }
     if (is_kind(p, e, I_SLOT)) {
         return slot_op(c, get(p, e, 2))
+    }
+    if (is_kind(p, e, I_MEM) && get(p, e, 2) == G_RIP) {   // [rip + G + k] : le déplacement en champ 6
+        return node(p, O_MEM, 0, G_RIP, get(p, e, 4), size_code(p, get(p, e, 6)), NONE, get(p, e, 5))
     }
     if (is_kind(p, e, I_MEM)) {
         var ir2: u64 = NONE
@@ -7437,6 +7498,12 @@ fn x_indexed(c: ptr<C>, e: u64) -> u64 {
 // d'un élément et le déplacement du champ (exprs.element, aarch64.place_of)
 fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
+    if (is_view(p, e)) {                       // T@&G[octets] : l'indice est déjà en octets
+        var fv: slice<u8> = text_of(p, get(p, e, 3))
+        off[0] = 0
+        stride[0] = 1
+        return word_ref(p, fv[1..fv.len])
+    }
     var bv: u64 = vindex(c, get(p, e, 2))
     if (bv == NONE) {
         unsupported("un accès p[i] hors d'une variable ptr<entier>")
@@ -7481,6 +7548,19 @@ fn index_mem(c: ptr<C>, e: u64) -> u64 {
     var k: u64 = 0
     if (!affine_of(p, get(p, e, 4), &names[0], &coefs[0], &nn, &k, 1)) {
         unsupported("un indice qui n'est pas affine")
+    }
+    var narrow0: u64 = NONE
+    if (int_bits(p, elem) < 64) {
+        narrow0 = elem
+    }
+    if (is_view(p, e)) {                       // [rip + G + octets] : le symbole dans c (sans indice)
+        var gt: slice<u8> = text_of(p, get(p, e, 2))
+        for (var j: u64 = 0; j < nn; j += 1) {
+            if (coefs[j] != 0) {
+                unsupported("views.globals_at : un indice variable")
+            }
+        }
+        return node(p, I_MEM, 0, G_RIP, NONE, word_ref(p, gt[1..gt.len]), k, narrow0)
     }
     var vs: [u64; 8]
     var cs: [u64; 8]
@@ -7850,6 +7930,33 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
         emit2(c, "lea", reg_op(p, t, 64), node(p, O_MEM, 0, G_RIP, get(p, e, 2), 0, NONE, 0))
         return
     }
+    if (kd == N_REF && get(p, get(p, e, 4), 0) == N_INDEX) {  // &p[i], &u64@&G[k] : le lea de l'accès (gen_ref)
+        var mo: u64 = operand(c, index_mem(c, get(p, e, 4)))
+        set(p, mo, 4, 0)                       // une adresse : sans taille
+        emit2(c, "lea", reg_op(p, t, 64), mo)
+        return
+    }
+    if (kd == N_REF && get(p, get(p, e, 4), 0) == N_NAME) {   // &x : le lea de sa case (gen_ref)
+        var xv: u64 = vindex(c, get(p, get(p, e, 4), 2))
+        if (xv == NONE || c[0].slot[xv] == NONE || c[0].vglob[xv] != NONE) {
+            unsupported("&x d'une variable sans case")
+        }
+        var nm: u64 = mark(p)
+        put_str(p, "'")
+        put_ref(p, c[0].vname[xv])
+        put_str(p, "' vit en mémoire : son adresse est prise, chaque lecture est un chargement")
+        var note: u64 = since(p, nm)
+        if (!text_has(p, c[0].origin, note)) {
+            var om: u64 = mark(p)
+            put_ref(p, c[0].origin)
+            put_str(p, "  [")
+            put_ref(p, note)
+            put_byte(p, ']')
+            c[0].origin = since(p, om)
+        }
+        emit2(c, "lea", reg_op(p, t, 64), mem_op(p, 4, NONE, 1, c[0].slot[xv], 0))
+        return
+    }
     unsupported("une expression hors du premier jalon")
 }
 
@@ -8185,7 +8292,7 @@ fn focus(c: ptr<C>, e: u64) {
     if (kd == N_NOT || kd == N_CONVERT) {
         focus(c, get(p, e, 4))
     }
-    if (kd == N_INDEX) {
+    if (kd == N_INDEX && !is_view(p, e)) {
         focus(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0))
         focus(c, get(p, e, 4))
     }
@@ -8230,7 +8337,7 @@ fn first_reads(c: ptr<C>, e: u64, order: ptr<u64>, n: ptr<u64>) {
         first_reads(c, get(p, e, 5), order, n)
     } else if (kd == N_CONVERT) {
         first_reads(c, get(p, e, 4), order, n)
-    } else if (kd == N_INDEX) {
+    } else if (kd == N_INDEX && !is_view(p, e)) {
         first_reads(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0), order, n)
         first_reads(c, get(p, e, 4), order, n)
     } else if (kd == N_FNCALL || kd == N_ATOMIC) {
@@ -10235,6 +10342,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     c[0].out = NIL
     c[0].line = get(p, st, 1)
     c[0].origin = stmt_text(p, st)
+    var stmt_origin: u64 = c[0].origin           // le call : l'origine de l'instruction, sans les notes des arguments
     var m: ptr<M> = c[0].m
     var g: u64 = fn_index(m, p, get(p, call, 2))
     if (g == NONE) {
@@ -10377,7 +10485,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (g >= m[0].n) {
             set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
         }
-        var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, c[0].origin, P_NONE)
+        var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, stmt_origin, P_NONE)
         c[0].out = append(p, c[0].out, ci)
     }
     c[0].temps = c[0].temps & (ga[0].loaded ^ 0xFFFFFFFFFFFFFFFF)
@@ -11068,6 +11176,21 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
         if (get(p, o, 3) == 1) {
             write_str(w, " 1")
         }
+    } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_RIP && get(p, o, 6) != 0) {
+        write_str(w, "(MemOp \"rip\" nil disp=")  // [rip + G + k] (views.globals_at)
+        signed_out(w, get(p, o, 6))
+        var rs: u64 = get(p, o, 4)
+        if (rs == 1) {
+            write_str(w, " size=\"qword\"")
+        } else if (rs == 3) {
+            write_str(w, " size=\"dword\"")
+        } else if (rs == 4) {
+            write_str(w, " size=\"word\"")
+        } else if (rs == 5) {
+            write_str(w, " size=\"byte\"")
+        }
+        write_str(w, " symbol=")
+        quoted_ref(p, w, get(p, o, 3))
     } else if (get(p, o, 6) != 0) {            // (MemOp base index scale disp size) : après un défaut, nommés
         write_str(w, "(MemOp ")
         if (get(p, o, 2) == NONE) {
@@ -11125,6 +11248,10 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
             write_str(w, " size=\"qword\"")
         } else if (get(p, o, 4) == 3) {
             write_str(w, " size=\"dword\"")
+        } else if (get(p, o, 4) == 4) {
+            write_str(w, " size=\"word\"")
+        } else if (get(p, o, 4) == 5) {
+            write_str(w, " size=\"byte\"")
         }
         write_str(w, " symbol=")
         quoted_ref(p, w, get(p, o, 3))
@@ -11689,18 +11816,132 @@ fn wg_uses(p: ptr<P>, e: u64, x: u64, chain: u64, w: ptr<WG>) {
     }
 }
 
-// x86 : views.globals_at replie le pointeur d'un tableau global lu seulement à des indices constants
-// ([rip + G + k]) ; pas encore écrit, refusé
-fn globals_at_checked(p: ptr<P>, f: u64) {
+// x86 : views.globals_at, le pointeur X = &G d'un tableau global d'entiers lu seulement à des indices
+// constants : X[k] devient u64@&G[octets], lu à [rip + G + octets] ; X, son lea et son registre partent
+fn globals_at(p: ptr<P>, f: u64) {
+    var prev: u64 = NIL
     var k: u64 = get(p, f, 5)
     while (k != NIL && get(p, k, 0) == N_VARDECL && get(p, get(p, k, 4), 0) == N_ADDROF) {
+        var next: u64 = get(p, k, 7)
         var w: WG
         w.bare = 0
         w.varying = 0
         w.seen = 0
-        wg_uses(p, get(p, k, 7), get(p, k, 2), 1, &w)
-        if (w.bare == 0 && w.varying == 0 && w.seen > 0) {
-            unsupported("un tableau global lu seulement à des indices constants (views.globals_at : [rip + G + k]) : pas encore")
+        wg_uses(p, next, get(p, k, 2), 1, &w)
+        var elem: u64 = ptr_elem(p, get(p, k, 3))
+        if (w.bare == 0 && w.varying == 0 && w.seen > 0 && elem != NONE && int_bits(p, elem) != 0) {
+            var bm: u64 = mark(p)
+            put_byte(p, '&')
+            put_ref(p, get(p, get(p, k, 4), 2))
+            var root: u64 = since(p, bm)
+            var fm: u64 = mark(p)
+            put_byte(p, '@')
+            put_ref(p, elem)
+            var field: u64 = since(p, fm)
+            ga_moved(p, next, get(p, k, 2), root, field, int_bits(p, elem) >> 3, 1)
+            if (prev == NIL) {
+                set(p, f, 5, next)
+            } else {
+                set(p, prev, 7, next)
+            }
+        } else {
+            prev = k
+        }
+        k = next
+    }
+}
+
+// x[k] -> champ@root[k * taille] (views._moved), dans e
+fn ga_moved(p: ptr<P>, e: u64, x: u64, root: u64, field: u64, size: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_INDEX && same_text(p, get(p, k, 2), x)) {
+            var names: [u64; 8]
+            var coefs: [u64; 8]
+            var nn: u64 = 0
+            var at: u64 = 0
+            if (!affine_of(p, get(p, k, 4), &names[0], &coefs[0], &nn, &at, 1)) {
+                unsupported("views.globals_at : un indice qui n'est pas affine")
+            }
+            var bytes: u64 = at * size
+            if (!(bytes < 0x80000000 || bytes >= 0xFFFFFFFF80000000)) {
+                unsupported("views.globals_at : un déplacement hors de 32 bits")
+            }
+            set(p, k, 2, root)
+            set(p, k, 3, field)
+            set(p, k, 4, node(p, N_IMM, get(p, get(p, k, 4), 1), bytes, bytes >> 63, 0, 0, 0))
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                ga_moved(p, get(p, k, fd), x, root, field, size, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                ga_moved(p, get(p, k, fd), x, root, field, size, 1)
+            }
+        }
+        if (kd == N_MATCH) {
+            ga_moved(p, get(p, k, 5), x, root, field, size, 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// a[k].@T : un accès relatif à une autre base, son indice en octets (views.py, exprs.VIEW)
+fn is_view(p: ptr<P>, e: u64) -> bool {
+    if (get(p, e, 0) != N_INDEX || get(p, e, 3) == NONE) {
+        return 0
+    }
+    var fv: slice<u8> = text_of(p, get(p, e, 3))
+    return fv.len > 1 && fv[0] == '@'
+}
+
+// &f, f une fonction du programme (pas une variable) : son adresse, lea [rip + f] (adrp + :lo12:f)
+fn fn_addrs(p: ptr<P>, m: ptr<M>, f: u64, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_REF && get(p, get(p, k, 4), 0) == N_NAME) {
+            var name: u64 = get(p, get(p, k, 4), 2)
+            if (fn_index(m, p, name) != NONE && !wg_hidden(p, f, name)) {
+                set(p, k, 0, N_ADDROF)
+                set(p, k, 2, name)
+                set(p, k, 4, 0)
+                kd = N_ADDROF
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
+                rr = 1 << 4
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                fn_addrs(p, m, f, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                fn_addrs(p, m, f, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_MATCH) {
+            fn_addrs(p, m, f, get(p, k, 5), 1)
+        }
+        if (chain == 0) {
+            return
         }
         k = get(p, k, 7)
     }
@@ -11804,8 +12045,14 @@ fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         }
         var kd: u64 = get(p, k, 0)
         var raw: u64 = 0
-        if (kd == N_INDEX || kd == N_CHAINED || kd == N_RANGE || kd == N_REF) {
-            raw = 1
+        if (kd == N_INDEX || kd == N_CHAINED || kd == N_RANGE) {
+            raw = 1                            // &x n'est pas brut : seul p[i] dedans compte (unsafes._Raw)
+        }
+        if (kd == N_INDEX && (imm_is(p, get(p, k, 4), 0) || is_view(p, k) || !sf_ptr_name(p, f, get(p, k, 2)))) {
+            raw = 0                            // p[0], a[i] d'un tableau : jamais brut (unsafes._zero, pointer)
+        }
+        if (kd == N_CHAINED && imm_is(p, get(p, k, 5), 0)) {
+            raw = 0
         }
         if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
             raw = 1
@@ -11843,6 +12090,82 @@ fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         k = get(p, k, 7)
     }
     return 0
+}
+
+// une déclaration ou un paramètre nommé t est un ptr<...>, ou aucun (une globale) : peut-être un pointeur
+fn sf_ptr_name(p: ptr<P>, f: u64, t: u64) -> bool {
+    var prm: u64 = vw_param(p, f, t)
+    var seen: u64 = 0
+    if (prm != NIL) {
+        seen = 1
+        if (kt_starts(p, get(p, prm, 3), "ptr<")) {
+            return 1
+        }
+    }
+    var kinds: u64 = sf_decl_kinds(p, get(p, f, 5), t, 1)
+    if ((kinds & 2) != 0) {
+        return 1
+    }
+    if ((kinds & 1) != 0) {
+        seen = 1
+    }
+    if (seen == 0 && global_named(p, t) != NONE && get(p, global_named(p, t), 4) != NONE) {
+        return 0                               // un tableau global : a[i] n'est pas brut
+    }
+    return seen == 0
+}
+
+// les déclarations de t dans e : bit 0 une, bit 1 un ptr<...>
+fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
+    var out: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_CLET && same_text(p, get(p, k, 2), t)) {
+            out = out | 3                      // comptime N = v : prudent
+        }
+        var own: u64 = 0                       // var G: ptr<T> = &G (with_globals) : le tableau G du source
+        if (kd == N_VARDECL && get(p, get(p, k, 4), 0) == N_ADDROF && same_text(p, get(p, get(p, k, 4), 2), t)) {
+            own = 1
+        }
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), t) && own == 1) {
+            out = out | 1
+        }
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), t) && own == 0) {
+            out = out | 1
+            if (get(p, k, 3) == NIL || get(p, k, 3) == NONE || kt_starts(p, get(p, k, 3), "ptr<")) {
+                out = out | 2
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
+                rr = 1 << 4
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            } else {
+                out = out | 2                  // un nœud inconnu : prudent
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                out = out | sf_decl_kinds(p, get(p, k, fd), t, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                out = out | sf_decl_kinds(p, get(p, k, fd), t, 1)
+            }
+        }
+        if (kd == N_MATCH) {
+            out = out | sf_decl_kinds(p, get(p, k, 5), t, 1)
+        }
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
 }
 
 fn safety_check(p: ptr<P>, m: ptr<M>, f: u64) {
@@ -12098,10 +12421,18 @@ fn entry_move(c: ptr<C>, v: u64, d: u64, s: u64, swap: u64) -> u64 {
     var mo: u64 = mark(p)
     put_str(p, "'")
     put_ref(p, c[0].vname[v])
-    put_str(p, "' : copié hors de ")
     var an: slice<u8> = reg64(c[0].abi[v])
-    put_str(p, an)
-    put_str(p, ", écrit plus loin (appel ou div)")
+    if (c[0].vaddr[v] == 1) {
+        put_str(p, "' : son adresse est prise (&")
+        put_ref(p, c[0].vname[v])
+        put_str(p, ") : copié de ")
+        put_str(p, an)
+        put_str(p, " dans la pile")
+    } else {
+        put_str(p, "' : copié hors de ")
+        put_str(p, an)
+        put_str(p, ", écrit plus loin (appel ou div)")
+    }
     var origin: u64 = since(p, mo)
     var m: slice<u8> = "mov"
     if (swap == 1) {
@@ -13367,8 +13698,9 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     p[0].known_ifs = 0
     p[0].clets = NIL
     with_globals(p, f)                         // comptime._with_globals : var G: ptr<T> = &G
+    fn_addrs(p, m, f, get(p, f, 5), 1)         // &f : l'adresse de la fonction
     if (m[0].a64 == 0) {
-        globals_at_checked(p, f)
+        globals_at(p, f)
     }
     var body: u64 = front_block(p, get(p, f, 5))
     if (p[0].fn_sized > 0 && p[0].known_ifs > 0) {
@@ -13911,6 +14243,44 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         put_ref(p, get(p, e, 2))
         a_emit3(c, "add", a_reg(c, ra), a_reg(c, ra), a_lab(c, since(p, lm)))
         return a_val(ra, dest)
+    }
+    if (get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_INDEX) {  // &p[i] : l'adresse elle-même (aarch64.lea)
+        var held: [u64; 3]
+        var at: u64 = a_address(c, get(p, e, 4), &held[0], 1)
+        a_release(c, held[0])
+        a_release(c, held[1])
+        a_release(c, held[2])
+        var ro: u64 = a_dest(c, dest)
+        var ab: u64 = get(p, at, 2)
+        if (get(p, at, 5) != NONE) {
+            var sc: u64 = get(p, at, 6)
+            if (sc > 1) {
+                var lg: u64 = 0
+                while ((1 << lg) < sc) {
+                    lg += 1
+                }
+                var lm2: u64 = mark(p)
+                put_str(p, "lsl #")
+                put_number(p, lg)
+                a_emit4(c, "add", a_reg(c, ro), a_reg(c, ab), a_reg(c, get(p, at, 5)), node(p, O_LABEL, 0, since(p, lm2), 0, 0, 0, 0))
+            } else {
+                a_emit3(c, "add", a_reg(c, ro), a_reg(c, ab), a_reg(c, get(p, at, 5)))
+            }
+        } else if (get(p, at, 3) != 0) {
+            a_emit3(c, "add", a_reg(c, ro), a_reg(c, ab), a_imm(c, get(p, at, 3)))
+        } else if (ab != ro) {
+            a_emit2(c, "mov", a_reg(c, ro), a_reg(c, ab))
+        }
+        return a_val(ro, dest)
+    }
+    if (get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_NAME) {   // &x : sa case, x29 + son décalage
+        var xv: u64 = vindex(c, get(p, get(p, e, 4), 2))
+        if (xv == NONE || c[0].slot[xv] == NONE || c[0].vglob[xv] != NONE) {
+            unsupported("&x d'une variable sans case (aarch64)")
+        }
+        var rx: u64 = a_dest(c, dest)
+        a_emit3(c, "add", a_reg(c, rx), a_reg(c, AR + 29), a_imm(c, a_slot(c, c[0].slot[xv])))
+        return a_val(rx, dest)
     }
     var t: u64 = t0
     if (t == NONE) {
@@ -16001,7 +16371,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
         c[0].vreg[v] = NONE
         if (leaf == 1 && c[0].vparam[v] == 1 && np < 8) {
             taken = taken | (1 << np)
-            if (!(c[0].has_ret == 1 && np == 0)) {
+            if (!(c[0].has_ret == 1 && np == 0) && c[0].vaddr[v] == 0) {
                 home[v] = AR + np
                 nhome += 1
             }
@@ -16024,7 +16394,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
     }
     var count: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vglob[v] == NONE) {
+        if (c[0].vglob[v] == NONE && c[0].vaddr[v] == 0) {
             count += 1
         }
     }
@@ -16033,7 +16403,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
         var ranked: [u64; 64]
         var nr: u64 = 0
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
-            if (c[0].vglob[v] != NONE) {
+            if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1) {
                 continue
             }
             var i: u64 = nr
@@ -16052,7 +16422,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
     var saved_next: u64 = 19
     var temps_next: u64 = 15
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vglob[v] != NONE || ((allowed >> v) & 1) == 0) {
+        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1 || ((allowed >> v) & 1) == 0) {
             continue
         }
         if (leaf == 1) {
@@ -16086,7 +16456,7 @@ fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
     var ch: [u64; 64]
     for (var i: u64 = 0; i < names.len; i += 1) {
         var v: u64 = names[i]
-        if (c[0].vglob[v] != NONE) {           // une globale : à son adresse, jamais dans un registre
+        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1) {   // une globale, &x : en mémoire, jamais dans un registre
             continue
         }
         var busy: u64 = 0
@@ -16173,7 +16543,7 @@ fn a_assign(c: ptr<C>, spare: u64) {
             }
         }
         for (var v: u64 = 0; v < c[0].nv; v += 1) { // arg_homes
-            if (c[0].aarr[v] != NONE && (results & (1 << (c[0].aarr[v] - AR))) == 0) {
+            if (c[0].aarr[v] != NONE && (results & (1 << (c[0].aarr[v] - AR))) == 0 && c[0].vaddr[v] == 0) {
                 c[0].aints[c[0].naints] = c[0].aarr[v]
                 c[0].naints += 1
             }

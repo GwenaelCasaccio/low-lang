@@ -134,7 +134,11 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     strings.cl: "texte" in the functions of the file and its imports, a const array .LstrN each
     (comptime._literals), even in a function never reached (mods/texts.cl);
     global_arrays.cl: global arrays through a pointer of the same name set at the entry (lea [rip + G],
-    adrp + add :lo12:G), G given to a function as its address, &G the pointer, a string its .LstrN."""
+    adrp + add :lo12:G), G given to a function as its address, &G the pointer, a string its .LstrN;
+    fn_addrs.cl: &f of a function (lea [rip + f], adrp + add), fn(...) a 64-bit unsigned address;
+    local_addrs.cl: &x of a variable, which then lives in its frame slot (lea [rsp + k], add x29);
+    global_views.cl, global_consts.cl: x86 reads a global array used at constant places at
+    [rip + G + k] (views.globals_at); elem_addrs.cl: &p[i], the address of an element."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -289,16 +293,6 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
     assert got.returncode == 0, (source.name, got.stderr)
     assert got.stderr.decode() + got.stdout.decode() == _want(source, "--target", target), source.name
-
-
-def test_global_arrays_at_constant_places_are_refused_on_x86(tmp_path: Path, x86_ir: list[str]) -> None:
-    """x86: views.globals_at reads a global array used only at constant places at [rip + G + k],
-    without its pointer: not written yet, refused (aarch64: the pointer, aarch64/global_consts.cl)."""
-    path = tmp_path / "g.cl"
-    path.write_text("global T: [u64; 4]\n\nfn f(x: u64) -> u64 {\n    T[0] = x\n    return T[2]\n}\n")
-    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
-    assert got.returncode == 3, got.stdout[:200]
-    assert got.stderr.startswith(b"ir : "), got.stderr
 
 
 def test_a_spawn_in_a_test_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
