@@ -8440,13 +8440,16 @@ typées et instructions, ni sauts, labels ou appels écrits. Les avertissements 
 avant l'IR, comme ceux de sema : un registre lu avant d'avoir reçu une valeur (`_Fn.track`, sur
 toute fonction), un callee-saved écrit sans être sauvegardé, une comparaison entre entiers signé
 et non signé ; sur x86-64 triés par ligne, sur aarch64 dans l'ordre des fonctions.
-`match` sur une variable, sur x86-64 : une table de sauts pour des valeurs denses (`idx = v - lo`,
+`match`, sur x86-64 : une table de sauts pour des valeurs denses (`idx = v - lo`,
 `cmp` + `ja` vers else, `lea` / `movsxd` / `add`, `jmp` par la table, `tables=` sur la fonction),
 sinon une comparaison par valeur (`cmp` + `je`) ; chaque bras sous son label, puis `jmp` vers la
 fin. Sur une enum, l'annotation compte les variantes traitées ; `dispatch_part` marque
 l'aiguillage, et dans une boucle qui finit par le match, ce qui le précède, le latch et le test.
 Sur aarch64, comme `aarch64.py` : `cmp` + `b.eq` par valeur, ou `cmp` + `b.hi` puis `adrp` / `add`
 `:lo12:` / `ldrsw` / `br x16` par la table ; chaque bras finit par `b` vers la fin.
+La valeur peut être une expression sans appel (`match (ops[pc])`, `match (a + b)`) : sur x86-64,
+calculée dans un temporaire étendu à 64 bits avant l'aiguillage. `match (x & m)`, avec
+`m = 2^n - 1` : une table de `2^n` entrées, sans `cmp` ni borne.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

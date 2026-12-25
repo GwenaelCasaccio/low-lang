@@ -967,8 +967,8 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
             }
         } else if (kd == N_MATCH) {
             var mv: u64 = fold_consts(p, get(p, k, 4))
-            if (get(p, mv, 0) != N_NAME) {
-                unsupported("un match sur autre chose qu'une variable")
+            if (has_call(p, mv)) {
+                unsupported("un match sur un appel")
             }
             set(p, k, 4, mv)
             var am: u64 = get(p, k, 5)
@@ -5604,6 +5604,26 @@ fn match_jump(c: ptr<C>, mn: slice<u8>, target: u64, text: u64) {
     c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, mn), text, lab, c[0].origin, P_NONE))
 }
 
+// match (x & m), m = 2^n - 1 : 2^n entrées, sans borne à vérifier (syntax.masked_entries) ; 0 sinon
+fn masked_entries(p: ptr<P>, value: u64) -> u64 {
+    if (!is_kind(p, value, N_BINOP)) {
+        return 0
+    }
+    var op: slice<u8> = text_of(p, get(p, value, 2))
+    if (!word_is(op, "&")) {
+        return 0
+    }
+    var rhs: u64 = get(p, value, 5)
+    if (!is_kind(p, rhs, N_IMM) || get(p, rhs, 3) != 0) {
+        return 0
+    }
+    var m: u64 = get(p, rhs, 2)
+    if (m > 0 && (m & (m + 1)) == 0 && m < MAX_TABLE) {
+        return m + 1
+    }
+    return 0
+}
+
 fn lower_match(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var k: u64 = c[0].if_count
@@ -5663,11 +5683,6 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
     c[0].w32 = 0
     c[0].line = get(p, st, 1)
     var value: u64 = get(p, st, 4)
-    var vv: u64 = var_of(c, value)
-    var vreg: u64 = c[0].vreg[vv]
-    if (vreg == NONE || vreg >= NREG) {
-        unsupported("un match sur une variable en mémoire")
-    }
     var note: u64 = mark(p)
     if (get(p, st, 2) != 0) {                  // ; Op : 5/6 variantes
         var en: u64 = get(p, st, 2) - 1
@@ -5688,6 +5703,39 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
     var notes: u64 = since(p, note)
     var out0: u64 = c[0].out
     c[0].out = NIL
+    // une variable dans un registre : lue là ; sinon calculée dans un temporaire (_load)
+    var vreg: u64 = NONE
+    var vtemp: u64 = NONE
+    if (is_kind(p, value, N_NAME)) {
+        var vv: u64 = var_of(c, value)
+        if (c[0].vreg[vv] != NONE && c[0].vreg[vv] < NREG) {
+            vreg = c[0].vreg[vv]
+        }
+    }
+    if (vreg == NONE) {
+        var vm: u64 = mark(p)
+        put_str(p, "match (")
+        put_expr(p, value)
+        put_byte(p, ')')
+        c[0].origin = since(p, vm)
+        vtemp = match_temp(c)
+        vreg = vtemp
+        var src: u64 = word_ref(p, "u64")
+        if (!is_kind(p, value, N_IMM)) {
+            src = x_source(c, value)
+        }
+        if (x_signed(p, src)) {
+            c[0].xty = word_ref(p, "i64")
+        } else {
+            c[0].xty = word_ref(p, "u64")
+        }
+        x_check(c, value, c[0].xty)
+        gen_typed(c, unspill(c, x_indexed(c, value)), vtemp)
+        release_index_temps(c)
+        if (c[0].short == 1) {
+            unsupported("plus de registre libre pour l'aiguillage d'un match")
+        }
+    }
     var lo: u64 = 0
     var hi: u64 = 0
     var span: u64 = 0
@@ -5702,6 +5750,16 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
     }
     var v: u64 = reg_op(p, vreg, 64)
     if (dense == 1) {
+        var entries: u64 = masked_entries(p, value)
+        var bounded: u64 = 0
+        if (entries != 0 && (lo >> 63) == 0 && (hi < entries || (lo == 0 && entries <= span))) {
+            bounded = 1
+            if (hi < entries) {
+                lo = 0
+                hi = entries - 1
+                span = entries
+            }
+        }
         var om: u64 = mark(p)
         put_str(p, "match (")
         put_expr(p, value)
@@ -5709,6 +5767,9 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
         put_number(p, span)
         put_str(p, " entrées, 1 saut indirect")
         put_ref(p, notes)
+        if (bounded == 1) {
+            put_str(p, " ; valeur masquée : sans borne")
+        }
         put_byte(p, ']')
         c[0].origin = since(p, om)
         var idx: u64 = vreg
@@ -5723,17 +5784,19 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
                 emit2(c, "add", reg_op(p, idx, 64), imm_op(p, 0 - lo, 0))
             }
         }
-        emit2(c, "cmp", reg_op(p, idx, 64), imm_op(p, span - 1, 0))
-        var jm: u64 = mark(p)
-        put_str(p, "ja <match: hors table, ")
-        var dt: slice<u8> = text_of(p, default)
-        var us: u64 = dt.len
-        while (us > 0 && dt[us - 1] != '_') {
-            us -= 1
+        if (bounded == 0) {
+            emit2(c, "cmp", reg_op(p, idx, 64), imm_op(p, span - 1, 0))
+            var jm: u64 = mark(p)
+            put_str(p, "ja <match: hors table, ")
+            var dt: slice<u8> = text_of(p, default)
+            var us: u64 = dt.len
+            while (us > 0 && dt[us - 1] != '_') {
+                us -= 1
+            }
+            put_str(p, dt[us..dt.len])
+            put_byte(p, '>')
+            match_jump(c, "ja", default, since(p, jm))
         }
-        put_str(p, dt[us..dt.len])
-        put_byte(p, '>')
-        match_jump(c, "ja", default, since(p, jm))
         var targets: u64 = NIL
         var at: u64 = 0
         for (var x: u64 = 0; x < span; x += 1) {
@@ -5792,6 +5855,9 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
                 release(c, r)
             }
         }
+    }
+    if (vtemp != NONE) {
+        release(c, vtemp)
     }
     c[0].w32 = saved_w32
     var out: u64 = c[0].out
@@ -10940,6 +11006,15 @@ fn a_match(c: ptr<C>, st: u64) {
         a_emit(c, "b", a_lab(c, default))
         a_release(c, v)
     } else {
+        var entries: u64 = masked_entries(p, value)
+        var bounded: u64 = 0
+        if (entries != 0 && (lo >> 63) == 0 && (hi < entries || (lo == 0 && entries <= span))) {
+            bounded = 1
+            if (hi < entries) {
+                lo = 0
+                span = entries
+            }
+        }
         var idx: u64 = v
         if (lo != 0) {
             a_release(c, v)
@@ -10951,13 +11026,15 @@ fn a_match(c: ptr<C>, st: u64) {
                 a_emit3(c, "add", a_reg(c, idx & 0xFFFF), a_reg(c, v & 0xFFFF), a_reg(c, A_X16))
             }
         }
-        if (span - 1 < 4096) {
+        if (bounded == 1) {                    // x & (2^n - 1) : chaque valeur a son entrée
+        } else if (span - 1 < 4096) {
             a_emit2(c, "cmp", a_reg(c, idx & 0xFFFF), a_imm(c, span - 1))
+            a_emit(c, "b.hi", a_lab(c, default))   // non signé : sous lo, c'est au-dessus de la table aussi
         } else {
             a_constant(c, span - 1, A_X16)
             a_emit2(c, "cmp", a_reg(c, idx & 0xFFFF), a_reg(c, A_X16))
+            a_emit(c, "b.hi", a_lab(c, default))
         }
-        a_emit(c, "b.hi", a_lab(c, default))   // non signé : sous lo, c'est au-dessus de la table aussi
         var targets: u64 = NIL
         var at: u64 = 0
         for (var x: u64 = 0; x < span; x += 1) {
