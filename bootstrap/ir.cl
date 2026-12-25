@@ -1733,7 +1733,7 @@ fn bl_inside(p: ptr<P>, k: u64) -> bool {
 
 // la fonction (ou l'extern) de ce nom, NIL sinon
 fn bl_fn(p: ptr<P>, l: ptr<L>, name: u64) -> u64 {
-    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)       // tous les modules : p n'a que le dernier lu
     for (var j: u64 = 0; j < fs.len; j += 1) {
         if (same_text(p, get(p, fs[j], 2), name)) {
             return fs[j]
@@ -2000,14 +2000,15 @@ fn bl_names(p: ptr<P>, head: u64, names: u64, any: ptr<u64>) -> u64 {
     return out
 }
 
+// sur l.fns, l.gls, l.sts : après gather_module, p ne tient que le dernier module lu (un import relit p)
 fn bool_all(p: ptr<P>, l: ptr<L>) {
-    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+    var gs: slice<u64> = vec_slice(u64, &l[0].gls)
     for (var g: u64 = 0; g < gs.len; g += 1) {
         if (bl_kind(p, get(p, gs[g], 3)) || bl_inside(p, get(p, gs[g], 3))) {
             unsupported("une globale bool")
         }
     }
-    var ss: slice<u64> = vec_slice(u64, &p[0].structs)
+    var ss: slice<u64> = vec_slice(u64, &l[0].sts)
     for (var s: u64 = 0; s < ss.len; s += 1) {
         var fd: u64 = get(p, ss[s], 4)
         while (fd != NIL) {
@@ -2017,7 +2018,7 @@ fn bool_all(p: ptr<P>, l: ptr<L>) {
             fd = get(p, fd, 7)
         }
     }
-    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)
     for (var j: u64 = 0; j < fs.len; j += 1) {
         var f: u64 = fs[j]
         var any: u64 = 0
@@ -2047,9 +2048,29 @@ fn bool_all(p: ptr<P>, l: ptr<L>) {
 
 // --- comptime.decide : comptime if (c) { } décidé par les const, sa branche seule reste ----------
 
+// les noms de const de e remplacés par leur nombre, cherchés dans tous les modules (l.gls : p ne
+// tient que le dernier lu)
+fn ct_subst(p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var gs: slice<u64> = vec_slice(u64, &l[0].gls)
+        for (var j: u64 = 0; j < gs.len; j += 1) {
+            if (same_text(p, get(p, gs[j], 2), get(p, e, 2)) && const_value(p, gs[j]) != NIL) {
+                var cv: u64 = const_value(p, gs[j])
+                return imm_node(p, get(p, cv, 2), get(p, cv, 3))
+            }
+        }
+        return e
+    }
+    if (kd == N_BINOP) {
+        return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), ct_subst(p, l, get(p, e, 4)), ct_subst(p, l, get(p, e, 5)), get(p, e, 6))
+    }
+    return e
+}
+
 // un côté d'une condition comptime : son nombre (valeur, négatif) ; sinon refusé (un type aussi)
-fn ct_number(p: ptr<P>, e: u64, neg: ptr<u64>) -> u64 {
-    var v: u64 = fold_consts(p, e)
+fn ct_number(p: ptr<P>, l: ptr<L>, e: u64, neg: ptr<u64>) -> u64 {
+    var v: u64 = fold_consts(p, ct_subst(p, l, e))
     if (get(p, v, 0) != N_IMM) {
         unsupported("comptime if : une condition que les const ne décident pas")
     }
@@ -2068,24 +2089,24 @@ fn ct_less(a: u64, an: u64, b: u64, bn: u64) -> bool {
     return a < b
 }
 
-fn ct_holds(p: ptr<P>, c: u64) -> bool {
+fn ct_holds(p: ptr<P>, l: ptr<L>, c: u64) -> bool {
     var kd: u64 = get(p, c, 0)
     if (kd == N_NOT) {
-        return !ct_holds(p, get(p, c, 4))
+        return !ct_holds(p, l, get(p, c, 4))
     }
     if (kd == N_BOOLOP) {
         var op: slice<u8> = text_of(p, get(p, c, 2))
-        var l: bool = ct_holds(p, get(p, c, 4))
+        var left: bool = ct_holds(p, l, get(p, c, 4))
         if (word_is(op, "&&")) {
-            if (!l) {
+            if (!left) {
                 return 0
             }
-            return ct_holds(p, get(p, c, 5))
+            return ct_holds(p, l, get(p, c, 5))
         }
-        if (l) {
+        if (left) {
             return 1
         }
-        return ct_holds(p, get(p, c, 5))
+        return ct_holds(p, l, get(p, c, 5))
     }
     if (kd != N_COND) {
         unsupported("comptime if : une condition d'une autre forme")
@@ -2094,8 +2115,8 @@ fn ct_holds(p: ptr<P>, c: u64) -> bool {
     var rhs: u64 = get(p, c, 5)
     var an: u64 = 0
     var bn: u64 = 0
-    var a: u64 = ct_number(p, lhs, &an)
-    var b: u64 = ct_number(p, rhs, &bn)
+    var a: u64 = ct_number(p, l, lhs, &an)
+    var b: u64 = ct_number(p, l, rhs, &bn)
     var op: slice<u8> = text_of(p, get(p, c, 2))
     var eq: bool = 0
     if (a == b && an == bn) {
@@ -2125,7 +2146,7 @@ fn ct_leaves(p: ptr<P>, st: u64) -> bool {
     return kd == N_RETURN || kd == N_BREAK || kd == N_CONTINUE
 }
 
-fn ct_block(p: ptr<P>, head: u64) -> u64 {
+fn ct_block(p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
     var out: u64 = NIL
     var k: u64 = head
     while (k != NIL) {
@@ -2134,10 +2155,10 @@ fn ct_block(p: ptr<P>, head: u64) -> u64 {
         var kd: u64 = get(p, k, 0)
         if (kd == N_IF && get(p, k, 3) == 2) {
             var branch: u64 = get(p, k, 6)
-            if (ct_holds(p, get(p, k, 4))) {
+            if (ct_holds(p, l, get(p, k, 4))) {
                 branch = get(p, k, 5)
             }
-            branch = ct_block(p, branch)
+            branch = ct_block(p, l, branch)
             var b: u64 = branch
             var last: u64 = NIL
             while (b != NIL) {
@@ -2162,18 +2183,18 @@ fn ct_block(p: ptr<P>, head: u64) -> u64 {
             continue
         }
         if (kd == N_IF) {
-            set(p, k, 5, ct_block(p, get(p, k, 5)))
-            set(p, k, 6, ct_block(p, get(p, k, 6)))
+            set(p, k, 5, ct_block(p, l, get(p, k, 5)))
+            set(p, k, 6, ct_block(p, l, get(p, k, 6)))
         } else if (kd == N_WHILE || kd == N_LOOP) {
-            set(p, k, 5, ct_block(p, get(p, k, 5)))
+            set(p, k, 5, ct_block(p, l, get(p, k, 5)))
         } else if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
-            set(p, k, 6, ct_block(p, get(p, k, 6)))
+            set(p, k, 6, ct_block(p, l, get(p, k, 6)))
         } else if (kd == N_SCOPE || kd == N_DEFER) {
-            set(p, k, 4, ct_block(p, get(p, k, 4)))
+            set(p, k, 4, ct_block(p, l, get(p, k, 4)))
         } else if (kd == N_MATCH) {
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
-                set(p, am, 5, ct_block(p, get(p, am, 5)))
+                set(p, am, 5, ct_block(p, l, get(p, am, 5)))
                 am = get(p, am, 7)
             }
         }
@@ -2213,9 +2234,9 @@ fn ct_scan(p: ptr<P>, head: u64) -> bool {
     return 0
 }
 
-// comptime.decide : avant toute autre passe (parser.expand_module)
-fn comptime_all(p: ptr<P>) {
-    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+// comptime.decide : avant toute autre passe (parser.expand_module) ; sur l.fns, tous les modules
+fn comptime_all(p: ptr<P>, l: ptr<L>) {
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)
     for (var j: u64 = 0; j < fs.len; j += 1) {
         if (ct_scan(p, get(p, fs[j], 5))) {
             var prm: u64 = get(p, fs[j], 4)
@@ -2225,7 +2246,7 @@ fn comptime_all(p: ptr<P>) {
                 }
                 prm = get(p, prm, 7)
             }
-            set(p, fs[j], 5, ct_block(p, get(p, fs[j], 5)))
+            set(p, fs[j], 5, ct_block(p, l, get(p, fs[j], 5)))
         }
     }
 }
@@ -17402,7 +17423,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     var main_tk: slice<u64> = p.tk
     var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
-    comptime_all(&p)                           // comptime.decide : la branche choisie seule
+    comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
     bool_all(&p, &ld)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     defer_all(&p)                              // defer.rewrite : avant toute autre passe

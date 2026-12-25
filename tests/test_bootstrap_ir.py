@@ -129,7 +129,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     variants.cl: fn f() for x86_64 / for aarch64, the target's definition kept (variants.select);
     syscall.cl: the syscall builtin, its arguments in the kernel's registers, reads=[...];
     comptime_if.cl: comptime if decided by the consts, the chosen branch alone (comptime.decide);
-    bools.cl: bool variables, parameters and results, like a u8 (never extended on aarch64)."""
+    bools.cl: bool variables, parameters and results, like a u8 (never extended on aarch64);
+    imported_passes.cl: a file with imports, its comptime if decided and its bools checked."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -265,6 +266,25 @@ def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> N
     path.write_text("fn f(a: f64) -> u64 {\n    return 1\n}\n")
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3
+    assert got.stderr.startswith(b"ir : "), got.stderr
+    assert got.stdout == b""
+
+
+IMPORTED_BOOL_ERRORS = [
+    "fn f(n: u8) -> bool {\n    var c: bool = n\n    return c\n}\n",
+    "fn f() -> bool {\n    return 2\n}\n",
+]
+
+
+@pytest.mark.parametrize("k", range(len(IMPORTED_BOOL_ERRORS)))
+def test_bools_are_checked_in_files_with_imports(tmp_path: Path, x86_ir: list[str], k: int) -> None:
+    """A file with imports: the rules of the bools hold for its own functions too (after the imports
+    are read, p holds only the last module: the checks go over every module's functions)."""
+    (tmp_path / "lib1.cl").write_text("fn helper(n: u64) -> u64 {\n    return n + 1\n}\n")
+    path = tmp_path / "main.cl"
+    path.write_text("import lib1\n\n" + IMPORTED_BOOL_ERRORS[k])
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60, cwd=tmp_path)
+    assert got.returncode == 3, got.stdout[:200]
     assert got.stderr.startswith(b"ir : "), got.stderr
     assert got.stdout == b""
 
