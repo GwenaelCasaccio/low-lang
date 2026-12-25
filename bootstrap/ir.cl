@@ -1841,8 +1841,8 @@ fn check_calls(p: ptr<P>, st: u64) {
     var kd: u64 = get(p, st, 0)
     var call: u64 = call_of(p, st)
     if (call != NIL) {
-        if (get(p, call, 3) != 0) {
-            unsupported("un appel tail")
+        if (get(p, call, 3) != 0) {            // tail, inline (inline.py copie le corps), noinline
+            unsupported("un appel tail, inline ou noinline")
         }
         var a: u64 = get(p, call, 4)
         while (a != NIL) {

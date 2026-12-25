@@ -12,6 +12,8 @@ top:
     r = [a + i*8 + 16]
     [a + 8] = r
     ud2
+    inline call top
+    noinline CALL top
     jmp top
     return r
 }

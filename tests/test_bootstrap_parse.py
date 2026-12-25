@@ -65,7 +65,8 @@ def test_the_files_are_in_the_subset(path: Path) -> None:
 @pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
 def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str) -> None:
     """Itself included; constructs.cl: for x in s, for &y, for (i, x) in enumerate(s), for i in 0..t,
-    do-while, defer f(x) (f(x)?, m.h(x)), defer { }, unsafe { } (its lines), match on an enum
+    do-while, defer f(x) (f(x)?, m.h(x), inline f(x)), inline f(x) and noinline f(x) alone or in an
+    expression, defer { }, unsafe { } (its lines), match on an enum
     and on integers, enum (u8 too),
     union (a variant without type), test and assert; attributes.cl: target, uarch, @data, @inline, @hot,
     @align_loops, @overflow, @bounds, @unsafe, @trusted, @same_as, @comptime, @entry; expects.cl: @expect
@@ -80,7 +81,8 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
     locks.cl: lock(m[i]) and its kinds (@ticket, @mcs, @spin, @seq, @read, @write), unfolded as parser.py does;
     reductions.cl: s = sum(i in lo..hi, opts) e, over zip, overflow(wrap) { }, bounds(check) { }, comptime for
     (acc#r names), select(c, x, y);
-    asm.cl: instructions (a name, then operands or the line end: the mnemonic in lower case), labels,
+    asm.cl: instructions (a name, then operands or the line end: the mnemonic in lower case; inline call f,
+    noinline CALL f), labels,
     memory operands [a + i*8 - 16] with a size, read and written;
     flow.cl: closures |x, y| [k] e, refined params a: ptr<T> { a.len >= n }, @expect before a reduction,
     async fn and await, @vectorize, on stack arrays, comptime assert, labels and goto, gen fn, yield,
@@ -141,6 +143,10 @@ ERRORS = {
     "a conversion of two values": "fn f(a: u64) -> u64 {\n    return u64(a, a)\n}\n",
     "defer of an assignment": "fn f(s: u64) -> u64 {\n    defer s -= 1\n    return s\n}\n",
     "defer of a field": "fn f(s: u64) -> u64 {\n    defer s.x -= 1\n    return s\n}\n",
+    "a mode before an instruction": "fn f(s: u64) -> u64 {\n    inline mov rax, 1\n    return s\n}\n",
+    "a mode before a conversion": "fn f(s: u64) -> u64 {\n    return inline u64(s)\n}\n",
+    "a mode then an assignment": "fn f(s: u64) -> u64 {\n    inline s -= 1\n    return s\n}\n",
+    "a mode alone": "fn f(s: u64) -> u64 {\n    s = inline + 1\n    return s\n}\n",
     "defer of a name alone": "fn f(s: u64) -> u64 {\n    defer s\n    return s\n}\n",
     "a long line": "fn f(a: u64) -> u64 {\n    return " + "a + " * 16 + "* a" + " + a" * 7 + "\n}\n",
 }
