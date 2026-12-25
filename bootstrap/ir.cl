@@ -1147,6 +1147,12 @@ fn child_roles(kd: u64) -> u64 {
     if (kd == N_NAME || kd == N_IMM || kd == N_STR || kd == N_FLOAT || kd == N_BREAK || kd == N_CONTINUE) {
         return 0
     }
+    if (kd == N_MTERM) {
+        return 0
+    }
+    if (kd == N_INSTR || kd == N_MEM) {
+        return 1 << 12
+    }
     if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP || kd == N_CHAINED || kd == N_RANGE || kd == N_ASSIGN) {
         return (1 << 4) | (1 << 5)
     }
@@ -1205,19 +1211,25 @@ fn dcopy_list(p: ptr<P>, head: u64) -> u64 {
     return out
 }
 
-// e (et ce qu'il porte, la suite de la liste si chain) lit-il le nom t (Name, base d'un Index / Range) ?
+// e (et ce qu'il porte, la suite de la liste si chain) lit-il le nom t (Name, base d'un Index, registre
+// d'un terme mémoire : check_later_names) ?
 fn dreads(p: ptr<P>, e: u64, t: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_NAME || kd == N_INDEX || kd == N_RANGE) {
+        if (kd == N_NAME || kd == N_INDEX) {
+            if (same_text(p, get(p, k, 2), t)) {
+                return 1
+            }
+        }
+        if (kd == N_MTERM && get(p, k, 2) != NONE) {
             if (same_text(p, get(p, k, 2), t)) {
                 return 1
             }
         }
         var rr: u64 = child_roles(kd)
         if (rr == NONE) {
-            return 1                           // pas encore : comme s'il le lisait
+            return 0                           // pas encore : dcopy le refusera
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
@@ -1236,6 +1248,29 @@ fn dreads(p: ptr<P>, e: u64, t: u64, chain: u64) -> bool {
         k = get(p, k, 7)
     }
     return 0
+}
+
+// un N_NAME t dans ces opérandes (et leurs termes) ?
+fn dnamed(p: ptr<P>, head: u64, t: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        if (get(p, k, 0) == N_NAME && same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+        if (get(p, k, 0) == N_MEM && dnamed(p, get(p, k, 4), t)) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn instr_is(p: ptr<P>, st: u64, w: slice<u8>) -> bool {
+    if (get(p, st, 0) != N_INSTR) {
+        return 0
+    }
+    var mt: slice<u8> = text_of(p, get(p, st, 2))
+    return word_is(mt, w)
 }
 
 // une affectation de ces instructions (et de leurs blocs) écrit-elle le nom t ?
@@ -1258,7 +1293,13 @@ fn dwrites(p: ptr<P>, e: u64, t: u64, chain: u64) -> bool {
                 }
             }
         }
+        if (kd == N_INSTR && dnamed(p, get(p, k, 4), t)) {
+            return 1                           // le code écrit : tout registre qu'il nomme (_unchanged)
+        }
         var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
                 if (dwrites(p, get(p, k, fd), t, 0)) {
@@ -1278,16 +1319,40 @@ fn dwrites(p: ptr<P>, e: u64, t: u64, chain: u64) -> bool {
     return 0
 }
 
+// une erreur de defer.py (DeferError, montrée comme une erreur du parseur) : FICHIER:L:1: erreur: defer : why
+fn defer_error(p: ptr<P>, ln: u64, why: slice<u8>) {
+    var m: u64 = mark(p)
+    put_str(p, "defer : ")
+    put_str(p, why)
+    var msg: slice<u8> = text_of(p, since(p, m))
+    refuse_line(p, ln, msg)
+}
+
 // defer._check_body : ni return, ni goto ou label, ni break / continue qui en sort, ni déclaration, ni defer
 fn defer_check(p: ptr<P>, head: u64, loops: u64) {
     var k: u64 = head
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_RETURN || kd == N_INSTR || kd == N_GOTO || kd == N_LABEL || kd == N_VARDECL || kd == N_DEFER) {
-            unsupported("defer : un return, un goto, un label, une déclaration ou un defer dans son corps")
+        var ln: u64 = get(p, k, 1)
+        if (kd == N_RETURN || instr_is(p, k, "ret")) {
+            defer_error(p, ln, "un return (le defer est déjà sur le chemin de la sortie)")
+        }
+        if (kd == N_GOTO || kd == N_LABEL) {
+            defer_error(p, ln, "un goto ou un label (un saut sortirait du defer)")
         }
         if ((kd == N_BREAK || kd == N_CONTINUE) && loops == 0) {
-            unsupported("defer : un break / continue qui sortirait du defer")
+            defer_error(p, ln, "un break / continue qui sortirait du defer")
+        }
+        if (kd == N_VARDECL) {
+            var m: u64 = mark(p)
+            put_str(p, "une déclaration (var ")
+            put_str(p, text_of(p, get(p, k, 2)))
+            put_str(p, " : chaque copie la redéclarerait ; déclare-la avant le defer)")
+            var why: slice<u8> = text_of(p, since(p, m))
+            defer_error(p, ln, why)
+        }
+        if (kd == N_DEFER) {
+            defer_error(p, ln, "un autre defer")
         }
         if (kd == N_IF) {
             defer_check(p, get(p, k, 5), loops)
@@ -1296,6 +1361,8 @@ fn defer_check(p: ptr<P>, head: u64, loops: u64) {
             defer_check(p, get(p, k, 5), loops + 1)
         } else if (kd == N_FOR || kd == N_FOREACH) {
             defer_check(p, get(p, k, 6), loops + 1)
+        } else if (kd == N_CFOR) {
+            defer_check(p, get(p, k, 6), loops)
         } else if (kd == N_MATCH) {
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
@@ -1307,30 +1374,34 @@ fn defer_check(p: ptr<P>, head: u64, loops: u64) {
     }
 }
 
-// 1 : un defer dans ces instructions ; 2 : un goto, un label ou une instruction écrite
-fn defer_scan(p: ptr<P>, head: u64) -> u64 {
+// 1 : un defer dans ces instructions ; 2 : un goto ou un label ; first : le premier defer (ordre du programme)
+fn defer_scan(p: ptr<P>, head: u64, first: ptr<u64>) -> u64 {
     var found: u64 = 0
     var k: u64 = head
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
         if (kd == N_DEFER) {
             found = found | 1
+            if (first[0] == NIL) {
+                first[0] = k
+            }
         }
-        if (kd == N_GOTO || kd == N_LABEL || kd == N_INSTR) {
+        if (kd == N_GOTO || kd == N_LABEL) {
             found = found | 2
         }
         if (kd == N_IF) {
-            found = found | defer_scan(p, get(p, k, 5)) | defer_scan(p, get(p, k, 6))
+            found = found | defer_scan(p, get(p, k, 5), first)
+            found = found | defer_scan(p, get(p, k, 6), first)
         } else if (kd == N_WHILE || kd == N_LOOP) {
-            found = found | defer_scan(p, get(p, k, 5))
+            found = found | defer_scan(p, get(p, k, 5), first)
         } else if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
-            found = found | defer_scan(p, get(p, k, 6))
+            found = found | defer_scan(p, get(p, k, 6), first)
         } else if (kd == N_SCOPE || kd == N_DEFER) {
-            found = found | defer_scan(p, get(p, k, 4))
+            found = found | defer_scan(p, get(p, k, 4), first)
         } else if (kd == N_MATCH) {
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
-                found = found | defer_scan(p, get(p, am, 5))
+                found = found | defer_scan(p, get(p, am, 5), first)
                 am = get(p, am, 7)
             }
         }
@@ -1350,24 +1421,53 @@ fn in_names(p: ptr<P>, chain: u64, t: u64) -> bool {
     return 0
 }
 
+// a avant b, octet par octet (sorted de Python sur des textes UTF-8)
+fn text_before(p: ptr<P>, a: u64, b: u64) -> bool {
+    var x: slice<u8> = text_of(p, a)
+    var y: slice<u8> = text_of(p, b)
+    var j: u64 = 0
+    while (j < x.len && j < y.len) {
+        if (x[j] != y[j]) {
+            return x[j] < y[j]
+        }
+        j += 1
+    }
+    return x.len < y.len
+}
+
+// le nom t déclaré ici : noté pour chaque defer actif qui le lit sans l'avoir vu déclaré avant lui
+// (une entrée : N_PAIR a defer, b les noms vus avant, c suivante, d les noms trouvés, triés)
 fn later_one(p: ptr<P>, t: u64, active: u64) {
     var a: u64 = active
     while (a != NIL) {
-        if (!in_names(p, get(p, a, 3), t) && dreads(p, get(p, get(p, a, 2), 4), t, 1)) {
-            unsupported("defer : un nom déclaré après le defer (il serait lu avant sa valeur)")
+        if (!in_names(p, get(p, a, 3), t) && !in_names(p, get(p, a, 5), t)) {
+            if (dreads(p, get(p, get(p, a, 2), 4), t, 1)) {
+                var prev: u64 = NIL
+                var at: u64 = get(p, a, 5)
+                while (at != NIL && text_before(p, get(p, at, 2), t)) {
+                    prev = at
+                    at = get(p, at, 4)
+                }
+                var cell: u64 = node(p, N_PAIR, 0, t, 0, at, 0, 0)
+                if (prev == NIL) {
+                    set(p, a, 5, cell)
+                } else {
+                    set(p, prev, 4, cell)
+                }
+            }
         }
         a = get(p, a, 4)
     }
 }
 
 // defer.check_later_names, dans l'ordre du programme : seen, les noms déclarés jusque-là ; active,
-// les defers vus (N_PAIR a defer, b seen à ce moment, c suivant)
+// les defers vus, le dernier en tête
 fn defer_later(p: ptr<P>, head: u64, seen: ptr<u64>, active: ptr<u64>) {
     var k: u64 = head
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
         if (kd == N_DEFER) {
-            active[0] = node(p, N_PAIR, 0, k, seen[0], active[0], 0, 0)
+            active[0] = node(p, N_PAIR, 0, k, seen[0], active[0], NIL, 0)
         }
         var decl: u64 = NIL
         if (kd == N_VARDECL) {
@@ -1398,6 +1498,30 @@ fn defer_later(p: ptr<P>, head: u64, seen: ptr<u64>, active: ptr<u64>) {
         }
         k = get(p, k, 7)
     }
+}
+
+// le premier defer (ordre du programme) qui lit des noms déclarés après lui : l'erreur, noms triés
+fn later_report(p: ptr<P>, active: u64) {
+    if (active == NIL) {
+        return
+    }
+    later_report(p, get(p, active, 4))         // les plus anciens d'abord
+    var names: u64 = get(p, active, 5)
+    if (names == NIL) {
+        return
+    }
+    var m: u64 = mark(p)
+    var nm: u64 = names
+    while (nm != NIL) {
+        put_str(p, text_of(p, get(p, nm, 2)))
+        nm = get(p, nm, 4)
+        if (nm != NIL) {
+            put_str(p, ", ")
+        }
+    }
+    put_str(p, " est déclaré après le defer (il serait lu avant sa valeur)")
+    var why: slice<u8> = text_of(p, since(p, m))
+    defer_error(p, get(p, get(p, active, 2), 1), why)
 }
 
 // les corps des defers des blocs de profondeur >= stop, le plus intérieur d'abord, le dernier écrit
@@ -1444,7 +1568,7 @@ fn defer_ret(p: ptr<P>, fnode: u64, st: u64, scopes: u64) -> u64 {
     }
     var v: u64 = get(p, st, 4)
     if (v != NIL && get(p, v, 0) == N_FNCALL && get(p, v, 3) != 0) {
-        unsupported("return tail sous un defer")
+        refuse_line(p, get(p, st, 1), "return tail sous un defer : le defer devrait passer après l'appel, qui ne revient pas")
     }
     if (v == NIL) {
         return append(p, exits, st)
@@ -1454,11 +1578,11 @@ fn defer_ret(p: ptr<P>, fnode: u64, st: u64, scopes: u64) -> u64 {
     }
     var kind: u64 = get(p, fnode, 3)
     if (kind == NONE) {
-        unsupported("return d'une valeur sans type de résultat déclaré sous un defer")
+        refuse_line(p, get(p, st, 1), "return de une valeur sans type de résultat déclaré sous un defer : pas encore")
     }
     var kt: slice<u8> = text_of(p, kind)
-    if (kt.len == 0 || kt[0] == '(') {
-        unsupported("return de plusieurs valeurs sous un defer")
+    if (kt.len > 0 && kt[0] == '(') {
+        refuse_line(p, get(p, st, 1), "return de plusieurs valeurs sous un defer : pas encore")
     }
     var line: u64 = get(p, st, 1)
     var m: u64 = mark(p)
@@ -1475,6 +1599,9 @@ fn defer_leaves(p: ptr<P>, st: u64) -> bool {
     if (kd == N_RETURN || kd == N_BREAK || kd == N_CONTINUE) {
         return 1
     }
+    if (instr_is(p, st, "ret") || instr_is(p, st, "jmp")) {
+        return 1
+    }
     return 0
 }
 
@@ -1483,6 +1610,9 @@ fn defer_stmt(p: ptr<P>, fnode: u64, st: u64, scopes: u64, loop: u64) -> u64 {
     var inside: u64 = get(p, scopes, 3) + 1    // la profondeur du premier bloc d'une boucle ici
     if (kd == N_RETURN) {
         return defer_ret(p, fnode, st, scopes)
+    }
+    if (instr_is(p, st, "ret")) {             // ret écrit : les defers de tous les blocs avant
+        return append(p, defer_unwind(p, scopes, 0), st)
     }
     if (kd == N_BREAK || kd == N_CONTINUE) {
         return append(p, defer_unwind(p, scopes, loop), st)
@@ -1546,10 +1676,16 @@ fn defer_all(p: ptr<P>) {
     for (var j: u64 = 0; j < fs.len; j += 1) {
         var fnode: u64 = fs[j]
         var body: u64 = get(p, fnode, 5)
-        var found: u64 = defer_scan(p, body)
+        var first: u64 = NIL
+        var found: u64 = defer_scan(p, body, &first)
         if ((found & 1) != 0) {
             if ((found & 2) != 0) {
-                unsupported("defer dans une fonction à labels, goto ou instructions écrites")
+                var m: u64 = mark(p)
+                put_str(p, "defer dans ")
+                put_str(p, text_of(p, get(p, fnode, 2)))
+                put_str(p, ", une fonction à labels ou goto : un saut sortirait du bloc sans le defer")
+                var msg: slice<u8> = text_of(p, since(p, m))
+                refuse_line(p, get(p, first, 1), msg)
             }
             var seen: u64 = NIL
             var pr: u64 = get(p, fnode, 4)
@@ -1559,6 +1695,7 @@ fn defer_all(p: ptr<P>) {
             }
             var active: u64 = NIL
             defer_later(p, body, &seen, &active)
+            later_report(p, active)
             set(p, fnode, 5, defer_block(p, fnode, body, NIL, 0))
         }
     }
