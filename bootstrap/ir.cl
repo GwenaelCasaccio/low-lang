@@ -2113,6 +2113,9 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
     }
     if (kd == N_RETURN) {
         if (bl_kind(p, ret)) {
+            if (l[0].bclosure == 1 && get(p, st, 4) != NIL && bl_compare(p, l, names, get(p, st, 4))) {
+                return                         // |x, y| x < y : recopiée dans une affectation (setcc)
+            }
             if (get(p, st, 4) == NIL || !bl_value(p, l, names, get(p, st, 4))) {
                 unsupported("un bool rendu d'autre chose que 0, 1, un bool ou un appel")
             }
@@ -2227,6 +2230,10 @@ fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
             continue
         }
         var any: u64 = 0
+        l[0].bclosure = 0
+        if ((il_flags(p, f) & F_CLOSURE) != 0) {
+            l[0].bclosure = 1
+        }
         if (bl_kind(p, get(p, f, 3))) {
             any = 1
         }
@@ -2677,6 +2684,15 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
             }
         } else if (kd == N_NAME) {
             var at: u64 = gen_index(p, names, na, get(p, k, 2))
+            if (at != NONE && at >= nt && l[0].gfcl[at - nt] != NONE) {
+                var am: u64 = mark(p)          // _Passed : ses captures g__k chez qui la reçoit
+                put_ref(p, names[at])
+                put_str(p, "__")
+                put_ref(p, l[0].gfpre[at - nt])
+                var apre: u64 = since(p, am)
+                vec_push_or_exit(u64, &l[0].alnode, &p[0].heap, k)
+                vec_push_or_exit(u64, &l[0].alpre, &p[0].heap, apre)
+            }
             if (at != NONE) {                  // un type, ou une fonction comptime passée à son tour
                 set(p, k, 2, args[at])
             } else if (has_angle(p, get(p, k, 2))) {
@@ -2714,6 +2730,30 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
             }
             var at2: u64 = gen_index(p, names, na, get(p, k, 2))
             if (at2 != NONE && at2 >= nt) {    // free(ctx, x), free une fonction comptime : son nom
+                var ci: u64 = l[0].gfcl[at2 - nt]
+                if (ci != NONE) {              // une closure : inline f(x, f__k), ses captures après
+                    var cf: u64 = vget(&l[0].cls, ci)
+                    var cp: u64 = get(p, cf, 4)
+                    var skip: u64 = count(p, cp) - vget(&l[0].clcaps, ci)
+                    var extra: u64 = get(p, k, 4)
+                    while (cp != NIL) {
+                        if (skip > 0) {
+                            skip -= 1
+                        } else {
+                            var pm: u64 = mark(p)
+                            put_ref(p, names[at2])
+                            put_str(p, "__")
+                            put_ref(p, l[0].gfpre[at2 - nt])
+                            put_ref(p, get(p, cp, 2))
+                            var pn: u64 = since(p, pm)
+                            extra = append(p, extra, node(p, N_NAME, get(p, k, 1), pn, 0, 0, 0, 0))
+                        }
+                        cp = get(p, cp, 7)
+                    }
+                    set(p, k, 4, extra)
+                    set(p, k, 3, word_ref(p, "inline"))
+                    vput(&l[0].clused, ci, 1)
+                }
                 set(p, k, 2, args[at2])
             } else if (at2 != NONE) {          // T(x) : une conversion
                 var a0: u64 = get(p, k, 4)
@@ -2784,7 +2824,11 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
         if (j > 0) {
             put_byte(p, '_')
         }
-        gen_mangle(p, args[j])
+        if (j < nt) {
+            gen_mangle(p, args[j])
+        } else {
+            put_ref(p, l[0].gfpart[j - nt])   // closure13, ou le nom de la fonction
+        }
     }
     var name: u64 = since(p, m)
     for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
@@ -2824,6 +2868,27 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
         }
         pr = get(p, pr, 7)
     }
+    for (var j: u64 = 0; j < nfn; j += 1) {    // les captures d'une closure : f__k, après les paramètres
+        if (l[0].gfcl[j] != NONE) {
+            var cf: u64 = vget(&l[0].cls, l[0].gfcl[j])
+            var cp: u64 = get(p, cf, 4)
+            var skip: u64 = count(p, cp) - vget(&l[0].clcaps, l[0].gfcl[j])
+            while (cp != NIL) {
+                if (skip > 0) {
+                    skip -= 1
+                } else {
+                    var pm: u64 = mark(p)
+                    put_ref(p, names[nt + j])
+                    put_str(p, "__")
+                    put_ref(p, l[0].gfpre[j])
+                    put_ref(p, get(p, cp, 2))
+                    var pn: u64 = since(p, pm)
+                    params = append(p, params, node(p, N_PARAM, get(p, g, 1), pn, get(p, cp, 3), 0, 0, 0))
+                }
+                cp = get(p, cp, 7)
+            }
+        }
+    }
     var body: u64 = gen_copy(p, l, get(p, g, 5), 1)
     var c: u64 = body
     while (c != NIL) {
@@ -2849,7 +2914,11 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
         }
         put_ref(p, names[j])
         put_str(p, " = ")
-        put_ref(p, args[j])
+        if (j < nt) {
+            put_ref(p, args[j])
+        } else {
+            put_ref(p, l[0].gfshow[j - nt])
+        }
     }
     put_byte(p, ')')
     var shown: u64 = since(p, sm)
@@ -2912,8 +2981,220 @@ fn gen_plain(p: ptr<P>, l: ptr<L>, r: u64) -> u64 {
     return NONE
 }
 
-fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
+// la closure nommée r (une fonction comptime repassée), son indice dans l.cls ; NONE sinon
+// le préfixe des captures de la closure repassée en a ("" sinon)
+fn gen_alias_pre(p: ptr<P>, l: ptr<L>, a: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].alnode.len; j += 1) {
+        if (vget(&l[0].alnode, j) == a) {
+            return vget(&l[0].alpre, j)
+        }
+    }
+    var m: u64 = mark(p)
+    return since(p, m)
+}
+
+fn gen_closure_named(p: ptr<P>, l: ptr<L>, r: u64) -> u64 {
+    if (r == NONE) {
+        return NONE
+    }
+    for (var j: u64 = 0; j < l[0].cls.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].cls, j), 2), r)) {
+            return j
+        }
+    }
+    return NONE
+}
+
+// le type de la variable r déclarée dans e (une liste si chain) : son N_VARDECL, ou NONE
+fn gen_decl_in(p: ptr<P>, e: u64, chain: u64, r: u64) -> u64 {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), r)) {
+            return get(p, k, 3)
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            var got: u64 = NONE
+            if (((rr >> fd) & 1) != 0) {
+                got = gen_decl_in(p, get(p, k, fd), 0, r)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                got = gen_decl_in(p, get(p, k, fd), 1, r)
+            }
+            if (got != NONE) {
+                return got
+            }
+        }
+        if (chain == 0) {
+            return NONE
+        }
+        k = get(p, k, 7)
+    }
+    return NONE
+}
+
+// le type de r dans la fonction (ou le test) cur : un paramètre, une variable ; NONE sinon (scope)
+fn gen_scope_kind(p: ptr<P>, cur: u64, r: u64) -> u64 {
+    if (get(p, cur, 0) == N_FUNCTION) {
+        var pr: u64 = get(p, cur, 4)
+        while (pr != NIL) {
+            if (same_text(p, get(p, pr, 2), r)) {
+                return get(p, pr, 3)
+            }
+            pr = get(p, pr, 7)
+        }
+    }
+    return gen_decl_in(p, get(p, cur, 5), 1, r)
+}
+
+// le texte s[lo..hi] sans ses espaces autour, une référence
+fn gen_trimmed(p: ptr<P>, s: slice<u8>, lo: u64, hi: u64) -> u64 {
+    var a: u64 = lo
+    var b: u64 = hi
+    while (a < b && s[a] == ' ') {
+        a += 1
+    }
+    while (b > a && s[b - 1] == ' ') {
+        b -= 1
+    }
+    var m: u64 = mark(p)
+    for (var i: u64 = a; i < b; i += 1) {
+        put_byte(p, s[i])
+    }
+    return since(p, m)
+}
+
+// generics.function_arg : la closure a donnée au paramètre pr de g, une fonction g__closureN__f
+// (ses paramètres typés par la signature, ses captures après), son corps récrit ; l'indice dans
+// l.cls, NONE si on ne sait pas la faire. packed : le nombre de types | (la fonction en cours << 8)
+fn gen_closure(p: ptr<P>, l: ptr<L>, g: u64, pr: u64, a: u64, tnames: ptr<u64>, args: ptr<u64>, packed: u64) -> u64 {
+    var na: u64 = packed & 255
+    var cur: u64 = packed >> 8
+    var sig: u64 = gen_kind(p, tnames, args, na, get(p, pr, 3))
+    var t: slice<u8> = text_of(p, sig)
+    var kinds: [u64; 8]
+    var nk: u64 = 0
+    var depth: u64 = 0
+    var start: u64 = 3
+    var close: u64 = NONE
+    for (var i: u64 = 3; i < t.len && close == NONE; i += 1) {
+        if (t[i] == '(' || t[i] == '<') {
+            depth += 1
+        } else if ((t[i] == ')' || t[i] == '>') && depth > 0) {
+            depth -= 1
+        } else if ((t[i] == ',' || t[i] == ')') && depth == 0) {
+            if (nk == 8) {
+                return NONE
+            }
+            if (t[i] == ')' && i == start) {
+                close = i                      // fn() : sans paramètre
+            } else {
+                kinds[nk] = gen_trimmed(p, t, start, i)
+                nk += 1
+                start = i + 1
+                if (t[i] == ')') {
+                    close = i
+                }
+            }
+        }
+    }
+    if (close == NONE) {
+        return NONE
+    }
+    var q: u64 = close + 1
+    while (q < t.len && t[q] == ' ') {
+        q += 1
+    }
+    if (q + 2 > t.len || t[q] != '-' || t[q + 1] != '>') {
+        return NONE                            // une closure rend une valeur (l'erreur de generics)
+    }
+    var ret: u64 = gen_trimmed(p, t, q + 2, t.len)
+    if (count(p, get(p, a, 4)) != nk) {
+        return NONE
+    }
+    var ln: u64 = get(p, a, 1)
+    var params: u64 = NIL
+    var c: u64 = get(p, a, 4)
+    for (var i: u64 = 0; i < nk; i += 1) {
+        params = append(p, params, node(p, N_PARAM, ln, get(p, c, 2), kinds[i], 0, 0, 0))
+        c = get(p, c, 7)
+    }
+    c = get(p, a, 6)
+    while (c != NIL) {                         // [k] : son type chez qui appelle, des registres seulement
+        var ck: u64 = gen_scope_kind(p, cur, get(p, c, 2))
+        if (ck == NONE) {
+            return NONE
+        }
+        var cs: slice<u8> = text_of(p, ck)
+        var held: bool = int_bits(p, ck) != 0
+        if (cs.len > 4 && cs[0] == 'p' && cs[1] == 't' && cs[2] == 'r' && cs[3] == '<') {
+            held = 1
+        }
+        if (!held) {
+            return NONE
+        }
+        params = append(p, params, node(p, N_PARAM, ln, get(p, c, 2), ck, 0, 0, 0))
+        c = get(p, c, 7)
+    }
+    var sm: u64 = mark(p)                      // str(Closure) : |x, y| [k] body
+    put_byte(p, '|')
+    c = get(p, a, 4)
+    while (c != NIL) {
+        put_ref(p, get(p, c, 2))
+        if (get(p, c, 7) != NIL) {
+            put_str(p, ", ")
+        }
+        c = get(p, c, 7)
+    }
+    put_str(p, "| ")
+    if (get(p, a, 6) != NIL) {
+        put_byte(p, '[')
+        c = get(p, a, 6)
+        while (c != NIL) {
+            put_ref(p, get(p, c, 2))
+            if (get(p, c, 7) != NIL) {
+                put_str(p, ", ")
+            }
+            c = get(p, c, 7)
+        }
+        put_str(p, "] ")
+    }
+    put_expr(p, get(p, a, 5))
+    var shown: u64 = since(p, sm)
+    var nm: u64 = mark(p)
+    put_ref(p, get(p, g, 2))
+    put_str(p, "__closure")
+    put_number(p, l[0].cls.len + 1)
+    put_str(p, "__")
+    put_ref(p, get(p, pr, 2))
+    var name: u64 = since(p, nm)
+    l[0].gbad = 0
+    var body: u64 = gen_copy(p, l, get(p, a, 5), 0)
+    if (l[0].gbad == 1) {
+        return NONE
+    }
+    var rn: u64 = node(p, N_RETURN, ln, 0, 0, body, 0, 0)
+    var at2: u64 = node(p, N_FATTR, 0, NIL, NIL, NIL, F_CLOSURE, node(p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
+    var f: u64 = node(p, N_FUNCTION, ln, name, ret, params, rn, at2)
+    var idx: u64 = l[0].cls.len
+    vec_push_or_exit(u64, &l[0].cls, &p[0].heap, f)
+    vec_push_or_exit(u64, &l[0].clshown, &p[0].heap, shown)
+    vec_push_or_exit(u64, &l[0].clused, &p[0].heap, 0)
+    vec_push_or_exit(u64, &l[0].clcaps, &p[0].heap, count(p, get(p, a, 6)))
+    gen_walk(p, l, f, rn, 0)                   // rewrite(a.body) : ses appels de génériques, maintenant
+    return idx
+}
+
+// first : seulement les closures de l'appel, faites avant ses autres arguments (function_arg puis
+// rest) et remplacées par leur nom ; sinon l'instance (NONE si on ne sait pas la faire)
+fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64, cur: u64, first: u64) -> u64 {
     var np: u64 = 0
+    var tnames: [u64; 8]                       // les paramètres type, pour les signatures des closures
+    var cargs: [u64; 4]                        // la closure (ou NONE) de chaque fonction comptime
+    var cprm: [u64; 4]
     var pr: u64 = get(p, g, 4)
     var a: u64 = get(p, call, 4)
     var args: [u64; 8]
@@ -2926,14 +3207,31 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
         }
         if (get(p, pr, 4) == 1) {
             var pk: slice<u8> = text_of(p, get(p, pr, 3))
-            if (get(p, a, 0) != N_NAME) {
-                return NONE                    // une closure, un nombre
-            }
-            if (gen_fn_param(p, get(p, pr, 3))) {
-                var callee: u64 = gen_plain(p, l, get(p, a, 2))
-                if (callee == NONE || nfn == 4 || gen_arity(p, get(p, pr, 3)) != count(p, get(p, callee, 4))) {
-                    return NONE                // une closure, une fonction comptime passée (_Passed)
+            if (gen_fn_param(p, get(p, pr, 3)) && nfn < 4 && get(p, a, 0) == N_CLOSURE) {
+                if (first == 0) {
+                    return NONE                // une closure qu'on n'a pas su faire
                 }
+                cargs[nfn] = a                 // faite plus bas, ses types connus
+                cprm[nfn] = pr
+                fns[nfn] = NONE
+                nfn += 1
+            } else if (get(p, a, 0) != N_NAME) {
+                return NONE                    // un nombre
+            } else if (gen_fn_param(p, get(p, pr, 3))) {
+                var callee: u64 = gen_plain(p, l, get(p, a, 2))
+                var ci: u64 = gen_closure_named(p, l, get(p, a, 2))
+                if (nfn == 4) {
+                    return NONE
+                }
+                if (ci != NONE) {              // une closure faite plus haut, ou repassée (_Passed)
+                    if (count(p, get(p, vget(&l[0].cls, ci), 4)) - vget(&l[0].clcaps, ci) != gen_arity(p, get(p, pr, 3))) {
+                        return NONE
+                    }
+                } else if (callee == NONE || gen_arity(p, get(p, pr, 3)) != count(p, get(p, callee, 4))) {
+                    return NONE
+                }
+                cargs[nfn] = a                 // le nœud : son préfixe s'il est repassé
+                cprm[nfn] = pr
                 fns[nfn] = get(p, a, 2)
                 nfn += 1
             } else {
@@ -2946,6 +3244,7 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
                 if (!word_is(pk, "type") && !gen_implements(p, l, get(p, pr, 3), get(p, a, 2))) {
                     return NONE                // l'erreur de generics : T n'implémente pas l'interface
                 }
+                tnames[na] = get(p, pr, 2)
                 args[na] = get(p, a, 2)
                 na += 1
             }
@@ -2957,8 +3256,61 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
     if (a != NIL || na + nfn > 8) {
         return NONE
     }
+    if (first == 1) {                          // function_arg : chaque closure faite, dans l'ordre
+        for (var j: u64 = 0; j < nfn; j += 1) {
+            if (cargs[j] != NONE && get(p, cargs[j], 0) == N_CLOSURE) {
+                var ci: u64 = gen_closure(p, l, g, cprm[j], cargs[j], &tnames[0], &args[0], na | (cur << 8))
+                if (ci != NONE) {              // l'argument devient son nom
+                    var a2: u64 = cargs[j]
+                    set(p, a2, 0, N_NAME)
+                    set(p, a2, 2, get(p, vget(&l[0].cls, ci), 2))
+                    set(p, a2, 3, 0)
+                    set(p, a2, 4, 0)
+                    set(p, a2, 5, 0)
+                    set(p, a2, 6, 0)
+                }
+            }
+        }
+        return NONE
+    }
+    var caps: u64 = NIL                        // les captures d'une closure faite ici, ajoutées à l'appel
+    var made_cl: [u64; 4]
+    var pres: [u64; 4]
+    for (var j: u64 = 0; j < nfn; j += 1) {
+        made_cl[j] = gen_closure_named(p, l, fns[j])
+        pres[j] = gen_alias_pre(p, l, cargs[j])
+        if (made_cl[j] != NONE && vget(&l[0].clcaps, made_cl[j]) != 0) {
+            var cf: u64 = vget(&l[0].cls, made_cl[j])
+            var cp: u64 = get(p, cf, 4)
+            var skip: u64 = count(p, cp) - vget(&l[0].clcaps, made_cl[j])
+            while (cp != NIL) {
+                if (skip > 0) {
+                    skip -= 1
+                } else {
+                    var cm: u64 = mark(p)      // k, ou g__k pour une closure repassée
+                    put_ref(p, pres[j])
+                    put_ref(p, get(p, cp, 2))
+                    var cn: u64 = since(p, cm)
+                    caps = append(p, caps, node(p, N_NAME, get(p, call, 1), cn, 0, 0, 0, 0))
+                }
+                cp = get(p, cp, 7)
+            }
+        }
+    }
     for (var j: u64 = 0; j < nfn; j += 1) {    // generics.instance : les types d'abord, puis les fonctions
         args[na + j] = fns[j]
+        l[0].gfcl[j] = made_cl[j]
+        l[0].gfpre[j] = pres[j]
+        if (made_cl[j] == NONE) {
+            l[0].gfpart[j] = fns[j]
+            l[0].gfshow[j] = fns[j]
+        } else {
+            var pm: u64 = mark(p)              // closure13 : le nom sans g__ ni __f
+            put_str(p, "closure")
+            put_number(p, made_cl[j] + 1)
+            l[0].gfpart[j] = since(p, pm)
+            l[0].gfshow[j] = vget(&l[0].clshown, made_cl[j])
+        }
     }
     var gmod: u64 = NONE
     for (var j: u64 = 0; j < l[0].gfns.len; j += 1) {
@@ -2966,7 +3318,9 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
             gmod = vget(&l[0].gfmod, j)
         }
     }
-    return gen_instance(p, l, g, &args[0], na, nfn, gmod)
+    var made: u64 = gen_instance(p, l, g, &args[0], na, nfn, gmod)
+    l[0].gcaps = caps
+    return made
 }
 
 // Circle.area(p, i) : la méthode écrite Circle__area ; un Type.f inconnu, next(&it) : pas encore
@@ -3017,6 +3371,7 @@ fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
             }
         }
         if (g != NONE) {
+            gen_call(p, l, g, k, cur, 1)       // ses closures d'abord (function_arg), puis le reste
             var keep: u64 = NIL                // les arguments qui ne sont pas des types, récrits d'abord
             var pr: u64 = get(p, g, 4)
             var a: u64 = get(p, k, 4)
@@ -3030,7 +3385,7 @@ fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
                 }
                 a = nx
             }
-            var made: u64 = gen_call(p, l, g, k)
+            var made: u64 = gen_call(p, l, g, k, cur, 0)
             if (made == NONE) {
                 gen_poison(p, l, cur, 3)
             } else {
@@ -3044,6 +3399,13 @@ fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
                     }
                     pr = get(p, pr, 7)
                     a = nx2
+                }
+                var cp: u64 = l[0].gcaps      // les captures des closures : des arguments de plus
+                while (cp != NIL) {
+                    var cn: u64 = get(p, cp, 7)
+                    set(p, cp, 7, NIL)
+                    keep = append(p, keep, cp)
+                    cp = cn
                 }
                 set(p, k, 2, made)
                 set(p, k, 4, keep)
@@ -3130,6 +3492,20 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
         var f: u64 = vget(&l[0].insts, j)
         gen_walk(p, l, f, get(p, f, 5), 1)
     }
+    if (l[0].cls.len > 0) {                    // _in_reductions : les fonctions, les méthodes, les instances
+        for (var j: u64 = f0; j < f1; j += 1) {
+            var f: u64 = vget(&l[0].fns, j)
+            if (!generic_fn(p, f)) {
+                in_reductions(p, l, f)
+            }
+        }
+        for (var j: u64 = 0; j < l[0].mfns.len; j += 1) {
+            in_reductions(p, l, vget(&l[0].mfns, j))
+        }
+        for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
+            in_reductions(p, l, vget(&l[0].insts, j))
+        }
+    }
     // l.fns : les génériques ôtées de chaque vue, les instances au bout de celle du fichier
     var nfns: Vec<u64>
     var nmod: Vec<u64>
@@ -3156,6 +3532,12 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
             for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
                 vec_push_or_exit(u64, &nfns, &p[0].heap, vget(&l[0].insts, j))
                 vec_push_or_exit(u64, &nmod, &p[0].heap, vget(&l[0].imods, j))
+            }
+            for (var j: u64 = 0; j < l[0].cls.len; j += 1) {   // les closures qu'un appel nomme, au bout
+                if (vget(&l[0].clused, j) == 1) {
+                    vec_push_or_exit(u64, &nfns, &p[0].heap, vget(&l[0].cls, j))
+                    vec_push_or_exit(u64, &nmod, &p[0].heap, NONE)
+                }
             }
         }
         at = l[0].f1[i]
@@ -3258,6 +3640,311 @@ fn gen_implements(p: ptr<P>, l: ptr<L>, k: u64, t: u64) -> bool {
         }
     }
     return 0
+}
+
+// --- generics._in_reductions : l'appel d'une closure remplacé par son expression ---------------
+
+// la closure qu'appelle e (un N_FNCALL), son indice ; NONE sinon
+fn rd_closure(p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
+    if (e == NIL || e == NONE || get(p, e, 0) != N_FNCALL) {
+        return NONE
+    }
+    return gen_closure_named(p, l, get(p, e, 2))
+}
+
+// le nœud e devient une copie de x (sa place dans sa liste gardée)
+fn rd_become(p: ptr<P>, l: ptr<L>, e: u64, x: u64) {
+    var c: u64 = gen_copy(p, l, x, 0)
+    for (var fd: u64 = 0; fd < 7; fd += 1) {
+        set(p, e, fd, get(p, c, fd))
+    }
+}
+
+// l'argument du paramètre nommé r (params, args : des listes), ou NONE
+fn rd_arg(p: ptr<P>, params: u64, args: u64, r: u64) -> u64 {
+    var pr: u64 = params
+    var a: u64 = args
+    while (pr != NIL && a != NIL) {
+        if (same_text(p, get(p, pr, 2), r)) {
+            return a
+        }
+        pr = get(p, pr, 7)
+        a = get(p, a, 7)
+    }
+    return NONE
+}
+
+// _argument et les bases k[x] : dans la copie e du corps, chaque paramètre lu dans son argument
+fn rd_subst(p: ptr<P>, l: ptr<L>, e: u64, chain: u64, params: u64, args: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var done: u64 = 0
+        if (kd == N_NAME) {
+            var t: slice<u8> = text_of(p, get(p, k, 2))
+            var dot: u64 = t.len
+            for (var q: u64 = 0; q < t.len; q += 1) {
+                if (t[q] == '.' && dot == t.len) {
+                    dot = q
+                }
+            }
+            var head: u64 = text_ref((get(p, k, 2) >> 24), dot)
+            var a: u64 = rd_arg(p, params, args, head)
+            if (a != NONE && dot == t.len) {
+                rd_become(p, l, k, a)
+            } else if (a != NONE && get(p, a, 0) == N_INDEX) {   // x.due, x un élément : son champ
+                var path: slice<u8> = t[dot + 1..t.len]
+                rd_become(p, l, k, a)
+                var pm: u64 = mark(p)
+                if (get(p, k, 3) != NONE) {
+                    put_ref(p, get(p, k, 3))
+                    put_byte(p, '.')
+                }
+                put_str(p, path)
+                set(p, k, 3, since(p, pm))
+            } else if (a != NONE && get(p, a, 0) == N_NAME) {
+                var path2: slice<u8> = t[dot..t.len]
+                var nm: u64 = mark(p)
+                put_ref(p, get(p, a, 2))
+                put_str(p, path2)
+                set(p, k, 2, since(p, nm))
+            }
+            done = 1
+        }
+        if (kd == N_INDEX) {                   // k[x], k un pointeur capturé : la base renommée
+            var ba: u64 = rd_arg(p, params, args, get(p, k, 2))
+            if (ba != NONE && get(p, ba, 0) == N_NAME) {
+                set(p, k, 2, get(p, ba, 2))
+            }
+        }
+        if (done == 0) {
+            var rr: u64 = gen_roles(kd)
+            if (rr == NONE) {
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0) {
+                    rd_subst(p, l, get(p, k, fd), 0, params, args)
+                } else if (((rr >> (fd + 8)) & 1) != 0) {
+                    rd_subst(p, l, get(p, k, fd), 1, params, args)
+                }
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// written : l'expression de la closure de call, ses paramètres lus dans les arguments (des éléments,
+// des variables, des constantes) ; NONE si un argument est autre chose
+fn rd_written(p: ptr<P>, l: ptr<L>, call: u64) -> u64 {
+    var ci: u64 = rd_closure(p, l, call)
+    if (ci == NONE) {
+        return NONE
+    }
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        var ak: u64 = get(p, a, 0)
+        if (ak != N_INDEX && ak != N_NAME && ak != N_IMM && ak != N_FLOAT) {
+            return NONE
+        }
+        a = get(p, a, 7)
+    }
+    var c: u64 = vget(&l[0].cls, ci)
+    if (count(p, get(p, c, 4)) != count(p, get(p, call, 4))) {
+        return NONE
+    }
+    var value: u64 = gen_copy(p, l, get(p, get(p, c, 5), 4), 0)
+    rd_subst(p, l, value, 0, get(p, c, 4), get(p, call, 4))
+    return value
+}
+
+// le nombre de lectures du nom r dans e
+fn rd_reads(p: ptr<P>, e: u64, chain: u64, r: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME && same_text(p, get(p, k, 2), r)) {
+            n += 1
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                n += rd_reads(p, get(p, k, fd), 0, r)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                n += rd_reads(p, get(p, k, fd), 1, r)
+            }
+        }
+        if (chain == 0) {
+            return n
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+// once : aucun élément donné à un paramètre que la closure lit deux fois (|x| x * x)
+fn rd_once(p: ptr<P>, l: ptr<L>, call: u64) -> bool {
+    var c: u64 = vget(&l[0].cls, rd_closure(p, l, call))
+    var pr: u64 = get(p, c, 4)
+    var a: u64 = get(p, call, 4)
+    while (pr != NIL && a != NIL) {
+        if (get(p, a, 0) == N_INDEX && rd_reads(p, get(p, c, 5), 0, get(p, pr, 2)) > 1) {
+            return 0
+        }
+        pr = get(p, pr, 7)
+        a = get(p, a, 7)
+    }
+    return 1
+}
+
+fn rd_comparison(p: ptr<P>, e: u64) -> bool {
+    if (e == NONE || get(p, e, 0) != N_BINOP) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, get(p, e, 2))
+    return is_comparison_text(t)
+}
+
+// les appels de closures dans e remplacés par leur expression (narrow : u8(...) autour d'un résultat
+// étroit, comme dans le corps d'un for i in) ; après ses parties (map_nodes)
+fn rd_calls(p: ptr<P>, l: ptr<L>, e: u64, chain: u64, narrow: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                rd_calls(p, l, get(p, k, fd), 0, narrow)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                rd_calls(p, l, get(p, k, fd), 1, narrow)
+            }
+        }
+        var ci: u64 = rd_closure(p, l, k)
+        if (ci != NONE) {
+            var v: u64 = rd_written(p, l, k)
+            if (v != NONE) {
+                var ret: u64 = get(p, vget(&l[0].cls, ci), 3)
+                var rb: u64 = int_bits(p, ret)
+                if (narrow == 1 && rb != 0 && rb < 64) {
+                    v = node(p, N_CONVERT, get(p, k, 1), ret, 0, v, 0, 0)
+                }
+                rd_become(p, l, k, v)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// une passe de _in_reductions sur e : 1 réductions, 2 for i in, 3 acc = f(acc, a[i]), 4 if (less(x, y)),
+// 5 select(before(y), ...)
+fn rd_pass(p: ptr<P>, l: ptr<L>, e: u64, chain: u64, which: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                rd_pass(p, l, get(p, k, fd), 0, which)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                rd_pass(p, l, get(p, k, fd), 1, which)
+            }
+        }
+        if (which == 1 && kd == N_RED) {
+            rd_calls(p, l, get(p, get(p, k, 6), 3), 0, 0)
+        } else if (which == 2 && kd == N_FOREACH) {
+            var st: u64 = get(p, k, 6)
+            while (st != NIL) {                 // c[i] = f(a[i]) : l'expression, sans le u8(...)
+                var sop: slice<u8> = ""
+                if (get(p, st, 0) == N_ASSIGN) {
+                    sop = text_of(p, get(p, st, 2))
+                }
+                if (get(p, st, 0) == N_ASSIGN && sop.len == 0 && get(p, get(p, st, 5), 0) == N_FNCALL) {
+                    var v: u64 = rd_written(p, l, get(p, st, 5))
+                    if (v != NONE) {
+                        rd_become(p, l, get(p, st, 5), v)
+                    }
+                }
+                st = get(p, st, 7)
+            }
+            rd_calls(p, l, get(p, k, 6), 1, 1)
+        } else if (which == 3 && kd == N_ASSIGN) {
+            var aop: slice<u8> = text_of(p, get(p, k, 2))
+            var tk: u64 = get(p, get(p, k, 4), 0)
+            var call: u64 = get(p, k, 5)
+            if (aop.len == 0 && (tk == N_NAME || tk == N_INDEX) && rd_closure(p, l, call) != NONE && rd_once(p, l, call)) {
+                var v2: u64 = rd_written(p, l, call)
+                if (v2 != NONE) {
+                    rd_become(p, l, call, v2)
+                }
+            }
+        } else if (which == 4 && kd == N_COND) {
+            var cop: slice<u8> = text_of(p, get(p, k, 2))
+            var call2: u64 = get(p, k, 4)
+            if ((word_is(cop, "!=") || word_is(cop, "==")) && rd_closure(p, l, call2) != NONE && rd_once(p, l, call2)) {
+                var v3: u64 = rd_written(p, l, call2)
+                var rhs: u64 = get(p, k, 5)
+                var r01: u64 = NONE
+                if (get(p, rhs, 0) == N_IMM && get(p, rhs, 3) == 0 && get(p, rhs, 2) <= 1) {
+                    r01 = get(p, rhs, 2)
+                }
+                var holds: u64 = 0             // c != 0, ou c == 1 : la comparaison telle quelle
+                if ((word_is(cop, "!=") && r01 == 0) || (word_is(cop, "==") && r01 == 1)) {
+                    holds = 1
+                }
+                if (r01 != NONE && holds == 1 && rd_comparison(p, v3)) {
+                    set(p, k, 2, get(p, v3, 2))
+                    set(p, k, 3, 0)
+                    set(p, k, 4, get(p, v3, 4))
+                    set(p, k, 5, get(p, v3, 5))
+                }
+            }
+        } else if (which == 5 && kd == N_BINOP) {
+            var bop: slice<u8> = text_of(p, get(p, k, 2))
+            var test: u64 = get(p, k, 4)
+            if (word_is(bop, "select") && get(p, test, 0) == N_BINOP) {
+                var top: slice<u8> = text_of(p, get(p, test, 2))
+                var call3: u64 = get(p, test, 4)
+                var z: u64 = get(p, test, 5)
+                var zero: u64 = 0
+                if (get(p, z, 0) == N_IMM && get(p, z, 2) == 0 && get(p, z, 3) == 0) {
+                    zero = 1
+                }
+                if (word_is(top, "!=") && zero == 1 && rd_closure(p, l, call3) != NONE && rd_once(p, l, call3)) {
+                    var v4: u64 = rd_written(p, l, call3)
+                    if (rd_comparison(p, v4)) {
+                        set(p, v4, 7, get(p, test, 7))
+                        set(p, k, 4, v4)
+                    }
+                }
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn in_reductions(p: ptr<P>, l: ptr<L>, f: u64) {
+    for (var w: u64 = 1; w <= 5; w += 1) {
+        rd_pass(p, l, get(p, f, 5), 1, w)
+    }
 }
 
 // instance="sum(T = u32)" de la fonction f, ou NONE
@@ -15734,6 +16421,7 @@ fn with_globals(p: ptr<P>, f: u64) {
 // Pas encore écrits : une fonction sous @safety où une opération pourrait en être une est refusée.
 
 const F_SAFE_PTR = 1048576     // la fonction vient d'un fichier qui déclare @safety(ptr)
+const F_CLOSURE = 2097152      // une closure (generics) : recopiée à chaque appel, rien à elle (inline.py)
 
 // la ligne dans un bloc unsafe de la fonction (unsafes.inside)
 fn sf_inside(p: ptr<P>, f: u64, ln: u64) -> bool {
@@ -21783,6 +22471,18 @@ struct L {
     mfns: Vec<u64>          // generics._impls : les méthodes de la vue du fichier, renommées Type__f
     mmod: Vec<u64>          // leur module
     mkeys: Vec<u64>         // "u64.hash" de chacune
+    cls: Vec<u64>           // generics : chaque closure, une fonction g__closureN__f (F_CLOSURE)
+    clshown: Vec<u64>       // son texte, |x, y| [k] x * k + y
+    clused: Vec<u64>        // 1 si un appel la nomme (les autres ne restent pas)
+    clcaps: Vec<u64>        // son nombre de captures
+    gfpart: [u64; 4]        // gen_call -> gen_instance : la part du nom de chaque fonction comptime
+    gfshow: [u64; 4]        // son texte dans instance=
+    gfcl: [u64; 4]          // l'indice de sa closure dans cls, ou NONE
+    gcaps: u64              // gen_call -> gen_walk : les captures ajoutées à l'appel (N_NAME), ou NIL
+    gfpre: [u64; 4]         // le préfixe des captures de chaque fonction comptime ("" ou g__)
+    alnode: Vec<u64>        // une closure repassée (N_NAME remplacé) : le nœud...
+    alpre: Vec<u64>         // ...et le préfixe de ses captures (g__k : _Passed)
+    bclosure: u64           // bool_all : la fonction en cours est une closure
     g0: [u64; 64]
     g1: [u64; 64]
     t0: [u64; 64]
@@ -23445,6 +24145,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.mfns)
     vec_init(u64, &ld.mmod)
     vec_init(u64, &ld.mkeys)
+    vec_init(u64, &ld.cls)
+    vec_init(u64, &ld.clshown)
+    vec_init(u64, &ld.clused)
+    vec_init(u64, &ld.clcaps)
+    vec_init(u64, &ld.alnode)
+    vec_init(u64, &ld.alpre)
     vec_init(u64, &ld.gen)
     vec_init(u64, &ld.sps)
     ld.nm = 0
@@ -23588,16 +24294,25 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         prepare(&p, m, j, fns[j])
     }
     copies_all(&p, m)                          // inline.py : après le hoisting, avant views.fold
-    for (var j: u64 = 0; j < fns.len; j += 1) {
+    var nlow: u64 = fns.len                    // les closures (au bout) : recopiées, rien à elles
+    while (nlow > 0 && (il_flags(&p, fns[nlow - 1]) & F_CLOSURE) != 0) {
+        nlow -= 1
+    }
+    for (var j: u64 = 0; j < nlow; j += 1) {
+        if ((il_flags(&p, fns[j]) & F_CLOSURE) != 0) {
+            unsupported("une closure avant d'autres fonctions (generics)")
+        }
+    }
+    for (var j: u64 = 0; j < nlow; j += 1) {
         prepare_views(&p, m, j)
     }
     var rank: u64 = 0
-    for (var j: u64 = 0; j < fns.len; j += 1) {
+    for (var j: u64 = 0; j < nlow; j += 1) {
         order_from(&p, m, j, &rank)
     }
     // les appelées d'abord : l'allocation d'une appelante sait ce qu'elles écrivent (sema)
-    for (var r: u64 = 0; r < fns.len; r += 1) {
-        for (var j: u64 = 0; j < fns.len; j += 1) {
+    for (var r: u64 = 0; r < nlow; r += 1) {
+        for (var j: u64 = 0; j < nlow; j += 1) {
             if (m[0].rank[j] == r) {
                 lower_function(&p, m, j, &w, 0, 0)
             }
@@ -23605,7 +24320,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     stack_check(&p, m, &ld)
     print_warnings(&p, m)
-    for (var j: u64 = 0; j < fns.len; j += 1) {
+    for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
     for (var g: u64 = 0; g < gs.len; g += 1) {

@@ -8490,9 +8490,14 @@ chaque `f(x)` appelle la fonction donnée, et `f` se repasse à une autre géné
 d'interface (`comptime K: Hash`) prend un type qui l'implémente : `K.hash(k)` appelle `u64__hash`, la
 méthode de l'impl, et `u64.hash(a)` s'écrit aussi directement. Les méthodes des impls de la std sont
 renommées `Type__f` (`generics._impls`), dans l'ordre de leur interface, après les fonctions et avant
-les instances. Refusés, dans une fonction atteinte seulement : une interface à paramètres
-(`Iterator<T>`), `next(&it)`, un paramètre comptime numérique, une closure
-donnée à `comptime f`, une slice donnée pour `ptr<T>, u64`,
+les instances. Une closure donnée à `comptime f` devient une fonction `g__closureN__f`, faite avant
+les autres arguments de l'appel ; l'instance est nommée `g__u64_closure1`, avec
+`instance="g(T = u64, f = |x, y| x + y)"`, et chaque `f(x)` est un `inline` de la closure. Ses
+captures `[k]` deviennent des paramètres `f__k` de l'instance, renommés `g__k` quand la closure est
+repassée. `acc = f(acc, a[i])`, `if (less(x, y))` et `select(before(y), ...)` s'écrivent avec son
+expression (`generics._in_reductions`) ; la closure, recopiée, ne laisse pas de fonction. Refusés,
+dans une fonction atteinte seulement : une interface à paramètres (`Iterator<T>`), `next(&it)`, un
+paramètre comptime numérique, une slice donnée pour `ptr<T>, u64`,
 `max(T, xs)`, `T.f(...)`, `@copy` dans le corps d'une générique, une instruction que sa copie ne connaît
 pas encore.
 `@inline` et `inline f(x)` (`inline.py`) : après le hoisting, avant `views.fold`, chaque appel devient
