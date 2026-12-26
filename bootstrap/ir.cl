@@ -8519,6 +8519,14 @@ fn hull(c: ptr<C>, v: u64, lo: ptr<u64>, hi: ptr<u64>) -> bool {
 }
 
 // l'une est une copie de l'autre, écrite là seulement, et l'autre n'est pas écrite pendant qu'elle vit
+// exprs.allocate.same_value : le même type, ou deux pointeurs (var q: ptr<Pt> = ptr<Pt>(p))
+fn same_kinds(p: ptr<P>, a: u64, b: u64) -> bool {
+    if (same_text(p, a, b)) {
+        return 1
+    }
+    return kt_starts(p, a, "ptr<") && kt_starts(p, b, "ptr<")
+}
+
 fn same_value(c: ptr<C>, a: u64, b: u64) -> bool {
     var body: u64 = get(c[0].p, c[0].f, 5)
     for (var turn: u64 = 0; turn < 2; turn += 1) {
@@ -8531,7 +8539,7 @@ fn same_value(c: ptr<C>, a: u64, b: u64) -> bool {
         var last: u64 = NONE
         var all: u64 = 0
         copy_of(c, body, x, &last, &all)
-        if (last != y || !same_text(c[0].p, c[0].vkind[x], c[0].vkind[y])) {
+        if (last != y || !same_kinds(c[0].p, c[0].vkind[x], c[0].vkind[y])) {
             continue                           // une copie d'un autre type n'est pas la même valeur
         }
         var nw: u64 = 0

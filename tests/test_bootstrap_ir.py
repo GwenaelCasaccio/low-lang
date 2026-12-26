@@ -174,7 +174,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     on aarch64 var d = p read as a value has no declaration, d is p (views.aliases); alias_types.cl:
     such an alias reads and writes with its own type, not its root's (ldrb, ldrh); view_signs.cl:
     on x86-64 two reads of one address in one statement share the type of the last (Lowerer.narrow,
-    a dict keyed by the memory operand); views.cl: a
+    a dict keyed by the memory operand); struct_views.cl: a copy of a pointer as a pointer of
+    another type, never written again, shares its register (allocate.same_value); views.cl: a
     pointer naming a place of another, folded into its accesses (views.fold)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
