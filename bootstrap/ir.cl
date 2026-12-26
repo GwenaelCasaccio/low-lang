@@ -2691,6 +2691,183 @@ fn gen_asked(p: ptr<P>, call: u64, names: ptr<u64>, args: ptr<u64>, na: u64, out
     return 1
 }
 
+// le type que la générique d'origine donne au nom x : ses paramètres, puis sa première déclaration
+// (generics._decls, hors des closures), ou NONE
+fn gen_decl_kind(p: ptr<P>, g: u64, x: u64) -> u64 {
+    var pr: u64 = get(p, g, 4)
+    while (pr != NIL) {
+        if (same_text(p, get(p, pr, 2), x)) {
+            return get(p, pr, 3)
+        }
+        pr = get(p, pr, 7)
+    }
+    return gen_first_decl(p, get(p, g, 5), x, 1)
+}
+
+fn gen_first_decl(p: ptr<P>, e: u64, x: u64, chain: u64) -> u64 {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), x)) {
+            return get(p, k, 3)
+        }
+        var rr: u64 = gen_roles(kd)            // une closure : NONE, pas parcourue
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            var got: u64 = NONE
+            if (((rr >> fd) & 1) != 0) {
+                got = gen_first_decl(p, get(p, k, fd), x, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                got = gen_first_decl(p, get(p, k, fd), x, 1)
+            }
+            if (got != NONE) {
+                return got
+            }
+        }
+        if (chain == 0) {
+            return NONE
+        }
+        k = get(p, k, 7)
+    }
+    return NONE
+}
+
+// t sans un ptr< devant ni un > derrière (removeprefix, removesuffix)
+fn gen_unptr(p: ptr<P>, t: u64) -> slice<u8> {
+    var s: slice<u8> = text_of(p, t)
+    if (s.len >= 4 && s[0] == 'p' && s[1] == 't' && s[2] == 'r' && s[3] == '<') {
+        s = s[4..s.len]
+    }
+    if (s.len > 0 && s[s.len - 1] == '>') {
+        s = s[0..s.len - 1]
+    }
+    return s
+}
+
+// generics.one_value : la cible d'un @copy tient dans un registre ; d[i] d'un ptr<T>, d[i].key d'un
+// ptr<Slot<T, V>>, ou une variable de type T, T donné un scalaire (exprs.TYPES, une enum) ou un ptr
+fn gen_one_value(p: ptr<P>, l: ptr<L>, target: u64, names: ptr<u64>, args: ptr<u64>, nt: u64) -> bool {
+    var g: u64 = l[0].gorig
+    var kd: u64 = get(p, target, 0)
+    var base: u64 = NONE
+    if (kd == N_INDEX || kd == N_NAME) {
+        base = get(p, target, 2)
+    }
+    if (base == NONE) {
+        return 0
+    }
+    var dk: u64 = gen_decl_kind(p, g, base)
+    if (dk == NONE) {
+        return 0
+    }
+    var held: slice<u8> = text_of(p, dk)
+    if (kd == N_INDEX) {
+        held = gen_unptr(p, dk)
+    }
+    if (kd == N_INDEX && get(p, target, 3) != NONE) {   // d[i].key : le champ de la struct générique
+        var lt: u64 = 0
+        while (lt < held.len && held[lt] != '<') {
+            lt += 1
+        }
+        var sname: slice<u8> = held[0..lt]
+        var st: u64 = NONE
+        var ss: slice<u64> = vec_slice(u64, &l[0].gen)   // les structs génériques de tous les modules
+        for (var j: u64 = 0; j < ss.len; j += 1) {
+            var sn: slice<u8> = text_of(p, get(p, ss[j], 2))
+            if (get(p, ss[j], 5) != NIL && word_is(sn, sname)) {
+                st = ss[j]
+            }
+        }
+        if (st == NONE) {
+            return 0
+        }
+        var fk: u64 = NONE                     // le type écrit du champ
+        var fl: u64 = get(p, st, 4)
+        while (fl != NIL) {
+            if (same_text(p, get(p, fl, 2), get(p, target, 3))) {
+                fk = get(p, fl, 3)
+            }
+            fl = get(p, fl, 7)
+        }
+        if (fk == NONE || lt >= held.len) {
+            return 0
+        }
+        var rest: slice<u8> = held[lt + 1..held.len]   // "K, V>" : les arguments, dans l'ordre
+        if (rest.len > 0 && rest[rest.len - 1] == '>') {
+            rest = rest[0..rest.len - 1]
+        }
+        var fks: slice<u8> = text_of(p, fk)
+        var tp: u64 = get(p, st, 5)
+        var at: u64 = 0
+        var found: bool = 0
+        while (tp != NIL) {
+            var e0: u64 = at
+            while (e0 < rest.len && rest[e0] != ',') {
+                e0 += 1
+            }
+            var tps: slice<u8> = text_of(p, get(p, tp, 2))
+            if (!found && word_is(fks, tps)) {
+                held = rest[at..e0]
+                found = 1
+            }
+            at = e0 + 2                        // ", "
+            if (at > rest.len) {
+                at = rest.len
+            }
+            tp = get(p, tp, 7)
+        }
+        if (!found) {
+            return 0
+        }
+    }
+    for (var j: u64 = 0; j < nt; j += 1) {     // given = mapping.get(held)
+        var tn: slice<u8> = text_of(p, names[j])
+        if (word_is(held, tn)) {
+            return gen_scalar(p, l, args[j])
+        }
+    }
+    return 0
+}
+
+// exprs.TYPES (entiers, bool, flottants, vecteurs), une enum, ou un ptr<...>
+fn gen_scalar(p: ptr<P>, l: ptr<L>, t: u64) -> bool {
+    var s: slice<u8> = text_of(p, t)
+    if (ptr_elem(p, t) != NONE) {
+        return 1
+    }
+    if (s.len > 3 && s[0] == 'f' && s[1] == 'n' && s[2] == '(') {
+        return 0
+    }
+    if (int_bits(p, t) != 0 || word_is(s, "f32") || word_is(s, "f64")) {
+        return 1
+    }
+    var xs: u64 = 0                            // f32x8, u8x16 : un vecteur
+    for (var j: u64 = 1; j < s.len; j += 1) {
+        if (s[j] == 'x') {
+            xs = j
+        }
+    }
+    if (xs > 1 && xs + 1 < s.len && (s[0] == 'f' || s[0] == 'u' || s[0] == 'i')) {
+        var digits: bool = 1
+        for (var j: u64 = 1; j < s.len; j += 1) {
+            if (j != xs && (s[j] < '0' || s[j] > '9')) {
+                digits = 0
+            }
+        }
+        if (digits) {
+            return 1
+        }
+    }
+    for (var j: u64 = 0; j < l[0].ens.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].ens, j), 2), t)) {
+            return 1
+        }
+    }
+    return 0
+}
+
 // generics._substituted sur la copie e (en place) : les types, T(x), size_of(T) ; l.gbad sur ce
 // qu'on ne fait pas encore (T.f(...) d'une interface, @copy)
 fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u64) {
@@ -2706,8 +2883,10 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
             set(p, k, 5, gen_kind(p, names, args, nt, get(p, k, 5)))
         } else if (kd == N_ASSIGN) {
             var aop: slice<u8> = text_of(p, get(p, k, 2))
-            if (word_is(aop, "copy")) {
-                l[0].gbad = 1
+            if (word_is(aop, "copy") && gen_one_value(p, l, get(p, k, 4), names, args, nt)) {
+                set(p, k, 2, word_ref(p, ""))  // @copy d[i] = x, T un scalaire : une affectation simple
+            } else if (word_is(aop, "copy")) {
+                l[0].gbad = 1                  // une struct copiée exprès : pas encore
             }
         } else if (kd == N_NAME) {
             var at: u64 = gen_index(p, names, na, get(p, k, 2))
@@ -2917,6 +3096,7 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
         }
     }
     var body: u64 = gen_copy(p, l, get(p, g, 5), 1)
+    l[0].gorig = g
     var c: u64 = body
     while (c != NIL) {
         gen_sub(p, l, c, &names[0], args, nn)
@@ -22773,6 +22953,7 @@ struct L {
     gbad: u64
     gtypes: u64                                // generics : combien de names sont des types
     gkm: u64                                   // la vue du fichier (generics : ses fonctions)
+    gorig: u64                                 // la générique dont gen_sub récrit la copie (one_value)
 }
 
 fn has_text(p: ptr<P>, v: ptr<Vec<u64>>, r: u64) -> bool {

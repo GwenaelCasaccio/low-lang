@@ -126,6 +126,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     closures.cl: a closure given to comptime f, a function g__closureN__f made before the other arguments,
     the instance g__u64_closure1 showing its text, its captures parameters f__k (g__k once passed on),
     acc = f(acc, a[i]) and if (less(x, y)) written with its expression (_in_reductions), no function left;
+    generic_copies.cl: @copy in a generic, a plain assignment in the instance when T is given an integer or a
+    pointer (generics.one_value: d[i] of a ptr<T>, a variable of type T, c[0].lo of a ptr<Cell<A, B>>);
     wide_compares.cl: a constant cmp cannot take loaded into a register, the condition rewritten with it
     (its text, a narrow element then loaded), a 64-bit element compared in place against it;
     chains.cl: pointer elements read and written, p[i].next[j].x with each link loaded into a variable;
@@ -323,7 +325,8 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     constant shift counts written in the copy (a rotation), noinline f(x) left a call, and std.int's
     generic @inline rotl(u64, x, 7); bounds.cl: comptime K: Hash, an interface bound, K.hash(k) calling
     u64__hash, u64.hash(a) written directly, the std's impl methods renamed Type__f (generics._impls) in the
-    order of their interface, after the functions and before the instances."""
+    order of their interface, after the functions and before the instances; copies.cl: std.array's @copy
+    d[n] = x a plain store in vec_push_reserved__u64, __u32 and __ptr<u8>."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
