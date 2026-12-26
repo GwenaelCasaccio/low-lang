@@ -7583,8 +7583,7 @@ fn place_memory(c: ptr<C>) {
     }
     for (var a: u64 = 0; a < c[0].nla; a += 1) {
         if (c[0].frame == 0) {                 // la red zone : sous rsp
-            var rz: u64 = int_bits(c[0].p, c[0].lelem[a]) >> 3   // l'appel à part (le compilateur aarch64 : #792)
-            c[0].lat[a] = 0 - (c[0].lat[a] + rz * c[0].lcount[a])
+            c[0].lat[a] = 0 - (c[0].lat[a] + (int_bits(c[0].p, c[0].lelem[a]) >> 3) * c[0].lcount[a])
         }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -17132,11 +17131,12 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         return a_val(ra, dest)
     }
     if (get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_INDEX) {  // &p[i] : l'adresse elle-même (aarch64.lea)
-        var held: [u64; 3]
+        var held: [u64; 4]
         var at: u64 = a_address(c, get(p, e, 4), &held[0], 1)
         a_release(c, held[0])
         a_release(c, held[1])
         a_release(c, held[2])
+        a_release(c, held[3])
         var ro: u64 = a_dest(c, dest)
         var ab: u64 = get(p, at, 2)
         if (get(p, at, 5) != NONE) {
@@ -17372,6 +17372,7 @@ fn a_call(c: ptr<C>, call: u64) {
         set(p, lab, 3, 1)                      // un symbole C : (LabelOp "f" 1)
     }
     a_emit(c, "bl", lab)
+    a_forget(c, NONE)                          // une adresse gardée par les arguments : x9-x15, écrits par l'appel (#792)
 }
 
 fn a_mnemonic(c: ptr<C>, op: u64) -> slice<u8> {
@@ -18306,6 +18307,7 @@ fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>, acc: u64) -> u64 {
     held[0] = base
     held[1] = A_ZR
     held[2] = A_ZR
+    held[3] = A_ZR
     var ix: u64 = get(p, idx, 4)
     if (is_kind(p, ix, N_IMM)) {
         var v: u64 = get(p, ix, 2)
@@ -18347,7 +18349,7 @@ fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>, acc: u64) -> u64 {
     if (keyed) {                               // a[i + 4] après a[i] : la même base + i * 4
         for (var j: u64 = 0; j < c[0].nak; j += 1) {
             if (same_text(p, c[0].akb[j], get(p, idx, 2)) && same_text(p, c[0].aki[j], get(p, ix, 2)) && c[0].aks[j] == size) {
-                return node(p, O_MEM, 0, c[0].akr[j], offset, 0, NONE, 1)
+                return a_reach(c, c[0].akr[j], offset, access, held)
             }
         }
     }
@@ -18370,21 +18372,45 @@ fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>, acc: u64) -> u64 {
             c[0].aks[c[0].nak] = size
             c[0].akr[c[0].nak] = addr
             c[0].nak += 1
-            return node(p, O_MEM, 0, addr, offset, 0, NONE, 1)
+            return a_reach(c, addr, offset, access, held)
         }
     } else {
         a_constant(c, size, A_X16)
         a_emit4(c, "madd", a_reg(c, addr), a_reg(c, i2 & 0xFFFF), a_reg(c, A_X16), a_reg(c, base & 0xFFFF))
     }
     held[2] = addr | A_T
-    return node(p, O_MEM, 0, addr, offset, 0, NONE, 1)
+    return a_reach(c, addr, offset, access, held)
+}
+
+// [reg, #offset] quand une instruction le tient (ldr : 0 à 4095 accès, ldur : -256 à 255) ; sinon
+// l'adresse dans un registre à elle, add puis [x11] (un champ au-delà de 32 Kio, #794 ; aarch64._reach)
+fn a_reach(c: ptr<C>, reg: u64, offset: u64, access: u64, held: ptr<u64>) -> u64 {
+    var p: ptr<P> = c[0].p
+    if ((offset >> 63) == 0 && (offset < 256 || (offset < 4096 * access && (offset & (access - 1)) == 0))) {
+        return node(p, O_MEM, 0, reg, offset, 0, NONE, 1)
+    }
+    if ((offset >> 63) != 0) {
+        if (0 - offset <= 256) {
+            return node(p, O_MEM, 0, reg, offset, 0, NONE, 1)
+        }
+        unsupported("un déplacement négatif au-delà de -256 (add #-n)")
+    }
+    var far: u64 = a_temp(c)
+    if (offset > 4095 && (offset & 4095) != 0) {   // 12 bits, ou 12 bits décalés de 12 (aarch64.emit)
+        a_emit3(c, "add", a_reg(c, far), a_reg(c, reg), a_imm(c, offset & (0 - 4096)))
+        a_emit3(c, "add", a_reg(c, far), a_reg(c, far), a_imm(c, offset & 4095))
+    } else {
+        a_emit3(c, "add", a_reg(c, far), a_reg(c, reg), a_imm(c, offset))
+    }
+    held[3] = far | A_T
+    return node(p, O_MEM, 0, far, 0, 0, NONE, 1)
 }
 
 // p[i] dans dest, étendu à 64 bits par la lecture elle-même (aarch64.load)
 fn a_load(c: ptr<C>, idx: u64, dest: u64) {
     var p: ptr<P> = c[0].p
     var t: u64 = index_elem(c, idx)
-    var held: [u64; 3]
+    var held: [u64; 4]
     var at: u64 = a_address(c, idx, &held[0], 0)
     var size: u64 = int_bits(p, t) / 8
     var sgn: bool = a_signed(c, t)
@@ -18412,6 +18438,7 @@ fn a_load(c: ptr<C>, idx: u64, dest: u64) {
     a_release(c, held[0])
     a_release(c, held[1])
     a_release(c, held[2])
+    a_release(c, held[3])
 }
 
 // p[i] = e : la valeur, puis l'adresse, str / strb / strh (aarch64.store_index)
@@ -18419,7 +18446,7 @@ fn a_store_index(c: ptr<C>, idx: u64, e: u64) {
     var p: ptr<P> = c[0].p
     var t: u64 = index_elem(c, idx)
     var v: u64 = a_value(c, e, t, NONE)
-    var held: [u64; 3]
+    var held: [u64; 4]
     var at: u64 = a_address(c, idx, &held[0], 0)
     var size: u64 = int_bits(p, t) / 8
     if (size == 8) {
@@ -18437,6 +18464,7 @@ fn a_store_index(c: ptr<C>, idx: u64, e: u64) {
     a_release(c, held[0])
     a_release(c, held[1])
     a_release(c, held[2])
+    a_release(c, held[3])
 }
 
 fn a_store(c: ptr<C>, v: u64, e: u64) {
@@ -18579,7 +18607,7 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
             unsupported("le résultat d'une opération atomique dans une variable qui n'est pas u64 / i64")
         }
     }
-    var held: [u64; 3]
+    var held: [u64; 4]
     var at: u64 = a_address(c, cell, &held[0], 1)
     var addr: u64 = NONE
     if (get(p, at, 5) == NONE && get(p, at, 3) == 0) {   // déjà dans un registre : [x9]
@@ -18599,9 +18627,11 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
         a_release(c, held[0])
         a_release(c, held[1])
         a_release(c, held[2])
+        a_release(c, held[3])
         held[0] = A_ZR
         held[1] = A_ZR
         held[2] = A_ZR
+        held[3] = A_ZR
         var sum: u64 = a_temp(c)
         addr = sum | A_T
         if (get(p, at, 5) != NONE) {
@@ -18668,6 +18698,7 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
     a_release(c, held[0])
     a_release(c, held[1])
     a_release(c, held[2])
+    a_release(c, held[3])
     for (var k: u64 = 0; k < nv; k += 1) {
         a_release(c, vals[k])
     }
