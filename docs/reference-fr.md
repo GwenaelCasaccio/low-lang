@@ -8662,6 +8662,8 @@ lecture pèse comme dans Python (8 par boucle, `taken` ou 1/2 par branche, 1/n p
 passe par son adresse : lue en place, recopiée à l'entrée si la fonction l'écrit ; rendue, elle est
 écrite par `ret_out`, premier paramètre caché (`var m: S = f(a)` devient `f(&m, a)`). Un résultat
 struct en argument d'un autre appel, une union en mémoire : la fonction est refusée si elle est atteinte.
+`@same_as(ref)` est vérifié comme `sema.check_same_as` (mêmes types de paramètres, même résultat),
+`@align_loops(N)` donne `loop_align=N` sur x86-64.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

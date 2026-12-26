@@ -188,7 +188,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     and p[i] = s, s.d[i] a chain; struct_loops.cl: its fields in variables in a loop (fields.promote),
     stored before a call given &s, reloaded after (struct_branches.cl: weighed through @branch(taken) and
     match arms, f64 as in Python); struct_calls.cl: structs passed by address, read in
-    place or copied on entry when written, returned through ret_out (structcalls.rewrite)."""
+    place or copied on entry when written, returned through ret_out (structcalls.rewrite); same_as.cl:
+    @same_as(ref) checked like sema.check_same_as, @align_loops(32) dumped as loop_align=32 (x86-64)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

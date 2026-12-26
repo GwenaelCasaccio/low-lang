@@ -17153,11 +17153,65 @@ fn plain_attrs(p: ptr<P>, a: u64) -> bool {
     if (get(p, a, 4) != NIL || flags != 0) {
         return 0
     }
-    var more: u64 = get(p, a, 6)
-    if (get(p, more, 2) != NONE || get(p, more, 3) != NONE) {
-        return 0
-    }
+    var more: u64 = get(p, a, 6)                // @align_loops, @same_as (same_as_all) : acceptés
     return get(p, more, 5) == NIL
+}
+
+// sema.check_same_as : @same_as(ref), ref une fonction du programme aux mêmes paramètres (types, dans
+// l'ordre) et au même résultat ; sinon l'erreur de Python, refusée (les paramètres en registres aussi)
+fn same_as_all(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var a: u64 = get(p, f, 6)
+        if (a == NIL || a == 0 || get(p, a, 6) == NIL || get(p, a, 6) == 0 || get(p, get(p, a, 6), 3) == NONE) {
+            continue
+        }
+        var rn: u64 = get(p, get(p, a, 6), 3)
+        var ref: u64 = NONE
+        for (var k: u64 = 0; k < l[0].fns.len; k += 1) {
+            if (same_text(p, get(p, vget(&l[0].fns, k), 2), rn)) {
+                ref = vget(&l[0].fns, k)
+            }
+        }
+        if (ref == NONE || ref == f) {
+            unsupported("@same_as : une fonction de référence absente (une erreur pour Python)")
+        }
+        var x: u64 = get(p, f, 4)
+        var y: u64 = get(p, ref, 4)
+        while (x != NIL && y != NIL) {
+            if (!same_text(p, get(p, x, 3), get(p, y, 3)) || int_bits(p, get(p, x, 3)) == 0) {
+                unsupported("@same_as : des paramètres d'autres types, ou en registres")
+            }
+            x = get(p, x, 7)
+            y = get(p, y, 7)
+        }
+        var rf: u64 = get(p, f, 3)
+        var rr: u64 = get(p, ref, 3)
+        var differ: u64 = 0
+        if (rf == NONE || rr == NONE) {
+            if (rf != rr) {
+                differ = 1
+            }
+        } else if (!same_text(p, rf, rr)) {
+            differ = 1
+        }
+        if (x != NIL || y != NIL || differ == 1) {
+            unsupported("@same_as : une autre signature (une erreur pour Python)")
+        }
+    }
+}
+
+// loop_align=N : @align_loops(N), N autre que 16 (x86-64 seulement : sema.py, pas aarch64.py)
+fn fn_loop_align(p: ptr<P>, w: ptr<Writer>, f: u64) {
+    var a: u64 = get(p, f, 6)
+    if (a == NIL || a == 0 || get(p, a, 6) == NIL || get(p, a, 6) == 0) {
+        return
+    }
+    var n: u64 = get(p, get(p, a, 6), 2)
+    if (n != NONE && n != 0 && n != 16) {
+        write_str(w, " loop_align=")
+        signed_out(w, n)
+    }
 }
 
 // --- comptime._literals : "texte" dans une expression, un tableau const anonyme .LstrN (ses octets,
@@ -19989,6 +20043,7 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     write_str(w, "]) body=")
     dump_nodes(p, w, ir)
     dump_tables(c, w)
+    fn_loop_align(p, w, m[0].fnode[me])
     fn_module(p, w, m[0].fmod[me])
     fn_instance(p, w, m[0].x[0].finst[me])
     write_str(w, ")\n")
@@ -31320,6 +31375,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     retype_all(&p, &ld)
     regunions_all(&p, &ld)                     // regunions.rewrite : Option, Result en registres
     structvars_all(&p, &ld)                    // structvars.by_value : var it: Item -> [Item; 1]
+    same_as_all(&p, &ld)                       // sema.check_same_as
     p.path = slice(name, len)
     p.src = slice(src, u64(n))
     p.tk = main_tk
