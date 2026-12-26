@@ -20421,9 +20421,6 @@ fn il_wanted(p: ptr<P>, m: ptr<M>, call: u64) -> u64 {
         if (il_has(p, get(p, f, 5), 1, N_ATOMIC + 1000)) {
             unsupported("inline d'une fonction à tableaux sur la pile (une erreur pour inline.py)")
         }
-        if (md == 3) {
-            unsupported("return tail d'une fonction @inline (inline.py, tailcall.py : pas encore)")
-        }
         return j
     }
     return NONE
@@ -20705,7 +20702,8 @@ fn il_join(p: ptr<P>, a: u64, b: u64) -> u64 {
 fn il_received(p: ptr<P>, st: u64, sink: u64) -> u64 {
     var v: u64 = get(p, st, 4)
     if (v != NIL && get(p, v, 0) == N_FNCALL && il_mode(p, v) == 3) {
-        unsupported("@inline : return tail dans le corps copié (pas encore)")
+        v = copy_node(p, v)                    // recopié, un appel comme un autre : plus marqué tail
+        set(p, v, 3, 0)
     }
     if (sink == NIL) {
         if (v != NIL && get(p, v, 0) == N_FNCALL) {
@@ -21093,6 +21091,62 @@ fn il_typed(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64, call: u64, line: 
     return il_join(p, unread, il_join(p, params, tl))
 }
 
+// _jumps_on : f finit par des appels tail que sa copie, dernier acte de l'appelant c, peut faire aussi :
+// le même résultat, aucun argument sur la pile (MOST_IN_REGISTERS : 6)
+fn il_jumps_on(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64) -> bool {
+    var f: u64 = m[0].fnode[j]
+    var cf: u64 = m[0].fnode[c]
+    if (get(p, f, 3) == NONE || get(p, cf, 3) == NONE) {
+        if (get(p, f, 3) != get(p, cf, 3)) {
+            return 0
+        }
+    } else if (!same_text(p, get(p, f, 3), get(p, cf, 3))) {
+        return 0
+    }
+    var tails: u64 = 0
+    if (!il_tails_fit(p, il_own(p, m, st, j), 1, &tails)) {
+        return 0
+    }
+    return tails > 0
+}
+
+// les return tail g(y) de e : comptés ; 0 si l'un a plus de 6 arguments
+fn il_tails_fit(p: ptr<P>, e: u64, chain: u64, tails: ptr<u64>) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_RETURN) {
+            var v: u64 = get(p, k, 4)
+            if (v != NIL && get(p, v, 0) == N_FNCALL && il_mode(p, v) == 3) {
+                tails[0] += 1
+                if (count(p, get(p, v, 4)) > 6) {
+                    return 0
+                }
+            }
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (!il_tails_fit(p, get(p, k, fd), 0, tails)) {
+                    return 0
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (!il_tails_fit(p, get(p, k, fd), 1, tails)) {
+                    return 0
+                }
+            }
+        }
+        if (chain == 0) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 1
+}
+
 // _results : la variable f.r.3 qui reçoit le résultat ; sink la nomme
 fn il_results(p: ptr<P>, st: ptr<IS>, c: u64, f: u64, line: u64, sink: ptr<u64>) -> u64 {
     var ret: u64 = get(p, f, 3)
@@ -21140,6 +21194,9 @@ fn il_statement(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, k: u64) -> u64 {
         }
         if (kd == N_CALLSTMT) {
             return il_typed(p, m, st, c, j, call, line, NIL)
+        }
+        if (kd == N_RETURN && il_mode(p, call) == 3 && il_jumps_on(p, m, st, c, j)) {
+            return il_typed(p, m, st, c, j, call, line, NONE)   // ses return tail g(y) gardés tels quels
         }
         if (kd == N_RETURN) {
             var f: u64 = m[0].fnode[j]

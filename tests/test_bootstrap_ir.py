@@ -179,7 +179,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     on x86-64 two reads of one address in one statement share the type of the last (Lowerer.narrow,
     a dict keyed by the memory operand); struct_views.cl: a copy of a pointer as a pointer of
     another type, never written again, shares its register (allocate.same_value); views.cl: a
-    pointer naming a place of another, folded into its accesses (views.fold)."""
+    pointer naming a place of another, folded into its accesses (views.fold); inline_tails.cl: an
+    @inline function ending in return tail g(y), copied as plain calls, or kept as tail calls when
+    its copy is the caller's last act (inline._jumps_on)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
