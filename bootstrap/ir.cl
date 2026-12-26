@@ -5432,6 +5432,15 @@ fn fd_calls(p: ptr<P>, e: u64, chain: u64) -> bool {
     return 0
 }
 
+// overflow(wrap) { } : le mode par défaut (sema : fn.overflow), seul accepté ; check, bounds : pas encore
+fn wrap_mode(p: ptr<P>, k: u64) {
+    var wt: slice<u8> = text_of(p, get(p, k, 2))
+    var mt: slice<u8> = text_of(p, get(p, k, 3))
+    if (!word_is(wt, "OverflowMode") || (!word_is(mt, "wrap") && !word_is(mt, "end"))) {
+        unsupported("un mode overflow(check) ou bounds(...)")
+    }
+}
+
 // un mode @overflow quelque part (views.fold n'y touche pas)
 fn fd_overflow(p: ptr<P>, e: u64, chain: u64) -> bool {
     var k: u64 = e
@@ -6854,6 +6863,8 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
                 unsupported("un goto sur un appel")
             }
             set(p, k, 4, gv)
+        } else if (kd == N_MODE) {
+            wrap_mode(p, k)
         } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_INSTR && kd != N_LABEL) {
             unsupported("une instruction hors du premier jalon")
         }
@@ -8138,7 +8149,7 @@ fn visit(c: ptr<C>, head: u64) {
             }
         } else if (kd == N_GOTO) {             // sans durées de vie ensuite (nolive)
             touch(c, at, reads(c, get(p, k, 4)), 0)
-        } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_LABEL) {
+        } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_LABEL && kd != N_MODE) {
             unsupported("une instruction hors du premier jalon")
         }
         c[0].npos += 1
@@ -14227,6 +14238,8 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         got = ir_label(c, user_label(c, get(p, k, 2)))
     } else if (kd == N_LOOP) {
         got = lower_loop(c, k)
+    } else if (kd == N_MODE) {
+        got = NIL                              // overflow(wrap) { } : le mode par défaut, aucune instruction
     } else {
         got = lower_break(c, k)
     }
@@ -17120,7 +17133,14 @@ fn safety_check(p: ptr<P>, m: ptr<M>, f: u64) {
 }
 
 fn ends(p: ptr<P>, head: u64) -> bool {
-    var last: u64 = last_of(p, head)
+    var last: u64 = NIL                        // la dernière avant les fins de mode (sema._ends)
+    var k: u64 = head
+    while (k != NIL) {
+        if (get(p, k, 0) != N_MODE) {
+            last = k
+        }
+        k = get(p, k, 7)
+    }
     return last != NIL && get(p, last, 0) == N_RETURN
 }
 
@@ -21494,6 +21514,13 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
         put_str(p, "continue")
     } else if (kd == N_CALLSTMT) {
         put_expr(p, get(p, st, 4))
+    } else if (kd == N_MODE) {                 // repr(OverflowMode) : str() d'une dataclass
+        put_ref(p, get(p, st, 2))
+        put_str(p, "(mode='")
+        put_ref(p, get(p, st, 3))
+        put_str(p, "', line=")
+        put_number(p, get(p, st, 1))
+        put_byte(p, ')')
     }
     return since(p, m)
 }
@@ -22164,6 +22191,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_goto(c, st)
     } else if (kd == N_CALLSTMT) {
         a_call(c, get(p, st, 4))
+    } else if (kd == N_MODE) {
+        return                                 // overflow(wrap) { } : aucune instruction
     } else if (kd == N_BREAK || kd == N_CONTINUE) {
         if (c[0].depth == 0) {
             unsupported("break hors d'une boucle")
