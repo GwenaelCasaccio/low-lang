@@ -8565,8 +8565,10 @@ d'après, sans rien qui écrive les drapeaux entre, leur laisse le saut (`jae`, 
 disparaît quand plus rien ne le lit ; un côté que `cmp` ne prend pas est d'abord rangé dans une
 variable (`conditions.compared`). `if (f(x))` d'une fonction bool : l'appel dans un bool `__c`,
 puis `__c != 0`. `lo & hi` (`|`, `^`) de deux bool, et `bool(e)` : `e` dans son type, jamais
-normalisé. `ok = cas(...)` : voir les opérations atomiques. Refusés : un autre calcul sur un
-bool, un type qui en contient un (`ptr<bool>`, un champ, une globale).
+normalisé. `u64(c)` (`i32(d)`, `u8(c)`) : l'octet du bool, 0 ou 1, étendu comme celui d'un `u8`,
+ce qui permet `edge += u64(c)` de `std.sort`. `ok = cas(...)` : voir les opérations atomiques.
+Refusés : un autre calcul sur un bool, un type qui en contient un (`ptr<bool>`, un champ, une
+globale).
 Après les imports, `p` ne tenait que le dernier module lu : il reprend le fichier et ses imports
 fusionnés (`merged_view`) avant les passes (`comptime if`, bool, `?ptr`), qui voient ainsi toutes
 les fonctions et nomment le fichier dans leurs erreurs.

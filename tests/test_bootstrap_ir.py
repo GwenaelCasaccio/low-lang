@@ -144,6 +144,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     bools.cl: bool variables, parameters and results, like a u8 (never extended on aarch64);
     bool_flags.cl: b = x < y (setcc, cset), then boolflags.reuse: the test right after takes the flags;
     bool_values.cl: if (f(x)) of a bool function (hoisted into a bool), lo & hi, bool(e) never normalized;
+    bool_converted.cl: a bool in arithmetic through its conversion (u64(c), i32(d)), its byte zero-extended
+    like a u8's; a chain p[i].next[j] read in a function with bools;
     imported_passes.cl: a file with imports, its comptime if decided and its bools checked;
     strings.cl: "texte" in the functions of the file and its imports, a const array .LstrN each
     (comptime._literals), even in a function never reached (mods/texts.cl);
