@@ -7246,15 +7246,27 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
     } else if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
         count_names(c, get(p, e, 4), w)
         count_names(c, get(p, e, 5), w)
-    } else if (kd == N_NOT || kd == N_CONVERT) {
-        count_names(c, get(p, e, 4), w)
+    } else if (kd == N_NOT || kd == N_CONVERT || kd == N_REF || kd == N_BUILTIN) {
+        count_names(c, get(p, e, 4), w)        // &p[i], hsum(v) : ce qu'ils lisent (exprs._names)
     } else if (kd == N_INDEX) {
         var bv: u64 = vindex(c, get(p, e, 2))
         if (bv != NONE) {
             c[0].weight[bv] += w
         }
         count_names(c, get(p, e, 4), w)
-    } else if (kd == N_FNCALL || kd == N_ATOMIC) {
+    } else if (kd == N_MASKED) {               // masked(a[i], on) : le masque, puis le lieu
+        var mv: u64 = vindex(c, get(p, e, 2))
+        if (mv != NONE) {
+            c[0].weight[mv] += w
+        }
+        count_names(c, get(p, e, 4), w)
+    } else if (kd == N_FNCALL || kd == N_ATOMIC || kd == N_VALUES) {
+        if (kd == N_FNCALL) {                  // un appel indirect lit la variable qui tient l'adresse
+            var fv: u64 = vindex(c, get(p, e, 2))
+            if (fv != NONE) {
+                c[0].weight[fv] += w
+            }
+        }
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             count_names(c, a, w)
@@ -10907,7 +10919,7 @@ fn lower_loop(c: ptr<C>, st: u64) -> u64 {
         var back: u64 = node(p, O_LABEL, 0, label, 0, 0, 0, 0)
         body = append(p, body, node(p, I_INSTR, at, word_ref(p, "jmp"), word_ref(p, "jmp <début de boucle>"), back, NONE, P_NONE))
         check_expects(p, st)
-        var forever: u64 = node(p, I_LOOP, get(p, st, 1), label, 0, body, loop_expects(p, st), 0)
+        var forever: u64 = node(p, I_LOOP, get(p, st, 1), label, loop_role(p, st), body, loop_expects(p, st), 0)
         if (c[0].lend[d] == 1) {
             set(p, forever, 7, ir_label(c, label_ref(c, "end", k)))
         }
@@ -10932,7 +10944,7 @@ fn lower_loop(c: ptr<C>, st: u64) -> u64 {
         }
     }
     check_expects(p, st)
-    var out: u64 = node(p, I_LOOP, get(p, st, 1), label, 0, body, loop_expects(p, st), 0)
+    var out: u64 = node(p, I_LOOP, get(p, st, 1), label, loop_role(p, st), body, loop_expects(p, st), 0)
     if (c[0].lend[d] == 1 || get(p, cond, 0) == N_BOOLOP) {
         set(p, out, 7, ir_label(c, end_label))
     }
@@ -10990,6 +11002,7 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
     var o: slice<u8> = text_of(p, op)
     if (is_kind(p, value, N_ATOMIC)) {
         lower_atomic(c, target, o, value)
+        section_mark(c, value)
         return c[0].out
     }
     if (is_kind(p, target, N_INDEX)) {
@@ -11082,7 +11095,9 @@ fn x_cas(c: ptr<C>, cell: u64, result: u64) {
         } else {
             dest = temp(c)
         }
-        raw1(c, "sete", reg_op(p, dest, 8))
+        var low: u64 = reg_op(p, dest, 8)
+        set(p, low, 4, 1)                      // overflow_flag : fn.defined.add (setcc garde le reste, movzx le jette)
+        raw1(c, "sete", low)
         raw2(c, "movzx", reg_op(p, dest, 32), reg_op(p, dest, 8))
         if (!is_kind(p, home, N_NAME)) {
             var hm: u64 = operand(c, home)
@@ -11129,6 +11144,65 @@ fn atomic_value_store(c: ptr<C>, mn: slice<u8>, mem: u64, value: u64) {
     }
 }
 
+// le rôle d'une boucle engendrée (lock(m[i]) { } : "prise du verrou"...), 0 sinon ; IrLoop.role
+fn loop_role(p: ptr<P>, st: u64) -> u64 {
+    if (get(p, st, 0) != N_LOOP) {
+        return 0
+    }
+    var r: u64 = get(p, st, 2)
+    if (r == NIL || r == 0) {
+        return 0
+    }
+    var rt: slice<u8> = text_of(p, r)
+    if (rt.len == 0) {
+        return 0
+    }
+    return r
+}
+
+// lock(m[i]) { } : l'instruction qui prend (section="acquire", 4) ou rend (section="release", 8) le
+// verrou, la dernière atomique ou lock ... (exprs.Lowerer.atomic, aarch64.marked) ; sur son opérande
+// mémoire, au-dessus de la marque atomic / consume
+fn section_mark(c: ptr<C>, e: u64) {
+    var p: ptr<P> = c[0].p
+    var role: u64 = get(p, e, 5)
+    if (role == 0 || role == NIL || c[0].short == 1) {
+        return
+    }
+    var rt: slice<u8> = text_of(p, role)
+    var bit: u64 = 0
+    if (word_is(rt, "acquire")) {
+        bit = 4
+    } else if (word_is(rt, "release")) {
+        bit = 8
+    } else {
+        unsupported("une section de verrou d'un autre rôle")
+    }
+    var found: u64 = NIL
+    var k: u64 = c[0].out
+    while (k != NIL) {
+        if (get(p, k, 0) == I_INSTR) {
+            var mn: slice<u8> = text_of(p, get(p, k, 2))
+            var locked: u64 = 0
+            if (mn.len > 5 && mn[0] == 'l' && mn[1] == 'o' && mn[2] == 'c' && mn[3] == 'k' && mn[4] == ' ') {
+                locked = 1
+            }
+            var o: u64 = get(p, k, 4)
+            while (o != NIL) {
+                if (get(p, o, 0) == O_MEM && ((get(p, o, 1) & 3) == 1 || locked == 1)) {
+                    found = o
+                }
+                o = get(p, o, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    if (found == NIL) {
+        unsupported("une section de verrou sans instruction atomique")
+    }
+    set(p, found, 1, get(p, found, 1) | bit)
+}
+
 // la dernière instruction émise : atomic=1 (mark 1) ou consume=1 (mark 2), sur son opérande mémoire
 fn atomic_mark(c: ptr<C>, mark: u64) {
     var p: ptr<P> = c[0].p
@@ -11160,9 +11234,6 @@ fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
     }
     if (o.len > 0) {
         unsupported("le résultat d'une opération atomique dans x op= ...")
-    }
-    if (get(p, e, 5) != 0) {
-        unsupported("lock(m[i]) { } : la section")
     }
     if (word_is(fname, "fence")) {
         if (result != NIL) {
@@ -13773,7 +13844,7 @@ fn writes_reg(p: ptr<P>, n: u64, r: u64) -> bool {
 fn atomic_marked(p: ptr<P>, n: u64) -> bool {
     var o: u64 = get(p, n, 4)
     while (o != NIL) {
-        if (get(p, o, 0) == O_MEM && get(p, o, 1) != 0) {
+        if (get(p, o, 0) == O_MEM && (get(p, o, 1) & 3) != 0) {
             return 1
         }
         o = get(p, o, 7)
@@ -14104,6 +14175,10 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
         }
         write_str(w, "] ")
         write_u64(w, get(p, n, 1))
+        if (get(p, n, 3) != 0 && get(p, n, 3) != NIL) {   // role : une boucle d'un verrou
+            write_byte(w, ' ')
+            quoted_ref(p, w, get(p, n, 3))
+        }
         write_byte(w, ')')
         return
     }
@@ -14188,13 +14263,22 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
         write_u64(w, pos & (D_BIT ^ 0xFFFFFFFFFFFFFFFF))
     }
     var am: u64 = get(p, n, 4)                 // atomic=1, consume=1 : marqués sur l'opérande mémoire
+    var sect: u64 = 0
     while (kd == I_INSTR && am != NIL) {
-        if (get(p, am, 0) == O_MEM && get(p, am, 1) == 1) {
+        if (get(p, am, 0) == O_MEM && (get(p, am, 1) & 3) == 1) {
             write_str(w, " atomic=1")
-        } else if (get(p, am, 0) == O_MEM && get(p, am, 1) == 2) {
+        } else if (get(p, am, 0) == O_MEM && (get(p, am, 1) & 3) == 2) {
             write_str(w, " consume=1")
         }
+        if (get(p, am, 0) == O_MEM) {
+            sect = sect | (get(p, am, 1) & 12)
+        }
         am = get(p, am, 7)
+    }
+    if ((sect & 4) != 0) {
+        write_str(w, " section=\"acquire\"")
+    } else if ((sect & 8) != 0) {
+        write_str(w, " section=\"release\"")
     }
     if (marked) {
         write_str(w, " dispatch_part=1")
@@ -15957,6 +16041,8 @@ fn raw_track(c: ptr<C>, head: u64) {
                     if (get(p, o, 6) != 0 && get(p, o, 5) != NONE) {
                         track_read(c, line, get(p, o, 5))
                     }
+                } else if (kd == O_REG && get(p, o, 4) == 1) {
+                    c[0].defined = c[0].defined | (1 << canon(p, o))
                 } else if (kd == O_REG && zero == 0) {
                     var merges: u64 = 0
                     if (get(p, o, 2) < 16 && get(p, o, 3) != 64 && get(p, o, 3) != 32) {
@@ -18694,9 +18780,6 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
     if (o.len > 0) {
         unsupported("le résultat d'une opération atomique dans x op= ...")
     }
-    if (get(p, e, 5) != 0) {
-        unsupported("lock(m[i]) { } : la section")
-    }
     if (word_is(fname, "fence")) {
         if (result != NIL) {
             unsupported("fence() qui rend quelque chose")
@@ -18917,6 +19000,7 @@ fn a_statement(c: ptr<C>, st: u64) {
         }
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 5), N_ATOMIC)) {
         a_atomic(c, get(p, st, 4), get(p, st, 2), get(p, st, 5))
+        section_mark(c, get(p, st, 5))
     } else if (kd == N_ASSIGN) {
         var target: u64 = get(p, st, 4)
         var aop: slice<u8> = text_of(p, get(p, st, 2))
@@ -19360,7 +19444,7 @@ fn a_loop(c: ptr<C>, st: u64) {
         line = c[0].line
     }
     check_expects(p, st)
-    c[0].out = append(p, c[0].out, node(p, I_LOOP, line, top, 0, inner, loop_expects(p, st), 0))
+    c[0].out = append(p, c[0].out, node(p, I_LOOP, line, top, loop_role(p, st), inner, loop_expects(p, st), 0))
     a_place(c, end)
 }
 
