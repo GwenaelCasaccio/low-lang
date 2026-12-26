@@ -8537,6 +8537,11 @@ Refusé : un corps avec une instruction qu'`ir.cl` ne copie pas encore (for each
 (`if (p != 0)`, `while`, `&&`, `||`, `!`, un `return` plus tôt, une variable dont l'adresse est prise
 jamais tenue pour testée), puis écrit `ptr<T>` partout ; ses erreurs écrites comme Python
 (`FICHIER:L:1: erreur: ...`), et 0 donné à un `ptr<T>` aussi, dès qu'un `?ptr` est écrit quelque part.
+`pointers.check` (après les instances génériques) : `p + k`, `k + p`, `p - k`, `q - p` et un tableau
+plus un nombre sur un pointeur typé, un `ptr<A>` donné, rendu, déclaré ou mis dans un champ où un
+`ptr<B>` est voulu ; ses erreurs écrites comme la CLI de Python, sur stderr, coupées à 80 colonnes,
+code 2. Refusé : un message qui nommerait une instance générique, une adresse donnée par une
+variable `fn(...)`.
 Refusé aussi : un pointeur qui ne nomme qu'une place d'un autre (`var d: ptr<u64> = p`,
 `var d: ptr<u64> = &p[i]`, `var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)`, chacun écrit une fois) :
 Python le replie dans les accès (`views.fold`, `views.aliases` sur aarch64), pas encore `ir.cl`. Sur x86-64, un
