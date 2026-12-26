@@ -1558,21 +1558,31 @@ class _Fn:
                 index, offset = rest, d
         key = (idx.base, index.ident, size) if isinstance(index, s.Name) and idx.base in self.types else None
         if key is not None and key in self.addresses:  # a[i + 4] after a[i]: the same base + i * 4
-            return MemOp(self.addresses[key], None, disp=offset), held
+            return self._reach(self.addresses[key], offset, access, held), held
         i = self.value(index, U64)
         held.append(i)
         addr = self.temp()
         if key is not None and size & (size - 1) == 0 and not i.temp and len(self.free) > 3:  # kept for later
             self.emit("add", RegOp(addr), RegOp(base.reg), RegOp(i.reg), LabelOp(f"lsl #{size.bit_length() - 1}"))
             self.addresses[key] = addr
-            return MemOp(addr, None, disp=offset), held
+            return self._reach(addr, offset, access, held), held
         if size & (size - 1) == 0:
             self.emit("add", RegOp(addr), RegOp(base.reg), RegOp(i.reg), LabelOp(f"lsl #{size.bit_length() - 1}"))
         else:
             self.constant(size, SCRATCH)
             self.emit("madd", RegOp(addr), RegOp(i.reg), RegOp(SCRATCH), RegOp(base.reg))
         held.append(_Val(addr, True))
-        return MemOp(addr, None, disp=offset), held
+        return self._reach(addr, offset, access, held), held
+
+    def _reach(self, reg: str, offset: int, access: int, held: list[_Val]) -> MemOp:
+        """[reg, #offset] when an instruction holds it (ldr: 0 to 4095 accesses, ldur: -256 to 255);
+        else the address in a register of its own, add then [x9] (a field past 32 KiB, #794)."""
+        if (0 <= offset < 4096 * access and offset % access == 0) or -256 <= offset < 256:
+            return MemOp(reg, None, disp=offset)
+        far = self.temp()
+        self.emit("add", RegOp(far), RegOp(reg), ImmOp(offset))
+        held.append(_Val(far, True))
+        return MemOp(far, None)
 
     def lea(self, idx: s.Index, dest: str | None) -> _Val:
         """&p[i], &p[i].f: the address itself, in a register (add, the shift in the instruction)."""
@@ -1749,6 +1759,8 @@ class _Fn:
         else:
             extern = sig is None or sig.extern
             self.emit("bl", LabelOp(c.fn, extern=extern))
+        if not tail:  # an address the arguments kept lives in x9-x15, which the call may write (#792)
+            self.forget_addresses()
         for q, at in spilled:
             self.emit("ldr", RegOp(q), _slot(at))
         return exprs.type_of(sig.ret) if sig is not None and sig.ret else None
