@@ -8527,9 +8527,11 @@ aarch64 (`normalize`). Écrits de 0, 1, d'un bool ou de l'appel d'une fonction b
 `if (b)`, `b == 1`, `b != 0`, passés à un paramètre bool, rendus. `b = x < y` : `cmp` puis
 `setcc` (x86) ou `cset` (aarch64), puis `boolflags.reuse` : un bool que teste l'instruction
 d'après, sans rien qui écrive les drapeaux entre, leur laisse le saut (`jae`, `b.hs`) et
-disparaît quand plus rien ne le lit. Refusés : un bool dans un calcul ou converti, le résultat
-d'une fonction bool dans une condition, un type qui en contient un (`ptr<bool>`, un champ, une
-globale).
+disparaît quand plus rien ne le lit ; un côté que `cmp` ne prend pas est d'abord rangé dans une
+variable (`conditions.compared`). `if (f(x))` d'une fonction bool : l'appel dans un bool `__c`,
+puis `__c != 0`. `lo & hi` (`|`, `^`) de deux bool, et `bool(e)` : `e` dans son type, jamais
+normalisé. Refusés : un autre calcul sur un bool, `cas`, un type qui en contient un
+(`ptr<bool>`, un champ, une globale).
 Après les imports, `p` ne tenait que le dernier module lu : il reprend le fichier et ses imports
 fusionnés (`merged_view`) avant les passes (`comptime if`, bool, `?ptr`), qui voient ainsi toutes
 les fonctions et nomment le fichier dans leurs erreurs.
