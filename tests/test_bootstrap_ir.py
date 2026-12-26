@@ -151,6 +151,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     imported_passes.cl: a file with imports, its comptime if decided and its bools checked;
     strings.cl: "texte" in the functions of the file and its imports, a const array .LstrN each
     (comptime._literals), even in a function never reached (mods/texts.cl);
+    string_views.cl: var t: ptr<u8> = "abc" read at constant indexes, anywhere in the function, read as
+    u8@&.Lstr0[k] (views.globals_at), kept when passed, rewritten or indexed by a variable;
     global_arrays.cl: global arrays through a pointer of the same name set at the entry (lea [rip + G],
     adrp + add :lo12:G), G given to a function as its address, &G the pointer, a string its .LstrN;
     fn_addrs.cl: &f of a function (lea [rip + f], adrp + add), fn(...) a 64-bit unsigned address;
