@@ -8643,8 +8643,9 @@ dans ces valeurs calculée avant ; `a, b = f(x)` reçoit les deux résultats par
 toutes à la fois (`xchg` pour un échange ; sur aarch64, par des temporaires).
 Une union d'entiers (`Option<u64>`, `Result<u32, u8>`, `union V { a: u64, b: u32, none }`) vit
 dans deux variables, `r.tag` (u8) et `r.i` (le type des variantes, u64 s'ils diffèrent) : rendue
-comme `(u8, porteur)`, donnée en deux paramètres, `return f(x)` reçu dans un temporaire `try1`. Une
-niche, un flottant, `?`, un `match` ou un élément en mémoire : la fonction est refusée si elle est atteinte.
+comme `(u8, porteur)`, donnée en deux paramètres, `return f(x)` reçu dans un temporaire `try1`.
+`Option<ptr<T>>` (une niche) n'a pas d'étiquette : `o.i` seul, `Option.None` le pointeur nul,
+`o.tag == Option.X` un test du pointeur. Une niche en mémoire, d'un bool ou d'une enum, un flottant, `?`, un `match` ou un élément en mémoire : la fonction est refusée si elle est atteinte.
 Un pointeur qui ne nomme qu'une place d'un autre (`ptr<u32>(u64(p) + 16)`, `&p[i]`, `p`), jamais
 écrit ensuite et lu seulement comme base d'accès, est replié dans ses accès (views.fold) :
 `e[k]` devient `u32@p[octets]`, la déclaration disparaît ; sur aarch64 seulement ce qui y coûte

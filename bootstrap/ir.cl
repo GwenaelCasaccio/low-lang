@@ -7177,9 +7177,23 @@ fn union_niche(p: ptr<P>, st: u64, uname: u64) -> bool {
     return 0
 }
 
+const NICHE_BIT = 1 << 62                  // N_STRUCT e : une union sans tag (enums._with_niche)
+
+// une niche de pointeur : notée (regunions la met dans un registre) ; d'un bool, d'une enum, d'une slice : refusée
+fn niche_mark(p: ptr<P>, st: u64) {
+    var k: slice<u8> = text_of(p, get(p, get(p, get(p, st, 4), 7), 3))
+    if (!(k.len > 4 && word_is(k[0..4], "ptr<"))) {
+        unsupported("une union sans tag (enums._with_niche : la valeur libre d'un bool, d'une enum, d'une slice)")
+    }
+    set(p, st, 6, get(p, st, 6) | NICHE_BIT)
+}
+
 // une union (exprs._register_union) : le tag en 0, chaque variante au premier déplacement aligné
 // pour toutes ; la taille arrondie au plus grand alignement
 fn union_field(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
+    if ((get(p, st, 6) & NICHE_BIT) != 0) {
+        unsupported("une union sans tag en mémoire (exprs : un pointeur seul, pas encore)")
+    }
     var tagf: u64 = get(p, st, 4)
     var tag_size: u64 = field_size(p, get(p, tagf, 3))
     var align: u64 = 1
@@ -25920,7 +25934,7 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
             continue
         }
         if (get(p, ss[j], 3) == 1 && union_niche(p, ss[j], get(p, ss[j], 2))) {
-            unsupported("une union sans tag (enums._with_niche : la valeur libre d'un pointeur, d'un bool, d'une enum)")
+            niche_mark(p, ss[j])
         }
         vec_push_or_exit(u64, &own_s, &p[0].heap, ss[j])
     }
@@ -26265,7 +26279,7 @@ fn instance_of(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, ln: u64) -
     }
     set(p, st, 4, fields)
     if (get(p, st, 3) == 1 && union_niche(p, st, get(p, g, 2))) {
-        unsupported("une union sans tag (enums._with_niche : la valeur libre d'un pointeur, d'un bool, d'une enum)")
+        niche_mark(p, st)
     }
     return name
 }
@@ -27545,6 +27559,7 @@ struct RS {
     ok: [u64; 64]           // 1 : dans des registres, d'une forme portée ; 2 : pas encore
     carrier: [u64; 64]      // le type du porteur i
     prefix: [u64; 64]       // Option (Option.None), le nom de l'union sinon
+    empty: [u64; 64]        // une niche : la variante vide (sa valeur : 0, un pointeur nul) ; NONE sinon
     upar: u64               // N_PAIR (nom, 0) : les fonctions qui prennent une union
 }
 
@@ -27554,6 +27569,7 @@ struct RU {
     ret: u64                // l'union rendue, ou NONE
     count: u64              // try1, try2 : les temporaires
     bad: u64                // 1 : une forme pas encore portée
+    line: u64               // la ligne de l'instruction (celle d'une Cond écrite)
 }
 
 fn ru_int_kind(p: ptr<P>, k: u64) -> bool {
@@ -27593,8 +27609,21 @@ fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
             continue
         }
         var prefix: u64 = get(p, st, 2)
-        if (get(p, st, 6) != 0) {              // une instance : le nom de la générique
-            prefix = get(p, get(p, st, 6) - 1, 2)
+        var gl: u64 = get(p, st, 6) & (NICHE_BIT - 1)
+        if (gl != 0) {                         // une instance : le nom de la générique
+            prefix = get(p, gl - 1, 2)
+        }
+        var empty: u64 = NONE
+        if ((get(p, st, 6) & NICHE_BIT) != 0) {
+            var en0: u64 = ru_tags(p, l, prefix)
+            var vr0: u64 = get(p, en0, 4)
+            var full: u64 = get(p, get(p, get(p, st, 4), 7), 2)
+            while (vr0 != NIL) {
+                if (!same_text(p, get(p, vr0, 2), full)) {
+                    empty = get(p, vr0, 2)
+                }
+                vr0 = get(p, vr0, 7)
+            }
         }
         var ok: u64 = 1
         var carrier: u64 = NONE
@@ -27634,6 +27663,7 @@ fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
         rs[0].ok[rs[0].n] = ok
         rs[0].carrier[rs[0].n] = carrier
         rs[0].prefix[rs[0].n] = prefix
+        rs[0].empty[rs[0].n] = empty
         rs[0].n += 1
     }
 }
@@ -27984,12 +28014,72 @@ fn ru_variant_name(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64, out: ptr<u64>) -> 
     return u
 }
 
+// regunions._Function.tag_owner : r.tag d'une niche : son union, le porteur dans out ; NONE sinon
+fn ru_tag_owner(p: ptr<P>, ru: ptr<RU>, e: u64, out: ptr<u64>) -> u64 {
+    if (get(p, e, 0) != N_NAME) {
+        return NONE                            // p[i].tag d'une niche : en mémoire, refusé ailleurs
+    }
+    var t: slice<u8> = text_of(p, get(p, e, 2))
+    if (t.len <= 4 || !word_is(t[t.len - 4..t.len], ".tag")) {
+        return NONE
+    }
+    var vm: u64 = mark(p)
+    put_str(p, t[0..t.len - 4])
+    var vname: u64 = since(p, vm)
+    var u: u64 = ru_var(p, ru, vname)
+    if (u == NONE || ru[0].rs[0].empty[u] == NONE) {
+        return NONE
+    }
+    out[0] = ru_named(p, ru_part(p, vname, "i"))
+    return u
+}
+
+// regunions._Function.tag_cond d'une niche : le porteur comparé à sa valeur libre (0)
+fn ru_tag_cond(p: ptr<P>, ru: ptr<RU>, u: u64, payload: u64, op: u64, variant: u64, kd: u64) -> u64 {
+    var o: slice<u8> = text_of(p, op)
+    var nop: u64 = op
+    if (!same_text(p, variant, ru[0].rs[0].empty[u])) {
+        if (word_is(o, "==")) {
+            nop = word_ref(p, "!=")
+        } else {
+            nop = word_ref(p, "==")
+        }
+    }
+    if (kd == N_COND) {
+        return node(p, N_COND, ru[0].line, nop, 0, payload, imm_node(p, 0, 0), 0)
+    }
+    return node(p, N_BINOP, 0, nop, 0, payload, imm_node(p, 0, 0), 0)
+}
+
 // regunions._Function.expr
 fn ru_expr(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
     if (e == NIL || e == NONE) {
         return e
     }
     var kd: u64 = get(p, e, 0)
+    if (kd == N_COND || kd == N_BINOP) {
+        var op: slice<u8> = text_of(p, get(p, e, 2))
+        if (word_is(op, "==") || word_is(op, "!=")) {
+            for (var side: u64 = 0; side < 2; side += 1) {
+                var tg: u64 = get(p, e, 4 + side)
+                var other: u64 = get(p, e, 5 - side)
+                var pay: [u64; 1]
+                pay[0] = NIL
+                var tu: u64 = ru_tag_owner(p, ru, tg, &pay[0])
+                if (tu != NONE && get(p, other, 0) == N_NAME) {
+                    var variant: u64 = ru_after(p, get(p, other, 2), ru[0].rs[0].prefix[tu])
+                    if (variant != NONE) {
+                        return ru_tag_cond(p, ru, tu, pay[0], get(p, e, 2), variant, kd)
+                    }
+                }
+            }
+        }
+    }
+    var pay2: [u64; 1]
+    pay2[0] = NIL
+    if (ru_tag_owner(p, ru, e, &pay2[0]) != NONE) {
+        ru_refuse("r.tag d'une union sans tag : compare-la (== U.X), ou match")
+    }
     if (kd == N_NAME) {
         var got: [u64; 2]
         got[0] = 0
@@ -28031,7 +28121,9 @@ fn ru_expr(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
                     ru_refuse("une union donnée par un appel : reçois-la d'abord dans une variable")
                 }
                 args = append(p, args, two[0])
-                args = append(p, args, two[1])
+                if (two[1] != NIL) {
+                    args = append(p, args, two[1])
+                }
             }
             a = nxt
         }
@@ -28072,6 +28164,11 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
             if (q != u) {
                 ru_refuse("une union d'un autre type")
             }
+            if (rs[0].empty[u] != NONE) {      // une niche : le porteur seul
+                out[0] = ru_named(p, ru_part(p, get(p, v, 2), "i"))
+                out[1] = NIL
+                return 0
+            }
             out[0] = ru_named(p, ru_part(p, get(p, v, 2), "tag"))
             out[1] = ru_named(p, ru_part(p, get(p, v, 2), "i"))
             return 0
@@ -28086,6 +28183,11 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
                 ru_refuse("une variante qui porte une valeur, écrite sans elle")
             }
             set(p, v, 7, NIL)
+            if (rs[0].empty[u] != NONE) {      // la variante vide d'une niche : sa valeur (un pointeur nul)
+                out[0] = imm_node(p, 0, 0)
+                out[1] = NIL
+                return 0
+            }
             out[0] = v
             out[1] = imm_node(p, 0, 0)
             return 0
@@ -28106,6 +28208,11 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
                 ru_refuse("une variante prend une valeur")
             }
             var x: u64 = ru_expr(p, l, ru, arg)
+            if (rs[0].empty[u] != NONE) {
+                out[0] = ru_to_carrier(p, ru, u, ck, x)
+                out[1] = NIL
+                return 0
+            }
             out[0] = ru_named(p, get(p, v, 2))
             out[1] = ru_to_carrier(p, ru, u, ck, x)
             return 0
@@ -28140,6 +28247,12 @@ fn ru_assign(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, var_name: u64, v: u64, l
     two[1] = NIL
     var tag: u64 = ru_named(p, ru_part(p, var_name, "tag"))
     var carrier: u64 = ru_named(p, ru_part(p, var_name, "i"))
+    if (ru[0].rs[0].empty[u] != NONE) {        // une niche : r.i seul
+        if (ru_parts(p, l, ru, u, v, &two[0]) == 1) {
+            return ru_assign_node(p, carrier, ru_expr(p, l, ru, v), line)
+        }
+        return ru_assign_node(p, carrier, two[0], line)
+    }
     if (ru_parts(p, l, ru, u, v, &two[0]) == 1) {
         var names: u64 = append(p, tag, carrier)
         var tuple: u64 = node(p, N_VALUES, 0, 0, 0, names, 0, 0)
@@ -28152,6 +28265,9 @@ fn ru_assign(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, var_name: u64, v: u64, l
 // regunions._Function.decl
 fn ru_decl(p: ptr<P>, ru: ptr<RU>, u: u64, name: u64, line: u64) -> u64 {
     ru_declare(p, ru, name, get(p, ru[0].rs[0].st[u], 2), 0)
+    if (ru[0].rs[0].empty[u] != NONE) {
+        return node(p, N_VARDECL, line, ru_part(p, name, "i"), ru[0].rs[0].carrier[u], NIL, 0, 0)
+    }
     var a: u64 = node(p, N_VARDECL, line, ru_part(p, name, "tag"), word_ref(p, "u8"), NIL, 0, 0)
     return append(p, a, node(p, N_VARDECL, line, ru_part(p, name, "i"), ru[0].rs[0].carrier[u], NIL, 0, 0))
 }
@@ -28184,6 +28300,9 @@ fn ru_return(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, v: u64, line: u64) -> u64 {
         return append(p, decls, ru_return(p, l, ru, ru_named(p, tmp), line))
     }
     set(p, two[0], 7, NIL)
+    if (two[1] == NIL) {                       // une niche : une valeur
+        return node(p, N_RETURN, line, 0, 0, two[0], 0, 0)
+    }
     set(p, two[1], 7, NIL)
     var vals: u64 = node(p, N_VALUES, 0, 0, 0, append(p, two[0], two[1]), 0, 0)
     return node(p, N_RETURN, line, 0, 0, vals, 0, 0)
@@ -28195,7 +28314,10 @@ fn ru_block(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, head: u64) -> u64 {
     while (st != NIL) {
         var nxt: u64 = get(p, st, 7)
         set(p, st, 7, NIL)
-        out = append(p, out, ru_stmt(p, l, ru, st))
+        var got: u64 = ru_stmt(p, l, ru, st)
+        if (got != NIL) {
+            out = append(p, out, got)
+        }
         st = nxt
     }
     return out
@@ -28203,9 +28325,37 @@ fn ru_block(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, head: u64) -> u64 {
 
 // regunions._Function.stmt : la suite d'instructions qui remplace st
 fn ru_stmt(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
+    var outer: u64 = ru[0].line
+    ru[0].line = get(p, st, 1)
+    var got_st: u64 = ru_stmt_in(p, l, ru, st)
+    ru[0].line = outer
+    return got_st
+}
+
+fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
     var rs: ptr<RS> = ru[0].rs
     var kd: u64 = get(p, st, 0)
     var line: u64 = get(p, st, 1)
+    if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_NAME) {   // o.tag = U.X d'une niche
+        var opt0: slice<u8> = text_of(p, get(p, st, 2))
+        var pay: [u64; 1]
+        pay[0] = NIL
+        var nu: u64 = ru_tag_owner(p, ru, get(p, st, 4), &pay[0])
+        if (opt0.len == 0 && nu != NONE) {
+            var val: u64 = get(p, st, 5)
+            var vv: u64 = NONE
+            if (get(p, val, 0) == N_NAME) {
+                vv = ru_after(p, get(p, val, 2), rs[0].prefix[nu])
+            }
+            if (vv == NONE) {
+                ru_refuse("o.tag = v d'une union sans tag : une niche prend U.X")
+            }
+            if (same_text(p, vv, rs[0].empty[nu])) {
+                return ru_assign_node(p, pay[0], imm_node(p, 0, 0), line)
+            }
+            return NIL                         // l'autre variante : sa valeur, écrite ensuite, le dit
+        }
+    }
     if (kd == N_VARDECL) {
         var u: u64 = ru_of_kind(p, rs, get(p, st, 3))
         if (u != NONE) {
@@ -28258,7 +28408,7 @@ fn ru_stmt(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
                 var one: u64 = get(p, st, fd)
                 if (one != NIL && one != NONE) {
                     var got1: u64 = ru_stmt(p, l, ru, one)
-                    if (get(p, got1, 7) != NIL) {
+                    if (got1 == NIL || get(p, got1, 7) != NIL) {
                         ru[0].bad = 1
                     }
                     set(p, st, fd, got1)
@@ -28320,6 +28470,7 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
         ru.env = NIL
         ru.count = 0
         ru.bad = 0
+        ru.line = 0
         ru.ret = ru_of_kind(p, rs, get(p, f, 3))
         var touched: u64 = 0
         if (ru.ret != NONE) {
@@ -28371,6 +28522,8 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
             var pu: u64 = ru_of_kind(p, rs, get(p, pr, 3))
             if (pu == NONE) {
                 params = append(p, params, pr)
+            } else if (rs[0].empty[pu] != NONE) {  // une niche : le porteur seul
+                params = append(p, params, node(p, N_PARAM, get(p, pr, 1), ru_part(p, get(p, pr, 2), "i"), rs[0].carrier[pu], get(p, pr, 4), get(p, pr, 5), get(p, pr, 6)))
             } else {
                 var a: u64 = node(p, N_PARAM, get(p, pr, 1), ru_part(p, get(p, pr, 2), "tag"), word_ref(p, "u8"), get(p, pr, 4), get(p, pr, 5), get(p, pr, 6))
                 var b: u64 = node(p, N_PARAM, get(p, pr, 1), ru_part(p, get(p, pr, 2), "i"), rs[0].carrier[pu], get(p, pr, 4), get(p, pr, 5), get(p, pr, 6))
@@ -28381,7 +28534,9 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
         }
         set(p, f, 4, params)
         var ru2: u64 = ru_of_kind(p, rs, get(p, f, 3))
-        if (ru2 != NONE) {
+        if (ru2 != NONE && rs[0].empty[ru2] != NONE) {
+            set(p, f, 3, rs[0].carrier[ru2])
+        } else if (ru2 != NONE) {
             var m: u64 = mark(p)
             put_str(p, "(u8, ")
             put_ref(p, rs[0].carrier[ru2])

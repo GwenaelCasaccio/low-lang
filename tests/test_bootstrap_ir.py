@@ -348,7 +348,8 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     order of their interface, after the functions and before the instances; copies.cl: std.array's @copy
     d[n] = x a plain store in vec_push_reserved__u64, __u32 and __ptr<u8>; regunions.cl: Option, Result and
     a union of one's own in registers (regunions.py), r.tag and r.i, returned as (u8, carrier), passed as
-    two parameters, return f(x) received in try1, return tail f(x) kept a jump."""
+    two parameters, return f(x) received in try1, return tail f(x) kept a jump; niches.cl: Option<ptr<u64>>,
+    a niche (enums._with_niche): o.i alone, None the null pointer, o.tag == U.X a test of the pointer."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
