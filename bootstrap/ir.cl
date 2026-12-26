@@ -253,6 +253,9 @@ struct C {
     warned_cs: u64          // ... les callee-saved déjà signalés
     uses_ymm: u64
     whole: u64              // 1 : l'adresse d'une struct entière (@copy a[i] = b[j]), sans champ ni taille
+    coldb: u64              // @cold : les blocs froids, mis après le code de la fonction (IR)
+    coldn: u64              // leurs (étiquette, étiquette de fin) : cold=[...]
+    wscale: u64             // usage : 64^(profondeur @cold) par occurrence hors de tout bloc froid
     ndg: u64                // les avertissements de la fonction : ligne, message (texte)
     dgl: [u64; 64]
     dgm: [u64; 64]
@@ -9526,6 +9529,49 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
     }
 }
 
+// la profondeur des blocs @cold imbriqués (usage : 1/64 chacun) ; plus de 4 : refusé
+fn cold_depth(p: ptr<P>, head: u64) -> u64 {
+    var most: u64 = 0
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        var d: u64 = 0
+        if (kd == N_LOOP) {
+            d = cold_depth(p, get(p, k, 5))
+            var d2: u64 = cold_depth(p, get(p, k, 6))
+            if (d2 > d) {
+                d = d2
+            }
+        } else if (kd == N_IF) {
+            d = cold_depth(p, get(p, k, 5))
+            if (get(p, k, 3) == 1) {
+                d += 1
+            }
+            var d3: u64 = cold_depth(p, get(p, k, 6))
+            if (d3 > d) {
+                d = d3
+            }
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                var d4: u64 = cold_depth(p, get(p, am, 5))
+                if (d4 > d) {
+                    d = d4
+                }
+                am = get(p, am, 7)
+            }
+        }
+        if (d > most) {
+            most = d
+        }
+        k = get(p, k, 7)
+    }
+    if (most > 4) {
+        unsupported("plus de 4 blocs @cold imbriqués")
+    }
+    return most
+}
+
 fn usage(c: ptr<C>, head: u64, w: u64) {
     var p: ptr<P> = c[0].p
     var k: u64 = head
@@ -9553,7 +9599,11 @@ fn usage(c: ptr<C>, head: u64, w: u64) {
             count_names(c, get(p, k, 4), w * 8)
         } else if (kd == N_IF) {
             count_names(c, get(p, k, 4), w)
-            usage(c, get(p, k, 5), w)
+            if (get(p, k, 3) == 1) {
+                usage(c, get(p, k, 5), w / 64)     // @cold : 64 fois moins (wscale le garde entier)
+            } else {
+                usage(c, get(p, k, 5), w)
+            }
             usage(c, get(p, k, 6), w)
         } else if (kd == N_MATCH) {
             count_names(c, get(p, k, 4), w)
@@ -9849,7 +9899,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: u64, poo
     var eligible: [u64; 64]
     var ne: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
-        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8)) {
+        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8 * c[0].wscale)) {
             eligible[ne] = order[i]
             ne += 1
         }
@@ -12761,8 +12811,8 @@ fn last_jumps(p: ptr<P>, head: u64) -> bool {
 // @branch, @cold d'un if : le profil (taken, pattern) d'une comparaison simple, rien d'autre
 fn branch_checked(c: ptr<C>, st: u64, cond: u64) {
     var p: ptr<P> = c[0].p
-    if (get(p, st, 3) != 0) {
-        unsupported("un if @cold")
+    if (get(p, st, 3) == 1 && cold_calls_in(p, get(p, st, 5), 1)) {
+        unsupported("un appel dans un bloc @cold (cold_saves : pas encore)")
     }
     if (loop_expects(p, st) != NIL) {
         unsupported("un @branch avec des contrats")
@@ -12771,6 +12821,66 @@ fn branch_checked(c: ptr<C>, st: u64, cond: u64) {
     if (prof != NIL && (get(p, prof, 4) != 0 || get(p, cond, 0) != N_COND)) {
         unsupported("un @branch(check) ou sur une condition composée")
     }
+}
+
+// un appel ou une instruction écrite dans un bloc @cold : exprs.cold_calls, cold_saves (pas encore)
+fn cold_calls_in(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL || kd == N_INSTR || kd == N_SPAWN || kd == N_ATOMIC) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            return 1
+        }
+        if (kd == N_LOOP) {
+            rr = rr | (1 << 14)
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && cold_calls_in(p, get(p, k, fd), 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && cold_calls_in(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// .Lf_coldK_end
+fn cold_end_ref(p: ptr<P>, l: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, l)
+    put_str(p, "_end")
+    return since(p, m)
+}
+
+// cold=[[".Lf_cold1" ".Lf_cold1_end"] ...] (irdump.FUNCTION_FIELDS, après loop_align)
+fn dump_cold(c: ptr<C>, w: ptr<Writer>) {
+    var p: ptr<P> = c[0].p
+    if (c[0].coldn == NIL) {
+        return
+    }
+    write_str(w, " cold=[")
+    var k: u64 = c[0].coldn
+    while (k != NIL) {
+        if (k != c[0].coldn) {
+            write_byte(w, ' ')
+        }
+        write_byte(w, '[')
+        quoted_ref(p, w, get(p, k, 2))
+        write_byte(w, ' ')
+        quoted_ref(p, w, get(p, k, 3))
+        write_byte(w, ']')
+        k = get(p, k, 7)
+    }
+    write_byte(w, ']')
 }
 
 fn lower_if(c: ptr<C>, st: u64) -> u64 {
@@ -12805,6 +12915,24 @@ fn lower_if(c: ptr<C>, st: u64) -> u64 {
             c[0].profile = NIL
             return only_jump
         }
+    }
+    if (get(p, st, 3) == 1) {                  // @cold : un saut quand vrai, le bloc après la fonction
+        var cold_label: u64 = label_ref(c, "cold", k)
+        c[0].profile = get(p, st, 2)
+        var cout: u64 = cond_jumps(c, cond, cold_label, 1, worded(p, "froid si (", get(p, st, 4)), NONE)
+        c[0].profile = NIL
+        cout = append(p, cout, lower_block(c, orelse))
+        cout = append(p, cout, ir_label(c, end_label))
+        var block: u64 = append(p, ir_label(c, cold_label), lower_block(c, then))
+        if (!last_jumps(p, block)) {
+            var elab: u64 = node(p, O_LABEL, 0, end_label, 0, 0, 0, 0)
+            block = append(p, block, node(p, I_INSTR, get(p, st, 1), word_ref(p, "jmp"), word_ref(p, "jmp <retour du bloc froid>"), elab, NONE, P_NONE))
+        }
+        var cend: u64 = cold_end_ref(p, cold_label)
+        block = append(p, block, ir_label(c, cend))
+        c[0].coldb = append(p, c[0].coldb, block)
+        c[0].coldn = append(p, c[0].coldn, node(p, N_PAIR, 0, cold_label, cend, 0, 0, 0))
+        return cout
     }
     var target2: u64 = end_label
     if (orelse != NIL) {
@@ -18735,6 +18863,8 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     c[0].depth = 0
     c[0].short = 0
     c[0].nsl = 0
+    c[0].coldb = NIL                           // une nouvelle tentative : ses blocs froids à elle
+    c[0].coldn = NIL
     var ir: u64 = lower_block(c, body)
     if (!ends(p, body)) {
         if (c[0].has_ret == 1) {
@@ -18750,6 +18880,9 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
         }
         var implicit: u64 = node(p, I_INSTR, end, word_ref(p, "ret"), word_ref(p, "ret"), NIL, word_ref(p, "fin de la fonction: ret implicite"), P_NONE)
         ir = append(p, ir, implicit)
+    }
+    if (c[0].coldb != NIL) {                   // @cold : après le code de la fonction
+        ir = append(p, ir, c[0].coldb)
     }
     if (c[0].uses_ymm == 1) {                  // @copy d'une struct de 32 octets ou plus (sema._with_vzeroupper)
         ir = with_vzeroupper(c, ir)
@@ -19173,6 +19306,8 @@ fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
     c[0].depth = 0
     c[0].short = 0
     c[0].nsl = 0
+    c[0].coldb = NIL                           // une nouvelle tentative : ses blocs froids à elle
+    c[0].coldn = NIL
     var ir: u64 = lower_block(c, body)
     var last: u64 = last_of(p, body)
     var ended: u64 = 0
@@ -19193,6 +19328,9 @@ fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
         }
         var implicit: u64 = node(p, I_INSTR, end, word_ref(p, "ret"), word_ref(p, "ret"), NIL, word_ref(p, "fin de la fonction: ret implicite"), P_NONE)
         ir = append(p, ir, implicit)
+    }
+    if (c[0].coldb != NIL) {                   // @cold : après le code de la fonction
+        ir = append(p, ir, c[0].coldb)
     }
     if (c[0].uses_ymm == 1) {
         ir = with_vzeroupper(c, ir)
@@ -19688,6 +19826,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].ndg = 0
     c[0].uses_ymm = 0
     c[0].whole = 0
+    c[0].coldb = NIL
+    c[0].coldn = NIL
     c[0].warned = 0
     c[0].warned_cs = 0
     c[0].pushed = 0
@@ -19843,7 +19983,11 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         c[0].weight[v] = 0
     }
-    usage(c, body, 1)
+    c[0].wscale = 1
+    for (var cd: u64 = cold_depth(p, body); cd > 0; cd -= 1) {
+        c[0].wscale = c[0].wscale * 64
+    }
+    usage(c, body, c[0].wscale)
     if (m[0].a64 == 1) {
         a_function(c, w, shown)
         return
@@ -20044,6 +20188,7 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     dump_nodes(p, w, ir)
     dump_tables(c, w)
     fn_loop_align(p, w, m[0].fnode[me])
+    dump_cold(c, w)
     fn_module(p, w, m[0].fmod[me])
     fn_instance(p, w, m[0].x[0].finst[me])
     write_str(w, ")\n")
@@ -25897,6 +26042,29 @@ fn a_statement(c: ptr<C>, st: u64) {
         } else {
             a_branch(c, label_ret(c))
         }
+    } else if (kd == N_IF && get(p, st, 3) == 1) {  // @cold : un saut quand vrai, le bloc après la fonction
+        var cold: u64 = a_label(c, "cold")
+        var cend2: u64 = a_label(c, "end")
+        branch_checked(c, st, normalize(p, get(p, st, 4), 0))
+        c[0].profile = get(p, st, 2)
+        a_jump(c, get(p, st, 4), cold, 1, 1)
+        c[0].profile = NIL
+        a_block(c, get(p, st, 6))
+        a_place(c, cend2)
+        var hot: u64 = c[0].out
+        c[0].out = NIL
+        a_place(c, cold)
+        a_block(c, get(p, st, 5))
+        var lastc: u64 = last_of(p, c[0].out)
+        if (!(instr_kind(p, lastc) && (mnemonic_is(p, lastc, "b") || mnemonic_is(p, lastc, "ret")))) {
+            a_branch(c, cend2)
+        }
+        var cold_end: u64 = cold_end_ref(p, cold)
+        a_place(c, cold_end)
+        c[0].coldb = append(p, c[0].coldb, c[0].out)
+        c[0].coldn = append(p, c[0].coldn, node(p, N_PAIR, 0, cold, cold_end, 0, 0, 0))
+        c[0].out = hot
+        a_forget(c, NONE)                      // ce que le bloc a laissé en registres : inconnu après le if
     } else if (kd == N_IF && get(p, st, 3) == 4 && get(p, st, 6) == NIL) {
         a_block(c, get(p, st, 5))              // un bloc à part : sans test, sans étiquette
     } else if (kd == N_IF) {
@@ -26854,6 +27022,8 @@ fn a_attempt(c: ptr<C>, spare: u64) {
             a_emit2(c, "str", a_reg(c, src), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
         }
     }
+    c[0].coldb = NIL
+    c[0].coldn = NIL
     a_block(c, get(p, f, 5))
     a_place(c, label_ret(c))
     c[0].line = get(p, f, 1)
@@ -26866,6 +27036,9 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         a_emit3(c, "add", a_reg(c, A_SP), a_reg(c, A_SP), a_imm(c, frame))
     }
     a_emit(c, "ret", NIL)
+    if (c[0].coldb != NIL) {                   // @cold : après le code de la fonction
+        c[0].out = append(p, c[0].out, c[0].coldb)
+    }
     if (c[0].tails > 0 && frame != 0) {        // _tail_epilogues : l'épilogue devant chaque b d'un return tail
         c[0].out = a_tail_epilogues(c, c[0].out, frame)
     }
@@ -27007,6 +27180,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     write_str(w, " body=")
     dump_nodes(p, w, c[0].out)
     dump_tables(c, w)
+    dump_cold(c, w)
     fn_module(p, w, c[0].m[0].fmod[c[0].me])
     fn_instance(p, w, c[0].m[0].x[0].finst[c[0].me])
     write_str(w, ")\n")

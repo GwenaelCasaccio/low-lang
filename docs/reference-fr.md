@@ -8664,6 +8664,8 @@ passe par son adresse : lue en place, recopiée à l'entrée si la fonction l'é
 struct en argument d'un autre appel, une union en mémoire : la fonction est refusée si elle est atteinte.
 `@same_as(ref)` est vérifié comme `sema.check_same_as` (mêmes types de paramètres, même résultat),
 `@align_loops(N)` donne `loop_align=N` sur x86-64.
+`@cold if` saute quand la condition est vraie vers son bloc, placé après le code de la fonction
+(`cold=[...]`) ; un appel dans un bloc froid (les sauvegardes autour, `cold_saves`) est refusé.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
