@@ -47,3 +47,31 @@ fn f3(p: ptr<u64>, n: u64) -> u64 {
     n = atomic_swap(p[n], n)
     return a + b + c + d + n
 }
+
+// ok = cas(c[i], attendu, neuf) : lock cmpxchg (attendu dans rax, rax interdit aux variables vivantes
+// là) + sete ; casal (x16) + cmp + cset ; le test qui suit prend ZF (boolflags)
+fn take_cas(c: ptr<u64>, old: u64, new: u64) -> u64 {
+    var ok: bool = 0
+    ok = cas(c[0], old, new)
+    if (ok) {
+        return 1
+    }
+    return 0
+}
+
+fn spin_cas(c: ptr<u64>, i: u64) -> u64 {
+    var ok: bool = 0
+    var n: u64 = 0
+    while (ok == 0) {
+        ok = cas(c[i], 0, 1)
+        n += 1
+    }
+    var r: bool = 0
+    r = cas(c[i + 1], n, 7, acquire)
+    var q: bool = 0
+    q = cas(c[2], 1, n, relaxed)
+    if (r && q) {
+        return n
+    }
+    return 0
+}

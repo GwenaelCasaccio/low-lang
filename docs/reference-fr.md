@@ -8504,11 +8504,12 @@ tel pointeur lu aussi comme une valeur (`d == p`, `g(d)`) n'est pas replié (`vi
 `@safety(ptr)`, une fonction où une opération pourrait être brute hors de `unsafe` (un accès, une
 conversion en pointeur, un appel) est refusée : ses avertissements ne sont pas encore écrits.
 Opérations atomiques (`exprs.Lowerer.atomic`, `aarch64.atomic`) : `atomic_load`, `atomic_store`,
-`atomic_add`, `atomic_swap`, `fence`, `pause`, seules sur leur ligne, sur un élément `c[i]` u64 /
-i64. x86-64 : le `mov` d'un load ou d'un store relaxed / release marqué `atomic=1` (`consume=1`),
-jamais replié par `folds.fold_copies`. aarch64 : LSE (`ldadd*`, `swp*`, `ldapr`, `ldar`, `stlr`,
-`dmb`, `yield`), l'adresse seule dans un registre. Refusés : `cas` (un bool), `rc_inc`, `rc_dec`,
-`lock(m[i]) { }`.
+`atomic_add`, `atomic_swap`, `fence`, `pause`, `ok = cas(c[i], e, n)`, seules sur leur ligne, sur
+un élément `c[i]` u64 / i64. x86-64 : le `mov` d'un load ou d'un store relaxed / release marqué
+`atomic=1` (`consume=1`), jamais replié par `folds.fold_copies` ; `cas` : `lock cmpxchg` (l'attendu
+dans rax, qu'aucune variable vivante là n'occupe) puis `sete`. aarch64 : LSE (`ldadd*`, `swp*`,
+`cas*`, `ldapr`, `ldar`, `stlr`, `dmb`, `yield`), l'adresse seule dans un registre ; `cas` : x16,
+puis `cmp` et `cset`. Refusés : `rc_inc`, `rc_dec`, `lock(m[i]) { }`.
 `fn f() for x86_64` / `for aarch64` (`variants.select`) : pour chaque nom, la variante de la cible,
 sinon la définition sans `for`. Refusés : une variante pour un cœur (`for golden_cove`), des
 signatures différentes, `--target` contraire à la ligne `target` du fichier, l'appel d'une fonction
@@ -8530,8 +8531,8 @@ d'après, sans rien qui écrive les drapeaux entre, leur laisse le saut (`jae`, 
 disparaît quand plus rien ne le lit ; un côté que `cmp` ne prend pas est d'abord rangé dans une
 variable (`conditions.compared`). `if (f(x))` d'une fonction bool : l'appel dans un bool `__c`,
 puis `__c != 0`. `lo & hi` (`|`, `^`) de deux bool, et `bool(e)` : `e` dans son type, jamais
-normalisé. Refusés : un autre calcul sur un bool, `cas`, un type qui en contient un
-(`ptr<bool>`, un champ, une globale).
+normalisé. `ok = cas(...)` : voir les opérations atomiques. Refusés : un autre calcul sur un
+bool, un type qui en contient un (`ptr<bool>`, un champ, une globale).
 Après les imports, `p` ne tenait que le dernier module lu : il reprend le fichier et ses imports
 fusionnés (`merged_view`) avant les passes (`comptime if`, bool, `?ptr`), qui voient ainsi toutes
 les fonctions et nomment le fichier dans leurs erreurs.
