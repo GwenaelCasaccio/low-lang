@@ -331,6 +331,7 @@ struct C {
     divs: Vec<u64>          // les positions des divisions (rax et rdx y sont pris) ; d'un cas : bit 62, rax seul
     turns: Vec<u64>         // (position, comptes) des rotations par une variable (rcx y compte)
     calling: u64            // 1 : la fonction appelle (les variables vivantes à un appel le traversent)
+    tails: u64              // ses return tail g(x) : pas des appels de notre cadre (ni strict ni aligned)
     aligned: u64            // 1 : un appel qui n'est pas un syscall (rsp aligné sur 16 : un cadre)
     kernel: u64             // 1 : la fonction fait un syscall (aarch64 : x8 en dernier, il y va)
     nolive: u64             // 1 : un goto, pas de durées de vie (live_ranges None) : toutes vivantes partout
@@ -6780,8 +6781,8 @@ fn check_calls(p: ptr<P>, st: u64) {
     var kd: u64 = get(p, st, 0)
     var call: u64 = call_of(p, st)
     if (call != NIL) {
-        if (il_mode(p, call) == 3) {           // tail (tailcall.py) ; inline, noinline : inline.py
-            unsupported("un appel tail")
+        if (il_mode(p, call) == 3 && kd != N_RETURN) {   // tail : return tail g(x) (lower_tail) ; inline.py
+            unsupported("un appel tail hors d'un return")
         }
         var a: u64 = get(p, call, 4)
         while (a != NIL) {
@@ -7870,6 +7871,9 @@ fn visit(c: ptr<C>, head: u64) {
         if (call != NIL) {                     // sema : live.calls, live.callees
             vec_push_or_exit(u64, &c[0].calls, &p[0].heap, at)
             vec_push_or_exit(u64, &c[0].calls, &p[0].heap, fn_index(c[0].m, p, get(p, call, 2)))
+            if (il_mode(p, call) == 3) {
+                c[0].tails += 1
+            }
         }
         if (div_of(p, k) != NIL) {
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)
@@ -9190,7 +9194,8 @@ fn place_memory(c: ptr<C>) {
     }
     // au-delà de la red zone, des variables en mémoire et un appel (syscall compris), ou des appels
     // typés : un cadre, rsp aligné sur 16 aux appels (exprs.allocate : frame)
-    if (end > 128 || c[0].aligned == 1 || (end > 0 && c[0].calling == 1)) {
+    // (callees(f) : tout appel, return tail compris)
+    if (end > 128 || c[0].aligned == 1 || (end > 0 && (c[0].calling == 1 || c[0].tails > 0))) {
         var pushed: u64 = 0
         for (var k: u64 = 0; k < 6; k += 1) {
             if ((c[0].saved & (1 << callee_reg(k))) != 0) {
@@ -13661,12 +13666,88 @@ fn flush_args(c: ptr<C>, g: ptr<A>) {
     g[0].nd = kept
 }
 
+// return tail g(x) (exprs._tail_jump) : les arguments comme pour un appel, puis jmp g au lieu de
+// call g + ret ; l'épilogue se met devant (before_rets), g revient directement à notre appelant.
+// Refusés : g elle-même (tailcall.py en fait une boucle), une fonction hors du module, un autre
+// résultat, des arguments sur la pile, une adresse en argument
+fn lower_tail(c: ptr<C>, st: u64, call: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: ptr<M> = c[0].m
+    var g: u64 = fn_index(m, p, get(p, call, 2))
+    if (g == NONE || g >= m[0].n) {
+        unsupported("return tail d'une fonction hors du module")
+    }
+    if (g == c[0].me) {
+        unsupported("return tail de la fonction elle-même (une boucle)")
+    }
+    if (g == m[0].sysg) {
+        unsupported("return tail d'un syscall")
+    }
+    if (m[0].has_ret[g] != c[0].has_ret) {
+        unsupported("return tail d'une fonction qui ne rend pas la même chose")
+    }
+    if (c[0].has_ret == 1 && !same_text(p, get(p, m[0].fnode[g], 3), get(p, c[0].f, 3))) {
+        unsupported("return tail d'une fonction qui ne rend pas le même type")
+    }
+    if (m[0].nparams[g] > 6) {
+        unsupported("return tail : des arguments sur la pile")
+    }
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        if (get(p, a, 0) == N_REF) {
+            unsupported("return tail : une adresse en argument")
+        }
+        a = get(p, a, 7)
+    }
+    var out: u64 = lower_call(c, st, call, NONE)
+    if (out == NIL) {
+        return NIL
+    }
+    var last: u64 = out
+    while (get(p, last, 7) != NIL) {
+        last = get(p, last, 7)
+    }
+    if (!mnemonic_is(p, last, "call")) {
+        unsupported("return tail : l'appel ne finit pas par call")
+    }
+    var lab: u64 = get(p, last, 4)
+    set(p, lab, 6, 1 + m[0].nparams[g])        // tail=1, args : ses nparams registres
+    set(p, last, 2, word_ref(p, "jmp"))
+    var mk: u64 = mark(p)
+    put_str(p, "jmp ")
+    put_ref(p, get(p, call, 2))
+    set(p, last, 3, since(p, mk))
+    var so: u64 = stmt_text(p, st)
+    var mo: u64 = mark(p)
+    put_ref(p, so)
+    put_str(p, "  [appel terminal : ")
+    put_ref(p, get(p, call, 2))
+    put_str(p, " revient directement à notre appelant]")
+    set(p, last, 5, since(p, mo))
+    return out
+}
+
+// le jmp (b) d'un return tail : marqué sur son étiquette (champ 6 : 1 + ses arguments)
+fn is_tail(p: ptr<P>, n: u64) -> bool {
+    if (get(p, n, 0) != I_INSTR) {
+        return 0
+    }
+    var o: u64 = get(p, n, 4)
+    if (o == NIL || get(p, o, 0) != O_LABEL) {
+        return 0
+    }
+    return get(p, o, 6) != 0
+}
+
 fn lower_return(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
     c[0].out = NIL
     c[0].line = get(p, st, 1)
     c[0].origin = stmt_text(p, st)
     var value: u64 = get(p, st, 4)
+    if (value != NIL && get(p, value, 0) == N_FNCALL && il_mode(p, value) == 3) {
+        return lower_tail(c, st, value)
+    }
     if (value != NIL && get(p, value, 0) == N_FNCALL) {
         if (c[0].has_ret == 0) {
             unsupported("return avec une valeur sans type rendu")
@@ -14489,7 +14570,7 @@ fn bf_effect(b: ptr<BF>, i: u64, eff: ptr<u64>) {
     if (word_is(mn, "syscall") || word_is(mn, "svc")) {
         kernel = 1
     }
-    if (kernel == 1 || word_is(mn, "call") || word_is(mn, "bl") || word_is(mn, "blr")) {
+    if (kernel == 1 || word_is(mn, "call") || word_is(mn, "bl") || word_is(mn, "blr") || is_tail(p, i)) {
         var passed: u64 = 0
         if (kernel == 1 && b[0].a64 == 1) {
             passed = 0x3F | (1 << 8)           // x0 .. x5, x8
@@ -14503,6 +14584,9 @@ fn bf_effect(b: ptr<BF>, i: u64, eff: ptr<u64>) {
             given = bf_given(b, i)
         }
         eff[0] = passed | bf_named(b, i)
+        if (is_tail(p, i)) {
+            eff[0] = eff[0] | b[0].results     // il revient à notre appelant
+        }
         eff[1] = BF_FLAGS | given
         eff[2] = BF_EVERY
         eff[3] = 1
@@ -14582,6 +14666,8 @@ fn bf_live(b: ptr<BF>) {
                     }
                     t = get(p, t, 7)
                 }
+                falls = 0
+            } else if (is_tail(p, i)) {
                 falls = 0
             } else if (word_is(mn, "jmp") || word_is(mn, "b") || bf_branch(mn)) {
                 var seen: u64 = 0
@@ -15848,6 +15934,22 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
     if (marked) {
         write_str(w, " dispatch_part=1")
     }
+    if (kd == I_INSTR && is_tail(p, n)) {       // tail=1 args=["rdi" "rsi"]
+        write_str(w, " tail=1")
+        var na: u64 = get(p, get(p, n, 4), 6) - 1
+        if (na > 0) {
+            write_str(w, " args=[")
+            for (var k: u64 = 0; k < na; k += 1) {
+                if (k > 0) {
+                    write_byte(w, ' ')
+                }
+                write_byte(w, '"')
+                write_str(w, reg_name(abi_reg(k), 64))
+                write_byte(w, '"')
+            }
+            write_byte(w, ']')
+        }
+    }
     if (rd != NIL && get(p, rd, 3) > get(p, rd, 2)) {
         write_str(w, " reads=[")
         for (var k: u64 = get(p, rd, 2); k < get(p, rd, 3); k += 1) {
@@ -16748,7 +16850,7 @@ fn before_rets(c: ptr<C>, head: u64, what: u64) -> u64 {
         set(p, k, 7, NIL)
         if (get(p, k, 0) == I_LOOP) {
             set(p, k, 4, before_rets(c, get(p, k, 4), what))
-        } else if (is_ret(p, k)) {
+        } else if (is_ret(p, k) || is_tail(p, k)) {
             if (what == 0) {
                 out = append(p, out, frame_instr(c, "add"))
             } else {
@@ -17496,7 +17598,7 @@ fn with_vzeroupper(c: ptr<C>, head: u64) -> u64 {
         set(p, k, 7, NIL)
         if (get(p, k, 0) == I_LOOP) {
             set(p, k, 4, with_vzeroupper(c, get(p, k, 4)))
-        } else if (instr_kind(p, k) && mnemonic_is(p, k, "ret")) {
+        } else if (instr_kind(p, k) && (mnemonic_is(p, k, "ret") || is_tail(p, k))) {
             if (prev == NIL || !mnemonic_is(p, prev, "vzeroupper")) {
                 var vz: u64 = node(p, I_INSTR, get(p, k, 1), word_ref(p, "vzeroupper"), word_ref(p, "vzeroupper"), NIL, word_ref(p, "ymm utilisés: vzeroupper implicite"), P_NONE)
                 out = append(p, out, vz)
@@ -18036,6 +18138,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     globals_used(c, body)
     vec_init(u64, &c[0].calls)
+    c[0].tails = 0
     vec_init(u64, &c[0].divs)
     vec_init(u64, &c[0].turns)
     vec_init(u64, &c[0].pos)
@@ -18061,14 +18164,20 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].aligned = 0
     c[0].kernel = 0
     c[0].clobbered = 0
+    var plain: u64 = 0                         // les appels qui ne sont pas des syscalls, tail compris
     for (var j: u64 = 0; j < cl.len; j += 2) {
-        c[0].calling = 1
         if (cl[j + 1] != c[0].m[0].sysg) {
-            c[0].aligned = 1
+            plain += 1
         } else {
             c[0].kernel = 1
         }
         c[0].clobbered = c[0].clobbered | call_writes(c, cl[j + 1])
+    }
+    if (cl.len / 2 > c[0].tails) {             // strict : un appel qui n'est pas un return tail
+        c[0].calling = 1
+    }
+    if (plain > c[0].tails) {
+        c[0].aligned = 1
     }
     var nc: u64 = 0                            // ceux qu'aucun appel n'écrit d'abord (allocate : caller)
     for (var pass: u64 = 0; pass < 2; pass += 1) {
@@ -19483,7 +19592,7 @@ fn written_in(c: ptr<C>, head: u64, pushed: ptr<u64>, popped: ptr<u64>) -> u64 {
             out = out | written_in(c, get(p, k, 4), pushed, popped)
         } else if (instr_kind(p, k)) {
             var o: u64 = get(p, k, 4)
-            if (mnemonic_is(p, k, "call")) {
+            if (mnemonic_is(p, k, "call") || is_tail(p, k)) {   // return tail g(x) : ce que g écrit
                 out = out | written(c, fn_index(c[0].m, p, get(p, o, 2)))
             } else if (mnemonic_is(p, k, "div") || mnemonic_is(p, k, "idiv") || mnemonic_is(p, k, "mul")) {
                 out = out | (1 << R_AX) | (1 << R_DX)   // rdx:rax, implicites
@@ -21586,6 +21695,10 @@ fn a_statement(c: ptr<C>, st: u64) {
             a_store(c, v, node(p, N_BINOP, get(p, st, 1), get(p, st, 2), 0, target, get(p, st, 5), 0))
         }
     } else if (kd == N_RETURN) {
+        var tv: u64 = get(p, st, 4)
+        if (tv != NIL && get(p, tv, 0) == N_FNCALL && il_mode(p, tv) == 3) {
+            unsupported("return tail sur aarch64, pas encore")
+        }
         if (get(p, st, 4) != NIL) {
             var rt: u64 = get(p, c[0].f, 3)
             if (rt == NONE) {

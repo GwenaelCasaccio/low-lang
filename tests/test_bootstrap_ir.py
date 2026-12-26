@@ -132,6 +132,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     clets.cl: comptime N = v in a function, a number folded like a const until the end of its block;
     defers.cl: defer bodies copied before each exit of their block, return values kept in defer.rN;
     x86/defers.cl: defer in functions written in instructions, copied before the written ret;
+    x86/tail_calls.cl: return tail g(x), jmp g after the epilogue (tail=1, args=[...]), no frame when the
+    only calls are tail calls (refused on aarch64 for now, and to the function itself);
     nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>;
     unsafe.cl: unsafe { }, @unsafe, @trusted, @safety(ptr) with no raw operation outside: nothing in the IR;
     lock_sections.cl: lock(m[i]) { }, @ticket, @mcs, @seq, @read / @write: section="acquire" / "release",
