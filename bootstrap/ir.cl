@@ -252,6 +252,7 @@ struct C {
     warned: u64             // ... ceux dont la lecture avant écriture est déjà signalée
     warned_cs: u64          // ... les callee-saved déjà signalés
     uses_ymm: u64
+    whole: u64              // 1 : l'adresse d'une struct entière (@copy a[i] = b[j]), sans champ ni taille
     ndg: u64                // les avertissements de la fonction : ligne, message (texte)
     dgl: [u64; 64]
     dgm: [u64; 64]
@@ -2885,9 +2886,7 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
             var aop: slice<u8> = text_of(p, get(p, k, 2))
             if (word_is(aop, "copy") && gen_one_value(p, l, get(p, k, 4), names, args, nt)) {
                 set(p, k, 2, word_ref(p, ""))  // @copy d[i] = x, T un scalaire : une affectation simple
-            } else if (word_is(aop, "copy")) {
-                l[0].gbad = 1                  // une struct copiée exprès : pas encore
-            }
+            }                                  // sinon une struct entière : la copie reste (x_struct_copy)
         } else if (kd == N_NAME) {
             var at: u64 = gen_index(p, names, na, get(p, k, 2))
             if (at != NONE && at >= nt && l[0].gfcl[at - nt] != NONE) {
@@ -9763,6 +9762,11 @@ fn stmt_text(p: ptr<P>, st: u64) -> u64 {
         put_expr(p, get(p, st, 4))
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && get(p, get(p, st, 4), 4) == NIL) {
         put_expr(p, get(p, st, 5))             // atomic_add(c[i], 1), fence() : str(Assign)
+    } else if (kd == N_ASSIGN && copy_assign(p, st)) {
+        put_str(p, "@copy ")                   // str(Assign) : @copy a[i] = b[j]
+        put_expr(p, get(p, st, 4))
+        put_str(p, " = ")
+        put_expr(p, get(p, st, 5))
     } else if (kd == N_ASSIGN) {
         put_expr(p, get(p, st, 4))
         put_byte(p, ' ')
@@ -9789,6 +9793,10 @@ fn put_size(p: ptr<P>, size: u64) {
         put_str(p, "word ")
     } else if (size == 5) {
         put_str(p, "byte ")
+    } else if (size == 7) {
+        put_str(p, "xmmword ")
+    } else if (size == 8) {
+        put_str(p, "ymmword ")
     }
 }
 
@@ -9858,6 +9866,15 @@ fn put_operand(c: ptr<C>, o: u64) {
         return
     }
     var r: u64 = get(p, o, 2)
+    if (kd == O_REG && r >= 16 && r < 48) {    // xmm k, ymm k (16 + k)
+        if (get(p, o, 3) == 128) {
+            put_str(p, "xmm")
+        } else {
+            put_str(p, "ymm")
+        }
+        put_number(p, r - 16)
+        return
+    }
     var who: u64 = c[0].owner[r]
     if (kd == O_MEM) {
         if (get(p, o, 4) == 1) {
@@ -10634,6 +10651,9 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
             unsupported("un champ inconnu ou dans une struct intérieure")
         }
         stride[0] = struct_size(p, st)
+    } else if (c[0].whole == 1 && struct_named(p, elem) != NONE) {
+        stride[0] = struct_size(p, struct_named(p, elem))
+        return elem                            // @copy : la struct entière, son adresse seule
     } else if (elem != NONE) {
         stride[0] = int_bits(p, elem) >> 3
     }
@@ -10663,7 +10683,7 @@ fn index_mem(c: ptr<C>, e: u64) -> u64 {
         unsupported("un indice qui n'est pas affine")
     }
     var narrow0: u64 = NONE
-    if (int_bits(p, elem) < 64) {
+    if (int_bits(p, elem) < 64 && c[0].whole == 0) {
         narrow0 = elem
     }
     if (is_gview(p, e)) {                      // [rip + G + octets] : le symbole dans c (sans indice)
@@ -10711,7 +10731,7 @@ fn index_mem(c: ptr<C>, e: u64) -> u64 {
         }
     }
     var narrow: u64 = NONE
-    if (int_bits(p, elem) < 64) {
+    if (int_bits(p, elem) < 64 && c[0].whole == 0) {
         narrow = elem
     }
     return node(p, I_MEM, 0, base, idx, scale, k * stride + off, narrow)
@@ -12756,6 +12776,10 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
         section_mark(c, value)
         return c[0].out
     }
+    if (word_is(o, "copy")) {
+        x_struct_copy(c, target, value)
+        return c[0].out
+    }
     if (is_kind(p, target, N_INDEX)) {
         lower_store(c, target, op, value)
         return c[0].out
@@ -12809,6 +12833,127 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
     e = unspill(c, e)
     gen_typed(c, e, reg_of(c, target))         // exprs.Lowerer.gen_typed
     return c[0].out
+}
+
+// @copy a = b : l'affectation d'une struct entière
+fn copy_assign(p: ptr<P>, st: u64) -> bool {
+    var o: slice<u8> = text_of(p, get(p, st, 2))
+    return word_is(o, "copy")
+}
+
+// la struct de p[i], p un ptr<S> de la fonction, sans champ (exprs.struct_of) ; refusé sinon
+fn copied_struct(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (!is_kind(p, e, N_INDEX) || get(p, e, 3) != NONE || is_view(p, e) || is_gview(p, e) || arr_index(c, get(p, e, 2)) != NONE) {
+        unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
+    }
+    var bv: u64 = vindex(c, get(p, e, 2))
+    if (bv == NONE) {
+        unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
+    }
+    var st: u64 = struct_named(p, ptr_elem(p, c[0].vkind[bv]))
+    if (st == NONE) {
+        unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
+    }
+    return st
+}
+
+// les morceaux d'une copie de size octets (exprs.copy_plan) : le k-ième, sa largeur (0 : fini)
+fn copy_piece(size: u64, k: u64, off: ptr<u64>) -> u64 {
+    var at: u64 = 0
+    var j: u64 = 0
+    var n: u64 = 32
+    while (n > 0) {
+        while (size - at >= n) {
+            if (j == k) {
+                off[0] = at
+                return n
+            }
+            at += n
+            j += 1
+        }
+        n = n >> 1
+    }
+    return 0
+}
+
+// @copy p[i] = q[j] : la struct par morceaux, les plus larges d'abord (exprs.struct_copy) : ymm 32
+// octets, xmm 16, puis 8 / 4 / 2 / 1 par un registre entier ; la première lecture : copy=taille
+fn x_struct_copy(c: ptr<C>, target: u64, value: u64) {
+    var p: ptr<P> = c[0].p
+    var st: u64 = copied_struct(c, target)
+    if (copied_struct(c, value) != st) {
+        unsupported("@copy entre deux structs différentes")
+    }
+    var size: u64 = struct_size(p, st)
+    var off: u64 = 0
+    var np: u64 = 0
+    while (copy_piece(size, np, &off) != 0) {
+        np += 1
+    }
+    var m: u64 = mark(p)
+    put_ref(p, c[0].origin)
+    put_str(p, "  [struct ")
+    put_ref(p, get(p, st, 2))
+    put_str(p, " : ")
+    put_number(p, size)
+    put_str(p, " o en ")
+    put_number(p, np)
+    put_str(p, " morceau(x), ")
+    for (var k: u64 = 0; k < np; k += 1) {
+        if (k > 0) {
+            put_str(p, " + ")
+        }
+        put_number(p, copy_piece(size, k, &off))
+        put_str(p, " o")
+    }
+    put_byte(p, ']')
+    c[0].origin = since(p, m)
+    c[0].whole = 1
+    var dst: u64 = index_mem(c, target)
+    var src: u64 = index_mem(c, value)
+    c[0].whole = 0
+    var gpr: u64 = NONE
+    var first: u64 = 1
+    for (var k: u64 = 0; k < np; k += 1) {
+        var n: u64 = copy_piece(size, k, &off)
+        var rn: u64 = 16                       // ymm0 / xmm0 : aucune autre valeur vecteur ici
+        var code: u64 = 7
+        var mn: slice<u8> = "vmovups"
+        if (n == 32) {
+            code = 8
+            c[0].uses_ymm = 1
+        } else if (n < 16) {
+            if (gpr == NONE) {
+                gpr = temp(c)
+            }
+            rn = gpr
+            mn = "mov"
+            code = 1
+            if (n == 4) {
+                code = 3
+            } else if (n == 2) {
+                code = 4
+            } else if (n == 1) {
+                code = 5
+            }
+        }
+        var sm: u64 = operand(c, src)
+        set(p, sm, 3, get(p, sm, 3) + off)
+        set(p, sm, 4, code)
+        if (first == 1) {
+            set(p, sm, 1, get(p, sm, 1) | (size << 16))   // copy=taille (copies_per_iter)
+            first = 0
+        }
+        raw2(c, mn, reg_op(p, rn, n * 8), sm)
+        var dm: u64 = operand(c, dst)
+        set(p, dm, 3, get(p, dm, 3) + off)
+        set(p, dm, 4, code)
+        raw2(c, mn, dm, reg_op(p, rn, n * 8))
+    }
+    if (gpr != NONE) {
+        release(c, gpr)
+    }
 }
 
 // --- les opérations atomiques (exprs.Lowerer.atomic) : x86 -------------------------------------
@@ -16131,6 +16276,14 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
             write_byte(w, ']')
         }
     }
+    var cm: u64 = get(p, n, 4)                 // copy=taille : marquée sur un opérande mémoire (champ 1 >> 16)
+    while (kd == I_INSTR && cm != NIL) {
+        if (get(p, cm, 0) == O_MEM && (get(p, cm, 1) >> 16) != 0) {
+            write_str(w, " copy=")
+            write_u64(w, get(p, cm, 1) >> 16)
+        }
+        cm = get(p, cm, 7)
+    }
     if (rd != NIL && get(p, rd, 3) > get(p, rd, 2)) {
         write_str(w, " reads=[")
         for (var k: u64 = get(p, rd, 2); k < get(p, rd, 3); k += 1) {
@@ -17329,6 +17482,9 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
         var implicit: u64 = node(p, I_INSTR, end, word_ref(p, "ret"), word_ref(p, "ret"), NIL, word_ref(p, "fin de la fonction: ret implicite"), P_NONE)
         ir = append(p, ir, implicit)
     }
+    if (c[0].uses_ymm == 1) {                  // @copy d'une struct de 32 octets ou plus (sema._with_vzeroupper)
+        ir = with_vzeroupper(c, ir)
+    }
     return ir
 }
 
@@ -18252,6 +18408,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].profile = NIL
     c[0].ndg = 0
     c[0].uses_ymm = 0
+    c[0].whole = 0
     c[0].warned = 0
     c[0].warned_cs = 0
     c[0].pushed = 0
@@ -20204,34 +20361,7 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         return a_val(ra, dest)
     }
     if (get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_INDEX) {  // &p[i] : l'adresse elle-même (aarch64.lea)
-        var held: [u64; 4]
-        var at: u64 = a_address(c, get(p, e, 4), &held[0], 1)
-        a_release(c, held[0])
-        a_release(c, held[1])
-        a_release(c, held[2])
-        a_release(c, held[3])
-        var ro: u64 = a_dest(c, dest)
-        var ab: u64 = get(p, at, 2)
-        if (get(p, at, 5) != NONE) {
-            var sc: u64 = get(p, at, 6)
-            if (sc > 1) {
-                var lg: u64 = 0
-                while ((1 << lg) < sc) {
-                    lg += 1
-                }
-                var lm2: u64 = mark(p)
-                put_str(p, "lsl #")
-                put_number(p, lg)
-                a_emit4(c, "add", a_reg(c, ro), a_reg(c, ab), a_reg(c, get(p, at, 5)), node(p, O_LABEL, 0, since(p, lm2), 0, 0, 0, 0))
-            } else {
-                a_emit3(c, "add", a_reg(c, ro), a_reg(c, ab), a_reg(c, get(p, at, 5)))
-            }
-        } else if (get(p, at, 3) != 0) {
-            a_emit3(c, "add", a_reg(c, ro), a_reg(c, ab), a_imm(c, get(p, at, 3)))
-        } else if (ab != ro) {
-            a_emit2(c, "mov", a_reg(c, ro), a_reg(c, ab))
-        }
-        return a_val(ro, dest)
+        return a_lea(c, get(p, e, 4), dest)
     }
     if ((get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_NAME && arr_index(c, get(p, get(p, e, 4), 2)) != NONE) || (get(p, e, 0) == N_NAME && arr_index(c, get(p, e, 2)) != NONE)) {
         var an: u64 = get(p, e, 2)             // t, &t d'un tableau local : son adresse, x29 + son décalage
@@ -21340,6 +21470,11 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
         }
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && get(p, get(p, st, 4), 4) == NIL) {
         put_expr(p, get(p, st, 5))             // atomic_add(c[i], 1), fence() : str(Assign)
+    } else if (kd == N_ASSIGN && copy_assign(p, st)) {
+        put_str(p, "@copy ")
+        put_expr(p, get(p, st, 4))
+        put_str(p, " = ")
+        put_expr(p, get(p, st, 5))
     } else if (kd == N_ASSIGN) {
         put_expr(p, get(p, st, 4))
         put_byte(p, ' ')
@@ -21361,6 +21496,97 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
         put_expr(p, get(p, st, 4))
     }
     return since(p, m)
+}
+
+// &p[i], &p[i].f : l'adresse elle-même, dans un registre (aarch64.lea : add, le décalage dedans)
+fn a_lea(c: ptr<C>, idx: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var held: [u64; 4]
+    var at: u64 = a_address(c, idx, &held[0], 1)
+    a_release(c, held[0])
+    a_release(c, held[1])
+    a_release(c, held[2])
+    a_release(c, held[3])
+    var ro: u64 = a_dest(c, dest)
+    var ab: u64 = get(p, at, 2)
+    if (get(p, at, 5) != NONE) {
+        var sc: u64 = get(p, at, 6)
+        if (sc > 1) {
+            var lg: u64 = 0
+            while ((1 << lg) < sc) {
+                lg += 1
+            }
+            var lm2: u64 = mark(p)
+            put_str(p, "lsl #")
+            put_number(p, lg)
+            a_emit4(c, "add", a_reg(c, ro), a_reg(c, ab), a_reg(c, get(p, at, 5)), node(p, O_LABEL, 0, since(p, lm2), 0, 0, 0, 0))
+        } else {
+            a_emit3(c, "add", a_reg(c, ro), a_reg(c, ab), a_reg(c, get(p, at, 5)))
+        }
+    } else if (get(p, at, 3) != 0) {
+        a_emit3(c, "add", a_reg(c, ro), a_reg(c, ab), a_imm(c, get(p, at, 3)))
+    } else if (ab != ro) {
+        a_emit2(c, "mov", a_reg(c, ro), a_reg(c, ab))
+    }
+    return a_val(ro, dest)
+}
+
+// @copy p[i] = q[j] : la struct 16 octets à la fois (ldp / stp par x16, x17), puis 8 / 4 / 2 / 1
+// (aarch64.copy) ; les adresses d'abord, la source puis la cible ; la première lecture : copy=taille
+fn a_struct_copy(c: ptr<C>, target: u64, value: u64) {
+    var p: ptr<P> = c[0].p
+    var st: u64 = copied_struct(c, target)
+    if (copied_struct(c, value) != st) {
+        unsupported("@copy entre deux structs différentes")
+    }
+    var size: u64 = struct_size(p, st)
+    c[0].whole = 1
+    var src: u64 = a_lea(c, value, NONE)
+    var dst: u64 = a_lea(c, target, NONE)
+    c[0].whole = 0
+    var off: u64 = 0
+    var first: u64 = 1
+    var k: u64 = 0
+    var n: u64 = copy_piece(size, 0, &off)
+    while (n != 0) {
+        var j: u64 = 0
+        while (j < n) {
+            var w: u64 = n
+            if (w > 16) {
+                w = 16
+            }
+            var sm: u64 = node(p, O_MEM, 0, src & 0xFFFF, off + j, 0, NONE, 1)
+            if (first == 1) {
+                set(p, sm, 1, size << 16)      // copy=taille (copies_per_iter)
+                first = 0
+            }
+            var dm: u64 = node(p, O_MEM, 0, dst & 0xFFFF, off + j, 0, NONE, 1)
+            if (w == 16) {
+                a_emit3(c, "ldp", a_reg(c, A_X16), a_reg(c, A_X17), sm)
+                a_emit3(c, "stp", a_reg(c, A_X16), a_reg(c, A_X17), dm)
+            } else {
+                var ld: slice<u8> = "ldr"
+                var sd: slice<u8> = "str"
+                var bits: u64 = 32
+                if (w == 8) {
+                    bits = 64
+                } else if (w == 2) {
+                    ld = "ldrh"
+                    sd = "strh"
+                } else if (w == 1) {
+                    ld = "ldrb"
+                    sd = "strb"
+                }
+                a_emit2(c, ld, reg_op(p, A_X16, bits), sm)
+                a_emit2(c, sd, reg_op(p, A_X16, bits), dm)
+            }
+            j += w
+        }
+        k += 1
+        n = copy_piece(size, k, &off)
+    }
+    a_release(c, src)
+    a_release(c, dst)
 }
 
 // l'adresse de p[i] (aarch64.address) : [base, #k] pour une constante, sinon [base, i, lsl #k] ;
@@ -21864,6 +22090,10 @@ fn a_statement(c: ptr<C>, st: u64) {
     } else if (kd == N_ASSIGN) {
         var target: u64 = get(p, st, 4)
         var aop: slice<u8> = text_of(p, get(p, st, 2))
+        if (word_is(aop, "copy")) {
+            a_struct_copy(c, target, get(p, st, 5))
+            return
+        }
         if (is_kind(p, target, N_INDEX)) {    // p[i] = e, p[i] op= e (store_index)
             if (aop.len == 0) {
                 a_store_index(c, target, get(p, st, 5))
@@ -24662,7 +24892,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                 } else if (why == 3) {
                     unsupported("generics : un appel de générique d'une autre forme (interface, nombre, fonction comptime, slice)")
                 }
-                unsupported("generics : une instance dont le corps a une instruction pas encore copiée, T.f(...) ou @copy")
+                unsupported("generics : une instance dont le corps a une instruction pas encore copiée, T.f(...)")
             }
         }
     }

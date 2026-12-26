@@ -128,6 +128,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     acc = f(acc, a[i]) and if (less(x, y)) written with its expression (_in_reductions), no function left;
     generic_copies.cl: @copy in a generic, a plain assignment in the instance when T is given an integer or a
     pointer (generics.one_value: d[i] of a ptr<T>, a variable of type T, c[0].lo of a ptr<Cell<A, B>>);
+    struct_copies.cl: @copy p[i] = q[j], a whole struct in pieces, the widest first (vmovups through ymm0 /
+    xmm0 then a general register; ldp / stp through x16, x17 on aarch64), the first load marked copy=size,
+    vzeroupper before each ret once ymm0 is used, a generic struct copied in its instance;
     wide_compares.cl: a constant cmp cannot take loaded into a register, the condition rewritten with it
     (its text, a narrow element then loaded), a 64-bit element compared in place against it;
     chains.cl: pointer elements read and written, p[i].next[j].x with each link loaded into a variable;
