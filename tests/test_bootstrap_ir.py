@@ -181,7 +181,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     another type, never written again, shares its register (allocate.same_value); views.cl: a
     pointer naming a place of another, folded into its accesses (views.fold); inline_tails.cl: an
     @inline function ending in return tail g(y), copied as plain calls, or kept as tail calls when
-    its copy is the caller's last act (inline._jumps_on)."""
+    its copy is the caller's last act (inline._jumps_on); multi_results.cl: -> (a, b), return (a, b)
+    into rax, rdx (x0, x1), a, b = f(x) received by parallel moves."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

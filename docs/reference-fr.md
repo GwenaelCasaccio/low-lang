@@ -8638,6 +8638,9 @@ premier opérande écrit entier n'est pas lu) ; une copie `@inline` d'une telle 
 les copies de ses paramètres et de son résultat (fields.promote). Sur aarch64, seuls `rbit`,
 `clz` et `rev` sur des variables entières : une variable du cadre est chargée dans un temporaire
 avant, rangée après quand l'instruction l'écrit (aarch64.raw_spilled).
+Une fonction `-> (a, b)` d'entiers rend `return (a, b)` dans rax, rdx (x0, x1), une division
+dans ces valeurs calculée avant ; `a, b = f(x)` reçoit les deux résultats par des copies faites
+toutes à la fois (`xchg` pour un échange ; sur aarch64, par des temporaires).
 Un pointeur qui ne nomme qu'une place d'un autre (`ptr<u32>(u64(p) + 16)`, `&p[i]`, `p`), jamais
 écrit ensuite et lu seulement comme base d'accès, est replié dans ses accès (views.fold) :
 `e[k]` devient `u32@p[octets]`, la déclaration disparaît ; sur aarch64 seulement ce qui y coûte

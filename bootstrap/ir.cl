@@ -285,6 +285,9 @@ struct C {
     fname: u64              // le nom de la fonction (texte)
     reserved: u64           // les registres des variables (bits) : jamais pris pour un temporaire
     has_ret: u64            // -> u64
+    nrets: u64              // -> (u64, u64) : 2 (exprs.ret_kinds), 0 sinon
+    hdx: u64                // les variables que _return_hints met dans rdx (la 2e place d'un a, b = f(x))
+    hax: u64                // ... dans rax (la 1re place)
     depth: u64              // les boucles ouvertes : leur numéro, break et continue utilisés
     lk: [u64; 32]
     lend: [u64; 32]
@@ -390,6 +393,9 @@ fn call_writes(c: ptr<C>, g: u64) -> u64 {
         return SYS_WRITES
     }
     var out: u64 = written(c, g) | 1
+    if (g < c[0].m[0].n && ret_count(c[0].p, get(c[0].p, c[0].m[0].fnode[g], 3)) == 2) {
+        out = out | (1 << R_DX)                // results_of : rax, rdx
+    }
     for (var k: u64 = 0; k < c[0].m[0].nparams[g]; k += 1) {
         out = out | (1 << abi_reg(k))
     }
@@ -1097,7 +1103,7 @@ fn fold_consts(p: ptr<P>, e: u64) -> u64 {
         set(p, sv, 6, 1)                       // venu d'un size_of : exprs.fold_constant seulement
         return sv
     }
-    if (kd == N_FNCALL || kd == N_ATOMIC) {    // comptime : les arguments
+    if (kd == N_FNCALL || kd == N_ATOMIC || kd == N_VALUES) {    // comptime : les arguments, (a, b)
         var args: u64 = NIL
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
@@ -7494,6 +7500,21 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
     if (kd == N_CHAINED) {
         return hoist_chain(p, h, e, line, pre)
     }
+    if (kd == N_VALUES) {                      // return (a / b, a % b) : chaque valeur, pas au sommet
+        var items: u64 = NIL
+        var it: u64 = get(p, e, 4)
+        while (it != NIL) {
+            var nx: u64 = get(p, it, 7)
+            var got: u64 = hoist_expr(p, h, it, line, 0, NONE, pre)
+            if (got == it) {
+                got = copy_node(p, it)
+            }
+            set(p, got, 7, NIL)
+            items = append(p, items, got)
+            it = nx
+        }
+        return node(p, N_VALUES, get(p, e, 1), get(p, e, 2), get(p, e, 3), items, get(p, e, 5), get(p, e, 6))
+    }
     return e
 }
 
@@ -8018,7 +8039,7 @@ unsupported("un nom qui n'est pas une variable de la fonction")
         }
         return (1 << bv) | reads(c, get(p, e, 4))
     }
-    if (kd == N_FNCALL) {
+    if (kd == N_FNCALL || kd == N_VALUES) {
         var out: u64 = 0
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
@@ -8125,6 +8146,20 @@ fn visit(c: ptr<C>, head: u64) {
             var target: u64 = get(p, k, 4)
             if (get(p, target, 0) == N_INDEX) {    // un store : il lit la base, l'indice et la valeur
                 touch(c, at, reads(c, target) | reads(c, get(p, k, 5)), 0)
+                c[0].npos += 1
+                k = get(p, k, 7)
+                continue
+            }
+            if (get(p, target, 0) == N_VALUES) {   // q, r = divmod(a, b) : les deux écrites
+                var rv: u64 = reads(c, get(p, k, 5))
+                var wv: u64 = reads(c, target)
+                var vop: slice<u8> = text_of(p, get(p, k, 2))
+                if (vop.len == 0 && (rv & wv) == 0) {
+                    touch(c, at, rv, 0)
+                    touch(c, at, wv, 1)
+                } else {
+                    touch(c, at, wv | rv, 0)
+                }
                 c[0].npos += 1
                 k = get(p, k, 7)
                 continue
@@ -8599,6 +8634,18 @@ fn writes_of(c: ptr<C>, head: u64, v: u64, n: ptr<u64>, first: ptr<u64>) {
         if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME)) {
             w = vindex(c, get(p, get(p, k, 4), 2))
         }
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_VALUES) && (reads(c, get(p, k, 4)) & (1 << v)) != 0) {
+            w = v                              // q, r = f(x) : chacune écrite
+        }
+        if (kd == N_INSTR) {                   // une autre instruction : chaque nom qu'elle tient (_all_names)
+            var io: u64 = get(p, k, 4)
+            while (io != NIL) {
+                if ((instr_reads(c, io) & (1 << v)) != 0) {
+                    w = v
+                }
+                io = get(p, io, 7)
+            }
+        }
         if (w == v) {
             if (n[0] == 0) {
                 first[0] = vget(&c[0].pos, k)
@@ -8745,7 +8792,7 @@ fn overlap(c: ptr<C>, a: u64, b: u64) -> bool {
         return 1
     }
     // t = g(..., r), r morte après : r est lue avant l'appel, t écrite après
-    if (at_call(c, at) && (returned_names(c, get(c[0].p, c[0].f, 5)) & (1 << then)) != 0) {
+    if (at_call(c, at) && ((returned_names(c, get(c[0].p, c[0].f, 5)) | c[0].hax | c[0].hdx) & (1 << then)) != 0) {
         return 0
     }
     return (sources_of(c, then) & (1 << first)) == 0  // la copie lit la source, puis écrit le même registre
@@ -8868,6 +8915,295 @@ fn crossed(c: ptr<C>, v: u64) -> u64 {
         }
     }
     return out
+}
+
+// exprs.ret_kinds : -> (u64, ptr<u8>) : 2 ; -> u64 : 1 ; rien : 0
+fn ret_count(p: ptr<P>, ret: u64) -> u64 {
+    if (ret == NONE || ret == NIL) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, ret)
+    if (t.len == 0 || t[0] != '(') {
+        return 1
+    }
+    var n: u64 = 1
+    var depth: u64 = 0
+    for (var j: u64 = 1; j + 1 < t.len; j += 1) {
+        if (t[j] == '<' || t[j] == '(' || t[j] == '[') {
+            depth += 1
+        } else if (t[j] == '>' || t[j] == ')' || t[j] == ']') {
+            depth -= 1
+        } else if (t[j] == ',' && depth == 0) {
+            n += 1
+        }
+    }
+    return n
+}
+
+// le type de la k-ième valeur de -> (a, b), un mot à lui
+fn ret_kind_at(p: ptr<P>, ret: u64, k: u64) -> u64 {
+    var buf: [u8; 128]
+    var nb: u64 = 0
+    var t: slice<u8> = text_of(p, ret)
+    var at: u64 = 0
+    var depth: u64 = 0
+    for (var j: u64 = 1; j + 1 < t.len; j += 1) {
+        var ch2: u8 = t[j]
+        if (ch2 == ',' && depth == 0) {
+            at += 1
+        } else {
+            if (ch2 == '<' || ch2 == '(' || ch2 == '[') {
+                depth += 1
+            } else if (ch2 == '>' || ch2 == ')' || ch2 == ']') {
+                depth -= 1
+            }
+            if (at == k && !(ch2 == ' ' && nb == 0) && nb < 128) {
+                buf[nb] = ch2
+                nb += 1
+            }
+        }
+    }
+    while (nb > 0 && buf[nb - 1] == ' ') {
+        nb -= 1
+    }
+    var mk: u64 = mark(p)
+    for (var j: u64 = 0; j < nb; j += 1) {
+        put_byte(p, buf[j])
+    }
+    return since(p, mk)
+}
+
+// _return_hints, les paires : la 1re place d'un a, b = f(x) ou d'un return (a, b) vers rax, la 2e
+// vers rdx (la dernière rencontrée l'emporte)
+fn pair_hints(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        var items: u64 = NIL
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_VALUES) && is_kind(p, get(p, k, 5), N_FNCALL)) {
+            items = get(p, get(p, k, 4), 4)
+        } else if (kd == N_RETURN && get(p, k, 4) != NIL && is_kind(p, get(p, k, 4), N_VALUES)) {
+            items = get(p, get(p, k, 4), 4)
+        }
+        var pos: u64 = 0
+        while (items != NIL && pos < 2) {
+            if (is_kind(p, items, N_NAME)) {
+                var v: u64 = vindex(c, get(p, items, 2))
+                if (v != NONE) {
+                    var keep: u64 = (1 << v) ^ 0xFFFFFFFFFFFFFFFF
+                    c[0].hax = c[0].hax & keep
+                    c[0].hdx = c[0].hdx & keep
+                    if (pos == 0) {
+                        c[0].hax = c[0].hax | (1 << v)
+                    } else {
+                        c[0].hdx = c[0].hdx | (1 << v)
+                    }
+                }
+            }
+            pos += 1
+            items = get(p, items, 7)
+        }
+        if (kd == N_LOOP || kd == N_IF) {
+            pair_hints(c, get(p, k, 5))
+            pair_hints(c, get(p, k, 6))
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                pair_hints(c, get(p, am, 5))
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// exprs._parallel_moves, vers des registres : dest <- src tous à la fois ; une destination source d'un
+// autre attend ; un échange, xchg. dests[k] : le registre, NONE pour une case (ops[k] : son opérande)
+fn x_parallel(c: ptr<C>, n: u64, dests: ptr<u64>, mops: ptr<u64>, srcs: ptr<u64>) {
+    var p: ptr<P> = c[0].p
+    var pd: [u64; 4]
+    var ps: [u64; 4]
+    var np: u64 = 0
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (dests[k] == NONE) {
+            emit2(c, "mov", mops[k], reg_op(p, srcs[k], 64))
+        } else if (dests[k] != srcs[k]) {
+            pd[np] = dests[k]
+            ps[np] = srcs[k]
+            np += 1
+        }
+    }
+    while (np > 0) {
+        var ready: u64 = NONE
+        for (var k: u64 = 0; k < np && ready == NONE; k += 1) {
+            var src_of: u64 = 0
+            for (var j: u64 = 0; j < np; j += 1) {
+                if (ps[j] == pd[k]) {
+                    src_of = 1
+                }
+            }
+            if (src_of == 0) {
+                ready = k
+            }
+        }
+        if (ready != NONE) {
+            emit2(c, "mov", reg_op(p, pd[ready], 64), reg_op(p, ps[ready], 64))
+            for (var j: u64 = ready; j + 1 < np; j += 1) {
+                pd[j] = pd[j + 1]
+                ps[j] = ps[j + 1]
+            }
+            np -= 1
+        } else {
+            var held: u64 = pd[0]              // un échange
+            var moved: u64 = ps[0]
+            emit2(c, "xchg", reg_op(p, held, 64), reg_op(p, moved, 64))
+            for (var j: u64 = 0; j + 1 < np; j += 1) {
+                pd[j] = pd[j + 1]
+                ps[j] = ps[j + 1]
+            }
+            np -= 1
+            var keep: u64 = 0
+            for (var j: u64 = 0; j < np; j += 1) {
+                if (ps[j] == held) {
+                    ps[j] = moved
+                }
+                if (pd[j] != ps[j]) {
+                    pd[keep] = pd[j]
+                    ps[keep] = ps[j]
+                    keep += 1
+                }
+            }
+            np = keep
+        }
+    }
+}
+
+// exprs._receive : q, r = f(x), les résultats de rax / rdx dans les variables
+fn x_receive(c: ptr<C>, st: u64, call: u64, target: u64, got: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: ptr<M> = c[0].m
+    var g: u64 = fn_index(m, p, get(p, call, 2))
+    var ret: u64 = get(p, m[0].fnode[g], 3)
+    var nk: u64 = ret_count(p, ret)
+    var items: u64 = get(p, target, 4)
+    if (nk < 2 || count(p, items) != nk) {
+        unsupported("a, b = f(x) : f n'en rend pas autant (une erreur pour exprs)")
+    }
+    if (nk > 2) {
+        unsupported("plus de deux résultats (une erreur pour exprs.result_registers)")
+    }
+    var dests: [u64; 2]
+    var mops: [u64; 2]
+    var srcs: [u64; 2]
+    var it: u64 = items
+    for (var k: u64 = 0; k < nk; k += 1) {
+        if (!is_kind(p, it, N_NAME)) {
+            unsupported("a, b = f(x) hors des variables (une erreur pour exprs)")
+        }
+        var v: u64 = var_of(c, it)
+        var kt: u64 = ret_kind_at(p, ret, k)
+        if (!same_text(p, c[0].vkind[v], kt)) {
+            unsupported("a, b = f(x) : une variable d'un autre type que son résultat (une erreur pour exprs)")
+        }
+        srcs[k] = R_AX
+        if (k == 1) {
+            srcs[k] = R_DX
+        }
+        if (c[0].slot[v] != NONE) {
+            dests[k] = NONE
+            mops[k] = slot_op(c, v)
+        } else {
+            dests[k] = c[0].vreg[v]
+            mops[k] = NIL
+        }
+        it = get(p, it, 7)
+    }
+    c[0].out = got
+    var base: u64 = stmt_text(p, st)
+    var mk: u64 = mark(p)                      // l'origine : [résultats : q <- rax, r <- rdx]
+    put_ref(p, base)
+    put_str(p, "  [résultats : ")
+    it = items
+    for (var k: u64 = 0; k < nk; k += 1) {
+        if (k > 0) {
+            put_str(p, ", ")
+        }
+        put_ref(p, get(p, it, 2))
+        put_str(p, " <- ")
+        if (k == 0) {
+            put_str(p, "rax")
+        } else {
+            put_str(p, "rdx")
+        }
+        it = get(p, it, 7)
+    }
+    put_str(p, "]")
+    c[0].origin = since(p, mk)
+    x_parallel(c, nk, &dests[0], &mops[0], &srcs[0])
+    return c[0].out
+}
+
+// exprs._return_values : return (q, r), chaque valeur dans son registre, toutes à la fois (une valeur
+// qui n'est pas une variable calculée à part d'abord : rax, rdx tiennent peut-être les autres)
+fn x_return_values(c: ptr<C>, values: u64) {
+    var p: ptr<P> = c[0].p
+    var ret: u64 = get(p, c[0].f, 3)
+    var items: u64 = get(p, values, 4)
+    if (count(p, items) != c[0].nrets) {
+        unsupported("return (...) d'un autre nombre de valeurs (une erreur pour exprs)")
+    }
+    var busy: u64 = ((1 << R_AX) | (1 << R_DX)) & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
+    c[0].temps = c[0].temps | busy             // les temporaires évitent rax, rdx
+    var dests: [u64; 2]
+    var mops: [u64; 2]
+    var srcs: [u64; 2]
+    var tmps: [u64; 2]
+    var nt: u64 = 0
+    var base: u64 = c[0].origin
+    c[0].nmem = 0
+    var it: u64 = items
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+        if (get(p, it, 0) == N_FNCALL) {
+            unsupported("un appel dans return (...) (une erreur pour exprs)")
+        }
+        c[0].xty = ret_kind_at(p, ret, k)
+        x_check(c, it, c[0].xty)
+        narrow_pre(c, it)
+        var ready: u64 = unspill(c, x_indexed(c, it))
+        if (is_kind(p, ready, N_NAME) && vindex(c, get(p, ready, 2)) != NONE) {
+            srcs[k] = c[0].vreg[vindex(c, get(p, ready, 2))]
+        } else {
+            var tr: u64 = temp(c)
+            tmps[nt] = tr
+            nt += 1
+            ready = unspill(c, x_indexed(c, ready))
+            gen_typed(c, ready, tr)
+            srcs[k] = tr
+        }
+        release_index_temps(c)
+        dests[k] = R_AX
+        if (k == 1) {
+            dests[k] = R_DX
+        }
+        mops[k] = NIL
+        it = get(p, it, 7)
+    }
+    var mk: u64 = mark(p)
+    put_ref(p, base)
+    if (c[0].nrets == 2) {
+        put_str(p, "  [résultats dans rax, rdx]")
+    } else {
+        put_str(p, "  [résultats dans rax]")
+    }
+    c[0].origin = since(p, mk)
+    c[0].temps = c[0].temps & (busy ^ 0xFFFFFFFFFFFFFFFF)
+    if (c[0].short == 0) {
+        x_parallel(c, c[0].nrets, &dests[0], &mops[0], &srcs[0])
+    }
+    for (var j: u64 = 0; j < nt; j += 1) {
+        release(c, tmps[j])
+    }
 }
 
 // la valeur rendue (return x) : dans rax, sans copie (exprs._return_hints)
@@ -9587,7 +9923,7 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
         }
     }
     var failed: u64 = 0
-    var hints: u64 = returned_names(c, get(c[0].p, c[0].f, 5))
+    var hints: u64 = returned_names(c, get(c[0].p, c[0].f, 5)) | c[0].hax | c[0].hdx
     for (var i: u64 = 0; i < n; i += 1) {
         c[0].vreg[order[i]] = NONE
     }
@@ -9612,7 +9948,9 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
             }
         }
         var hint: u64 = NONE
-        if ((hints & (1 << v)) != 0) {
+        if ((c[0].hdx & (1 << v)) != 0) {      // _return_hints : la 2e place de a, b = f(x), de return (a, b)
+            hint = R_DX
+        } else if ((hints & (1 << v)) != 0) {
             hint = R_AX
         }
         if (off_count(c, v)) {                 // hors de rcx, s'il reste un autre registre
@@ -9905,6 +10243,19 @@ fn put_expr(p: ptr<P>, e: u64) {
         }
         return
     }
+    if (kd == N_VALUES) {                      // (q, r)
+        put_byte(p, '(')
+        var vi: u64 = get(p, e, 4)
+        while (vi != NIL) {
+            put_expr(p, vi)
+            if (get(p, vi, 7) != NIL) {
+                put_str(p, ", ")
+            }
+            vi = get(p, vi, 7)
+        }
+        put_byte(p, ')')
+        return
+    }
     unsupported("une expression hors du premier jalon")
 }
 
@@ -9925,6 +10276,17 @@ fn stmt_text(p: ptr<P>, st: u64) -> u64 {
         put_ref(p, get(p, st, 2))
         put_str(p, " = ")
         put_expr(p, get(p, st, 4))
+    } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && get(p, get(p, st, 4), 4) != NIL) {
+        var vi: u64 = get(p, get(p, st, 4), 4)     // q, r = divmod(a, b) : sans parenthèses
+        while (vi != NIL) {
+            put_expr(p, vi)
+            if (get(p, vi, 7) != NIL) {
+                put_str(p, ", ")
+            }
+            vi = get(p, vi, 7)
+        }
+        put_str(p, " = ")
+        put_expr(p, get(p, st, 5))
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && get(p, get(p, st, 4), 4) == NIL) {
         put_expr(p, get(p, st, 5))             // atomic_add(c[i], 1), fence() : str(Assign)
     } else if (kd == N_ASSIGN && copy_assign(p, st)) {
@@ -11715,7 +12077,7 @@ fn focus(c: ptr<C>, e: u64) {
         focus(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0))
         focus(c, get(p, e, 4))
     }
-    if (kd == N_FNCALL || kd == N_ATOMIC) {
+    if (kd == N_FNCALL || kd == N_ATOMIC || kd == N_VALUES) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             focus(c, a)
@@ -11761,7 +12123,7 @@ fn first_reads(c: ptr<C>, e: u64, order: ptr<u64>, n: ptr<u64>) {
     } else if (kd == N_INDEX) {
         first_reads(c, node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0), order, n)
         first_reads(c, get(p, e, 4), order, n)
-    } else if (kd == N_FNCALL || kd == N_ATOMIC) {
+    } else if (kd == N_FNCALL || kd == N_ATOMIC || kd == N_VALUES) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             first_reads(c, a, order, n)
@@ -14080,6 +14442,9 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     if (np != m[0].nparams[g] && (kernel == 0 || np == 0)) {
         unsupported("un appel avec trop peu d'arguments")
     }
+    if (tv != NONE && g < m[0].n && ret_count(p, get(p, m[0].fnode[g], 3)) > 1) {
+        unsupported("un seul résultat reçu d'une fonction qui en rend plusieurs (une erreur pour exprs)")
+    }
     if (tv != NONE && m[0].has_ret[g] == 0) {
         unsupported("le résultat d'une fonction qui ne rend rien")
     }
@@ -14181,6 +14546,9 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         put_str(p, "call ")
         put_ref(p, get(p, call, 2))
         var lab: u64 = node(p, O_LABEL, 0, get(p, call, 2), 0, 0, 0, 0)
+        if (g < m[0].n && ret_count(p, get(p, m[0].fnode[g], 3)) == 2) {
+            set(p, lab, 5, 2)                  // results=["rax" "rdx"]
+        }
         if (g >= m[0].n && g != m[0].cloneg) {   // cl_clone3 : du programme, pas de la libc (x86)
             set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
         }
@@ -14284,7 +14652,11 @@ fn lower_tail(c: ptr<C>, st: u64, call: u64) -> u64 {
     if (g == m[0].sysg) {
         unsupported("return tail d'un syscall")
     }
-    if (m[0].has_ret[g] != c[0].has_ret) {
+    if (c[0].nrets > 0) {                      // -> (a, b) : ses résultats sont déjà où vont les nôtres
+        if (get(p, m[0].fnode[g], 3) == NONE || !same_text(p, get(p, m[0].fnode[g], 3), get(p, c[0].f, 3))) {
+            unsupported("return tail d'une fonction qui ne rend pas les mêmes valeurs (une erreur pour exprs)")
+        }
+    } else if (m[0].has_ret[g] != c[0].has_ret) {
         unsupported("return tail d'une fonction qui ne rend pas la même chose")
     }
     if (c[0].has_ret == 1 && !same_text(p, get(p, m[0].fnode[g], 3), get(p, c[0].f, 3))) {
@@ -14348,6 +14720,19 @@ fn lower_return(c: ptr<C>, st: u64) -> u64 {
     var value: u64 = get(p, st, 4)
     if (value != NIL && get(p, value, 0) == N_FNCALL && il_mode(p, value) == 3) {
         return lower_tail(c, st, value)
+    }
+    if (c[0].nrets > 0 || (value != NIL && get(p, value, 0) == N_VALUES)) {
+        if (c[0].nrets == 0 || value == NIL || get(p, value, 0) != N_VALUES) {
+            unsupported("return d'un autre nombre de valeurs que la fonction (une erreur pour exprs)")
+        }
+        x_return_values(c, value)
+        if (c[0].short == 1) {
+            c[0].short = 0
+            return NIL
+        }
+        c[0].origin = stmt_text(p, st)
+        emit(c, "ret", NIL)
+        return c[0].out
     }
     if (value != NIL && get(p, value, 0) == N_FNCALL) {
         if (c[0].has_ret == 0) {
@@ -14466,7 +14851,12 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
     } else if (kd == N_ASSIGN) {
         focus(c, get(p, k, 4))
         focus(c, get(p, k, 5))
-        if (call_of(p, k) != NIL) {
+        if (call_of(p, k) != NIL && is_kind(p, get(p, k, 4), N_VALUES)) {
+            got = lower_call(c, k, get(p, k, 5), NONE)
+            if (got != NIL) {
+                got = x_receive(c, k, get(p, k, 5), get(p, k, 4), got)
+            }
+        } else if (call_of(p, k) != NIL) {
             got = lower_call(c, k, get(p, k, 5), var_of(c, get(p, k, 4)))
         } else if (div_of(p, k) != NIL) {
             var aop: slice<u8> = text_of(p, get(p, k, 2))
@@ -14484,10 +14874,16 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         got = lower_call(c, k, get(p, k, 4), NONE)
     } else if (kd == N_RETURN) {
         focus_once(c, get(p, k, 4))
-        if (c[0].has_ret == 1) {             // le registre du résultat se montre lui-même
+        if (c[0].has_ret == 1 || c[0].nrets > 0) {   // le registre du résultat se montre lui-même
             var o: u64 = c[0].owner[R_AX]
             if (o == NONE || o == SELF || (c[0].returned & (1 << o)) == 0) {
                 c[0].owner[R_AX] = SELF
+            }
+        }
+        if (c[0].nrets > 1) {                  // rax, rdx
+            var o2: u64 = c[0].owner[R_DX]
+            if (o2 == NONE || o2 == SELF || (c[0].returned & (1 << o2)) == 0) {
+                c[0].owner[R_DX] = SELF
             }
         }
         got = lower_return(c, k)
@@ -16291,6 +16687,9 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
         quoted_ref(p, w, get(p, o, 2))
         if (get(p, o, 3) == 1) {
             write_str(w, " 1")
+        }
+        if (get(p, o, 5) == 2) {
+            write_str(w, " results=[\"rax\" \"rdx\"]")
         }
     } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_RIP && get(p, o, 6) != 0) {
         write_str(w, "(MemOp \"rip\" nil disp=")  // [rip + G + k] (views.globals_at)
@@ -18875,6 +19274,9 @@ fn raw_track(c: ptr<C>, head: u64) {
             var first: u64 = get(p, k, 4)
             if (mnemonic_is(p, k, "call")) {       // le résultat : rax, ou xmm0
                 c[0].defined = c[0].defined | 1 | (1 << 16)
+                if (first != NIL && get(p, first, 0) == O_LABEL && get(p, first, 5) == 2) {
+                    c[0].defined = c[0].defined | (1 << R_DX)   // -> (u64, u64) : rdx aussi
+                }
             }
             if (mnemonic_is(p, k, "push") && first != NIL && get(p, first, 0) == O_REG) {
                 c[0].pushed = c[0].pushed | (1 << canon(p, first))
@@ -19164,7 +19566,18 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     var ret: u64 = get(p, f, 3)
     c[0].has_ret = 0
-    if (ret != NONE) {
+    c[0].nrets = 0
+    if (ret != NONE && ret_count(p, ret) > 1) {
+        c[0].nrets = ret_count(p, ret)         // -> (u64, u64) : rax, rdx (x0, x1)
+        if (c[0].nrets > 2) {
+            unsupported("plus de deux résultats (une erreur pour exprs.result_registers)")
+        }
+        for (var rk: u64 = 0; rk < c[0].nrets; rk += 1) {
+            if (int_bits(p, ret_kind_at(p, ret, rk)) == 0) {
+                unsupported("un résultat qui n'est pas un entier")
+            }
+        }
+    } else if (ret != NONE) {
         var rt: slice<u8> = text_of(p, ret)
         if (int_bits(p, ret) == 0) {
             unsupported("une fonction qui ne rend pas un entier")
@@ -19187,6 +19600,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             typed = 1
         }
     }
+    c[0].hax = 0
+    c[0].hdx = 0
+    pair_hints(c, body)                        // exprs._return_hints : a, b = f(x), return (a, b)
     c[0].mixed = 0
     if (typed == 1 && pinned == 0 && has_instr(p, body)) {
         c[0].mixed = 1                         // sema : les instructions lisent les registres des variables
@@ -19361,6 +19777,9 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     var me: u64 = c[0].me
     var f: u64 = c[0].f
     var ret: u64 = get(p, f, 3)
+    if (ret_count(p, ret) > 1) {                 // -> (a, b) : fn.ret est None (fn.rets)
+        ret = NONE
+    }
     write_str(w, "(IrFunction ")
     quoted_ref(p, w, c[0].fname)
     write_byte(w, ' ')
@@ -22056,6 +22475,10 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         return a_val(ri, dest)
     }
     if (kd == N_FNCALL) {                      // le résultat arrive dans x0
+        var cg: u64 = fn_index(c[0].m, p, get(p, e, 2))
+        if (cg != NONE && cg < c[0].m[0].n && ret_count(p, get(p, c[0].m[0].fnode[cg], 3)) > 1) {
+            unsupported("un seul résultat reçu d'une fonction qui en rend plusieurs (aarch64.one_result)")
+        }
         a_call(c, e)
         var r3: u64 = a_dest(c, dest)
         a_emit2(c, "mov", a_reg(c, r3), a_reg(c, AR))
@@ -23085,6 +23508,17 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
             put_str(p, " = ")
             put_expr(p, get(p, st, 4))
         }
+    } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && get(p, get(p, st, 4), 4) != NIL) {
+        var vi: u64 = get(p, get(p, st, 4), 4)     // q, r = divmod(a, b) : sans parenthèses
+        while (vi != NIL) {
+            put_expr(p, vi)
+            if (get(p, vi, 7) != NIL) {
+                put_str(p, ", ")
+            }
+            vi = get(p, vi, 7)
+        }
+        put_str(p, " = ")
+        put_expr(p, get(p, st, 5))
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && get(p, get(p, st, 4), 4) == NIL) {
         put_expr(p, get(p, st, 5))             // atomic_add(c[i], 1), fence() : str(Assign)
     } else if (kd == N_ASSIGN && copy_assign(p, st)) {
@@ -23708,6 +24142,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         if (get(p, st, 4) != NIL) {
             a_store(c, vindex(c, get(p, st, 2)), get(p, st, 4))
         }
+    } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && is_kind(p, get(p, st, 5), N_FNCALL)) {
+        a_receive(c, get(p, st, 4), get(p, st, 5))
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 5), N_ATOMIC)) {
         a_atomic(c, get(p, st, 4), get(p, st, 2), get(p, st, 5))
         section_mark(c, get(p, st, 5))
@@ -23744,7 +24180,9 @@ fn a_statement(c: ptr<C>, st: u64) {
             c[0].atail = 0
             return
         }
-        if (get(p, st, 4) != NIL) {
+        if (c[0].nrets > 0 || (get(p, st, 4) != NIL && is_kind(p, get(p, st, 4), N_VALUES))) {
+            a_return_values(c, get(p, st, 4))  // x0, x1
+        } else if (get(p, st, 4) != NIL) {
             var rt: u64 = get(p, c[0].f, 3)
             if (rt == NONE) {
                 rt = a_u64(c)
@@ -23855,6 +24293,87 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     }
     if (t1 != NONE) {
         a_release(c, t1 | A_T)
+    }
+}
+
+// les registres des résultats : x0 (-> u64), x0 et x1 (-> (a, b))
+fn a_nres(c: ptr<C>) -> u64 {
+    if (c[0].nrets > 0) {
+        return c[0].nrets
+    }
+    return c[0].has_ret
+}
+
+// return (a, b) : chaque valeur dans son registre, x0, x1 (aarch64 : value(item, dest=reg))
+fn a_return_values(c: ptr<C>, values: u64) {
+    var p: ptr<P> = c[0].p
+    if (c[0].nrets == 0 || values == NIL || !is_kind(p, values, N_VALUES)) {
+        unsupported("return d'un autre nombre de valeurs que la fonction")
+    }
+    var ret: u64 = get(p, c[0].f, 3)
+    var it: u64 = get(p, values, 4)
+    if (count(p, it) != c[0].nrets) {
+        unsupported("return (...) d'un autre nombre de valeurs")
+    }
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+        var kt: u64 = ret_kind_at(p, ret, k)
+        a_value(c, it, kt, AR + k)
+        a_narrowed(c, AR + k, kt, it)
+        it = get(p, it, 7)
+    }
+}
+
+// q, r = f(x) : les résultats sortent d'abord de x0, x1 (en ranger un peut les demander), puis rangés
+fn a_receive(c: ptr<C>, target: u64, call: u64) {
+    var p: ptr<P> = c[0].p
+    var m: ptr<M> = c[0].m
+    var g: u64 = fn_index(m, p, get(p, call, 2))
+    if (g == NONE || g >= m[0].n) {
+        unsupported("a, b = f(x) d'une fonction hors du module")
+    }
+    var ret: u64 = get(p, m[0].fnode[g], 3)
+    var items: u64 = get(p, target, 4)
+    var nk: u64 = ret_count(p, ret)
+    if (nk < 2 || count(p, items) != nk || nk > 2) {
+        unsupported("a, b = f(x) : f n'en rend pas autant")
+    }
+    var it: u64 = items
+    for (var k: u64 = 0; k < nk; k += 1) {
+        if (!is_kind(p, it, N_NAME)) {
+            unsupported("a, b = f(x) hors des variables (pas encore)")
+        }
+        var v: u64 = vindex(c, get(p, it, 2))
+        if (v == NONE || c[0].vglob[v] != NONE) {
+            unsupported("a, b = f(x) dans une globale (pas encore)")
+        }
+        var kt: u64 = ret_kind_at(p, ret, k)
+        if (!same_text(p, c[0].vkind[v], kt)) {
+            unsupported("a, b = f(x) : une variable d'un autre type que son résultat (une erreur pour aarch64)")
+        }
+        it = get(p, it, 7)
+    }
+    a_call(c, call)
+    var held: [u64; 2]
+    for (var k: u64 = 0; k < nk; k += 1) {
+        held[k] = a_temp(c)
+        a_emit2(c, "mov", a_reg(c, held[k]), a_reg(c, AR + k))
+    }
+    it = items
+    for (var k: u64 = 0; k < nk; k += 1) {
+        var v: u64 = vindex(c, get(p, it, 2))
+        var home: u64 = c[0].vreg[v]
+        if (home != NONE) {
+            if (home != held[k]) {
+                a_emit2(c, "mov", a_reg(c, home), a_reg(c, held[k]))
+            }
+        } else {
+            var r: u64 = a_temp(c)
+            a_emit2(c, "mov", a_reg(c, r), a_reg(c, held[k]))
+            a_emit2(c, "str", a_reg(c, r), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+            a_release(c, r | A_T)
+        }
+        a_release(c, held[k] | A_T)
+        it = get(p, it, 7)
     }
 }
 
@@ -24335,7 +24854,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
         c[0].vreg[v] = NONE
         if (leaf == 1 && c[0].vparam[v] == 1 && np < 8) {
             taken = taken | (1 << np)
-            if (!(c[0].has_ret == 1 && np == 0) && c[0].vaddr[v] == 0) {
+            if (np >= a_nres(c) && c[0].vaddr[v] == 0) {
                 home[v] = AR + np
                 nhome += 1
             }
@@ -24345,7 +24864,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
     var spare_left: u64 = 0
     if (leaf == 1) {
         for (var r: u64 = 0; r < 9; r += 1) {  // arg_gpr puis x8, sans ceux des paramètres ni du résultat
-            if ((taken & (1 << r)) == 0 && !(c[0].has_ret == 1 && r == 0)) {
+            if ((taken & (1 << r)) == 0 && r >= a_nres(c)) {
                 pool[npool] = AR + r
                 npool += 1
             }
@@ -24478,10 +24997,7 @@ fn a_assign(c: ptr<C>, spare: u64) {
             np += 1
         }
     }
-    var results: u64 = 0
-    if (c[0].has_ret == 1) {
-        results = 1
-    }
+    var results: u64 = (1 << a_nres(c)) - 1   // x0, x1 : les résultats
     c[0].naints = 0
     if (c[0].calling == 1) {                   // x8, x7..x2 : x0 et x1, les résultats arrivent là
         c[0].aints[0] = AR + 8
@@ -24665,7 +25181,11 @@ fn a_tail_checked(c: ptr<C>, st: u64, call: u64) {
     if (g == c[0].me) {
         unsupported("return tail de la fonction elle-même (une boucle)")
     }
-    if (m[0].has_ret[g] != c[0].has_ret) {
+    if (c[0].nrets > 0) {
+        if (get(p, m[0].fnode[g], 3) == NONE || !same_text(p, get(p, m[0].fnode[g], 3), get(p, c[0].f, 3))) {
+            unsupported("return tail d'une fonction qui ne rend pas les mêmes valeurs")
+        }
+    } else if (m[0].has_ret[g] != c[0].has_ret) {
         unsupported("return tail d'une fonction qui ne rend pas la même chose")
     }
     if (c[0].has_ret == 1 && !same_text(p, get(p, m[0].fnode[g], 3), get(p, c[0].f, 3))) {
