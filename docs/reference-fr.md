@@ -8617,7 +8617,8 @@ prendre le registre de `a`. `cl_clone3`, que std.thread appelle, est un builtin 
 `thread_make`, les six mots, `thread_start`, et `__spawn_f` après toutes les fonctions ; la pile
 de `f` et de ce qu'il appelle est lue de l'IR (stacks.check) : trop petite, ou incalculable, le
 programme est refusé. Sur aarch64, `var d: ptr<T> = p` lue comme une valeur n'a pas de
-déclaration : `d` est `p`, le même registre (views.aliases).
+déclaration : `d` est `p`, le même registre (views.aliases) ; ses accès gardent le type de `d`
+(`var q: ptr<u8> = ptr<u8>(p)`, `q[3]` : `ldrb`).
 Un pointeur qui ne nomme qu'une place d'un autre (`ptr<u32>(u64(p) + 16)`, `&p[i]`, `p`), jamais
 écrit ensuite et lu seulement comme base d'accès, est replié dans ses accès (views.fold) :
 `e[k]` devient `u32@p[octets]`, la déclaration disparaît ; sur aarch64 seulement ce qui y coûte

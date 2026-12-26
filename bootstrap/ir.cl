@@ -417,6 +417,19 @@ fn vindex(c: ptr<C>, name: u64) -> u64 {
     return NONE
 }
 
+// le type déclaré d'un alias (views.aliases : d -> (racine, type de d)), NONE si name n'en est pas un
+fn alias_kind(c: ptr<C>, name: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var a: u64 = c[0].m[0].x[0].alias[c[0].me]
+    while (a != NIL) {
+        if (same_text(p, get(p, a, 2), name)) {
+            return get(p, a, 5)
+        }
+        a = get(p, a, 4)
+    }
+    return NONE
+}
+
 // le tableau local nommé name, NONE
 fn arr_index(c: ptr<C>, name: u64) -> u64 {
     for (var k: u64 = 0; k < c[0].nla; k += 1) {
@@ -4855,7 +4868,7 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
     var v: [u64; 5]
     if (fd_view(p, f, body, k, &v[0])) {       // une vue que views.fold n'a pas prise (ses usages)
         if (a64 == 1 && v[2] == NONE && v[4] == 0 && !th_has(p, body, N_INSTR) && !th_has(p, body, N_LABEL) && !th_has(p, body, N_GOTO)) {
-            als[0] = node(p, N_PAIR, 0, get(p, k, 2), v[0], als[0], 0, 0)   // views.aliases : d -> root
+            als[0] = node(p, N_PAIR, 0, get(p, k, 2), v[0], als[0], get(p, k, 3), 0)   // views.aliases : d -> (root, type de d)
         }
         return
     }
@@ -10649,7 +10662,11 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
     if (bv == NONE) {
         unsupported("un accès p[i] hors d'une variable ptr<entier>")
     }
-    var elem: u64 = ptr_elem(p, c[0].vkind[bv])
+    var bk: u64 = alias_kind(c, get(p, e, 2))  // aarch64 : un alias lit avec son type à lui, pas celui de sa racine
+    if (bk == NONE) {
+        bk = c[0].vkind[bv]
+    }
+    var elem: u64 = ptr_elem(p, bk)
     off[0] = 0
     stride[0] = 0
     if (get(p, e, 3) != NONE) {
@@ -12862,7 +12879,11 @@ fn copied_struct(c: ptr<C>, e: u64) -> u64 {
     if (bv == NONE) {
         unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
     }
-    var st: u64 = struct_named(p, ptr_elem(p, c[0].vkind[bv]))
+    var ck: u64 = alias_kind(c, get(p, e, 2))
+    if (ck == NONE) {
+        ck = c[0].vkind[bv]
+    }
+    var st: u64 = struct_named(p, ptr_elem(p, ck))
     if (st == NONE) {
         unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
     }
