@@ -2510,10 +2510,27 @@ fn gen_roles(kd: u64) -> u64 {
     if (kd == N_AWAIT) {
         return (1 << 4) | (1 << 5)
     }
+    if (kd == N_RED) {                         // Reduction : lo, hi, puis N_RED2 et son corps
+        return (1 << 4) | (1 << 5) | (1 << 6)
+    }
+    if (kd == N_RED2) {
+        return 1 << 3
+    }
+    if (kd == N_PARALLEL) {                    // ses options : des nombres et des noms ; sa boucle
+        return 1 << 5
+    }
     if (kd == N_LABEL || kd == N_MODE || kd == N_ADDROF) {
         return 0
     }
     return NONE
+}
+
+// les champs à parcourir de tout nœud (map_nodes) : ceux de gen_roles, et le corps d'une closure
+fn walk_roles(kd: u64) -> u64 {
+    if (kd == N_CLOSURE) {                     // |x| [k] e : ses paramètres et captures sont des noms
+        return 1 << 5
+    }
+    return gen_roles(kd)
 }
 
 // la générique nommée r (de la vue du fichier), ou NONE
@@ -16086,18 +16103,10 @@ fn ls_expr(p: ptr<P>, ls: ptr<LS>, e: u64, chain: u64) {
                 vec_push_or_exit(u64, &ls[0].texts, &p[0].heap, get(p, k, 2))
             }
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = walk_roles(kd)
         if (rr == NONE) {
+            ls[0].unknown = kd
             rr = 0
-            if (kd == N_FOREACH || kd == N_CFOR) {
-                rr = (1 << 4) | (1 << 5) | (1 << 14)
-            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
-                rr = 1 << 4
-            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
-                rr = 1 << 12
-            } else if (kd != N_LABEL && kd != N_MODE && kd != N_ADDROF) {
-                ls[0].unknown = kd
-            }
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
@@ -16252,18 +16261,9 @@ fn wg_walk(p: ptr<P>, f: u64, e: u64, chain: u64, used: ptr<Vec<u64>>) {
                 vec_push_or_exit(u64, used, &p[0].heap, get(p, k, 2))
             }
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = walk_roles(kd)
         if (rr == NONE) {
-            rr = 0
-            if (kd == N_FOREACH || kd == N_CFOR) {
-                rr = (1 << 4) | (1 << 5) | (1 << 14)
-            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
-                rr = 1 << 4
-            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
-                rr = 1 << 12
-            } else if (kd != N_LABEL && kd != N_MODE && kd != N_ADDROF) {
-                unsupported("un tableau global, et une instruction que son parcours ne connaît pas (comptime._with_globals)")
-            }
+            unsupported("un tableau global, et une instruction que son parcours ne connaît pas (comptime._with_globals)")
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
@@ -16319,12 +16319,9 @@ fn wg_uses(p: ptr<P>, e: u64, x: u64, chain: u64, w: ptr<WG>) {
         } else if (kd == N_VARDECL && same_text(p, get(p, k, 2), x) && get(p, get(p, k, 4), 0) != N_ADDROF) {
             w[0].bare = 1                      // redéclarée : pas repliée
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = walk_roles(kd)
         if (rr == NONE) {
             rr = 0
-            if (kd == N_FOREACH || kd == N_CFOR) {
-                rr = (1 << 4) | (1 << 5) | (1 << 14)
-            }
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
@@ -16346,20 +16343,26 @@ fn wg_uses(p: ptr<P>, e: u64, x: u64, chain: u64, w: ptr<WG>) {
 // x86 : views.globals_at, le pointeur X = &G d'un tableau global d'entiers lu seulement à des indices
 // constants : X[k] devient u64@&G[octets], lu à [rip + G + octets] ; X, son lea et son registre partent
 fn globals_at(p: ptr<P>, f: u64) {
+    set(p, f, 5, ga_block(p, f, get(p, f, 5)))
+}
+
+// une liste d'instructions : chaque var X: ptr<T> = &G repliable retirée, X[k] récrit ; puis ses
+// blocs (_statements : toute la fonction)
+fn ga_block(p: ptr<P>, f: u64, head: u64) -> u64 {
+    var out: u64 = head
     var prev: u64 = NIL
-    var k: u64 = get(p, f, 5)
-    while (k != NIL && get(p, k, 0) == N_VARDECL && get(p, get(p, k, 4), 0) == N_ADDROF) {
+    var k: u64 = head
+    while (k != NIL) {
         var next: u64 = get(p, k, 7)
-        var w: WG
-        w.bare = 0
-        w.varying = 0
-        w.seen = 0
-        wg_uses(p, next, get(p, k, 2), 1, &w)
-        var elem: u64 = ptr_elem(p, get(p, k, 3))
-        if (w.bare == 0 && w.varying == 0 && w.seen > 0 && elem != NONE && int_bits(p, elem) != 0) {
+        var init: u64 = NIL
+        if (get(p, k, 0) == N_VARDECL) {
+            init = get(p, k, 4)
+        }
+        if (init != NIL && init != NONE && get(p, init, 0) == N_ADDROF && ga_foldable(p, f, k)) {
+            var elem: u64 = ptr_elem(p, get(p, k, 3))
             var bm: u64 = mark(p)
             put_byte(p, '&')
-            put_ref(p, get(p, get(p, k, 4), 2))
+            put_ref(p, get(p, init, 2))
             var root: u64 = since(p, bm)
             var fm: u64 = mark(p)
             put_byte(p, '@')
@@ -16367,15 +16370,83 @@ fn globals_at(p: ptr<P>, f: u64) {
             var field: u64 = since(p, fm)
             ga_moved(p, next, get(p, k, 2), root, field, int_bits(p, elem) >> 3, 1)
             if (prev == NIL) {
-                set(p, f, 5, next)
+                out = next
             } else {
                 set(p, prev, 7, next)
             }
         } else {
+            var rr: u64 = walk_roles(get(p, k, 0))
+            if (rr == NONE) {
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0) {
+                    set(p, k, fd, ga_block(p, f, get(p, k, fd)))
+                }
+            }
             prev = k
         }
         k = next
     }
+    return out
+}
+
+// views.globals_at : X = &G, G un tableau global d'entiers ; X déclarée une seule fois dans la
+// fonction, jamais écrite ni nommée ailleurs (pas un paramètre), lue seulement à des indices constants
+fn ga_foldable(p: ptr<P>, f: u64, k: u64) -> bool {
+    var x: u64 = get(p, k, 2)
+    var g: u64 = wg_array(p, get(p, get(p, k, 4), 2))
+    if (g == NONE) {
+        return 0                               // pas un tableau global
+    }
+    var elem: u64 = ptr_elem(p, get(p, k, 3))
+    if (elem == NONE || int_bits(p, elem) == 0) {
+        return 0
+    }
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (same_text(p, get(p, prm, 2), x)) {
+            return 0
+        }
+        prm = get(p, prm, 7)
+    }
+    if (ga_decls(p, get(p, f, 5), x, 1) != 1) {
+        return 0
+    }
+    var w: WG
+    w.bare = 0
+    w.varying = 0
+    w.seen = 0
+    wg_uses(p, get(p, f, 5), x, 1, &w)
+    return w.bare == 0 && w.varying == 0
+}
+
+// combien de fois x est déclarée dans e
+fn ga_decls(p: ptr<P>, e: u64, x: u64, chain: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), x)) {
+            n += 1
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                n += ga_decls(p, get(p, k, fd), x, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                n += ga_decls(p, get(p, k, fd), x, 1)
+            }
+        }
+        if (chain == 0) {
+            return n
+        }
+        k = get(p, k, 7)
+    }
+    return n
 }
 
 // x[k] -> champ@root[k * taille] (views._moved), dans e

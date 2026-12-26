@@ -8591,7 +8591,12 @@ Un tableau global lu par une fonction lui donne un pointeur du même nom, posé 
 (`comptime._with_globals` : `lea G, [G]`, `adrp` + `add :lo12:G` sur aarch64) ; `G` donné à une
 fonction, son adresse dans le registre de l'argument ; `&G`, le pointeur ; une chaîne, l'adresse de
 son `.LstrN`. Sur x86, un tableau lu seulement à des indices constants est lu sans son pointeur
-(`views.globals_at`) : `T[k]` devient `u64@&T[8k]`, à `[rip + T + 8k]`. `&p[i]` est l'adresse de
+(`views.globals_at`) : `T[k]` devient `u64@&T[8k]`, à `[rip + T + 8k]`. De même pour toute
+déclaration `var t: ptr<u8> = "abc"` de la fonction, dans un `if` ou une boucle aussi : déclarée une
+fois, jamais récrite ni passée, lue à des indices constants, elle devient `u8@&.Lstr0[k]` (et
+disparaît si rien ne la lit). Le parcours des chaînes, celui des tableaux globaux et celui des
+appels génériques partagent leurs champs (`walk_roles`) : réductions, `comptime N = v`, closures,
+`parallel for`, `for (x in g())`. `&p[i]` est l'adresse de
 l'élément (`lea [p + i*8]`, `add x9, p, i, lsl #3`).
 Un tableau local `var t: [T; N]` d'entiers vit dans le cadre, après les cases (x86 : aligné sur
 32 octets ou sur son élément, `[rsp + k]` ; aarch64 : sur 16 octets, `[x29, #k]`) ; `t` et `&t`
