@@ -312,7 +312,9 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     renamed (add3.1.x), each return e an assignment, the rest of the body in the branch that does not
     return, return f(a) kept as is for a body with one return, a variable of its own elsewhere (add3.r.3),
     constant shift counts written in the copy (a rotation), noinline f(x) left a call, and std.int's
-    generic @inline rotl(u64, x, 7)."""
+    generic @inline rotl(u64, x, 7); bounds.cl: comptime K: Hash, an interface bound, K.hash(k) calling
+    u64__hash, u64.hash(a) written directly, the std's impl methods renamed Type__f (generics._impls) in the
+    order of their interface, after the functions and before the instances."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
