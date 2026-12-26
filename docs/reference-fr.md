@@ -8658,8 +8658,10 @@ chaque lecture est un chargement, un paramètre y est copié à l'entrée.
 `var s: S` tient une struct par valeur : un tableau `[S; 1]` du cadre, `s.a` lu et écrit en place,
 `&s` son adresse, `@copy s = p[i]` par morceaux. Dans une boucle, ses champs les plus lus passent
 dans des variables (fields.promote), rangés avant un appel qui reçoit `&s`, relus après ; un `match`,
-un `@branch(taken = x)` ou `@cold` dans une telle fonction sont refusés. Une struct donnée ou rendue par
-valeur : la fonction est refusée si elle est atteinte.
+un `@branch(taken = x)` ou `@cold` dans une telle fonction sont refusés. Une struct donnée par valeur
+passe par son adresse : lue en place, recopiée à l'entrée si la fonction l'écrit ; rendue, elle est
+écrite par `ret_out`, premier paramètre caché (`var m: S = f(a)` devient `f(&m, a)`). Un résultat
+struct en argument d'un autre appel, une union en mémoire : la fonction est refusée si elle est atteinte.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

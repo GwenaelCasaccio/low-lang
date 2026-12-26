@@ -11770,7 +11770,10 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
         return
     }
     if (kd == N_REF && get(p, get(p, e, 4), 0) == N_INDEX) {  // &p[i], &u64@&G[k] : le lea de l'accès (gen_ref)
+        var wh: u64 = c[0].whole
+        c[0].whole = 1                         // &p[i] d'une struct : l'adresse de l'élément entier
         var mo: u64 = operand(c, index_mem(c, get(p, e, 4)))
+        c[0].whole = wh
         set(p, mo, 4, 0)                       // une adresse : sans taille
         emit2(c, "lea", reg_op(p, t, 64), mo)
         return
@@ -23896,7 +23899,11 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         return a_val(ra, dest)
     }
     if (get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_INDEX) {  // &p[i] : l'adresse elle-même (aarch64.lea)
-        return a_lea(c, get(p, e, 4), dest)
+        var wh: u64 = c[0].whole
+        c[0].whole = 1                         // &p[i] d'une struct : l'adresse de l'élément entier
+        var lv: u64 = a_lea(c, get(p, e, 4), dest)
+        c[0].whole = wh
+        return lv
     }
     if ((get(p, e, 0) == N_REF && get(p, get(p, e, 4), 0) == N_NAME && arr_index(c, get(p, get(p, e, 4), 2)) != NONE) || (get(p, e, 0) == N_NAME && arr_index(c, get(p, e, 2)) != NONE)) {
         var an: u64 = get(p, e, 2)             // t, &t d'un tableau local : son adresse, x29 + son décalage
@@ -30004,13 +30011,454 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
     }
 }
 
+// --- structcalls.rewrite : une struct donnée ou rendue par valeur, par son adresse. Un paramètre
+// lu seulement : lu en place (ptr<S>, BY_POINTER) ; écrit ou dont l'adresse sort : recopié dans le
+// cadre à l'entrée (v_in, @copy v = v_in[0]). Un résultat : ret_out, premier paramètre caché,
+// return e -> @copy ret_out[0] = e ; var m: S = f(a), m = f(a), f(a) seul : f(&m, a). Pas encore
+// (la fonction refusée si elle est atteinte) : un résultat struct en argument d'un appel (_hoist),
+// des instructions écrites ou une réduction dans une fonction à paramètre struct.
+
+const SC_COPY_LIMIT = 16
+
+struct SC {
+    sigs: u64               // N_PAIR (nom de fonction, -, suite, struct rendue ou NONE, positions des structs (bits))
+    temps: u64
+    bad: u64
+    byptr: u64              // N_PAIR (nom) : les paramètres lus en place (BY_POINTER)
+    written: u64            // N_PAIR (nom) : _written
+    fname: u64
+}
+
+fn sc_union(p: ptr<P>, kind: u64) -> u64 {
+    var st: u64 = struct_named(p, kind)
+    if (st != NONE && get(p, st, 3) == 1) {
+        return 1
+    }
+    return 0
+}
+
+fn sc_sig(p: ptr<P>, sc: ptr<SC>, name: u64) -> u64 {
+    var q: u64 = sc[0].sigs
+    while (q != NIL) {
+        if (same_text(p, get(p, q, 2), name)) {
+            return q
+        }
+        q = get(p, q, 4)
+    }
+    return NIL
+}
+
+fn sc_has(p: ptr<P>, list: u64, t: u64) -> bool {
+    var q: u64 = list
+    while (q != NIL) {
+        if (same_text(p, get(p, q, 2), t)) {
+            return 1
+        }
+        q = get(p, q, 4)
+    }
+    return 0
+}
+
+// _root : v.x -> v, p[i] -> p (la base entière), &e -> _root(e) ; NONE
+fn sc_root(p: ptr<P>, e: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return NONE
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var rest: u64 = NONE
+        var head: u64 = sv_split(p, get(p, e, 2), &rest)
+        if (head == NONE) {
+            return get(p, e, 2)
+        }
+        return head
+    }
+    if (kd == N_INDEX) {
+        return get(p, e, 2)
+    }
+    if (kd == N_REF) {
+        return sc_root(p, get(p, e, 4))
+    }
+    return NONE
+}
+
+fn sc_add(p: ptr<P>, sc: ptr<SC>, r: u64) {
+    if (r != NONE) {
+        sc[0].written = node(p, N_PAIR, 0, r, 0, sc[0].written, 0, 0)
+    }
+}
+
+// _written : les cibles des affectations (walk), puis chaque &e et ptr<..>(e) dans tout le corps
+fn sc_written(p: ptr<P>, sc: ptr<SC>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            var t: u64 = get(p, k, 4)
+            if (get(p, t, 0) == N_VALUES) {
+                sc[0].bad = 1                  // a, b = f(x) : _root d'un Values, pas encore
+            }
+            sc_add(p, sc, sc_root(p, t))
+        } else if (kd == N_RED || kd == N_INSTR) {
+            sc[0].bad = 1
+        } else if (kd == N_REF) {
+            sc_add(p, sc, sc_root(p, get(p, k, 4)))
+        } else if (kd == N_CONVERT) {
+            var ck: slice<u8> = text_of(p, get(p, k, 2))
+            if (ck.len >= 4 && word_is(ck[0..4], "ptr<")) {
+                sc_add(p, sc, sc_root(p, get(p, k, 4)))
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            sc[0].bad = 1
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                sc_written(p, sc, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                sc_written(p, sc, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// le résultat struct d'un appel (_sret) : sa struct, NONE
+fn sc_sret(p: ptr<P>, sc: ptr<SC>, e: u64) -> u64 {
+    if (e == NIL || e == NONE || get(p, e, 0) != N_FNCALL) {
+        return NONE
+    }
+    var q: u64 = sc_sig(p, sc, get(p, e, 2))
+    if (q == NIL) {
+        return NONE
+    }
+    return get(p, q, 5)
+}
+
+// _args : chaque argument struct, son adresse ; un résultat struct en argument : _hoist, pas encore
+fn sc_args(p: ptr<P>, sc: ptr<SC>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            sc[0].bad = 1
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                sc_args(p, sc, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                sc_args(p, sc, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_FNCALL) {
+            var a: u64 = get(p, k, 4)
+            while (a != NIL) {
+                if (sc_sret(p, sc, a) != NONE) {
+                    sc[0].bad = 1
+                }
+                a = get(p, a, 7)
+            }
+            var q: u64 = sc_sig(p, sc, get(p, k, 2))
+            if (q != NIL && get(p, q, 6) != 0) {
+                var out: u64 = NIL
+                var a2: u64 = get(p, k, 4)
+                var j: u64 = 0
+                while (a2 != NIL) {
+                    var an: u64 = get(p, a2, 7)
+                    set(p, a2, 7, NIL)
+                    var x: u64 = a2
+                    if (j < 64 && ((get(p, q, 6) >> j) & 1) != 0) {
+                        var ak: u64 = get(p, a2, 0)
+                        if (ak == N_NAME && sc_has(p, sc[0].byptr, get(p, a2, 2))) {
+                            x = a2
+                        } else if (ak == N_NAME || ak == N_INDEX) {
+                            x = node(p, N_REF, 0, 0, 0, a2, 0, 0)
+                        } else {
+                            unsupported("structcalls : une struct attendue en argument (une variable, p[i], p[i].champ ; une erreur pour Python)")
+                        }
+                    }
+                    out = append(p, out, x)
+                    j += 1
+                    a2 = an
+                }
+                set(p, k, 4, out)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// _temp : <struct en minuscules>_tmpN
+fn sc_temp(p: ptr<P>, sc: ptr<SC>, kind: u64) -> u64 {
+    sc[0].temps += 1
+    var ks: slice<u8> = text_of(p, kind)
+    var m: u64 = mark(p)
+    for (var i: u64 = 0; i < ks.len; i += 1) {
+        var c: u8 = ks[i]
+        if (c >= 'A' && c <= 'Z') {
+            c = c + 32
+        }
+        put_byte(p, c)
+    }
+    put_str(p, "_tmp")
+    put_signed(p, sc[0].temps, 0)
+    return since(p, m)
+}
+
+// _call : f(where, args...)
+fn sc_call(p: ptr<P>, call: u64, where: u64, line: u64) -> u64 {
+    set(p, where, 7, get(p, call, 4))
+    set(p, call, 4, where)
+    return node(p, N_CALLSTMT, line, 0, 0, call, 0, 0)
+}
+
+fn sc_name(p: ptr<P>, t: u64) -> u64 {
+    return node(p, N_NAME, 0, t, 0, 0, 0, 0)
+}
+
+fn sc_ref(p: ptr<P>, e: u64) -> u64 {
+    return node(p, N_REF, 0, 0, 0, e, 0, 0)
+}
+
+// un résultat struct quelque part dans e : _statement l'a laissé, une erreur pour Python
+fn sc_any_sret(p: ptr<P>, sc: ptr<SC>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (sc_sret(p, sc, k) != NONE) {
+            return 1
+        }
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && sc_any_sret(p, sc, get(p, k, fd), 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && sc_any_sret(p, sc, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn sc_block(p: ptr<P>, sc: ptr<SC>, head: u64, ret: u64) -> u64 {
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL) {
+        var nxt: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        var kd: u64 = get(p, st, 0)
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            sc[0].bad = 1
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && fd != 4) {
+                set(p, st, fd, sc_block(p, sc, get(p, st, fd), ret))
+            } else if (kd == N_FOR && (fd == 2 || fd == 5) && get(p, st, fd) != NIL && get(p, st, fd) != NONE) {
+                if (sc_any_sret(p, sc, get(p, st, fd), 0)) {
+                    sc[0].bad = 1
+                }
+            }
+        }
+        out = sc_stmt(p, sc, st, ret, out)
+        st = nxt
+    }
+    return out
+}
+
+// _statement : out avec st récrit au bout
+fn sc_stmt(p: ptr<P>, sc: ptr<SC>, st: u64, ret: u64, out0: u64) -> u64 {
+    var out: u64 = out0
+    var kd: u64 = get(p, st, 0)
+    var line: u64 = get(p, st, 1)
+    if (kd == N_VARDECL && sc_sret(p, sc, get(p, st, 4)) != NONE) {
+        var call: u64 = get(p, st, 4)
+        set(p, st, 4, NIL)
+        out = append(p, out, st)
+        return append(p, out, sc_call(p, call, sc_ref(p, sc_name(p, get(p, st, 2))), line))
+    }
+    if (kd == N_ASSIGN && sc_sret(p, sc, get(p, st, 5)) != NONE) {
+        var aop: slice<u8> = text_of(p, get(p, st, 2))
+        if (aop.len == 0 || word_is(aop, "copy")) {
+            var value: u64 = get(p, st, 5)
+            var target: u64 = get(p, st, 4)
+            var tr: u64 = sc_root(p, target)
+            var clash: u64 = 0
+            var a: u64 = get(p, value, 4)
+            while (a != NIL) {
+                var ar: u64 = sc_root(p, a)
+                if (ar != NONE && tr != NONE && same_text(p, ar, tr)) {
+                    clash = 1
+                }
+                if (ar == NONE && tr == NONE) {
+                    clash = 1                  // None in {None, ...}
+                }
+                a = get(p, a, 7)
+            }
+            if (clash == 1) {                  // m = mid(m, b) : pas en place
+                var sk: u64 = sc_sret(p, sc, value)
+                var tmp: u64 = sc_temp(p, sc, sk)
+                out = append(p, out, node(p, N_VARDECL, line, tmp, sk, NIL, 0, 0))
+                out = append(p, out, sc_call(p, value, sc_ref(p, sc_name(p, tmp)), line))
+                return append(p, out, node(p, N_ASSIGN, line, word_ref(p, "copy"), 0, target, sc_name(p, tmp), 0))
+            }
+            return append(p, out, sc_call(p, value, sc_ref(p, target), line))
+        }
+    }
+    if (kd == N_CALLSTMT && sc_sret(p, sc, get(p, st, 4)) != NONE) {
+        var sk2: u64 = sc_sret(p, sc, get(p, st, 4))
+        var tmp2: u64 = sc_temp(p, sc, sk2)
+        out = append(p, out, node(p, N_VARDECL, line, tmp2, sk2, NIL, 0, 0))
+        return append(p, out, sc_call(p, get(p, st, 4), sc_ref(p, sc_name(p, tmp2)), line))
+    }
+    if (kd == N_RETURN && ret != NONE) {
+        var rv: u64 = get(p, st, 4)
+        if (rv == NIL || rv == NONE) {
+            unsupported("return sans valeur dans une fonction qui rend une struct (une erreur pour Python)")
+        }
+        var rvt: slice<u8> = text_of(p, get(p, rv, 2))
+        if (get(p, rv, 0) == N_NAME && word_is(rvt, "ret_out")) {
+            set(p, st, 4, NIL)
+            return append(p, out, st)
+        }
+        if (sc_sret(p, sc, rv) != NONE) {
+            out = append(p, out, sc_call(p, rv, sc_name(p, word_ref(p, "ret_out")), line))
+            set(p, st, 4, NIL)
+            return append(p, out, st)
+        }
+        var tgt: u64 = node(p, N_INDEX, 0, word_ref(p, "ret_out"), NONE, imm_node(p, 0, 0), 0, 0)
+        out = append(p, out, node(p, N_ASSIGN, line, word_ref(p, "copy"), 0, tgt, rv, 0))
+        set(p, st, 4, NIL)
+        return append(p, out, st)
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        rr = 0
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        var x: u64 = get(p, st, fd)
+        var isblock: u64 = 0
+        if (((rr >> (fd + 8)) & 1) != 0 && fd != 4) {
+            isblock = 1
+        }
+        if (isblock == 0 && (((rr >> fd) & 1) != 0 || ((rr >> (fd + 8)) & 1) != 0)) {
+            var chain: u64 = 0
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                chain = 1
+            }
+            if (sc_any_sret(p, sc, x, chain)) {
+                unsupported("un appel qui rend une struct dans une expression : range-la d'abord (une erreur pour Python)")
+            }
+        }
+    }
+    return append(p, out, st)
+}
+
+// structcalls.rewrite sur une fonction (_Fn.run) ; les paramètres lus en place dans byptr
+fn sc_function(p: ptr<P>, sc: ptr<SC>, f: u64) {
+    sc[0].byptr = NIL
+    sc[0].written = NIL
+    sc[0].temps = 0
+    sc[0].bad = 0
+    sc[0].fname = get(p, f, 2)
+    var sig: u64 = sc_sig(p, sc, get(p, f, 2))
+    var prologue: u64 = NIL
+    var ret: u64 = NONE
+    if (sig != NIL) {
+        sc_written(p, sc, get(p, f, 5), 1)
+        var pr: u64 = get(p, f, 4)
+        var j: u64 = 0
+        while (pr != NIL) {
+            if (j < 64 && ((get(p, sig, 6) >> j) & 1) != 0) {
+                var kind: u64 = get(p, pr, 3)
+                var pname: u64 = get(p, pr, 2)
+                var written: u64 = 0
+                if (sc_has(p, sc[0].written, pname)) {
+                    written = 1
+                }
+                var st: u64 = struct_named(p, kind)
+                if (written == 1 && st != NONE && struct_size(p, st) > SC_COPY_LIMIT) {
+                    unsupported("structcalls : un paramètre struct de plus de 16 octets modifié, sans copy (une erreur pour Python)")
+                }
+                var m: u64 = mark(p)
+                put_str(p, "ptr<")
+                put_ref(p, kind)
+                put_byte(p, '>')
+                var pk: u64 = since(p, m)
+                if (written == 1) {
+                    var nm: u64 = mark(p)
+                    put_ref(p, pname)
+                    put_str(p, "_in")
+                    var pin: u64 = since(p, nm)
+                    set(p, pr, 2, pin)
+                    set(p, pr, 3, pk)
+                    prologue = append(p, prologue, node(p, N_VARDECL, get(p, pr, 1), pname, kind, NIL, 0, 0))
+                    var src: u64 = node(p, N_INDEX, 0, pin, NONE, imm_node(p, 0, 0), 0, 0)
+                    prologue = append(p, prologue, node(p, N_ASSIGN, get(p, pr, 1), word_ref(p, "copy"), 0, sc_name(p, pname), src, 0))
+                } else {
+                    set(p, pr, 3, pk)
+                    sc[0].byptr = node(p, N_PAIR, 0, pname, 0, sc[0].byptr, 0, 0)
+                }
+            }
+            j += 1
+            pr = get(p, pr, 7)
+        }
+        ret = get(p, sig, 5)
+        if (ret != NONE) {
+            var rm: u64 = mark(p)
+            put_str(p, "ptr<")
+            put_ref(p, ret)
+            put_byte(p, '>')
+            var rk: u64 = since(p, rm)
+            var rp: u64 = node(p, N_PARAM, get(p, f, 1), word_ref(p, "ret_out"), rk, 0, 0, NIL)
+            set(p, rp, 7, get(p, f, 4))
+            set(p, f, 4, rp)
+            set(p, f, 3, NONE)
+        }
+    }
+    sc_args(p, sc, get(p, f, 5), 1)
+    var body: u64 = sc_block(p, sc, get(p, f, 5), ret)
+    if (prologue != NIL) {
+        body = fs_join_chain(p, prologue, body)
+    }
+    set(p, f, 5, body)
+}
+
+// a puis b (des listes chaînées par le champ 7)
+fn fs_join_chain(p: ptr<P>, a: u64, b: u64) -> u64 {
+    var k: u64 = a
+    while (get(p, k, 7) != NIL) {
+        k = get(p, k, 7)
+    }
+    set(p, k, 7, b)
+    return a
+}
+
 // --- structvars.by_value : var it: Item, une struct tenue par valeur : un tableau [Item; 1] du cadre,
-// it.price lu ou écrit en place (it[0].price). Pas encore : une struct donnée ou rendue par valeur
-// (structcalls.py), fields.promote d'une fonction à boucle (ses champs en registres) : refusées si atteintes.
+// it.price lu ou écrit en place (it[0].price) ; un paramètre struct lu en place (structcalls) : p.x -> p[0].x.
 
 struct SV {
     held: u64               // N_PAIR (nom, struct) : les variables tenues
     bad: u64
+    params: u64             // N_PAIR (nom) : les paramètres lus en place (BY_POINTER), tenus aussi
 }
 
 // le nom t (sans point) est-il tenu ; sa struct, NONE sinon
@@ -30100,8 +30548,8 @@ fn sv_expr(p: ptr<P>, sv: ptr<SV>, e: u64) -> u64 {
         if (head != NONE && sv_held(p, sv, head) != NONE) {
             return node(p, N_INDEX, 0, head, rest, imm_node(p, 0, 0), 0, 0)
         }
-        if (head == NONE && sv_held(p, sv, get(p, e, 2)) != NONE) {
-            sv[0].bad = 1                      // la struct entière ailleurs (un appel, un return) : structcalls
+        if (head == NONE && sv_held(p, sv, get(p, e, 2)) != NONE && !sc_has(p, sv[0].params, get(p, e, 2))) {
+            sv[0].bad = 1                      // la struct entière ailleurs (un appel, un return)
         }
         return e
     }
@@ -30270,22 +30718,34 @@ fn structvars_all(p: ptr<P>, l: ptr<L>) {
     if (l[0].sts.len == 0) {
         return
     }
-    var byval: u64 = NIL                       // structcalls : une struct donnée ou rendue par valeur
+    var byval: u64 = NIL                       // une fonction générique à struct par valeur : pas encore
+    var scv: SC
+    scv.sigs = NIL
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
         var f: u64 = vget(&l[0].fns, j)
-        var hit: u64 = 0
+        var rk: u64 = NONE
+        var un: u64 = 0                        // une union en mémoire (memunions) : pas encore
         if (sv_struct_kind(p, l, get(p, f, 3))) {
-            hit = 1
+            rk = get(p, f, 3)
+            un = un | sc_union(p, rk)
         }
+        var bits: u64 = 0
         var pr: u64 = get(p, f, 4)
+        var pj: u64 = 0
         while (pr != NIL) {
-            if (sv_struct_kind(p, l, get(p, pr, 3))) {
-                hit = 1
+            if (sv_struct_kind(p, l, get(p, pr, 3)) && pj < 64) {
+                bits = bits | (1 << pj)
+                un = un | sc_union(p, get(p, pr, 3))
             }
+            pj += 1
             pr = get(p, pr, 7)
         }
-        if (hit == 1) {
-            byval = node(p, N_PAIR, 0, get(p, f, 2), 0, byval, 0, 0)
+        if (rk != NONE || bits != 0) {
+            if (generic_fn(p, f) || un != 0) {
+                byval = node(p, N_PAIR, 0, get(p, f, 2), 0, byval, 0, 0)
+            } else {
+                scv.sigs = node(p, N_PAIR, 0, get(p, f, 2), 0, scv.sigs, rk, bits)
+            }
         }
     }
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
@@ -30308,6 +30768,36 @@ fn structvars_all(p: ptr<P>, l: ptr<L>) {
         var sv: SV
         sv.held = NIL
         sv.bad = 0
+        sv.params = NIL
+        var twice: u64 = 0                     // la même fonction deux fois dans l.fns : récrite une fois
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(&l[0].fns, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1) {
+            continue
+        }
+        if (scv.sigs != NIL) {
+            sc_function(p, &scv, f)
+            if (scv.bad == 1) {
+                gen_poison(p, l, f, 8)
+                continue
+            }
+            var bpq: u64 = scv.byptr
+            while (bpq != NIL) {
+                var pr3: u64 = get(p, f, 4)
+                while (pr3 != NIL) {
+                    if (same_text(p, get(p, pr3, 2), get(p, bpq, 2))) {
+                        var pk: u64 = ptr_elem(p, get(p, pr3, 3))
+                        sv.held = node(p, N_PAIR, 0, get(p, bpq, 2), pk, sv.held, 0, 0)
+                        sv.params = node(p, N_PAIR, 0, get(p, bpq, 2), 0, sv.params, 0, 0)
+                    }
+                    pr3 = get(p, pr3, 7)
+                }
+                bpq = get(p, bpq, 4)
+            }
+        }
         var decls: u64 = NIL
         var seen: u64 = sv_scan(p, l, &sv, get(p, f, 5), 1, &decls)
         var d: u64 = decls
@@ -30330,7 +30820,7 @@ fn structvars_all(p: ptr<P>, l: ptr<L>) {
         }
         var pr2: u64 = get(p, f, 4)
         while (pr2 != NIL) {
-            if (sv_held(p, &sv, get(p, pr2, 2)) != NONE) {
+            if (sv_held(p, &sv, get(p, pr2, 2)) != NONE && !sc_has(p, sv.params, get(p, pr2, 2))) {
                 sv.bad = 1
             }
             pr2 = get(p, pr2, 7)

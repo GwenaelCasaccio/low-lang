@@ -186,7 +186,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     such a function, each return (a, b) one assignment per value (inline._received); struct_locals.cl:
     var s: S held by value (structvars.by_value), a [S; 1] in the frame, s.a in place, &s, @copy s = p[i]
     and p[i] = s, s.d[i] a chain; struct_loops.cl: its fields in variables in a loop (fields.promote),
-    stored before a call given &s, reloaded after."""
+    stored before a call given &s, reloaded after; struct_calls.cl: structs passed by address, read in
+    place or copied on entry when written, returned through ret_out (structcalls.rewrite)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
