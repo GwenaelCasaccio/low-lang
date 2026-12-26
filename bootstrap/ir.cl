@@ -18069,6 +18069,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     globals_used(c, body)
     vec_init(u64, &c[0].calls)
     c[0].tails = 0
+    c[0].atail = 0
     vec_init(u64, &c[0].divs)
     vec_init(u64, &c[0].turns)
     vec_init(u64, &c[0].pos)
