@@ -185,7 +185,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     into rax, rdx (x0, x1), a, b = f(x) received by parallel moves; inline_results.cl: @inline of
     such a function, each return (a, b) one assignment per value (inline._received); struct_locals.cl:
     var s: S held by value (structvars.by_value), a [S; 1] in the frame, s.a in place, &s, @copy s = p[i]
-    and p[i] = s, s.d[i] a chain, in functions without a loop."""
+    and p[i] = s, s.d[i] a chain; struct_loops.cl: its fields in variables in a loop (fields.promote),
+    stored before a call given &s, reloaded after."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

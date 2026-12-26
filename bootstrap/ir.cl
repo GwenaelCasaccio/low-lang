@@ -20772,6 +20772,1406 @@ fn pf_declared_in(p: ptr<P>, f: u64, owner: u64, fd: u64) {
     }
 }
 
+// --- fields.promote, sa seconde partie : les champs d'une struct tenue par valeur (var v: S) dans
+// des variables là où une boucle les lit (#393). Le graphe des instructions (_Flow), ce que chaque
+// champ gagne (des poids exacts : 8 par boucle, 1/2 par branche, en 2^-30), les copies autour des
+// appels qui reçoivent &v (_Rewriter), puis _without_copies. Pas encore : un match, un @branch avec
+// une probabilité, un poids qui ne tient pas : refusés.
+
+const FS_ONE = 1 << 30                         // le poids 1.0
+
+struct FS {
+    nv: u64
+    vname: [u64; 64]        // les structs tenues (_structs), dans l'ordre de walk
+    vst: [u64; 64]          // leur struct (N_STRUCT)
+    weight: Vec<u64>        // par nœud : son poids (en 2^-30)
+    inloop: Vec<u64>
+    lends: Vec<u64>         // les structs dont l'adresse va à l'appel (bits)
+    declares: Vec<u64>      // la struct déclarée (son rang), NONE
+    u0: Vec<u64>
+    u1: Vec<u64>
+    d0: Vec<u64>
+    d1: Vec<u64>
+    ukeys: Vec<u64>         // les clés lues (rang * 64 + champ), chaque nœud sa plage
+    dkeys: Vec<u64>
+    efrom: Vec<u64>
+    eto: Vec<u64>
+    refused: u64            // bits : les structs laissées en mémoire
+    depth: u64
+    call: u64               // l'appel dont l'instruction est faite (_whole_call), NIL
+    jb: [u64; 32]           // par boucle : ses break, ses continue (N_PAIR)
+    jc: [u64; 32]
+    nj: u64
+    bad: u64                // 1 : une forme pas encore portée
+    m: ptr<M>
+    lent: ptr<Vec<u64>>     // par fonction : les paramètres prêtés (bits, _lent)
+    at: u64                 // _Rewriter.at
+    nchosen: u64
+    ckey: [u64; 8]          // les champs choisis, dans l'ordre
+    cname: [u64; 8]         // v.len
+    cok: [u64; 8]           // copies(key) n'est pas None
+    sflags: Vec<u64>        // par champ choisi c, par nœud k : rangé avant (c * n + k)
+    lflags: Vec<u64>        // relu après
+    pstart: Vec<u64>        // les prédécesseurs de chaque nœud (CSR)
+    plist: Vec<u64>
+    sstart: Vec<u64>        // ses successeurs
+    slist: Vec<u64>
+    unknown: u64            // _lent a vu une forme pas encore parcourue
+}
+
+fn fs_list(p: ptr<P>, x: u64, rest: u64) -> u64 {
+    return node(p, N_PAIR, 0, x, 0, rest, 0, 0)
+}
+
+fn fs_join_lists(p: ptr<P>, a: u64, b: u64) -> u64 {
+    var out: u64 = b
+    var k: u64 = a
+    while (k != NIL) {
+        out = fs_list(p, get(p, k, 2), out)
+        k = get(p, k, 4)
+    }
+    return out
+}
+
+fn fs_imm0(p: ptr<P>, e: u64) -> bool {
+    return e != NIL && get(p, e, 0) == N_IMM && get(p, e, 2) == 0 && get(p, e, 3) == 0
+}
+
+fn fs_vi(p: ptr<P>, fs: ptr<FS>, t: u64) -> u64 {
+    for (var j: u64 = 0; j < fs[0].nv; j += 1) {
+        if (same_text(p, fs[0].vname[j], t)) {
+            return j
+        }
+    }
+    return NONE
+}
+
+// le rang du champ nommé t de la struct vi (STRUCTS[s]), NONE
+fn fs_field(p: ptr<P>, fs: ptr<FS>, vi: u64, t: u64) -> u64 {
+    var f: u64 = get(p, fs[0].vst[vi], 4)
+    var k: u64 = 0
+    while (f != NIL) {
+        if (same_text(p, get(p, f, 2), t)) {
+            return k
+        }
+        k += 1
+        f = get(p, f, 7)
+    }
+    return NONE
+}
+
+fn fs_field_node(p: ptr<P>, fs: ptr<FS>, vi: u64, fi: u64) -> u64 {
+    var f: u64 = get(p, fs[0].vst[vi], 4)
+    for (var k: u64 = 0; k < fi; k += 1) {
+        f = get(p, f, 7)
+    }
+    return f
+}
+
+// _Flow.key : v[0].x d'une struct tenue : rang * 64 + champ ; NONE sinon
+fn fs_key(p: ptr<P>, fs: ptr<FS>, e: u64) -> u64 {
+    if (e == NIL || get(p, e, 0) != N_INDEX) {
+        return NONE
+    }
+    var vi: u64 = fs_vi(p, fs, get(p, e, 2))
+    if (vi == NONE || !fs_imm0(p, get(p, e, 4)) || get(p, e, 3) == NONE) {
+        return NONE
+    }
+    var fi: u64 = fs_field(p, fs, vi, get(p, e, 3))
+    if (fi == NONE) {
+        return NONE
+    }
+    return vi * 64 + fi
+}
+
+// _Flow.address : &v, &v[0].x : la struct ; NONE
+fn fs_address(p: ptr<P>, fs: ptr<FS>, a: u64) -> u64 {
+    if (a == NIL || get(p, a, 0) != N_REF) {
+        return NONE
+    }
+    var t: u64 = get(p, a, 4)
+    if (get(p, t, 0) == N_NAME) {
+        return fs_vi(p, fs, get(p, t, 2))
+    }
+    if (get(p, t, 0) == N_INDEX && fs_imm0(p, get(p, t, 4))) {
+        return fs_vi(p, fs, get(p, t, 2))
+    }
+    return NONE
+}
+
+// fields._named : le nom n quelque part dans e (une variable, la base d'un accès)
+fn fs_named(p: ptr<P>, fs: ptr<FS>, e: u64, n: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if ((kd == N_NAME || kd == N_INDEX || kd == N_RANGE) && same_text(p, get(p, k, 2), n)) {
+            return 1
+        }
+        var rr: u64 = fs_roles(kd)
+        if (rr == NONE) {
+            fs[0].bad = 1
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && fs_named(p, fs, get(p, k, fd), n, 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && fs_named(p, fs, get(p, k, fd), n, 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// les bits des structs nommées dans e (parmi mask)
+fn fs_named_mask(p: ptr<P>, fs: ptr<FS>, e: u64, mask: u64) -> u64 {
+    var out: u64 = 0
+    for (var j: u64 = 0; j < fs[0].nv; j += 1) {
+        if ((mask & (1 << j)) != 0 && fs_named(p, fs, e, fs[0].vname[j], 0)) {
+            out = out | (1 << j)
+        }
+    }
+    return out
+}
+
+fn fs_lent_has(p: ptr<P>, fs: ptr<FS>, fname: u64, k: u64) -> bool {
+    var m: ptr<M> = fs[0].m
+    for (var j: u64 = 0; j < m[0].n; j += 1) {
+        if (same_text(p, get(p, m[0].fnode[j], 2), fname)) {
+            return k < 64 && (vget(fs[0].lent, j) & (1 << k)) != 0
+        }
+    }
+    return 0
+}
+
+// _whole_call : f(...), x = f(...), var x = f(...), return f(...) : l'appel ; NIL
+fn fs_whole_call(p: ptr<P>, st: u64) -> u64 {
+    if (st == NIL) {
+        return NIL
+    }
+    var kd: u64 = get(p, st, 0)
+    var c: u64 = NIL
+    if (kd == N_CALLSTMT || kd == N_VARDECL || kd == N_RETURN) {
+        c = get(p, st, 4)
+    } else if (kd == N_ASSIGN) {
+        c = get(p, st, 5)
+    }
+    if (c != NIL && c != NONE && get(p, c, 0) == N_FNCALL) {
+        return c
+    }
+    return NIL
+}
+
+fn fs_cur(fs: ptr<FS>) -> u64 {
+    return fs[0].weight.len - 1
+}
+
+fn fs_or_lends(fs: ptr<FS>, n: u64, bits: u64) {
+    vput(&fs[0].lends, n, vget(&fs[0].lends, n) | bits)
+}
+
+// _Flow.scan : ce que le nœud n lit et écrit
+fn fs_scan(p: ptr<P>, fs: ptr<FS>, e: u64, n: u64) {
+    if (e == NIL || e == NONE) {
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_VARDECL && fs_vi(p, fs, get(p, e, 2)) != NONE) {
+        vput(&fs[0].declares, n, fs_vi(p, fs, get(p, e, 2)))
+        return
+    }
+    if (kd == N_ASSIGN) {
+        var aop: slice<u8> = text_of(p, get(p, e, 2))
+        var copy: u64 = 0
+        if (word_is(aop, "copy")) {
+            copy = 1
+        }
+        fs_scan(p, fs, get(p, e, 5), n)
+        var target: u64 = get(p, e, 4)
+        var items: u64 = target
+        var many: u64 = 0
+        if (get(p, target, 0) == N_VALUES) {
+            items = get(p, target, 4)
+            many = 1
+        }
+        var t: u64 = items
+        while (t != NIL) {
+            var key: u64 = fs_key(p, fs, t)
+            if (key == NONE || copy == 1) {
+                var tn: u64 = get(p, t, 7)
+                set(p, t, 7, NIL)
+                fs_scan(p, fs, t, n)
+                fs[0].refused = fs[0].refused | fs_named_mask(p, fs, t, vget(&fs[0].lends, n))
+                set(p, t, 7, tn)
+            } else {
+                vec_push_or_exit(u64, &fs[0].dkeys, &p[0].heap, key)
+                if (aop.len > 0) {
+                    vec_push_or_exit(u64, &fs[0].ukeys, &p[0].heap, key)
+                    if ((vget(&fs[0].lends, n) & (1 << (key / 64))) != 0) {
+                        fs[0].refused = fs[0].refused | (1 << (key / 64))
+                    }
+                }
+            }
+            if (many == 0) {
+                t = NIL
+            } else {
+                t = get(p, t, 7)
+            }
+        }
+        if (copy == 1) {
+            fs[0].refused = fs[0].refused | fs_named_mask(p, fs, e, 0xFFFFFFFFFFFFFFFF)
+        }
+        return
+    }
+    if (kd == N_FNCALL) {
+        var a: u64 = get(p, e, 4)
+        var k: u64 = 0
+        while (a != NIL) {
+            var v: u64 = fs_address(p, fs, a)
+            if (v == NONE) {
+                var an: u64 = get(p, a, 7)
+                set(p, a, 7, NIL)
+                fs_scan(p, fs, a, n)
+                set(p, a, 7, an)
+            } else if (e == fs[0].call && fs_lent_has(p, fs, get(p, e, 2), k)) {
+                fs_or_lends(fs, n, 1 << v)
+            } else {
+                fs[0].refused = fs[0].refused | (1 << v)
+            }
+            k += 1
+            a = get(p, a, 7)
+        }
+        return
+    }
+    if (kd == N_ATOMIC) {
+        fs[0].refused = fs[0].refused | fs_named_mask(p, fs, e, 0xFFFFFFFFFFFFFFFF)
+    }
+    if (kd == N_INDEX && fs_vi(p, fs, get(p, e, 2)) != NONE) {
+        var key2: u64 = fs_key(p, fs, e)
+        if (key2 == NONE) {
+            fs[0].refused = fs[0].refused | (1 << fs_vi(p, fs, get(p, e, 2)))
+        } else {
+            vec_push_or_exit(u64, &fs[0].ukeys, &p[0].heap, key2)
+        }
+        return
+    }
+    if (kd == N_NAME && fs_vi(p, fs, get(p, e, 2)) != NONE) {
+        fs[0].refused = fs[0].refused | (1 << fs_vi(p, fs, get(p, e, 2)))
+    }
+    if (kd == N_REF && get(p, get(p, e, 4), 0) == N_INDEX && fs_vi(p, fs, get(p, get(p, e, 4), 2)) != NONE) {
+        fs[0].refused = fs[0].refused | (1 << fs_vi(p, fs, get(p, get(p, e, 4), 2)))
+    }
+    if (kd == N_RANGE && fs_vi(p, fs, get(p, e, 2)) != NONE) {
+        fs[0].refused = fs[0].refused | (1 << fs_vi(p, fs, get(p, e, 2)))
+    }
+    var rr: u64 = fs_roles(kd)
+    if (rr == NONE) {
+        fs[0].bad = 1
+        return
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            fs_scan(p, fs, get(p, e, fd), n)
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            var x: u64 = get(p, e, fd)
+            while (x != NIL) {
+                var xn: u64 = get(p, x, 7)
+                set(p, x, 7, NIL)
+                fs_scan(p, fs, x, n)
+                set(p, x, 7, xn)
+                x = xn
+            }
+        }
+    }
+}
+
+// _Flow.node : un nœud de plus (parts : une instruction, une condition, NIL), joint à ses prédécesseurs
+fn fs_node(p: ptr<P>, fs: ptr<FS>, parts: u64, preds: u64, weight: u64) -> u64 {
+    vec_push_or_exit(u64, &fs[0].weight, &p[0].heap, weight)
+    var il: u64 = 0
+    if (fs[0].depth > 0) {
+        il = 1
+    }
+    vec_push_or_exit(u64, &fs[0].inloop, &p[0].heap, il)
+    vec_push_or_exit(u64, &fs[0].lends, &p[0].heap, 0)
+    vec_push_or_exit(u64, &fs[0].declares, &p[0].heap, NONE)
+    vec_push_or_exit(u64, &fs[0].u0, &p[0].heap, fs[0].ukeys.len)
+    vec_push_or_exit(u64, &fs[0].d0, &p[0].heap, fs[0].dkeys.len)
+    var n: u64 = fs_cur(fs)
+    fs[0].call = fs_whole_call(p, parts)
+    if (parts != NIL) {
+        var pn: u64 = get(p, parts, 7)
+        set(p, parts, 7, NIL)
+        fs_scan(p, fs, parts, n)
+        set(p, parts, 7, pn)
+    }
+    vec_push_or_exit(u64, &fs[0].u1, &p[0].heap, fs[0].ukeys.len)
+    vec_push_or_exit(u64, &fs[0].d1, &p[0].heap, fs[0].dkeys.len)
+    var q: u64 = preds
+    while (q != NIL) {
+        vec_push_or_exit(u64, &fs[0].efrom, &p[0].heap, get(p, q, 2))
+        vec_push_or_exit(u64, &fs[0].eto, &p[0].heap, n)
+        q = get(p, q, 4)
+    }
+    return n
+}
+
+fn fs_half(fs: ptr<FS>, w: u64) -> u64 {
+    if ((w & 1) != 0) {
+        fs[0].bad = 1                          // un poids plus fin que 2^-30 : pas exact ici
+    }
+    return w >> 1
+}
+
+fn fs_eight(fs: ptr<FS>, w: u64) -> u64 {
+    if (w >= (1 << 52)) {
+        fs[0].bad = 1
+        return w
+    }
+    return w << 3
+}
+
+// _Flow.block : les instructions dans l'ordre de l'exécution ; ses sorties (N_PAIR)
+fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: u64) -> u64 {
+    var preds: u64 = preds0
+    var st: u64 = stmts
+    while (st != NIL) {
+        var kd: u64 = get(p, st, 0)
+        if (kd == N_IF) {
+            var prof: u64 = get(p, st, 2)
+            if (get(p, st, 3) == 1 || (prof != NIL && prof != 0 && get(p, prof, 2) != NONE)) {
+                fs[0].bad = 1                  // @cold, @branch(taken = x) : pas encore
+            }
+            var at: u64 = fs_node(p, fs, get(p, st, 4), preds, weight)
+            var half: u64 = fs_half(fs, weight)
+            var a: u64 = fs_block(p, fs, get(p, st, 5), fs_list(p, at, NIL), half)
+            var b: u64 = fs_block(p, fs, get(p, st, 6), fs_list(p, at, NIL), half)
+            preds = fs_join_lists(p, a, b)
+        } else if (kd == N_LOOP) {
+            fs[0].depth += 1
+            if (fs[0].nj == 32) {
+                unsupported("fields.promote : plus de 32 boucles imbriquées")
+            }
+            fs[0].jb[fs[0].nj] = NIL
+            fs[0].jc[fs[0].nj] = NIL
+            fs[0].nj += 1
+            var head: u64 = fs_node(p, fs, NIL, preds, weight)
+            var w8: u64 = fs_eight(fs, weight)
+            var out: u64 = fs_block(p, fs, get(p, st, 5), fs_list(p, head, NIL), w8)
+            fs[0].nj -= 1
+            var breaks: u64 = fs[0].jb[fs[0].nj]
+            var conts: u64 = fs[0].jc[fs[0].nj]
+            out = fs_block(p, fs, get(p, st, 6), fs_join_lists(p, out, conts), w8)
+            var test: u64 = fs_node(p, fs, get(p, st, 4), out, w8)
+            vec_push_or_exit(u64, &fs[0].efrom, &p[0].heap, test)
+            vec_push_or_exit(u64, &fs[0].eto, &p[0].heap, head)
+            fs[0].depth -= 1
+            preds = fs_join_lists(p, fs_list(p, test, NIL), breaks)
+        } else if (kd == N_MATCH) {
+            fs[0].bad = 1                      // le poids d'un bras : divisé par leur nombre, pas encore
+            var mat: u64 = fs_node(p, fs, get(p, st, 4), preds, weight)
+            preds = fs_list(p, mat, NIL)
+        } else {
+            var at2: u64 = fs_node(p, fs, st, preds, weight)
+            var leaf: u64 = 0
+            if (kd == N_ASSIGN || kd == N_VARDECL || kd == N_CALLSTMT || kd == N_RETURN || kd == N_BREAK || kd == N_CONTINUE) {
+                leaf = 1
+            }
+            if (leaf == 0) {                   // une instruction que cette passe ne connaît pas
+                fs[0].refused = 0xFFFFFFFFFFFFFFFF
+            }
+            preds = fs_list(p, at2, NIL)
+            if (kd == N_RETURN) {
+                preds = NIL
+            } else if (kd == N_BREAK || kd == N_CONTINUE) {
+                if (fs[0].nj == 0) {
+                    unsupported("fields.promote : un break hors d'une boucle")
+                }
+                if (kd == N_BREAK) {
+                    fs[0].jb[fs[0].nj - 1] = fs_list(p, at2, fs[0].jb[fs[0].nj - 1])
+                } else {
+                    fs[0].jc[fs[0].nj - 1] = fs_list(p, at2, fs[0].jc[fs[0].nj - 1])
+                }
+                preds = NIL
+            }
+        }
+        st = get(p, st, 7)
+    }
+    return preds
+}
+
+fn fs_has(fs: ptr<FS>, v: ptr<Vec<u64>>, lo: u64, hi: u64, key: u64) -> u64 {
+    var c: u64 = 0
+    for (var j: u64 = lo; j < hi; j += 1) {
+        if (vget(v, j) == key) {
+            c += 1
+        }
+    }
+    return c
+}
+
+fn fs_in_defs(fs: ptr<FS>, k: u64, key: u64) -> bool {
+    return fs_has(fs, &fs[0].dkeys, vget(&fs[0].d0, k), vget(&fs[0].d1, k), key) > 0
+}
+
+fn fs_in_uses(fs: ptr<FS>, k: u64, key: u64) -> bool {
+    return fs_has(fs, &fs[0].ukeys, vget(&fs[0].u0, k), vget(&fs[0].u1, k), key) > 0
+}
+
+// les listes d'adjacence des arêtes (efrom, eto) : pstart/plist, sstart/slist
+fn fs_adjacency(p: ptr<P>, fs: ptr<FS>) {
+    var n: u64 = fs[0].weight.len
+    var ne: u64 = fs[0].efrom.len
+    fs_fill(p, &fs[0].pstart, n + 1)
+    fs_fill(p, &fs[0].sstart, n + 1)
+    fs_fill(p, &fs[0].plist, ne)
+    fs_fill(p, &fs[0].slist, ne)
+    for (var e: u64 = 0; e < ne; e += 1) {
+        var t: u64 = vget(&fs[0].eto, e) + 1
+        vput(&fs[0].pstart, t, vget(&fs[0].pstart, t) + 1)
+        var f: u64 = vget(&fs[0].efrom, e) + 1
+        vput(&fs[0].sstart, f, vget(&fs[0].sstart, f) + 1)
+    }
+    for (var k: u64 = 0; k < n; k += 1) {
+        vput(&fs[0].pstart, k + 1, vget(&fs[0].pstart, k + 1) + vget(&fs[0].pstart, k))
+        vput(&fs[0].sstart, k + 1, vget(&fs[0].sstart, k + 1) + vget(&fs[0].sstart, k))
+    }
+    var pfill: Vec<u64>
+    var sfill: Vec<u64>
+    fs_fill(p, &pfill, n)
+    fs_fill(p, &sfill, n)
+    for (var e2: u64 = 0; e2 < ne; e2 += 1) {
+        var to: u64 = vget(&fs[0].eto, e2)
+        var from: u64 = vget(&fs[0].efrom, e2)
+        vput(&fs[0].plist, vget(&fs[0].pstart, to) + vget(&pfill, to), from)
+        vput(&pfill, to, vget(&pfill, to) + 1)
+        vput(&fs[0].slist, vget(&fs[0].sstart, from) + vget(&sfill, from), to)
+        vput(&sfill, from, vget(&sfill, from) + 1)
+    }
+}
+
+fn fs_fill(p: ptr<P>, v: ptr<Vec<u64>>, n: u64) {
+    vec_init(u64, v)
+    for (var j: u64 = 0; j < n; j += 1) {
+        vec_push_or_exit(u64, v, &p[0].heap, 0)
+    }
+}
+
+// _Flow.copies : les appels avant lesquels le champ est rangé (stores), ceux après lesquels il est
+// relu (loads) ; 0 : un chemin le lit avant qu'on l'ait écrit (None)
+fn fs_copies(p: ptr<P>, fs: ptr<FS>, key: u64, stores: ptr<Vec<u64>>, loads: ptr<Vec<u64>>) -> bool {
+    var n: u64 = fs[0].weight.len
+    var vi: u64 = key / 64
+    var dirty: Vec<u64>
+    var before: Vec<u64>
+    fs_fill(p, &dirty, n)
+    fs_fill(p, &before, n)
+    fs_fill(p, stores, n)
+    fs_fill(p, loads, n)
+    var changed: u64 = 1
+    while (changed == 1) {
+        changed = 0
+        for (var k: u64 = 0; k < n; k += 1) {
+            var bf: u64 = 0
+            for (var e: u64 = vget(&fs[0].pstart, k); e < vget(&fs[0].pstart, k + 1); e += 1) {
+                if (vget(&dirty, vget(&fs[0].plist, e)) == 1) {
+                    bf = 1
+                }
+            }
+            vput(&before, k, bf)
+            var lends: u64 = (vget(&fs[0].lends, k) >> vi) & 1
+            var nw: u64 = 0
+            if (fs_in_defs(fs, k, key)) {
+                nw = 1
+            } else if (bf == 1 && lends == 0 && vget(&fs[0].declares, k) != vi) {
+                nw = 1
+            }
+            if (nw != vget(&dirty, k)) {
+                vput(&dirty, k, nw)
+                changed = 1
+            }
+        }
+    }
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (((vget(&fs[0].lends, k) >> vi) & 1) == 1 && vget(&before, k) == 1) {
+            vput(stores, k, 1)
+        }
+    }
+    var live: Vec<u64>
+    var after: Vec<u64>
+    fs_fill(p, &live, n)
+    fs_fill(p, &after, n)
+    changed = 1
+    while (changed == 1) {
+        changed = 0
+        var k2: u64 = n
+        while (k2 > 0) {
+            k2 -= 1
+            var af: u64 = 0
+            for (var e2: u64 = vget(&fs[0].sstart, k2); e2 < vget(&fs[0].sstart, k2 + 1); e2 += 1) {
+                if (vget(&live, vget(&fs[0].slist, e2)) == 1) {
+                    af = 1
+                }
+            }
+            vput(&after, k2, af)
+            var lends2: u64 = (vget(&fs[0].lends, k2) >> vi) & 1
+            var nw2: u64 = 0
+            if (fs_in_uses(fs, k2, key) || vget(stores, k2) == 1) {
+                nw2 = 1
+            } else if (af == 1 && !fs_in_defs(fs, k2, key) && lends2 == 0 && vget(&fs[0].declares, k2) != vi) {
+                nw2 = 1
+            }
+            if (nw2 != vget(&live, k2)) {
+                vput(&live, k2, nw2)
+                changed = 1
+            }
+        }
+    }
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (vget(&fs[0].declares, k) == vi && vget(&after, k) == 1) {
+            return 0
+        }
+    }
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (((vget(&fs[0].lends, k) >> vi) & 1) == 1 && vget(&after, k) == 1 && !fs_in_defs(fs, k, key)) {
+            vput(loads, k, 1)
+        }
+    }
+    return 1
+}
+
+// _Flow.gain : ce que pèsent ses lectures et écritures, moins les copies autour des appels (i64)
+fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> i64 {
+    var n: u64 = fs[0].weight.len
+    var any: u64 = 0
+    var sum: i64 = 0
+    for (var k: u64 = 0; k < n; k += 1) {
+        var c: u64 = fs_has(fs, &fs[0].ukeys, vget(&fs[0].u0, k), vget(&fs[0].u1, k), key)
+        c += fs_has(fs, &fs[0].dkeys, vget(&fs[0].d0, k), vget(&fs[0].d1, k), key)
+        if (c > 0 && vget(&fs[0].inloop, k) == 1) {
+            any = 1
+        }
+        sum = sum + i64(vget(&fs[0].weight, k) * c)
+    }
+    if (any == 0) {
+        return 0
+    }
+    var st: Vec<u64>
+    var ld: Vec<u64>
+    if (!fs_copies(p, fs, key, &st, &ld)) {
+        return 0
+    }
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (vget(&st, k) == 1) {
+            sum = sum - i64(vget(&fs[0].weight, k))
+        }
+        if (vget(&ld, k) == 1) {
+            sum = sum - i64(vget(&fs[0].weight, k))
+        }
+    }
+    return sum
+}
+
+// --- _lent : (fonction, paramètre) des pointeurs que la fonction ne garde pas
+
+// fields._HAND dans les instructions (walk) : des sauts ou des registres que la passe ne suit pas
+fn fs_hand(p: ptr<P>, stmts: u64) -> bool {
+    var st: u64 = stmts
+    while (st != NIL) {
+        var kd: u64 = get(p, st, 0)
+        if (kd == N_INSTR || kd == N_LABEL || kd == N_GOTO) {
+            return 1
+        }
+        if (kd == N_LOOP && (fs_hand(p, get(p, st, 5)) || fs_hand(p, get(p, st, 6)))) {
+            return 1
+        }
+        if (kd == N_IF && (fs_hand(p, get(p, st, 5)) || fs_hand(p, get(p, st, 6)))) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            var arm: u64 = get(p, st, 5)
+            while (arm != NIL) {
+                if (fs_hand(p, get(p, arm, 5))) {
+                    return 1
+                }
+                arm = get(p, arm, 7)
+            }
+        }
+        st = get(p, st, 7)
+    }
+    return 0
+}
+
+fn fs_loops(p: ptr<P>, stmts: u64) -> bool {
+    var st: u64 = stmts
+    while (st != NIL) {
+        var kd: u64 = get(p, st, 0)
+        if (kd == N_LOOP) {
+            return 1
+        }
+        if (kd == N_IF && (fs_loops(p, get(p, st, 5)) || fs_loops(p, get(p, st, 6)))) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            var arm: u64 = get(p, st, 5)
+            while (arm != NIL) {
+                if (fs_loops(p, get(p, arm, 5))) {
+                    return 1
+                }
+                arm = get(p, arm, 7)
+            }
+        }
+        st = get(p, st, 7)
+    }
+    return 0
+}
+
+fn fs_in_names(p: ptr<P>, names: u64, t: u64) -> bool {
+    var k: u64 = names
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+        k = get(p, k, 4)
+    }
+    return 0
+}
+
+// child_roles, le pas d'une boucle tournée compris (N_LOOP e : le latch, front_block)
+fn fs_roles(kd: u64) -> u64 {
+    var rr: u64 = child_roles(kd)
+    if (kd == N_LOOP && rr != NONE) {
+        rr = rr | (1 << 14)
+    }
+    return rr
+}
+
+// les champs fils dans l'ordre des champs de Python (Loop : body, cond, latch)
+fn fs_field_at(kd: u64, i: u64) -> u64 {
+    if (kd == N_LOOP) {
+        if (i == 0) {
+            return 5
+        }
+        if (i == 1) {
+            return 4
+        }
+        if (i == 2) {
+            return 6
+        }
+        return NONE
+    }
+    if (i < 5) {
+        return i + 2
+    }
+    return NONE
+}
+
+// _kept : un de ces pointeurs sert à plus qu'atteindre ce qu'il montre
+fn fs_kept(p: ptr<P>, fs: ptr<FS>, e: u64, names: ptr<u64>, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (fs_kept_one(p, fs, k, names)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn fs_kept_one(p: ptr<P>, fs: ptr<FS>, k: u64, names: ptr<u64>) -> bool {
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_VARDECL && get(p, k, 4) != NIL && get(p, get(p, k, 4), 0) == N_NAME && fs_in_names(p, names[0], get(p, get(p, k, 4), 2))) {
+        names[0] = fs_list(p, get(p, k, 2), names[0])   // la même adresse sous un autre nom
+        return 0
+    }
+    if (kd == N_NAME) {
+        return fs_in_names(p, names[0], get(p, k, 2))
+    }
+    if (kd == N_ASSIGN && get(p, get(p, k, 4), 0) == N_NAME && fs_in_names(p, names[0], get(p, get(p, k, 4), 2))) {
+        return 1
+    }
+    if (kd == N_REF && get(p, get(p, k, 4), 0) == N_INDEX && fs_in_names(p, names[0], get(p, get(p, k, 4), 2))) {
+        return 1
+    }
+    if (kd == N_RANGE && fs_in_names(p, names[0], get(p, k, 2))) {
+        return 1
+    }
+    if (kd == N_FNCALL) {
+        var a: u64 = get(p, k, 4)
+        var at: u64 = 0
+        while (a != NIL) {
+            var inside: u64 = 0
+            if (get(p, a, 0) == N_REF && get(p, get(p, a, 4), 0) == N_INDEX && fs_in_names(p, names[0], get(p, get(p, a, 4), 2))) {
+                inside = 1
+            }
+            var bare: u64 = 0
+            if (get(p, a, 0) == N_NAME && fs_in_names(p, names[0], get(p, a, 2))) {
+                bare = 1
+            }
+            if (bare == 1 || inside == 1) {
+                if (!fs_lent_has(p, fs, get(p, k, 2), at)) {
+                    return 1
+                }
+                if (inside == 1 && fs_kept(p, fs, get(p, get(p, a, 4), 4), names, 0)) {
+                    return 1
+                }
+            } else if (fs_kept(p, fs, a, names, 0)) {
+                return 1
+            }
+            at += 1
+            a = get(p, a, 7)
+        }
+        return 0
+    }
+    var rr: u64 = fs_roles(kd)
+    if (rr == NONE) {
+        fs[0].unknown = 1
+        return 1
+    }
+    for (var i: u64 = 0; i < 5; i += 1) {
+        var fd: u64 = fs_field_at(kd, i)
+        if (fd != NONE) {
+            if (((rr >> fd) & 1) != 0 && fs_kept(p, fs, get(p, k, fd), names, 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && fs_kept(p, fs, get(p, k, fd), names, 1)) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+// _lent : chaque pointeur supposé prêté, puis ceux qui le contredisent ôtés jusqu'au point fixe
+fn fs_lent(p: ptr<P>, fs: ptr<FS>, nf: u64) {
+    var m: ptr<M> = fs[0].m
+    for (var j: u64 = 0; j < nf; j += 1) {
+        var mask: u64 = 0
+        var f: u64 = m[0].fnode[j]
+        if (!fs_hand(p, get(p, f, 5))) {
+            var pr: u64 = get(p, f, 4)
+            var k: u64 = 0
+            while (pr != NIL) {
+                var ks: slice<u8> = text_of(p, get(p, pr, 3))
+                if (ks.len > 4 && word_is(ks[0..4], "ptr<") && k < 64) {
+                    mask = mask | (1 << k)
+                }
+                k += 1
+                pr = get(p, pr, 7)
+            }
+        }
+        vec_push_or_exit(u64, fs[0].lent, &p[0].heap, mask)
+    }
+    var wrong: Vec<u64>
+    while (1 == 1) {
+        fs_fill(p, &wrong, nf)
+        var anyw: u64 = 0
+        for (var j: u64 = 0; j < nf; j += 1) {
+            var f2: u64 = m[0].fnode[j]
+            var pr2: u64 = get(p, f2, 4)
+            var k2: u64 = 0
+            while (pr2 != NIL) {
+                if ((vget(fs[0].lent, j) & (1 << k2)) != 0) {
+                    var names: u64 = fs_list(p, get(p, pr2, 2), NIL)
+                    if (fs_kept(p, fs, get(p, f2, 5), &names, 1)) {
+                        vput(&wrong, j, vget(&wrong, j) | (1 << k2))
+                        anyw = 1
+                    }
+                }
+                k2 += 1
+                pr2 = get(p, pr2, 7)
+            }
+        }
+        if (anyw == 0) {
+            return
+        }
+        for (var j: u64 = 0; j < nf; j += 1) {
+            vput(fs[0].lent, j, vget(fs[0].lent, j) & (vget(&wrong, j) ^ 0xFFFFFFFFFFFFFFFF))
+        }
+    }
+}
+
+// --- _structs, _forwarded
+
+// les déclarations de walk(body), dans l'ordre (N_PAIR (nom, nœud))
+fn fs_decls(p: ptr<P>, stmts: u64, out: ptr<u64>) {
+    var st: u64 = stmts
+    while (st != NIL) {
+        var kd: u64 = get(p, st, 0)
+        if (kd == N_VARDECL) {
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, get(p, st, 2), st, NIL, 0, 0))
+        }
+        if (kd == N_LOOP) {
+            fs_decls(p, get(p, st, 5), out)
+            fs_decls(p, get(p, st, 6), out)
+        } else if (kd == N_IF) {
+            fs_decls(p, get(p, st, 5), out)
+            fs_decls(p, get(p, st, 6), out)
+        } else if (kd == N_MATCH) {
+            var arm: u64 = get(p, st, 5)
+            while (arm != NIL) {
+                fs_decls(p, get(p, arm, 5), out)
+                arm = get(p, arm, 7)
+            }
+        }
+        st = get(p, st, 7)
+    }
+}
+
+// un N_PAIR de liste chaînée par le champ 7 (append) : la suite
+fn fs_next(p: ptr<P>, d: u64) -> u64 {
+    return get(p, d, 7)
+}
+
+fn fs_count_decl(p: ptr<P>, decls: u64, t: u64) -> u64 {
+    var c: u64 = 0
+    var d: u64 = decls
+    while (d != NIL) {
+        if (same_text(p, get(p, d, 2), t)) {
+            c += 1
+        }
+        d = fs_next(p, d)
+    }
+    return c
+}
+
+// _structs : les structs tenues par valeur, sans autre déclaration après la leur ni paramètre du nom
+fn fs_structs(p: ptr<P>, l: ptr<FS>, f: u64, decls: u64) {
+    var out: u64 = NIL                         // N_PAIR (nom, struct)
+    var twice: u64 = NIL
+    var pr: u64 = get(p, f, 4)
+    while (pr != NIL) {
+        twice = fs_list(p, get(p, pr, 2), twice)
+        pr = get(p, pr, 7)
+    }
+    var d: u64 = decls
+    while (d != NIL) {
+        var st: u64 = get(p, d, 3)
+        var name: u64 = get(p, d, 2)
+        var have: u64 = 0
+        var q: u64 = out
+        while (q != NIL) {
+            if (same_text(p, get(p, q, 2), name)) {
+                have = 1
+            }
+            q = get(p, q, 4)
+        }
+        if (have == 1 || fs_in_names(p, twice, name)) {
+            twice = fs_list(p, name, twice)
+        } else if (get(p, st, 6) == 1) {       // by_value (structvars) : [S; 1]
+            var el: u64 = arr_elem(p, get(p, st, 3))
+            var sn: u64 = struct_named(p, el)
+            if (sn != NONE) {
+                out = append(p, out, node(p, N_PAIR, 0, name, sn, NIL, 0, 0))
+            }
+        }
+        d = fs_next(p, d)
+    }
+    l[0].nv = 0
+    var o: u64 = out
+    while (o != NIL) {
+        if (!fs_in_names(p, twice, get(p, o, 2))) {
+            if (l[0].nv == 64) {
+                unsupported("fields.promote : plus de 64 structs tenues")
+            }
+            l[0].vname[l[0].nv] = get(p, o, 2)
+            l[0].vst[l[0].nv] = get(p, o, 3)
+            l[0].nv += 1
+        }
+        o = fs_next(p, o)
+    }
+}
+
+// _more_than_a_name : p sert à autre chose que p[0].x ou un argument
+fn fs_more(p: ptr<P>, fs: ptr<FS>, e: u64, pn: u64, chained: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (fs_more_one(p, fs, k, pn, chained)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn fs_more_one(p: ptr<P>, fs: ptr<FS>, k: u64, pn: u64, chained: u64) -> bool {
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_VARDECL && get(p, k, 4) != NIL && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), pn) && fs_in_names(p, chained, get(p, k, 2))) {
+        return 0
+    }
+    if (kd == N_INDEX && same_text(p, get(p, k, 2), pn)) {
+        return !fs_imm0(p, get(p, k, 4)) || get(p, k, 3) == NONE
+    }
+    if (kd == N_FNCALL) {
+        var a: u64 = get(p, k, 4)
+        while (a != NIL) {
+            var self: u64 = 0
+            if (get(p, a, 0) == N_NAME && same_text(p, get(p, a, 2), pn)) {
+                self = 1
+            }
+            if (self == 0 && fs_more(p, fs, a, pn, chained, 0)) {
+                return 1
+            }
+            a = get(p, a, 7)
+        }
+        return 0
+    }
+    if (kd == N_NAME) {
+        return same_text(p, get(p, k, 2), pn)
+    }
+    if (kd == N_RANGE && same_text(p, get(p, k, 2), pn)) {
+        return 1
+    }
+    var rr: u64 = fs_roles(kd)
+    if (rr == NONE) {
+        fs[0].bad = 1
+        return 1
+    }
+    for (var i: u64 = 0; i < 5; i += 1) {
+        var fd: u64 = fs_field_at(kd, i)
+        if (fd != NONE) {
+            if (((rr >> fd) & 1) != 0 && fs_more(p, fs, get(p, k, fd), pn, chained, 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && fs_more(p, fs, get(p, k, fd), pn, chained, 1)) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+// la vue nommée t (views : N_PAIR (nom, struct tenue, parent ou NONE)), NIL
+fn fs_view(p: ptr<P>, views: u64, t: u64) -> u64 {
+    var k: u64 = views
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), t)) {
+            return k
+        }
+        k = get(p, k, 4)
+    }
+    return NIL
+}
+
+fn fs_ptr_to(p: ptr<P>, kind: u64, st: u64) -> bool {
+    var k: slice<u8> = text_of(p, kind)
+    var n: slice<u8> = text_of(p, get(p, st, 2))
+    if (k.len != n.len + 5 || !word_is(k[0..4], "ptr<") || k[k.len - 1] != '>') {
+        return 0
+    }
+    return bytes_same(k[4..k.len - 1], n)
+}
+
+// _renamed : chaque vue remplacée par &v (son nom seul), v (la base d'un accès), sa déclaration ôtée
+fn fs_renamed(p: ptr<P>, fs: ptr<FS>, e: u64, views: u64, list: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return e
+    }
+    if (list == 1) {
+        var out: u64 = NIL
+        var x: u64 = e
+        while (x != NIL) {
+            var xn: u64 = get(p, x, 7)
+            set(p, x, 7, NIL)
+            if (!(get(p, x, 0) == N_VARDECL && fs_view(p, views, get(p, x, 2)) != NIL)) {
+                out = append(p, out, fs_renamed(p, fs, x, views, 0))
+            }
+            x = xn
+        }
+        return out
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = fs_view(p, views, get(p, e, 2))
+        if (v != NIL) {
+            return node(p, N_REF, 0, 0, 0, node(p, N_NAME, 0, fs[0].vname[get(p, v, 3)], 0, 0, 0, 0), 0, 0)
+        }
+        return e
+    }
+    if ((kd == N_INDEX || kd == N_RANGE) && fs_view(p, views, get(p, e, 2)) != NIL) {
+        set(p, e, 2, fs[0].vname[get(p, fs_view(p, views, get(p, e, 2)), 3)])
+    }
+    var rr: u64 = fs_roles(kd)
+    if (rr == NONE) {
+        fs[0].bad = 1
+        return e
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            set(p, e, fd, fs_renamed(p, fs, get(p, e, fd), views, 0))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            set(p, e, fd, fs_renamed(p, fs, get(p, e, fd), views, 1))
+        }
+    }
+    return e
+}
+
+// _forwarded : var p: ptr<S> = &v, p jamais réécrit, lu comme p[0].x ou en argument : v lui-même
+fn fs_forwarded(p: ptr<P>, fs: ptr<FS>, f: u64, decls: u64) {
+    var views: u64 = NIL                       // N_PAIR (nom, rang de v, parent ou NONE)
+    var d: u64 = decls
+    while (d != NIL) {
+        var st: u64 = get(p, d, 3)
+        if (fs_count_decl(p, decls, get(p, d, 2)) == 1) {
+            var init: u64 = get(p, st, 4)
+            if (init != NIL && get(p, init, 0) == N_REF && get(p, get(p, init, 4), 0) == N_NAME) {
+                var vi: u64 = fs_vi(p, fs, get(p, get(p, init, 4), 2))
+                if (vi != NONE && fs_ptr_to(p, get(p, st, 3), fs[0].vst[vi])) {
+                    views = node(p, N_PAIR, 0, get(p, d, 2), vi, views, NONE, 0)
+                }
+            }
+        }
+        d = fs_next(p, d)
+    }
+    var grown: u64 = 1
+    while (grown == 1) {
+        grown = 0
+        d = decls
+        while (d != NIL) {
+            var st2: u64 = get(p, d, 3)
+            var init2: u64 = get(p, st2, 4)
+            if (fs_count_decl(p, decls, get(p, d, 2)) == 1 && init2 != NIL && get(p, init2, 0) == N_NAME) {
+                var q: u64 = fs_view(p, views, get(p, init2, 2))
+                if (q != NIL && fs_view(p, views, get(p, d, 2)) == NIL && fs_ptr_to(p, get(p, st2, 3), fs[0].vst[get(p, q, 3)])) {
+                    views = node(p, N_PAIR, 0, get(p, d, 2), get(p, q, 3), views, get(p, init2, 2), 0)
+                    grown = 1
+                }
+            }
+            d = fs_next(p, d)
+        }
+    }
+    var chained: u64 = NIL
+    var v0: u64 = views
+    while (v0 != NIL) {
+        if (get(p, v0, 5) != NONE) {
+            chained = fs_list(p, get(p, v0, 2), chained)
+        }
+        v0 = get(p, v0, 4)
+    }
+    while (1 == 1) {
+        var kept: u64 = NIL
+        var v1: u64 = views
+        while (v1 != NIL) {
+            if (!fs_more(p, fs, get(p, f, 5), get(p, v1, 2), chained, 1)) {
+                kept = node(p, N_PAIR, 0, get(p, v1, 2), get(p, v1, 3), kept, get(p, v1, 5), 0)
+            }
+            v1 = get(p, v1, 4)
+        }
+        var kept2: u64 = NIL
+        var v2: u64 = kept
+        while (v2 != NIL) {
+            var par: u64 = get(p, v2, 5)
+            if (par == NONE || fs_view(p, kept, par) != NIL) {
+                kept2 = node(p, N_PAIR, 0, get(p, v2, 2), get(p, v2, 3), kept2, par, 0)
+            }
+            v2 = get(p, v2, 4)
+        }
+        var ch2: u64 = NIL
+        var c0: u64 = chained
+        while (c0 != NIL) {
+            if (fs_view(p, kept2, get(p, c0, 2)) != NIL) {
+                ch2 = fs_list(p, get(p, c0, 2), ch2)
+            }
+            c0 = get(p, c0, 4)
+        }
+        chained = ch2
+        var same: u64 = 1
+        var nv1: u64 = 0
+        var nv2: u64 = 0
+        var a1: u64 = views
+        while (a1 != NIL) {
+            nv1 += 1
+            if (fs_view(p, kept2, get(p, a1, 2)) == NIL) {
+                same = 0
+            }
+            a1 = get(p, a1, 4)
+        }
+        var a2: u64 = kept2
+        while (a2 != NIL) {
+            nv2 += 1
+            a2 = get(p, a2, 4)
+        }
+        if (same == 1 && nv1 == nv2) {
+            break
+        }
+        views = kept2
+    }
+    if (views != NIL) {
+        set(p, f, 5, fs_renamed(p, fs, get(p, f, 5), views, 1))
+    }
+}
+
+// --- _Rewriter
+
+fn fs_index_of(p: ptr<P>, fs: ptr<FS>, vi: u64, fi: u64) -> u64 {
+    var fnode: u64 = fs_field_node(p, fs, vi, fi)
+    return node(p, N_INDEX, 0, fs[0].vname[vi], get(p, fnode, 2), imm_node(p, 0, 0), 0, 0)
+}
+
+fn fs_rw_expr(p: ptr<P>, fs: ptr<FS>, e: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return e
+    }
+    if (fs_address(p, fs, e) != NONE) {
+        return e                               // &v.x donné à un appel : la mémoire, rangée juste avant
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_INDEX && get(p, e, 3) != NONE) {
+        var vi: u64 = fs_vi(p, fs, get(p, e, 2))
+        if (vi != NONE) {
+            var fi: u64 = fs_field(p, fs, vi, get(p, e, 3))
+            for (var c: u64 = 0; c < fs[0].nchosen && fi != NONE; c += 1) {
+                if (fs[0].ckey[c] == vi * 64 + fi) {
+                    return node(p, N_NAME, 0, fs[0].cname[c], 0, 0, 0, 0)
+                }
+            }
+        }
+    }
+    var rr: u64 = fs_roles(kd)
+    if (rr == NONE) {
+        unsupported("fields.promote : une instruction que ce port ne parcourt pas")
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            set(p, e, fd, fs_rw_expr(p, fs, get(p, e, fd)))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            var outl: u64 = NIL
+            var x: u64 = get(p, e, fd)
+            while (x != NIL) {
+                var xn: u64 = get(p, x, 7)
+                set(p, x, 7, NIL)
+                outl = append(p, outl, fs_rw_expr(p, fs, x))
+                x = xn
+            }
+            set(p, e, fd, outl)
+        }
+    }
+    return e
+}
+
+fn fs_rw_block(p: ptr<P>, fs: ptr<FS>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL) {
+        var nxt: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        var here: u64 = fs[0].at
+        fs[0].at += 1
+        var kd: u64 = get(p, st, 0)
+        if (kd == N_IF) {
+            set(p, st, 4, fs_rw_expr(p, fs, get(p, st, 4)))
+            set(p, st, 5, fs_rw_block(p, fs, get(p, st, 5)))
+            set(p, st, 6, fs_rw_block(p, fs, get(p, st, 6)))
+            out = append(p, out, st)
+        } else if (kd == N_LOOP) {
+            set(p, st, 5, fs_rw_block(p, fs, get(p, st, 5)))
+            set(p, st, 6, fs_rw_block(p, fs, get(p, st, 6)))
+            fs[0].at += 1
+            set(p, st, 4, fs_rw_expr(p, fs, get(p, st, 4)))
+            out = append(p, out, st)
+        } else {
+            var nn: u64 = fs[0].weight.len
+            var line: u64 = get(p, st, 1)
+            for (var c: u64 = 0; c < fs[0].nchosen; c += 1) {
+                if (vget(&fs[0].sflags, c * nn + here) == 1) {
+                    var tgt: u64 = fs_index_of(p, fs, fs[0].ckey[c] / 64, fs[0].ckey[c] % 64)
+                    var src: u64 = node(p, N_NAME, 0, fs[0].cname[c], 0, 0, 0, 0)
+                    out = append(p, out, node(p, N_ASSIGN, line, word_ref(p, ""), 0, tgt, src, 0))
+                }
+            }
+            out = append(p, out, fs_rw_expr(p, fs, st))
+            if (kd == N_VARDECL) {
+                var dv: u64 = fs_vi(p, fs, get(p, st, 2))
+                for (var c2: u64 = 0; c2 < fs[0].nchosen && dv != NONE; c2 += 1) {
+                    if (fs[0].ckey[c2] / 64 == dv) {
+                        var fk: u64 = get(p, fs_field_node(p, fs, dv, fs[0].ckey[c2] % 64), 3)
+                        out = append(p, out, node(p, N_VARDECL, line, fs[0].cname[c2], fk, NIL, 0, 0))
+                    }
+                }
+            }
+            for (var c3: u64 = 0; c3 < fs[0].nchosen; c3 += 1) {
+                if (vget(&fs[0].lflags, c3 * nn + here) == 1) {
+                    var dst: u64 = node(p, N_NAME, 0, fs[0].cname[c3], 0, 0, 0, 0)
+                    var from: u64 = fs_index_of(p, fs, fs[0].ckey[c3] / 64, fs[0].ckey[c3] % 64)
+                    out = append(p, out, node(p, N_ASSIGN, line, word_ref(p, ""), 0, dst, from, 0))
+                }
+            }
+        }
+        st = nxt
+    }
+    return out
+}
+
+fn fs_promotable(p: ptr<P>, kind: u64) -> bool {
+    var k: slice<u8> = text_of(p, kind)
+    if (word_is(k, "u64") || word_is(k, "i64") || word_is(k, "f64") || word_is(k, "f32")) {
+        return 1
+    }
+    return k.len > 4 && word_is(k[0..4], "ptr<")
+}
+
+// fields._function : une fonction aux structs tenues
+fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
+    var decls: u64 = NIL
+    fs_decls(p, get(p, f, 5), &decls)
+    fs_structs(p, fs, f, decls)
+    if (fs[0].nv == 0) {
+        return
+    }
+    if (fs_hand(p, get(p, f, 5)) || !fs_loops(p, get(p, f, 5))) {
+        return
+    }
+    if (fs[0].unknown == 1) {
+        unsupported("fields.promote : _lent sur une instruction que ce port ne parcourt pas")
+    }
+    fs[0].bad = 0
+    fs_forwarded(p, fs, f, decls)
+    var taken: u64 = NIL                       // les noms déclarés (du corps renvoyé) et les paramètres
+    var d2: u64 = NIL
+    fs_decls(p, get(p, f, 5), &d2)
+    var q: u64 = d2
+    while (q != NIL) {
+        taken = fs_list(p, get(p, q, 2), taken)
+        q = fs_next(p, q)
+    }
+    var pr: u64 = get(p, f, 4)
+    while (pr != NIL) {
+        taken = fs_list(p, get(p, pr, 2), taken)
+        pr = get(p, pr, 7)
+    }
+    vec_init(u64, &fs[0].weight)
+    vec_init(u64, &fs[0].inloop)
+    vec_init(u64, &fs[0].lends)
+    vec_init(u64, &fs[0].declares)
+    vec_init(u64, &fs[0].u0)
+    vec_init(u64, &fs[0].u1)
+    vec_init(u64, &fs[0].d0)
+    vec_init(u64, &fs[0].d1)
+    vec_init(u64, &fs[0].ukeys)
+    vec_init(u64, &fs[0].dkeys)
+    vec_init(u64, &fs[0].efrom)
+    vec_init(u64, &fs[0].eto)
+    fs[0].refused = 0
+    fs[0].depth = 0
+    fs[0].call = NIL
+    fs[0].nj = 0
+    fs_block(p, fs, get(p, f, 5), NIL, FS_ONE)
+    fs_adjacency(p, fs)
+    fs[0].nchosen = 0
+    for (var vi: u64 = 0; vi < fs[0].nv; vi += 1) {
+        if ((fs[0].refused & (1 << vi)) != 0) {
+            continue
+        }
+        var gains: [i64; 64]
+        var fis: [u64; 64]
+        for (var z: u64 = 0; z < 64; z += 1) {
+            gains[z] = 0
+            fis[z] = 0
+        }
+        var np: u64 = 0
+        var fld: u64 = get(p, fs[0].vst[vi], 4)
+        var fi: u64 = 0
+        while (fld != NIL && np < 64) {
+            if (fs_promotable(p, get(p, fld, 3))) {
+                var g: i64 = fs_gain(p, fs, vi * 64 + fi)
+                var at: u64 = np               // trié par gain décroissant, stable (sorted, -gain)
+                while (at > 0 && gains[at - 1] < g) {
+                    gains[at] = gains[at - 1]
+                    fis[at] = fis[at - 1]
+                    at -= 1
+                }
+                gains[at] = g
+                fis[at] = fi
+                np += 1
+            }
+            fi += 1
+            fld = get(p, fld, 7)
+        }
+        for (var j: u64 = 0; j < np; j += 1) {
+            var fnode: u64 = fs_field_node(p, fs, vi, fis[j])
+            var mk: u64 = mark(p)
+            put_ref(p, fs[0].vname[vi])
+            put_byte(p, '.')
+            put_ref(p, get(p, fnode, 2))
+            var nw: u64 = since(p, mk)
+            if (gains[j] > 0 && !fs_in_names(p, taken, nw) && fs[0].nchosen < 8) {
+                fs[0].ckey[fs[0].nchosen] = vi * 64 + fis[j]
+                fs[0].cname[fs[0].nchosen] = nw
+                fs[0].nchosen += 1
+            }
+        }
+    }
+    if (fs[0].bad == 1) {
+        unsupported("fields.promote : une forme pas encore portée (match, @branch(taken), un poids hors de 2^-30)")
+    }
+    if (fs[0].nchosen == 0) {
+        return
+    }
+    vec_init(u64, &fs[0].sflags)
+    vec_init(u64, &fs[0].lflags)
+    var nn: u64 = fs[0].weight.len
+    for (var c: u64 = 0; c < fs[0].nchosen; c += 1) {
+        var stv: Vec<u64>
+        var ldv: Vec<u64>
+        fs[0].cok[c] = 0
+        if (fs_copies(p, fs, fs[0].ckey[c], &stv, &ldv)) {
+            fs[0].cok[c] = 1
+        }
+        for (var k: u64 = 0; k < nn; k += 1) {
+            var sv1: u64 = 0
+            var lv1: u64 = 0
+            if (fs[0].cok[c] == 1) {
+                sv1 = vget(&stv, k)
+                lv1 = vget(&ldv, k)
+            }
+            vec_push_or_exit(u64, &fs[0].sflags, &p[0].heap, sv1)
+            vec_push_or_exit(u64, &fs[0].lflags, &p[0].heap, lv1)
+        }
+    }
+    fs[0].at = 0                               // le prochain nœud (_Rewriter.at + 1)
+    set(p, f, 5, fs_rw_block(p, fs, get(p, f, 5)))
+    pf_without(p, f, f, 5)
+}
+
+// fields.promote : après inline.py, sur chaque fonction ; _lent sur toutes
+fn fields_all(p: ptr<P>, m: ptr<M>, nf: u64) {
+    var any: u64 = 0
+    for (var j: u64 = 0; j < nf; j += 1) {
+        var decls: u64 = NIL
+        fs_decls(p, get(p, m[0].fnode[j], 5), &decls)
+        var d: u64 = decls
+        while (d != NIL) {
+            if (get(p, get(p, d, 3), 6) == 1) {
+                any = 1
+            }
+            d = fs_next(p, d)
+        }
+    }
+    if (any == 0) {
+        return
+    }
+    var fsv: FS
+    fsv.nv = 0
+    fsv.unknown = 0
+    fsv.m = m
+    var lent: Vec<u64>
+    vec_init(u64, &lent)
+    fsv.lent = &lent
+    var fs: ptr<FS> = &fsv
+    fs_lent(p, fs, m[0].n)                     // closures comprises : des fonctions du module
+    for (var j: u64 = 0; j < nf; j += 1) {
+        fs_function(p, fs, m[0].fnode[j])
+    }
+}
+
 // fields.promote : _merged(_without_copies(f)) quand des instructions écrites ont été recopiées
 fn promote_copies(p: ptr<P>, f: u64) {
     var placed: [u64; 64]
@@ -28764,6 +30164,7 @@ fn sv_stmt(p: ptr<P>, sv: ptr<SV>, st: u64) -> u64 {
             put_ref(p, sk)
             put_str(p, "; 1]")
             set(p, st, 3, since(p, m))
+            set(p, st, 6, 1)                   // by_value : fields.promote la regarde
             return st
         }
     }
@@ -28934,8 +30335,8 @@ fn structvars_all(p: ptr<P>, l: ptr<L>) {
             }
             pr2 = get(p, pr2, 7)
         }
-        if ((seen & 4) != 0 || ((seen & 1) != 0 && (seen & 2) == 0)) {
-            sv.bad = 1                         // fields.promote d'une fonction à boucle : pas encore
+        if ((seen & 4) != 0) {
+            sv.bad = 1
         }
         if (sv.bad == 1) {
             gen_poison(p, l, f, 8)
@@ -29301,7 +30702,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                 } else if (why == 2) {
                     unsupported("generics : max ou min d'une générique (max(T, xs))")
                 } else if (why == 8) {
-                    unsupported("structvars : une struct par valeur d'une forme pas encore portée (donnée ou rendue par valeur, fields.promote d'une boucle)")
+                    unsupported("structvars : une struct donnée ou rendue par valeur (structcalls.py), pas encore")
                 } else if (why == 7) {
                     unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
                 } else if (why == 3) {
@@ -29398,6 +30799,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             unsupported("une closure avant d'autres fonctions (generics)")
         }
     }
+    fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle
     for (var j: u64 = 0; j < nlow; j += 1) {
         prepare_views(&p, m, j)
     }

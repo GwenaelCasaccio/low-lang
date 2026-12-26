@@ -8656,8 +8656,10 @@ n'appelle leurs méthodes ; une fonction générique n'est refusée que si elle 
 `&x`, `x` une variable entière, la met dans sa case du cadre (`lea [rsp + k]`, `add x29, #k`) :
 chaque lecture est un chargement, un paramètre y est copié à l'entrée.
 `var s: S` tient une struct par valeur : un tableau `[S; 1]` du cadre, `s.a` lu et écrit en place,
-`&s` son adresse, `@copy s = p[i]` par morceaux. Une struct donnée ou rendue par valeur, ou tenue dans
-une fonction à boucle (fields.promote) : la fonction est refusée si elle est atteinte.
+`&s` son adresse, `@copy s = p[i]` par morceaux. Dans une boucle, ses champs les plus lus passent
+dans des variables (fields.promote), rangés avant un appel qui reçoit `&s`, relus après ; un `match`,
+un `@branch(taken = x)` ou `@cold` dans une telle fonction sont refusés. Une struct donnée ou rendue par
+valeur : la fonction est refusée si elle est atteinte.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
