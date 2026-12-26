@@ -303,7 +303,12 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     as thread_make + six words + thread_start, __spawn_f last, the stack checked (stacks.check: the
     warning of a spawned function with neither loop nor call, after the sorted ones); spawn_refs.cl: &c[0]
     passed to three spawns, c weighed by each (exprs._names reads through a Ref); tags.cl: std.mem
-    imported (its interfaces and impls left aside), the tags of Option and Result kept (modules._merge)."""
+    imported (its interfaces and impls left aside), the tags of Option and Result kept (modules._merge);
+    inlined.cl: @inline f and inline f(x) copied after the hoisting (inline.py), parameters and variables
+    renamed (add3.1.x), each return e an assignment, the rest of the body in the branch that does not
+    return, return f(a) kept as is for a body with one return, a variable of its own elsewhere (add3.r.3),
+    constant shift counts written in the copy (a rotation), noinline f(x) left a call, and std.int's
+    generic @inline rotl(u64, x, 7)."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
