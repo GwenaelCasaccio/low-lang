@@ -8498,10 +8498,16 @@ repassée. `acc = f(acc, a[i])`, `if (less(x, y))` et `select(before(y), ...)` s
 expression (`generics._in_reductions`) ; la closure, recopiée, ne laisse pas de fonction. Refusés,
 dans une fonction atteinte seulement : une interface à paramètres (`Iterator<T>`), `next(&it)`, un
 paramètre comptime numérique, une slice donnée pour `ptr<T>, u64`,
-`max(T, xs)`, `T.f(...)`, une instruction que sa copie ne connaît pas encore, et `@copy` d'une struct
-entière (`slots[i] = old[j]` de `std.map`). Un `@copy d[i] = x` dont la cible tient dans un registre
-(`generics.one_value` : `d[i]` d'un `ptr<T>`, une variable de type `T`, `d[i].key` d'un
-`ptr<MapSlot<K, V>>`, le type donné un scalaire ou un pointeur) devient une affectation simple.
+`max(T, xs)`, `T.f(...)`, une instruction que sa copie ne connaît pas encore. Un `@copy d[i] = x`
+dont la cible tient dans un registre (`generics.one_value` : `d[i]` d'un `ptr<T>`, une variable de type
+`T`, `d[i].key` d'un `ptr<MapSlot<K, V>>`, le type donné un scalaire ou un pointeur) devient une
+affectation simple ; une struct entière (`slots[i] = old[j]` de `std.map`) reste une copie.
+
+`@copy p[i] = q[j]` copie une struct entière par morceaux, les plus larges d'abord : sur x86-64
+`vmovups` par ymm0 (32 octets, `vzeroupper` devant chaque `ret` ensuite) ou xmm0 (16), puis 8, 4, 2,
+1 par un registre entier (`exprs.struct_copy`) ; sur aarch64 `ldp` / `stp` par x16, x17, puis `ldr`,
+`ldrh`, `ldrb` (`aarch64.copy`). La première lecture porte `copy=` la taille. Refusés : un champ
+struct (`p[i].pos = v[0]`), un tableau local de structs, deux structs différentes.
 `@inline` et `inline f(x)` (`inline.py`) : après le hoisting, avant `views.fold`, chaque appel devient
 une copie du corps, ses paramètres et ses variables renommés (`add3.1.x`), chaque `return e` une
 affectation, le reste du corps dans la branche qui ne sort pas ; `return f(a)` d'un corps à un seul
