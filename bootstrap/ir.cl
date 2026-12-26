@@ -19189,9 +19189,6 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     c[0].mixed = 0
     if (typed == 1 && pinned == 0 && has_instr(p, body)) {
-        if (m[0].a64 == 1) {
-            unsupported("des variables typées et des instructions écrites, sur aarch64 (pas encore)")
-        }
         c[0].mixed = 1                         // sema : les instructions lisent les registres des variables
     }
     if (c[0].mixed == 0 && (pinned == 1 || has_instr(p, body))) {
@@ -23017,6 +23014,9 @@ fn a_divide_signed_by_constant(c: ptr<C>, op: u64, lhs: u64, dv: u64, dneg: u64,
 
 // str(stmt)
 fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
+    if (get(p, st, 0) == N_INSTR) {            // str(Instr) : rbit k, x
+        return instr_text(p, st)
+    }
     var m: u64 = mark(p)
     var kd: u64 = get(p, st, 0)
     if (kd == N_VARDECL) {
@@ -23731,6 +23731,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_goto(c, st)
     } else if (kd == N_CALLSTMT) {
         a_call(c, get(p, st, 4))
+    } else if (kd == N_INSTR && c[0].mixed == 1) {
+        a_raw_spilled(c, st)
     } else if (kd == N_MODE) {
         return                                 // overflow(wrap) { } : aucune instruction
     } else if (kd == N_BREAK || kd == N_CONTINUE) {
@@ -23744,6 +23746,58 @@ fn a_statement(c: ptr<C>, st: u64) {
         }
     } else {
         unsupported("une instruction hors du premier jalon (aarch64)")
+    }
+}
+
+// aarch64.raw_spilled : rbit / clz / rev sur des variables entières ; celles du cadre chargées avant
+// dans un temporaire (pas le premier opérande, seulement écrit), le premier rangé après
+fn a_raw_spilled(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var mn: slice<u8> = text_of(p, get(p, st, 2))
+    if (!(word_is(mn, "rbit") || word_is(mn, "clz") || word_is(mn, "rev"))) {
+        unsupported("aarch64 : une instruction écrite autre que rbit, clz, rev (pas encore)")
+    }
+    var o0: u64 = get(p, st, 4)
+    if (o0 == NIL || get(p, o0, 7) == NIL || get(p, get(p, o0, 7), 7) != NIL) {
+        unsupported("aarch64 : rbit, clz, rev à deux opérandes (pas encore)")
+    }
+    var o1: u64 = get(p, o0, 7)
+    if (!is_kind(p, o0, N_NAME) || !is_kind(p, o1, N_NAME)) {
+        unsupported("aarch64 : une instruction écrite hors des variables (pas encore)")
+    }
+    var v0: u64 = vindex(c, get(p, o0, 2))
+    var v1: u64 = vindex(c, get(p, o1, 2))
+    if (v0 == NONE || v1 == NONE || c[0].vglob[v0] != NONE || c[0].vglob[v1] != NONE) {
+        unsupported("aarch64 : une instruction écrite hors des variables (pas encore)")
+    }
+    if (c[0].vaddr[v0] == 1 || c[0].vaddr[v1] == 1) {
+        unsupported("aarch64 : une variable dont l'adresse est prise dans une instruction écrite (pas encore)")
+    }
+    var r0: u64 = c[0].vreg[v0]
+    var r1: u64 = c[0].vreg[v1]
+    var t0: u64 = NONE                         // waiting : le temporaire de chaque variable du cadre
+    var t1: u64 = NONE
+    if (r0 == NONE) {
+        t0 = a_temp(c)
+        r0 = t0
+        if (v0 == v1) {
+            a_value(c, o1, c[0].vkind[v1], t0)
+        }
+    }
+    if (v1 == v0) {
+        r1 = r0
+    } else if (r1 == NONE) {
+        t1 = a_temp(c)
+        r1 = t1
+        a_value(c, o1, c[0].vkind[v1], t1)
+    }
+    a_emit2(c, mn, a_reg(c, r0), a_reg(c, r1))
+    if (t0 != NONE) {
+        a_emit2(c, "str", a_reg(c, t0), a_mem(c, A_FP, a_slot(c, c[0].slot[v0]), 0))
+        a_release(c, t0 | A_T)
+    }
+    if (t1 != NONE) {
+        a_release(c, t1 | A_T)
     }
 }
 

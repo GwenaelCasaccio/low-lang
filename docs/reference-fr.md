@@ -8635,7 +8635,9 @@ Sur x86-64, deux lectures de la même adresse dans une instruction (`u32@p[0]` e
 Sur x86-64, une fonction à variables typées peut aussi écrire des instructions (`tzcnt k, x`) :
 chaque variable y est son registre, sa durée de vie suit ce que l'instruction lit et écrit (le
 premier opérande écrit entier n'est pas lu) ; une copie `@inline` d'une telle fonction perd
-les copies de ses paramètres et de son résultat (fields.promote). aarch64 la refuse encore.
+les copies de ses paramètres et de son résultat (fields.promote). Sur aarch64, seuls `rbit`,
+`clz` et `rev` sur des variables entières : une variable du cadre est chargée dans un temporaire
+avant, rangée après quand l'instruction l'écrit (aarch64.raw_spilled).
 Un pointeur qui ne nomme qu'une place d'un autre (`ptr<u32>(u64(p) + 16)`, `&p[i]`, `p`), jamais
 écrit ensuite et lu seulement comme base d'accès, est replié dans ses accès (views.fold) :
 `e[k]` devient `u32@p[octets]`, la déclaration disparaît ; sur aarch64 seulement ce qui y coûte

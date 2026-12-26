@@ -203,7 +203,8 @@ def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
     integer in w registers, signed divisions by a constant (asr, smulh or a 32-bit magic number), sdiv,
     signed comparisons (b.lt...), rotations by a constant and by a variable (ror); pointers.cl: p[i] by
     [x8, x6, lsl #3] or [x8, #16] (a displacement too large in a register), ldrb / ldrsh / ldrsw
-    extending as they read, strb / strh from the w view, p[i] op= e read then written."""
+    extending as they read, strb / strh from the w view, p[i] op= e read then written; mixed.cl: rbit /
+    clz / rev on typed variables, one in the frame loaded into a temporary first and stored back."""
     for path in A64_FILES:
         got = subprocess.run([*x86_ir, str(path), "--target", "aarch64"], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)
