@@ -326,6 +326,7 @@ struct C {
     lname: [u64; 8]
     lelem: [u64; 8]         // T (texte)
     lcount: [u64; 8]
+    lesz: [u64; 8]          // les octets d'un élément (ELEM_SIZE : une struct, sa taille)
     lkind: [u64; 8]         // [T; N] tel qu'écrit
     lat: [u64; 8]           // x86 : [rsp + lat] ; aarch64 : [x29 + lat]
     moves: [u64; 6]         // ces paramètres, dans l'ordre de leurs copies (entry_moves)
@@ -463,8 +464,12 @@ fn add_local_array(c: ptr<C>, name: u64, kind: u64) {
         unsupported("un tableau local d'une autre forme que [T; N]")
     }
     var elem: u64 = word_ref(p, kt[1..semi])
-    if (int_bits(p, elem) == 0 || ptr_elem(p, elem) != NONE) {
-        unsupported("un tableau local d'autre chose que des entiers")
+    var esz: u64 = int_bits(p, elem) >> 3
+    var est: u64 = struct_named(p, elem)
+    if (esz == 0 && est != NONE) {             // var s: S devenu [S; 1] (structvars.by_value) : ses champs
+        esz = struct_size(p, est)
+    } else if (esz == 0 || ptr_elem(p, elem) != NONE) {
+        unsupported("un tableau local d'autre chose que des entiers ou des structs")
     }
     var count: u64 = 0
     for (var j: u64 = semi + 2; j < kt.len - 1; j += 1) {
@@ -482,6 +487,7 @@ fn add_local_array(c: ptr<C>, name: u64, kind: u64) {
     c[0].lname[c[0].nla] = name
     c[0].lelem[c[0].nla] = elem
     c[0].lcount[c[0].nla] = count
+    c[0].lesz[c[0].nla] = esz
     c[0].lkind[c[0].nla] = kind
     c[0].lat[c[0].nla] = 0
     c[0].nla += 1
@@ -7274,12 +7280,41 @@ fn struct_size(p: ptr<P>, st: u64) -> u64 {
 
 // le type d'un champ de ptr<S>, NONE si S n'est pas une struct ou n'a pas ce champ
 fn field_kind(p: ptr<P>, pkind: u64, name: u64) -> u64 {
-    var st: u64 = struct_named(p, ptr_elem(p, pkind))
+    var el: u64 = ptr_elem(p, pkind)
+    if (el == NONE) {
+        el = arr_elem(p, pkind)                // [S; 1] (structvars) : son élément (enums._elem)
+    }
+    var st: u64 = struct_named(p, el)
     if (st == NONE) {
         return NONE
     }
     var off: u64 = 0
     return field_of(p, st, name, &off)
+}
+
+// T de [T; n], NONE pour un autre type
+fn arr_elem(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE || kind == NIL) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kind)
+    if (t.len < 2 || t[0] != '[') {
+        return NONE
+    }
+    var semi: u64 = NONE
+    for (var j: u64 = 1; j < t.len && semi == NONE; j += 1) {
+        if (t[j] == ';') {
+            semi = j
+        }
+    }
+    if (semi == NONE) {
+        return NONE
+    }
+    var hi: u64 = semi
+    while (hi > 1 && t[hi - 1] == ' ') {
+        hi -= 1
+    }
+    return word_ref(p, t[1..hi])
 }
 
 fn int_bits(p: ptr<P>, kind: u64) -> u64 {
@@ -9878,7 +9913,7 @@ fn place_memory(c: ptr<C>) {
         }
     }
     for (var a: u64 = 0; a < c[0].nla; a += 1) {   // les tableaux locaux : après les cases, alignés
-        var esz: u64 = int_bits(c[0].p, c[0].lelem[a]) >> 3
+        var esz: u64 = c[0].lesz[a]
         var asz: u64 = esz * c[0].lcount[a]
         var align: u64 = esz
         if (asz >= 32) {
@@ -9902,7 +9937,7 @@ fn place_memory(c: ptr<C>) {
     }
     for (var a: u64 = 0; a < c[0].nla; a += 1) {
         if (c[0].frame == 0) {                 // la red zone : sous rsp
-            c[0].lat[a] = 0 - (c[0].lat[a] + (int_bits(c[0].p, c[0].lelem[a]) >> 3) * c[0].lcount[a])
+            c[0].lat[a] = 0 - (c[0].lat[a] + (c[0].lesz[a]) * c[0].lcount[a])
         }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -11171,10 +11206,25 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
         return word_ref(p, fv[1..fv.len])
     }
     var ba: u64 = arr_index(c, get(p, e, 2))
-    if (ba != NONE && get(p, e, 3) == NONE) {   // un tableau local : son élément
-        off[0] = 0
-        stride[0] = int_bits(p, c[0].lelem[ba]) >> 3
+    if (ba != NONE && get(p, e, 3) == NONE && (int_bits(p, c[0].lelem[ba]) != 0 || c[0].whole == 1)) {
+        off[0] = 0                             // un tableau local : son élément (@copy : la struct entière)
+        stride[0] = c[0].lesz[ba]
         return c[0].lelem[ba]
+    }
+    if (ba != NONE && get(p, e, 3) != NONE) {  // s[0].a d'un tableau local de structs
+        var lst: u64 = struct_named(p, c[0].lelem[ba])
+        if (lst == NONE) {
+            unsupported("un champ d'autre chose qu'une struct")
+        }
+        var lf: u64 = field_of(p, lst, get(p, e, 3), off)
+        if (lf == NONE || int_bits(p, lf) == 0) {
+            unsupported("un champ inconnu ou dans une struct intérieure")
+        }
+        stride[0] = c[0].lesz[ba]
+        return lf
+    }
+    if (ba != NONE) {
+        unsupported("un élément entier d'un tableau local de structs")
     }
     var bv: u64 = vindex(c, get(p, e, 2))
     if (bv == NONE) {
@@ -13492,6 +13542,14 @@ fn copy_assign(p: ptr<P>, st: u64) -> bool {
 // la struct de p[i], p un ptr<S> de la fonction, sans champ (exprs.struct_of) ; refusé sinon
 fn copied_struct(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    if (is_kind(p, e, N_INDEX) && get(p, e, 3) == NONE && arr_index(c, get(p, e, 2)) != NONE) {
+        var la: u64 = arr_index(c, get(p, e, 2))   // it[0] d'une struct tenue (structvars) : son tableau
+        var lst: u64 = struct_named(p, c[0].lelem[la])
+        if (lst == NONE) {
+            unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
+        }
+        return lst
+    }
     if (!is_kind(p, e, N_INDEX) || get(p, e, 3) != NONE || is_view(p, e) || is_gview(p, e) || arr_index(c, get(p, e, 2)) != NONE) {
         unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
     }
@@ -19903,7 +19961,7 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
         write_str(w, "(StackSlot ")
         if (take_a == 1) {
             var la: u64 = order_a[ai]
-            var lsize: u64 = int_bits(p, c[0].lelem[la]) >> 3
+            var lsize: u64 = c[0].lesz[la]
             lsize = lsize * c[0].lcount[la]
             quoted_ref(p, w, c[0].lname[la])
             write_byte(w, ' ')
@@ -25157,7 +25215,7 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     for (var la: u64 = 0; la < c[0].nla; la += 1) {   // les tableaux locaux au-dessus des cases, alignés sur 16
         end = (end + 15) / 16 * 16
         c[0].lat[la] = end
-        var lsz: u64 = int_bits(p, c[0].lelem[la]) >> 3
+        var lsz: u64 = c[0].lesz[la]
         end += lsz * c[0].lcount[la]
     }
     var frame: u64 = (end + 15) / 16 * 16
@@ -28546,6 +28604,350 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
     }
 }
 
+// --- structvars.by_value : var it: Item, une struct tenue par valeur : un tableau [Item; 1] du cadre,
+// it.price lu ou écrit en place (it[0].price). Pas encore : une struct donnée ou rendue par valeur
+// (structcalls.py), fields.promote d'une fonction à boucle (ses champs en registres) : refusées si atteintes.
+
+struct SV {
+    held: u64               // N_PAIR (nom, struct) : les variables tenues
+    bad: u64
+}
+
+// le nom t (sans point) est-il tenu ; sa struct, NONE sinon
+fn sv_held(p: ptr<P>, sv: ptr<SV>, t: u64) -> u64 {
+    var e: u64 = sv[0].held
+    while (e != NIL) {
+        if (same_text(p, get(p, e, 2), t)) {
+            return get(p, e, 3)
+        }
+        e = get(p, e, 4)
+    }
+    return NONE
+}
+
+// le texte avant le premier point de t, et après dans rest ; NONE sans point
+fn sv_split(p: ptr<P>, t: u64, rest: ptr<u64>) -> u64 {
+    var s: slice<u8> = text_of(p, t)
+    var dot: u64 = NONE
+    for (var i: u64 = 0; i < s.len && dot == NONE; i += 1) {
+        if (s[i] == '.') {
+            dot = i
+        }
+    }
+    if (dot == NONE) {
+        return NONE
+    }
+    var hm: u64 = mark(p)
+    put_str(p, s[0..dot])
+    var head: u64 = since(p, hm)
+    var rm: u64 = mark(p)
+    put_str(p, s[dot + 1..s.len])
+    rest[0] = since(p, rm)
+    return head
+}
+
+// les déclarations de structs du corps, et un premier regard : bit 0 une boucle, bit 1 une
+// instruction écrite (fields._HAND), bit 2 une forme pas encore parcourue
+fn sv_scan(p: ptr<P>, l: ptr<L>, sv: ptr<SV>, e: u64, chain: u64, decls: ptr<u64>) -> u64 {
+    var out: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            decls[0] = node(p, N_PAIR, 0, get(p, k, 2), get(p, k, 3), decls[0], 0, 0)
+        } else if (kd == N_WHILE || kd == N_FOR || kd == N_LOOP || kd == N_FOREACH || kd == N_GENFOR || kd == N_PARALLEL || kd == N_RED || kd == N_CFOR) {
+            out = out | 1
+        } else if (kd == N_INSTR || kd == N_LABEL || kd == N_GOTO) {
+            out = out | 2
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            out = out | 4
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                out = out | sv_scan(p, l, sv, get(p, k, fd), 0, decls)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                out = out | sv_scan(p, l, sv, get(p, k, fd), 1, decls)
+            }
+        }
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// _Rewriter.whole : it seul, d'un côté de = : la struct entière, l'élément 0 de son tableau
+fn sv_whole(p: ptr<P>, sv: ptr<SV>, e: u64) -> u64 {
+    if (get(p, e, 0) == N_NAME && sv_held(p, sv, get(p, e, 2)) != NONE) {
+        return node(p, N_INDEX, 0, get(p, e, 2), NONE, imm_node(p, 0, 0), 0, 0)
+    }
+    return e
+}
+
+// _Rewriter.expr : it.price -> it[0].price ; it.p[i] -> it[0].p[i] (Chained)
+fn sv_expr(p: ptr<P>, sv: ptr<SV>, e: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return e
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var rest: u64 = NONE
+        var head: u64 = sv_split(p, get(p, e, 2), &rest)
+        if (head != NONE && sv_held(p, sv, head) != NONE) {
+            return node(p, N_INDEX, 0, head, rest, imm_node(p, 0, 0), 0, 0)
+        }
+        if (head == NONE && sv_held(p, sv, get(p, e, 2)) != NONE) {
+            sv[0].bad = 1                      // la struct entière ailleurs (un appel, un return) : structcalls
+        }
+        return e
+    }
+    if (kd == N_REF && get(p, get(p, e, 4), 0) == N_NAME && sv_held(p, sv, get(p, get(p, e, 4), 2)) != NONE) {
+        return e                               // &it : l'adresse du tableau
+    }
+    if (kd == N_INDEX) {
+        var irest: u64 = NONE
+        var ihead: u64 = sv_split(p, get(p, e, 2), &irest)
+        if (ihead != NONE && sv_held(p, sv, ihead) != NONE) {
+            var inner: u64 = node(p, N_INDEX, 0, ihead, irest, imm_node(p, 0, 0), 0, 0)
+            return node(p, N_CHAINED, 0, get(p, e, 3), 0, inner, sv_expr(p, sv, get(p, e, 4)), 0)
+        }
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        sv[0].bad = 1
+        return e
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            set(p, e, fd, sv_expr(p, sv, get(p, e, fd)))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            var outl: u64 = NIL
+            var x: u64 = get(p, e, fd)
+            while (x != NIL) {
+                var xn: u64 = get(p, x, 7)
+                set(p, x, 7, NIL)
+                outl = append(p, outl, sv_expr(p, sv, x))
+                x = xn
+            }
+            set(p, e, fd, outl)
+        }
+    }
+    return e
+}
+
+fn sv_block(p: ptr<P>, sv: ptr<SV>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL) {
+        var nxt: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        out = append(p, out, sv_stmt(p, sv, st))
+        st = nxt
+    }
+    return out
+}
+
+fn sv_stmt(p: ptr<P>, sv: ptr<SV>, st: u64) -> u64 {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_VARDECL) {
+        var sk: u64 = sv_held(p, sv, get(p, st, 2))
+        if (sk != NONE) {
+            if (get(p, st, 4) != NIL) {
+                unsupported("var it: S = v copie une struct (une erreur pour structvars.py)")
+            }
+            var m: u64 = mark(p)
+            put_byte(p, '[')
+            put_ref(p, sk)
+            put_str(p, "; 1]")
+            set(p, st, 3, since(p, m))
+            return st
+        }
+    }
+    if (kd == N_ASSIGN) {
+        var target: u64 = get(p, st, 4)
+        if (!(get(p, target, 0) == N_NAME && sv_held(p, sv, get(p, target, 2)) != NONE)) {
+            target = sv_expr(p, sv, target)
+        }
+        var whole: u64 = sv_whole(p, sv, target)
+        var aop: slice<u8> = text_of(p, get(p, st, 2))
+        if (whole != target && !word_is(aop, "copy")) {
+            unsupported("une struct entière n'a pas d'opération, seulement ses champs (une erreur pour structvars.py)")
+        }
+        set(p, st, 4, whole)
+        var value: u64 = get(p, st, 5)
+        if (!(get(p, value, 0) == N_NAME && sv_held(p, sv, get(p, value, 2)) != NONE)) {
+            value = sv_expr(p, sv, value)
+        }
+        set(p, st, 5, sv_whole(p, sv, value))
+        return st
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE || kd == N_MATCH) {
+        sv[0].bad = 1
+        return st
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            if (kd == N_FOR && (fd == 2 || fd == 5)) {
+                var one: u64 = get(p, st, fd)
+                if (one != NIL && one != NONE) {
+                    set(p, st, fd, sv_stmt(p, sv, one))
+                }
+            } else {
+                set(p, st, fd, sv_expr(p, sv, get(p, st, fd)))
+            }
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            if (fd == 4) {
+                var outl: u64 = NIL
+                var x: u64 = get(p, st, fd)
+                while (x != NIL) {
+                    var xn: u64 = get(p, x, 7)
+                    set(p, x, 7, NIL)
+                    outl = append(p, outl, sv_expr(p, sv, x))
+                    x = xn
+                }
+                set(p, st, fd, outl)
+            } else {
+                set(p, st, fd, sv_block(p, sv, get(p, st, fd)))
+            }
+        }
+    }
+    return st
+}
+
+// 1 : k nomme une struct du programme (une union en mémoire aussi)
+fn sv_struct_kind(p: ptr<P>, l: ptr<L>, k: u64) -> bool {
+    if (k == NONE || k == NIL) {
+        return 0
+    }
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].sts, j), 2), k)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// 1 : un appel d'une fonction de la liste fs (N_PAIR) dans e
+fn sv_calls(p: ptr<P>, fs: u64, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL) {
+            var q: u64 = fs
+            while (q != NIL) {
+                if (same_text(p, get(p, q, 2), get(p, k, 2))) {
+                    return 1
+                }
+                q = get(p, q, 4)
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && sv_calls(p, fs, get(p, k, fd), 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && sv_calls(p, fs, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn structvars_all(p: ptr<P>, l: ptr<L>) {
+    if (l[0].sts.len == 0) {
+        return
+    }
+    var byval: u64 = NIL                       // structcalls : une struct donnée ou rendue par valeur
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var hit: u64 = 0
+        if (sv_struct_kind(p, l, get(p, f, 3))) {
+            hit = 1
+        }
+        var pr: u64 = get(p, f, 4)
+        while (pr != NIL) {
+            if (sv_struct_kind(p, l, get(p, pr, 3))) {
+                hit = 1
+            }
+            pr = get(p, pr, 7)
+        }
+        if (hit == 1) {
+            byval = node(p, N_PAIR, 0, get(p, f, 2), 0, byval, 0, 0)
+        }
+    }
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (generic_fn(p, f)) {
+            continue
+        }
+        var q: u64 = byval
+        var mine: u64 = 0
+        while (q != NIL) {
+            if (same_text(p, get(p, q, 2), get(p, f, 2))) {
+                mine = 1
+            }
+            q = get(p, q, 4)
+        }
+        if (mine == 1 || (byval != NIL && sv_calls(p, byval, get(p, f, 5), 1))) {
+            gen_poison(p, l, f, 8)
+            continue
+        }
+        var sv: SV
+        sv.held = NIL
+        sv.bad = 0
+        var decls: u64 = NIL
+        var seen: u64 = sv_scan(p, l, &sv, get(p, f, 5), 1, &decls)
+        var d: u64 = decls
+        while (d != NIL) {
+            if (sv_struct_kind(p, l, get(p, d, 3)) && sv_held(p, &sv, get(p, d, 2)) == NONE) {
+                sv.held = node(p, N_PAIR, 0, get(p, d, 2), get(p, d, 3), sv.held, 0, 0)
+            }
+            d = get(p, d, 4)
+        }
+        if (sv.held == NIL) {
+            continue
+        }
+        d = decls                              // un nom tenu déclaré deux fois, ou paramètre : pas encore
+        while (d != NIL) {
+            var hk: u64 = sv_held(p, &sv, get(p, d, 2))
+            if (hk != NONE && !same_text(p, hk, get(p, d, 3))) {
+                sv.bad = 1
+            }
+            d = get(p, d, 4)
+        }
+        var pr2: u64 = get(p, f, 4)
+        while (pr2 != NIL) {
+            if (sv_held(p, &sv, get(p, pr2, 2)) != NONE) {
+                sv.bad = 1
+            }
+            pr2 = get(p, pr2, 7)
+        }
+        if ((seen & 4) != 0 || ((seen & 1) != 0 && (seen & 2) == 0)) {
+            sv.bad = 1                         // fields.promote d'une fonction à boucle : pas encore
+        }
+        if (sv.bad == 1) {
+            gen_poison(p, l, f, 8)
+            continue
+        }
+        set(p, f, 5, sv_block(p, &sv, get(p, f, 5)))
+        if (sv.bad == 1) {
+            gen_poison(p, l, f, 8)
+        }
+    }
+}
+
 // enums.Retype : le nom d'une enum remplacé par son type de base dans chaque type du module
 // (paramètres, variables, conversions, résultats, globales, champs, comptime)
 fn retype_all(p: ptr<P>, l: ptr<L>) {
@@ -28879,6 +29281,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
     regunions_all(&p, &ld)                     // regunions.rewrite : Option, Result en registres
+    structvars_all(&p, &ld)                    // structvars.by_value : var it: Item -> [Item; 1]
     p.path = slice(name, len)
     p.src = slice(src, u64(n))
     p.tk = main_tk
@@ -28897,6 +29300,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     unsupported("generics : une instruction que la récriture des appels ne parcourt pas encore")
                 } else if (why == 2) {
                     unsupported("generics : max ou min d'une générique (max(T, xs))")
+                } else if (why == 8) {
+                    unsupported("structvars : une struct par valeur d'une forme pas encore portée (donnée ou rendue par valeur, fields.promote d'une boucle)")
                 } else if (why == 7) {
                     unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
                 } else if (why == 3) {
