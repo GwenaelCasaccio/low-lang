@@ -130,6 +130,7 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     syscall.cl: the syscall builtin, its arguments in the kernel's registers, reads=[...];
     comptime_if.cl: comptime if decided by the consts, the chosen branch alone (comptime.decide);
     bools.cl: bool variables, parameters and results, like a u8 (never extended on aarch64);
+    bool_flags.cl: b = x < y (setcc, cset), then boolflags.reuse: the test right after takes the flags;
     imported_passes.cl: a file with imports, its comptime if decided and its bools checked;
     strings.cl: "texte" in the functions of the file and its imports, a const array .LstrN each
     (comptime._literals), even in a function never reached (mods/texts.cl);
@@ -359,6 +360,10 @@ def test_the_instruction_table_of_ir_cl_is_isa_s() -> None:
     assert match is not None
     got = dict(entry.split("=") for entry in match.group(1).split(",") if entry)
     assert got == want  # the order does not matter (the conditional jumps come from a set)
+    locked = {m: f"{_sem_code(sem):x}" for m, sem in isa.TABLE.items() if " " in m}
+    match = re.search(r'fn isa_table_lock\(\) -> slice<u8> \{\n    return "([^"]*)"', source)
+    assert match is not None  # lock add...: what boolflags reads of an atomic instruction
+    assert dict(entry.split("=") for entry in match.group(1).split(",") if entry) == locked
 
 
 DEFER_ERRORS = [
