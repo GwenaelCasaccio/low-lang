@@ -8569,6 +8569,11 @@ normalisé. `u64(c)` (`i32(d)`, `u8(c)`) : l'octet du bool, 0 ou 1, étendu comm
 ce qui permet `edge += u64(c)` de `std.sort`. `ok = cas(...)` : voir les opérations atomiques.
 Refusés : un autre calcul sur un bool, un type qui en contient un (`ptr<bool>`, un champ, une
 globale).
+`return tail g(x)` (x86-64) : les arguments comme pour un appel, puis `jmp g` à la place de
+`call g` (`tail=1`, `args=[...]`), l'épilogue devant comme devant un `ret` ; ce que `g` écrit compte
+dans ce qu'écrit la fonction. Une fonction dont les seuls appels sont des `return tail` n'a pas de
+cadre aligné (ses variables en mémoire en ont un). Refusés : aarch64 pour l'instant, `g` elle-même
+(Python en fait une boucle), des arguments sur la pile, une adresse en argument.
 Après les imports, `p` ne tenait que le dernier module lu : il reprend le fichier et ses imports
 fusionnés (`merged_view`) avant les passes (`comptime if`, bool, `?ptr`), qui voient ainsi toutes
 les fonctions et nomment le fichier dans leurs erreurs.
