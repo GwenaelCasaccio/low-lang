@@ -8641,6 +8641,10 @@ avant, rangée après quand l'instruction l'écrit (aarch64.raw_spilled).
 Une fonction `-> (a, b)` d'entiers rend `return (a, b)` dans rax, rdx (x0, x1), une division
 dans ces valeurs calculée avant ; `a, b = f(x)` reçoit les deux résultats par des copies faites
 toutes à la fois (`xchg` pour un échange ; sur aarch64, par des temporaires).
+Une union d'entiers (`Option<u64>`, `Result<u32, u8>`, `union V { a: u64, b: u32, none }`) vit
+dans deux variables, `r.tag` (u8) et `r.i` (le type des variantes, u64 s'ils diffèrent) : rendue
+comme `(u8, porteur)`, donnée en deux paramètres, `return f(x)` reçu dans un temporaire `try1`. Une
+niche, un flottant, `?`, un `match` ou un élément en mémoire : la fonction est refusée si elle est atteinte.
 Un pointeur qui ne nomme qu'une place d'un autre (`ptr<u32>(u64(p) + 16)`, `&p[i]`, `p`), jamais
 écrit ensuite et lu seulement comme base d'accès, est replié dans ses accès (views.fold) :
 `e[k]` devient `u32@p[octets]`, la déclaration disparaît ; sur aarch64 seulement ce qui y coûte

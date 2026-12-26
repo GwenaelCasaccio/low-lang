@@ -3685,6 +3685,7 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
     vec_init(u64, &l[0].insts)
     vec_init(u64, &l[0].gpoison)
     vec_init(u64, &l[0].gpwhy)
+    vec_init(u64, &l[0].urets)
     vec_init(u64, &l[0].gfmod)
     vec_init(u64, &l[0].imods)
     vec_init(u64, &l[0].ishown)
@@ -25380,6 +25381,7 @@ struct L {
     ishown: Vec<u64>        // instance="sum(T = u32)"
     gpoison: Vec<u64>       // les fonctions refusées si elles sont atteintes (une instance pas encore faite)
     gpwhy: Vec<u64>         // pourquoi (gen_poison)
+    urets: Vec<u64>         // regunions : le type rendu de chaque fonction, d'avant la récriture
     gbad: u64
     gtypes: u64                                // generics : combien de names sont des types
     gkm: u64                                   // la vue du fichier (generics : ses fonctions)
@@ -26218,7 +26220,7 @@ fn instance_of(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, ln: u64) -
         unsupported("plus de 64 instances de structs génériques")
     }
     l[0].made += 1
-    var st: u64 = node(p, N_STRUCT, get(p, g, 1), name, get(p, g, 3), NIL, NIL, 0)
+    var st: u64 = node(p, N_STRUCT, get(p, g, 1), name, get(p, g, 3), NIL, NIL, g + 1)   // e : la générique + 1
     vec_push_or_exit(u64, &p[0].structs, &p[0].heap, st)   // déjà là : une union qui se contient
     vec_push_or_exit(u64, &l[0].sts, &p[0].heap, st)
     var fields: u64 = NIL
@@ -27503,6 +27505,863 @@ fn names_variant(p: ptr<P>, n: u64, prefix: u64, variant: u64) -> bool {
     return bytes_same(rest, b)
 }
 
+// --- regunions.rewrite : une union d'entiers (Option<u64>, Result<u64, u32>) dans des registres ---
+// r.tag (u8) et un porteur r.i (le type des variantes, u64 s'ils diffèrent) ; rendue par plusieurs
+// résultats (u8, porteur), donnée en deux paramètres. Pas encore : une niche, un flottant, une
+// slice, ?, match sur l'union, ses éléments en mémoire : la fonction est refusée si elle est atteinte.
+
+struct RS {
+    n: u64
+    st: [u64; 64]           // les unions (N_STRUCT)
+    ok: [u64; 64]           // 1 : dans des registres, d'une forme portée ; 2 : pas encore
+    carrier: [u64; 64]      // le type du porteur i
+    prefix: [u64; 64]       // Option (Option.None), le nom de l'union sinon
+    upar: u64               // N_PAIR (nom, 0) : les fonctions qui prennent une union
+}
+
+struct RU {
+    rs: ptr<RS>
+    env: u64                // N_PAIR (nom, type) : les paramètres, puis chaque déclaration
+    ret: u64                // l'union rendue, ou NONE
+    count: u64              // try1, try2 : les temporaires
+    bad: u64                // 1 : une forme pas encore portée
+}
+
+fn ru_int_kind(p: ptr<P>, k: u64) -> bool {
+    var s: slice<u8> = text_of(p, k)
+    if (word_is(s, "u8") || word_is(s, "u16") || word_is(s, "u32") || word_is(s, "u64")) {
+        return 1
+    }
+    if (word_is(s, "i8") || word_is(s, "i16") || word_is(s, "i32") || word_is(s, "i64")) {
+        return 1
+    }
+    return 0
+}
+
+fn ru_ptr_kind(p: ptr<P>, k: u64) -> bool {
+    var s: slice<u8> = text_of(p, k)
+    return s.len > 4 && word_is(s[0..4], "ptr<")
+}
+
+// l'enum des variantes de l'union (U#tag), ou NONE
+fn ru_tags(p: ptr<P>, l: ptr<L>, prefix: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].ens.len; j += 1) {
+        var en: u64 = vget(&l[0].ens, j)
+        if (get(p, en, 5) != NONE && same_text(p, get(p, en, 5), prefix)) {
+            return en
+        }
+    }
+    return NONE
+}
+
+// regunions._unions : les unions du programme, leur porteur
+fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
+    rs[0].n = 0
+    rs[0].upar = NIL
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        var st: u64 = vget(&l[0].sts, j)
+        if (get(p, st, 3) != 1) {
+            continue
+        }
+        var prefix: u64 = get(p, st, 2)
+        if (get(p, st, 6) != 0) {              // une instance : le nom de la générique
+            prefix = get(p, get(p, st, 6) - 1, 2)
+        }
+        var ok: u64 = 1
+        var carrier: u64 = NONE
+        var mixed: u64 = 0
+        var ptrs: u64 = 0
+        var f: u64 = get(p, get(p, st, 4), 7)
+        if (f == NIL) {
+            ok = 2
+        }
+        while (f != NIL) {
+            var k: u64 = get(p, f, 3)
+            if (ru_ptr_kind(p, k)) {
+                ptrs = 1
+            } else if (!ru_int_kind(p, k)) {
+                ok = 2                         // un flottant, un bool, une struct, une slice : pas encore
+            }
+            if (carrier == NONE) {
+                carrier = k
+            } else if (!same_text(p, carrier, k)) {
+                mixed = 1
+            }
+            f = get(p, f, 7)
+        }
+        if (mixed == 1 && ptrs == 1) {
+            ok = 2                             // un pointeur et un entier : en mémoire chez Python
+        }
+        if (mixed == 1) {
+            carrier = word_ref(p, "u64")
+        }
+        if (ru_tags(p, l, prefix) == NONE) {
+            ok = 2
+        }
+        if (rs[0].n == 64) {
+            unsupported("regunions : plus de 64 unions")
+        }
+        rs[0].st[rs[0].n] = st
+        rs[0].ok[rs[0].n] = ok
+        rs[0].carrier[rs[0].n] = carrier
+        rs[0].prefix[rs[0].n] = prefix
+        rs[0].n += 1
+    }
+}
+
+// l'union de type k (son rang), ou NONE
+fn ru_of_kind(p: ptr<P>, rs: ptr<RS>, k: u64) -> u64 {
+    if (k == NONE || k == NIL) {
+        return NONE
+    }
+    for (var j: u64 = 0; j < rs[0].n; j += 1) {
+        if (same_text(p, get(p, rs[0].st[j], 2), k)) {
+            return j
+        }
+    }
+    return NONE
+}
+
+// le type de la variante v de l'union u ; NIL : une étiquette seule ; NONE : pas une variante
+fn ru_variant(p: ptr<P>, l: ptr<L>, rs: ptr<RS>, u: u64, v: u64) -> u64 {
+    var f: u64 = get(p, get(p, rs[0].st[u], 4), 7)
+    while (f != NIL) {
+        if (same_text(p, get(p, f, 2), v)) {
+            return get(p, f, 3)
+        }
+        f = get(p, f, 7)
+    }
+    var en: u64 = ru_tags(p, l, rs[0].prefix[u])
+    var vr: u64 = get(p, en, 4)
+    while (vr != NIL) {
+        if (same_text(p, get(p, vr, 2), v)) {
+            return NIL
+        }
+        vr = get(p, vr, 7)
+    }
+    return NONE
+}
+
+// le texte t après "prefix." , ou NONE
+fn ru_after(p: ptr<P>, t: u64, prefix: u64) -> u64 {
+    var s: slice<u8> = text_of(p, t)
+    var a: slice<u8> = text_of(p, prefix)
+    if (s.len <= a.len + 1) {
+        return NONE
+    }
+    if (!bytes_same(s[0..a.len], a) || s[a.len] != '.') {
+        return NONE
+    }
+    var rest: slice<u8> = s[a.len + 1..s.len]
+    var m: u64 = mark(p)
+    put_str(p, rest)
+    return since(p, m)
+}
+
+// var.suffixe
+fn ru_part(p: ptr<P>, var_name: u64, suffix: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, var_name)
+    put_byte(p, '.')
+    put_str(p, suffix)
+    return since(p, m)
+}
+
+fn ru_named(p: ptr<P>, t: u64) -> u64 {
+    return node(p, N_NAME, 0, t, 0, 0, 0, 0)
+}
+
+fn ru_refuse(what: slice<u8>) {
+    eprint("ir : regunions : ")
+    eprint(what)
+    eprint(" (une erreur pour Python)\n")
+    sys_exit_group(3)
+}
+
+// une déclaration (nom, type) de plus ; deux types pour un nom dont l'un est une union : pas encore
+fn ru_declare(p: ptr<P>, ru: ptr<RU>, name: u64, k: u64, param: u64) {
+    var rs: ptr<RS> = ru[0].rs
+    var e: u64 = ru[0].env
+    while (e != NIL) {
+        if (same_text(p, get(p, e, 2), name) && !same_text(p, get(p, e, 3), k)) {
+            if (ru_of_kind(p, rs, k) != NONE || ru_of_kind(p, rs, get(p, e, 3)) != NONE) {
+                ru[0].bad = 1
+            }
+        }
+        e = get(p, e, 4)
+    }
+    ru[0].env = node(p, N_PAIR, 0, name, k, ru[0].env, param, 0)
+}
+
+// le type de la variable t (env de Python : une déclaration, la première, avant un paramètre), ou NONE
+fn ru_env_kind(p: ptr<P>, ru: ptr<RU>, t: u64) -> u64 {
+    var decl: u64 = NONE
+    var param: u64 = NONE
+    var e: u64 = ru[0].env
+    while (e != NIL) {
+        if (same_text(p, get(p, e, 2), t)) {
+            if (get(p, e, 5) == 1) {
+                param = get(p, e, 3)
+            } else {
+                decl = get(p, e, 3)
+            }
+        }
+        e = get(p, e, 4)
+    }
+    if (decl != NONE) {
+        return decl
+    }
+    return param
+}
+
+// le champ nommé step de la struct nommée k (son type), ou NONE
+fn ru_field_kind(p: ptr<P>, l: ptr<L>, k: u64, step: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        var st: u64 = vget(&l[0].sts, j)
+        if (same_text(p, get(p, st, 2), k)) {
+            var f: u64 = get(p, st, 4)
+            while (f != NIL) {
+                if (same_text(p, get(p, f, 2), step)) {
+                    return get(p, f, 3)
+                }
+                f = get(p, f, 7)
+            }
+            return NONE
+        }
+    }
+    return NONE
+}
+
+// regunions._Function.kind_at : le type de p[i] (sans champ) ou de p[i].val, ou NONE
+fn ru_kind_at(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
+    var base: u64 = get(p, e, 2)
+    var k: u64 = ru_env_kind(p, ru, base)
+    if (k == NONE) {
+        var g: u64 = global_named(p, base)
+        if (g == NONE || (get(p, g, 4) == NONE)) {
+            return NONE
+        }
+        k = get(p, g, 3)                       // une globale tableau : [kind; 1]
+    } else {
+        var s: slice<u8> = text_of(p, k)
+        var form: u64 = 0
+        if (s.len > 5 && word_is(s[0..4], "ptr<")) {
+            form = 1
+        } else if (s.len > 2 && s[0] == '[') {
+            form = 2
+        }
+        if (form == 0) {
+            return NONE
+        }
+        var m: u64 = mark(p)
+        if (form == 1) {
+            put_str(p, s[4..s.len - 1])
+        } else {
+            var i: u64 = 1
+            while (i < s.len && s[i] != ';') {
+                i += 1
+            }
+            var hi: u64 = i
+            while (hi > 1 && s[hi - 1] == ' ') {
+                hi -= 1
+            }
+            put_str(p, s[1..hi])
+        }
+        k = since(p, m)
+    }
+    var fl: u64 = get(p, e, 3)
+    if (fl == NONE || fl == NIL || fl == 0) {
+        return k
+    }
+    var f: slice<u8> = text_of(p, fl)
+    var at: u64 = 0
+    while (at <= f.len) {
+        var end: u64 = at
+        while (end < f.len && f[end] != '.') {
+            end += 1
+        }
+        var sm: u64 = mark(p)
+        put_str(p, f[at..end])
+        var step: u64 = since(p, sm)
+        k = ru_field_kind(p, l, k, step)
+        if (k == NONE) {
+            return NONE
+        }
+        at = end + 1
+    }
+    return k
+}
+
+// regunions._Function.elem : p[i] ou p[i].val, une union : son rang ; NONE sinon (p[i].tag aussi)
+fn ru_elem(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
+    if (get(p, e, 0) != N_INDEX) {
+        return NONE
+    }
+    var fl: u64 = get(p, e, 3)
+    if (fl != NONE && fl != NIL && fl != 0) {
+        var f: slice<u8> = text_of(p, fl)
+        if (word_is(f, "tag")) {
+            return NONE
+        }
+        if (f.len > 4 && word_is(f[f.len - 4..f.len], ".tag")) {
+            return NONE
+        }
+    }
+    return ru_of_kind(p, ru[0].rs, ru_kind_at(p, l, ru, e))
+}
+
+// l'union de la variable nommée t, ou NONE
+fn ru_var(p: ptr<P>, ru: ptr<RU>, t: u64) -> u64 {
+    var e: u64 = ru[0].env
+    while (e != NIL) {
+        if (same_text(p, get(p, e, 2), t)) {
+            var u: u64 = ru_of_kind(p, ru[0].rs, get(p, e, 3))
+            if (u != NONE) {
+                return u
+            }
+        }
+        e = get(p, e, 4)
+    }
+    return NONE
+}
+
+// 1 : f prend une union
+fn ru_takes(p: ptr<P>, rs: ptr<RS>, name: u64) -> bool {
+    var e: u64 = rs[0].upar
+    while (e != NIL) {
+        if (same_text(p, get(p, e, 2), name)) {
+            return 1
+        }
+        e = get(p, e, 4)
+    }
+    return 0
+}
+
+// regunions._decls et un premier regard : bit 0, la fonction touche une union ; ru.bad sur une
+// forme pas encore portée
+fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    var out: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var vk: u64 = get(p, k, 3)
+            ru_declare(p, ru, get(p, k, 2), vk, 0)
+            var u: u64 = ru_of_kind(p, rs, vk)
+            if (u != NONE) {
+                out = 1
+                if (rs[0].ok[u] != 1) {
+                    ru[0].bad = 1
+                }
+            }
+        } else if (kd == N_ASSIGN && get(p, get(p, k, 4), 0) == N_INDEX && ru_elem(p, l, ru, get(p, k, 4)) != NONE) {
+            out = 1                            // p[i] = v d'une union : regunions.store, pas encore
+            ru[0].bad = 1
+        } else if (kd == N_CONVERT && ru_of_kind(p, rs, get(p, k, 2)) != NONE) {
+            out = 1
+            ru[0].bad = 1
+        } else if (kd == N_TRY || kd == N_MATCH) {
+            out = out | 2
+        } else if (kd == N_FNCALL && ru_takes(p, rs, get(p, k, 2))) {
+            out = 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            out = out | 2                      // pas encore parcouru ici
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                out = out | ru_scan(p, l, ru, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                out = out | ru_scan(p, l, ru, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// le type rendu de la fonction nommée t (sa déclaration d'avant la récriture), ou NONE
+fn ru_ret_of(p: ptr<P>, l: ptr<L>, t: u64) -> u64 {
+    var at: u64 = 0
+    var f: u64 = l_fn(p, l, t, &at)
+    if (f == NONE) {
+        return NONE
+    }
+    return vget(&l[0].urets, at)
+}
+
+// regunions._Function.read : le porteur, converti au type de la variante
+fn ru_read(p: ptr<P>, ru: ptr<RU>, u: u64, var_name: u64, kind: u64) -> u64 {
+    var carrier: u64 = ru_named(p, ru_part(p, var_name, "i"))
+    if (same_text(p, ru[0].rs[0].carrier[u], kind)) {
+        return carrier
+    }
+    return node(p, N_CONVERT, 0, kind, 0, carrier, 0, 0)
+}
+
+fn ru_to_carrier(p: ptr<P>, ru: ptr<RU>, u: u64, kind: u64, value: u64) -> u64 {
+    var c: u64 = ru[0].rs[0].carrier[u]
+    if (same_text(p, c, kind)) {
+        return value
+    }
+    return node(p, N_CONVERT, 0, c, 0, value, 0, 0)
+}
+
+// regunions._Function.variant_name : r.Some d'une variable r : (union, variable) ; NONE sinon
+fn ru_variant_name(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64, out: ptr<u64>) -> u64 {
+    var s: slice<u8> = text_of(p, t)
+    var dot: u64 = NONE
+    for (var i: u64 = 0; i < s.len && dot == NONE; i += 1) {
+        if (s[i] == '.') {
+            dot = i
+        }
+    }
+    if (dot == NONE) {
+        return NONE
+    }
+    var vm: u64 = mark(p)
+    put_str(p, s[0..dot])
+    var vname: u64 = since(p, vm)
+    var u: u64 = ru_var(p, ru, vname)
+    if (u == NONE) {
+        return NONE
+    }
+    var rest: slice<u8> = s[dot + 1..s.len]
+    var head: u64 = 0
+    while (head < rest.len && rest[head] != '.') {
+        head += 1
+    }
+    if (word_is(rest, "tag") || word_is(rest[0..head], "i")) {
+        return NONE
+    }
+    var rm: u64 = mark(p)
+    put_str(p, rest)
+    var variant: u64 = since(p, rm)
+    var kind: u64 = ru_variant(p, l, ru[0].rs, u, variant)
+    if (kind == NONE) {
+        ru_refuse("une variante qui n'est pas dans l'union")
+    }
+    if (kind == NIL) {
+        ru_refuse("la lecture d'une variante qui ne porte rien")
+    }
+    out[0] = vname
+    out[1] = kind
+    return u
+}
+
+// regunions._Function.expr
+fn ru_expr(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return e
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var got: [u64; 2]
+        got[0] = 0
+        got[1] = 0
+        var u: u64 = ru_variant_name(p, l, ru, get(p, e, 2), &got[0])
+        if (u != NONE) {
+            return ru_read(p, ru, u, got[0], got[1])
+        }
+        if (ru_var(p, ru, get(p, e, 2)) != NONE) {
+            ru_refuse("une union lue en entier : lis r.tag, ou une variante")
+        }
+        return e
+    }
+    if (kd == N_TRY) {
+        ru[0].bad = 1
+        return e
+    }
+    if (kd == N_FNCALL && ru_takes(p, ru[0].rs, get(p, e, 2))) {
+        var at: u64 = 0
+        var f: u64 = l_fn(p, l, get(p, e, 2), &at)
+        var prm: u64 = get(p, f, 4)
+        var args: u64 = NIL
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            var nxt: u64 = get(p, a, 7)
+            set(p, a, 7, NIL)
+            var pu: u64 = NONE
+            if (prm != NIL) {
+                pu = ru_of_kind(p, ru[0].rs, get(p, prm, 3))
+                prm = get(p, prm, 7)
+            }
+            if (pu == NONE) {
+                args = append(p, args, ru_expr(p, l, ru, a))
+            } else {
+                var two: [u64; 2]
+                two[0] = NIL
+                two[1] = NIL
+                if (ru_parts(p, l, ru, pu, a, &two[0]) == 1) {
+                    ru_refuse("une union donnée par un appel : reçois-la d'abord dans une variable")
+                }
+                args = append(p, args, two[0])
+                args = append(p, args, two[1])
+            }
+            a = nxt
+        }
+        set(p, e, 4, args)
+        return e
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        ru[0].bad = 1
+        return e
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            set(p, e, fd, ru_expr(p, l, ru, get(p, e, fd)))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            var outl: u64 = NIL
+            var x: u64 = get(p, e, fd)
+            while (x != NIL) {
+                var xn: u64 = get(p, x, 7)
+                set(p, x, 7, NIL)
+                outl = append(p, outl, ru_expr(p, l, ru, x))
+                x = xn
+            }
+            set(p, e, fd, outl)
+        }
+    }
+    return e
+}
+
+// regunions._Function.parts : la valeur v de l'union u en (étiquette, porteur) dans out ; 1 : un
+// appel (reçu comme plusieurs résultats)
+fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    var kd: u64 = get(p, v, 0)
+    if (kd == N_NAME) {
+        var q: u64 = ru_var(p, ru, get(p, v, 2))
+        if (q != NONE) {
+            if (q != u) {
+                ru_refuse("une union d'un autre type")
+            }
+            out[0] = ru_named(p, ru_part(p, get(p, v, 2), "tag"))
+            out[1] = ru_named(p, ru_part(p, get(p, v, 2), "i"))
+            return 0
+        }
+        var variant: u64 = ru_after(p, get(p, v, 2), rs[0].prefix[u])
+        if (variant != NONE) {
+            var vk: u64 = ru_variant(p, l, rs, u, variant)
+            if (vk == NONE) {
+                ru_refuse("une variante qui n'est pas dans l'union")
+            }
+            if (vk != NIL) {
+                ru_refuse("une variante qui porte une valeur, écrite sans elle")
+            }
+            set(p, v, 7, NIL)
+            out[0] = v
+            out[1] = imm_node(p, 0, 0)
+            return 0
+        }
+    }
+    if (kd == N_FNCALL) {
+        var cv: u64 = ru_after(p, get(p, v, 2), rs[0].prefix[u])
+        if (cv != NONE) {
+            var ck: u64 = ru_variant(p, l, rs, u, cv)
+            if (ck == NONE) {
+                ru_refuse("une variante qui n'est pas dans l'union")
+            }
+            if (ck == NIL) {
+                ru_refuse("une variante qui ne porte rien, appelée")
+            }
+            var arg: u64 = get(p, v, 4)
+            if (arg == NIL || get(p, arg, 7) != NIL) {
+                ru_refuse("une variante prend une valeur")
+            }
+            var x: u64 = ru_expr(p, l, ru, arg)
+            out[0] = ru_named(p, get(p, v, 2))
+            out[1] = ru_to_carrier(p, ru, u, ck, x)
+            return 0
+        }
+        var got: u64 = ru_of_kind(p, rs, ru_ret_of(p, l, get(p, v, 2)))
+        if (got != NONE) {
+            if (got != u) {
+                ru_refuse("un appel qui rend une autre union")
+            }
+            return 1
+        }
+    }
+    if (kd == N_INDEX && ru_elem(p, l, ru, v) != NONE) {
+        ru[0].bad = 1                          // un élément en mémoire : pas encore
+        out[0] = imm_node(p, 0, 0)
+        out[1] = imm_node(p, 0, 0)
+        return 0
+    }
+    ru_refuse("une valeur d'union qui n'est ni une variable, ni U.X, ni U.X(v), ni un appel")
+    return 0
+}
+
+fn ru_assign_node(p: ptr<P>, target: u64, value: u64, line: u64) -> u64 {
+    set(p, value, 7, NIL)
+    return node(p, N_ASSIGN, line, word_ref(p, ""), 0, target, value, 0)
+}
+
+// regunions._Function.assign
+fn ru_assign(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, var_name: u64, v: u64, line: u64) -> u64 {
+    var two: [u64; 2]
+    two[0] = NIL
+    two[1] = NIL
+    var tag: u64 = ru_named(p, ru_part(p, var_name, "tag"))
+    var carrier: u64 = ru_named(p, ru_part(p, var_name, "i"))
+    if (ru_parts(p, l, ru, u, v, &two[0]) == 1) {
+        var names: u64 = append(p, tag, carrier)
+        var tuple: u64 = node(p, N_VALUES, 0, 0, 0, names, 0, 0)
+        return ru_assign_node(p, tuple, ru_expr(p, l, ru, v), line)
+    }
+    var first: u64 = ru_assign_node(p, tag, two[0], line)
+    return append(p, first, ru_assign_node(p, carrier, two[1], line))
+}
+
+// regunions._Function.decl
+fn ru_decl(p: ptr<P>, ru: ptr<RU>, u: u64, name: u64, line: u64) -> u64 {
+    ru_declare(p, ru, name, get(p, ru[0].rs[0].st[u], 2), 0)
+    var a: u64 = node(p, N_VARDECL, line, ru_part(p, name, "tag"), word_ref(p, "u8"), NIL, 0, 0)
+    return append(p, a, node(p, N_VARDECL, line, ru_part(p, name, "i"), ru[0].rs[0].carrier[u], NIL, 0, 0))
+}
+
+// regunions._Function.return_
+fn ru_return(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, v: u64, line: u64) -> u64 {
+    var u: u64 = ru[0].ret
+    var two: [u64; 2]
+    two[0] = NIL
+    two[1] = NIL
+    if (ru_parts(p, l, ru, u, v, &two[0]) == 1) {
+        var md: u64 = get(p, v, 3)
+        var tl: u64 = 0
+        if (md != 0 && md != NONE) {
+            var mtext: slice<u8> = text_of(p, md)
+            if (word_is(mtext, "tail")) {
+                tl = 1
+            }
+        }
+        if (tl == 1) {
+            return node(p, N_RETURN, line, 0, 0, ru_expr(p, l, ru, v), 0, 0)
+        }
+        ru[0].count += 1
+        var m: u64 = mark(p)
+        put_str(p, "try")
+        put_number(p, ru[0].count)
+        var tmp: u64 = since(p, m)
+        var decls: u64 = ru_decl(p, ru, u, tmp, line)
+        decls = append(p, decls, ru_assign(p, l, ru, u, tmp, v, line))
+        return append(p, decls, ru_return(p, l, ru, ru_named(p, tmp), line))
+    }
+    set(p, two[0], 7, NIL)
+    set(p, two[1], 7, NIL)
+    var vals: u64 = node(p, N_VALUES, 0, 0, 0, append(p, two[0], two[1]), 0, 0)
+    return node(p, N_RETURN, line, 0, 0, vals, 0, 0)
+}
+
+fn ru_block(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL) {
+        var nxt: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        out = append(p, out, ru_stmt(p, l, ru, st))
+        st = nxt
+    }
+    return out
+}
+
+// regunions._Function.stmt : la suite d'instructions qui remplace st
+fn ru_stmt(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    var kd: u64 = get(p, st, 0)
+    var line: u64 = get(p, st, 1)
+    if (kd == N_VARDECL) {
+        var u: u64 = ru_of_kind(p, rs, get(p, st, 3))
+        if (u != NONE) {
+            var decls: u64 = ru_decl(p, ru, u, get(p, st, 2), line)
+            if (get(p, st, 4) != NIL) {
+                decls = append(p, decls, ru_assign(p, l, ru, u, get(p, st, 2), get(p, st, 4), line))
+            }
+            return decls
+        }
+    }
+    if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_NAME) {
+        var target: u64 = get(p, get(p, st, 4), 2)
+        var opt: slice<u8> = text_of(p, get(p, st, 2))
+        var plain: u64 = 0
+        if (opt.len == 0) {
+            plain = 1
+        }
+        var tu: u64 = ru_var(p, ru, target)
+        if (plain == 1 && tu != NONE) {
+            return ru_assign(p, l, ru, tu, target, get(p, st, 5), line)
+        }
+        var got: [u64; 2]
+        got[0] = 0
+        got[1] = 0
+        var vu: u64 = ru_variant_name(p, l, ru, target, &got[0])
+        if (vu != NONE) {
+            var carrier: u64 = ru_named(p, ru_part(p, got[0], "i"))
+            var value: u64 = ru_expr(p, l, ru, get(p, st, 5))
+            if (plain == 1) {
+                return ru_assign_node(p, carrier, ru_to_carrier(p, ru, vu, got[1], value), line)
+            }
+            if (!same_text(p, rs[0].carrier[vu], got[1])) {
+                ru_refuse("r.X op= ... sur un porteur d'un autre type : écris r.X = r.X op ...")
+            }
+            set(p, value, 7, NIL)
+            return node(p, N_ASSIGN, line, get(p, st, 2), 0, carrier, value, 0)
+        }
+    }
+    if (kd == N_RETURN && ru[0].ret != NONE && get(p, st, 4) != NIL) {
+        return ru_return(p, l, ru, get(p, st, 4), line)
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE || kd == N_MATCH || kd == N_ARM) {
+        ru[0].bad = 1
+        return st
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            if (kd == N_FOR && (fd == 2 || fd == 5)) {   // For.init, For.step : une instruction
+                var one: u64 = get(p, st, fd)
+                if (one != NIL && one != NONE) {
+                    var got1: u64 = ru_stmt(p, l, ru, one)
+                    if (get(p, got1, 7) != NIL) {
+                        ru[0].bad = 1
+                    }
+                    set(p, st, fd, got1)
+                }
+            } else {
+                set(p, st, fd, ru_expr(p, l, ru, get(p, st, fd)))
+            }
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            if (fd == 4) {                     // une liste d'expressions (des opérandes)
+                var outl: u64 = NIL
+                var x: u64 = get(p, st, fd)
+                while (x != NIL) {
+                    var xn: u64 = get(p, x, 7)
+                    set(p, x, 7, NIL)
+                    outl = append(p, outl, ru_expr(p, l, ru, x))
+                    x = xn
+                }
+                set(p, st, fd, outl)
+            } else {
+                set(p, st, fd, ru_block(p, l, ru, get(p, st, fd)))
+            }
+        }
+    }
+    return st
+}
+
+// regunions.rewrite : chaque fonction (pas les génériques), puis leurs paramètres et résultats
+fn regunions_all(p: ptr<P>, l: ptr<L>) {
+    var rsv: RS
+    rsv.n = 0
+    rsv.upar = NIL
+    var rs: ptr<RS> = &rsv
+    ru_unions(p, l, rs)
+    if (rs[0].n == 0) {
+        return
+    }
+    vec_init(u64, &l[0].urets)
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        vec_push_or_exit(u64, &l[0].urets, &p[0].heap, get(p, f, 3))
+        var pr: u64 = get(p, f, 4)
+        while (pr != NIL) {
+            if (ru_of_kind(p, rs, get(p, pr, 3)) != NONE) {
+                rs[0].upar = node(p, N_PAIR, 0, get(p, f, 2), 0, rs[0].upar, 0, 0)
+            }
+            pr = get(p, pr, 7)
+        }
+    }
+    var done: Vec<u64>
+    vec_init(u64, &done)
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        vec_push_or_exit(u64, &done, &p[0].heap, 0)
+        if (generic_fn(p, f)) {
+            continue
+        }
+        var ru: RU
+        ru.rs = rs
+        ru.env = NIL
+        ru.count = 0
+        ru.bad = 0
+        ru.ret = ru_of_kind(p, rs, get(p, f, 3))
+        var touched: u64 = 0
+        if (ru.ret != NONE) {
+            touched = 1
+            if (ru.ret == NONE || rs[0].ok[ru.ret] != 1) {
+                ru.bad = 1
+            }
+        }
+        var pr: u64 = get(p, f, 4)
+        while (pr != NIL) {
+            ru_declare(p, &ru, get(p, pr, 2), get(p, pr, 3), 1)
+            var pu: u64 = ru_of_kind(p, rs, get(p, pr, 3))
+            if (pu != NONE) {
+                touched = 1
+                if (pu == NONE || rs[0].ok[pu] != 1) {
+                    ru.bad = 1
+                }
+            }
+            pr = get(p, pr, 7)
+        }
+        var seen: u64 = ru_scan(p, l, &ru, get(p, f, 5), 1)
+        if ((seen & 1) != 0) {
+            touched = 1
+        }
+        if (touched == 0) {
+            continue
+        }
+        if ((seen & 2) != 0 || ru.bad == 1) {
+            gen_poison(p, l, f, 7)
+            continue
+        }
+        set(p, f, 5, ru_block(p, l, &ru, get(p, f, 5)))
+        if (ru.bad == 1) {
+            gen_poison(p, l, f, 7)
+            continue
+        }
+        vput(&done, j, 1)
+    }
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        if (vget(&done, j) == 0) {
+            continue
+        }
+        var f: u64 = vget(&l[0].fns, j)
+        var params: u64 = NIL
+        var pr: u64 = get(p, f, 4)
+        while (pr != NIL) {
+            var nxt: u64 = get(p, pr, 7)
+            set(p, pr, 7, NIL)
+            var pu: u64 = ru_of_kind(p, rs, get(p, pr, 3))
+            if (pu == NONE) {
+                params = append(p, params, pr)
+            } else {
+                var a: u64 = node(p, N_PARAM, get(p, pr, 1), ru_part(p, get(p, pr, 2), "tag"), word_ref(p, "u8"), get(p, pr, 4), get(p, pr, 5), get(p, pr, 6))
+                var b: u64 = node(p, N_PARAM, get(p, pr, 1), ru_part(p, get(p, pr, 2), "i"), rs[0].carrier[pu], get(p, pr, 4), get(p, pr, 5), get(p, pr, 6))
+                params = append(p, params, a)
+                params = append(p, params, b)
+            }
+            pr = nxt
+        }
+        set(p, f, 4, params)
+        var ru2: u64 = ru_of_kind(p, rs, get(p, f, 3))
+        if (ru2 != NONE) {
+            var m: u64 = mark(p)
+            put_str(p, "(u8, ")
+            put_ref(p, rs[0].carrier[ru2])
+            put_byte(p, ')')
+            set(p, f, 3, since(p, m))
+        }
+    }
+}
+
 // enums.Retype : le nom d'une enum remplacé par son type de base dans chaque type du module
 // (paramètres, variables, conversions, résultats, globales, champs, comptime)
 fn retype_all(p: ptr<P>, l: ptr<L>) {
@@ -27835,6 +28694,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     pointers_all(&p, &ld)                      // pointers.check : après generics.instantiate, avant unsafes.mark
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
+    regunions_all(&p, &ld)                     // regunions.rewrite : Option, Result en registres
     p.path = slice(name, len)
     p.src = slice(src, u64(n))
     p.tk = main_tk
@@ -27853,6 +28713,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     unsupported("generics : une instruction que la récriture des appels ne parcourt pas encore")
                 } else if (why == 2) {
                     unsupported("generics : max ou min d'une générique (max(T, xs))")
+                } else if (why == 7) {
+                    unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
                 } else if (why == 3) {
                     unsupported("generics : un appel de générique d'une autre forme (interface, nombre, fonction comptime, slice)")
                 }

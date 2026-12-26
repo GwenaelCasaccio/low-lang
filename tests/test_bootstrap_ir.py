@@ -345,7 +345,9 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     generic @inline rotl(u64, x, 7); bounds.cl: comptime K: Hash, an interface bound, K.hash(k) calling
     u64__hash, u64.hash(a) written directly, the std's impl methods renamed Type__f (generics._impls) in the
     order of their interface, after the functions and before the instances; copies.cl: std.array's @copy
-    d[n] = x a plain store in vec_push_reserved__u64, __u32 and __ptr<u8>."""
+    d[n] = x a plain store in vec_push_reserved__u64, __u32 and __ptr<u8>; regunions.cl: Option, Result and
+    a union of one's own in registers (regunions.py), r.tag and r.i, returned as (u8, carrier), passed as
+    two parameters, return f(x) received in try1, return tail f(x) kept a jump."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
