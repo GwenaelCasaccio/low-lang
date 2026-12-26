@@ -124,8 +124,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     x86/defers.cl: defer in functions written in instructions, copied before the written ret;
     nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>;
     unsafe.cl: unsafe { }, @unsafe, @trusted, @safety(ptr) with no raw operation outside: nothing in the IR;
-    atomics.cl: atomic_load / store / add / swap, fence, pause (x86: lock, an index temporary held to the end;
-    aarch64: LSE, the address alone in a register);
+    atomics.cl: atomic_load / store / add / swap, fence, pause, ok = cas(...) (x86: lock, an index temporary held
+    to the end, rax kept free for cmpxchg; aarch64: LSE, the address alone in a register);
     variants.cl: fn f() for x86_64 / for aarch64, the target's definition kept (variants.select);
     syscall.cl: the syscall builtin, its arguments in the kernel's registers, reads=[...];
     comptime_if.cl: comptime if decided by the consts, the chosen branch alone (comptime.decide);

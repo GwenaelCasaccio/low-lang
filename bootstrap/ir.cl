@@ -326,7 +326,7 @@ struct C {
     regional: [u64; 9]      // ... là où il le faut : le k-ième refusé là où plus de k temporaires
     nregional: u64
     calls: Vec<u64>         // (position, fonction appelée) de chaque appel
-    divs: Vec<u64>          // les positions des divisions (rax et rdx y sont pris)
+    divs: Vec<u64>          // les positions des divisions (rax et rdx y sont pris) ; d'un cas : bit 62, rax seul
     turns: Vec<u64>         // (position, comptes) des rotations par une variable (rcx y compte)
     calling: u64            // 1 : la fonction appelle (les variables vivantes à un appel le traversent)
     aligned: u64            // 1 : un appel qui n'est pas un syscall (rsp aligné sur 16 : un cadre)
@@ -1891,6 +1891,23 @@ fn bl_value(p: ptr<P>, l: ptr<L>, names: u64, e: u64) -> bool {
     return 0
 }
 
+// ok = cas(c[i], attendu, neuf) : lock cmpxchg + sete, casal + cmp + cset ; ses arguments sans bool
+fn bl_cas(p: ptr<P>, l: ptr<L>, names: u64, e: u64) -> bool {
+    if (e == NIL || get(p, e, 0) != N_ATOMIC) {
+        return 0
+    }
+    var fname: slice<u8> = text_of(p, get(p, e, 2))
+    if (!word_is(fname, "cas")) {
+        return 0
+    }
+    var a: u64 = get(p, e, 4)
+    while (a != NIL) {
+        bl_none(p, l, names, a)
+        a = get(p, a, 7)
+    }
+    return 1
+}
+
 // l'appel d'une fonction qui rend un bool
 fn bl_call(p: ptr<P>, l: ptr<L>, e: u64) -> bool {
     if (e == NIL || get(p, e, 0) != N_FNCALL) {
@@ -2073,6 +2090,9 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
         var target: u64 = get(p, st, 4)
         if (bl_name(p, names, target)) {
             var op: slice<u8> = text_of(p, get(p, st, 2))
+            if (op.len == 0 && bl_cas(p, l, names, get(p, st, 5))) {
+                return
+            }
             if (op.len != 0 || (!bl_value(p, l, names, get(p, st, 5)) && !bl_compare(p, l, names, get(p, st, 5)))) {
                 unsupported("un bool écrit d'autre chose que 0, 1, un bool ou un appel (setcc : pas encore)")
             }
@@ -6323,6 +6343,8 @@ fn visit(c: ptr<C>, head: u64) {
         }
         if (div_of(p, k) != NIL) {
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)
+        } else if (cas_of(p, k)) {             // lock cmpxchg : rax seul (taken_at), le bit 62
+            vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at | (1 << 62))
         }
         var by: u64 = 0
         if (kd == N_VARDECL || kd == N_RETURN) {
@@ -6950,12 +6972,18 @@ fn at_div(c: ptr<C>, v: u64) -> u64 {
         }
         return 0
     }
+    var out: u64 = 0
     for (var j: u64 = 0; j < s.len; j += 1) {
-        if ((vget(&c[0].taken, s[j]) & (1 << v)) != 0) {
-            return (1 << R_AX) | (1 << R_DX)
+        var at: u64 = s[j] & ((1 << 62) - 1)
+        if ((vget(&c[0].taken, at) & (1 << v)) != 0) {
+            if ((s[j] >> 62) != 0) {
+                out = out | (1 << R_AX)
+            } else {
+                out = out | (1 << R_AX) | (1 << R_DX)
+            }
         }
     }
-    return 0
+    return out
 }
 
 // vivante avant et après un appel : les registres que ces appels écrivent (allocate : crossed)
@@ -7120,6 +7148,20 @@ fn statement_need(p: ptr<P>, st: u64) -> u64 {
         return su(p, get(p, st, 4))
     }
     return 0
+}
+
+// ok = cas(c[i], e, n), ou cas(...) seul (int_divisions : lock cmpxchg prend rax)
+fn cas_of(p: ptr<P>, st: u64) -> bool {
+    if (get(p, st, 0) != N_ASSIGN) {
+        return 0
+    }
+    var op: slice<u8> = text_of(p, get(p, st, 2))
+    var v: u64 = get(p, st, 5)
+    if (op.len != 0 || v == NIL || get(p, v, 0) != N_ATOMIC) {
+        return 0
+    }
+    var fname: slice<u8> = text_of(p, get(p, v, 2))
+    return word_is(fname, "cas")
 }
 
 // une division entière : q = a / b, var q = a % b, x /= b (int_divisions) ; rend l'opérateur, sinon NIL
@@ -11007,6 +11049,51 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
 
 // --- les opérations atomiques (exprs.Lowerer.atomic) : x86 -------------------------------------
 
+// ok = cas(c[i], e, n) (exprs.Lowerer.cas) : lock cmpxchg [m], n ; si [m] == rax, [m] = n (ZF = 1),
+// sinon rax = [m] ; ok : sete (overflow_flag, movzx après)
+fn x_cas(c: ptr<C>, cell: u64, result: u64) {
+    var p: ptr<P> = c[0].p
+    var busy: u64 = (1 << R_AX) & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
+    c[0].temps = c[0].temps | busy
+    var expected: u64 = get(p, cell, 7)
+    var nw: u64 = get(p, expected, 7)
+    if (((cell_regs(c, cell) | cell_regs(c, expected) | cell_regs(c, nw)) & (1 << R_AX)) != 0) {
+        unsupported("un argument de cas dans rax, que cmpxchg prend")
+    }
+    var mem: u64 = atomic_cell(c, cell)
+    gen_int(c, unspill(c, expected), R_AX)
+    var n: u64 = unspill(c, nw)
+    var src: u64 = NONE
+    if (is_kind(p, n, N_NAME)) {
+        src = reg_of(c, n)
+    } else {
+        src = temp(c)
+        gen_int(c, n, src)
+    }
+    raw2(c, "lock cmpxchg", mem, reg_op(p, src, 64))
+    if (!is_kind(p, n, N_NAME)) {
+        release(c, src)
+    }
+    if (result != NIL) {
+        var home: u64 = unspill(c, result)
+        var dest: u64 = NONE
+        if (is_kind(p, home, N_NAME)) {
+            dest = reg_of(c, home)
+        } else {
+            dest = temp(c)
+        }
+        raw1(c, "sete", reg_op(p, dest, 8))
+        raw2(c, "movzx", reg_op(p, dest, 32), reg_op(p, dest, 8))
+        if (!is_kind(p, home, N_NAME)) {
+            var hm: u64 = operand(c, home)
+            set(p, hm, 4, 1)
+            raw2(c, "mov", hm, reg_op(p, dest, 64))
+            release(c, dest)
+        }
+    }
+    c[0].temps = c[0].temps & (busy ^ 0xFFFFFFFFFFFFFFFF)
+}
+
 // c[i] : son adresse, qword ; mark 1 : atomic=1 (une lecture, une écriture que les autres cœurs voient entière)
 fn atomic_cell(c: ptr<C>, cell: u64) -> u64 {
     var mem: u64 = operand(c, unspill(c, index_mem(c, cell)))
@@ -11094,7 +11181,7 @@ fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
         return
     }
     var known: u64 = 0
-    if (word_is(fname, "atomic_load") || word_is(fname, "atomic_store") || word_is(fname, "atomic_add") || word_is(fname, "atomic_swap")) {
+    if (word_is(fname, "atomic_load") || word_is(fname, "atomic_store") || word_is(fname, "atomic_add") || word_is(fname, "atomic_swap") || word_is(fname, "cas")) {
         known = 1
     }
     if (known == 0) {
@@ -11126,9 +11213,17 @@ fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
     }
     if (result != NIL) {
         var rk: slice<u8> = text_of(p, c[0].vkind[var_of(c, result)])
-        if (!word_is(rk, "u64") && !word_is(rk, "i64")) {
+        if (word_is(fname, "cas")) {
+            if (!word_is(rk, "bool")) {
+                unsupported("le résultat de cas dans une variable qui n'est pas un bool")
+            }
+        } else if (!word_is(rk, "u64") && !word_is(rk, "i64")) {
             unsupported("le résultat d'une opération atomique dans une variable qui n'est pas u64 / i64")
         }
+    }
+    if (word_is(fname, "cas")) {
+        x_cas(c, cell, result)
+        return
     }
     var mem: u64 = atomic_cell(c, cell)
     if (word_is(fname, "atomic_load")) {
@@ -18557,6 +18652,16 @@ fn a_ordered(fname: slice<u8>, ord: slice<u8>) -> slice<u8> {
         } else if (seq) {
             return "swpal"
         }
+    } else if (word_is(fname, "cas")) {
+        if (rlx) {
+            return "cas"
+        } else if (acq) {
+            return "casa"
+        } else if (rel) {
+            return "casl"
+        } else if (seq) {
+            return "casal"
+        }
     } else if (word_is(fname, "atomic_load")) {
         if (rlx || word_is(ord, "consume")) {
             return "ldr"
@@ -18640,7 +18745,11 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
     if (result != NIL) {
         rv = vindex(c, get(p, result, 2))
         var rk: slice<u8> = text_of(p, c[0].vkind[rv])
-        if (!word_is(rk, "u64") && !word_is(rk, "i64")) {
+        if (word_is(fname, "cas")) {
+            if (!word_is(rk, "bool")) {
+                unsupported("le résultat de cas dans une variable qui n'est pas un bool")
+            }
+        } else if (!word_is(rk, "u64") && !word_is(rk, "i64")) {
             unsupported("le résultat d'une opération atomique dans une variable qui n'est pas u64 / i64")
         }
     }
@@ -18702,7 +18811,7 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
         home = c[0].vreg[rv]
     }
     var out: u64 = home
-    if (out != NONE && (out == (addr & 0xFFFF) || (nv > 0 && out == (vals[0] & 0xFFFF)))) {
+    if (out != NONE && (out == (addr & 0xFFFF) || (nv > 0 && out == (vals[0] & 0xFFFF)) || (nv > 1 && out == (vals[1] & 0xFFFF)))) {
         out = NONE
     }
     var mem: u64 = a_mem(c, addr & 0xFFFF, 0, 0)
@@ -18726,6 +18835,18 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
             set(p, mem, 1, 2)
         } else {
             set(p, mem, 1, 1)
+        }
+    } else if (word_is(fname, "cas")) {        // x16 : l'attendu entre, l'ancienne valeur sort
+        a_emit2(c, "mov", a_reg(c, A_X16), a_reg(c, vals[0] & 0xFFFF))
+        a_emit3(c, mn, a_reg(c, A_X16), a_reg(c, vals[1] & 0xFFFF), mem)
+        set(p, mem, 1, 1)
+        if (result != NIL) {
+            dest = out
+            if (dest == NONE) {
+                dest = a_temp(c) | A_T
+            }
+            a_emit2(c, "cmp", a_reg(c, A_X16), a_reg(c, vals[0] & 0xFFFF))
+            a_emit2(c, "cset", reg_op(p, dest & 0xFFFF, 32), a_lab(c, word_ref(p, "eq")))
         }
     } else {
         a_emit2(c, mn, a_reg(c, vals[0] & 0xFFFF), mem)
