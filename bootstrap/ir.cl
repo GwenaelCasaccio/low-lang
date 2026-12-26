@@ -2687,8 +2687,20 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
             for (var q: u64 = 0; q < fname.len; q += 1) {
                 if (fname[q] == '.') {
                     var head: u64 = text_ref((get(p, k, 2) >> 24), q)
-                    if (gen_index(p, names, nt, head) != NONE) {
-                        l[0].gbad = 1          // T.area(p, i) : l'interface, pas encore
+                    var hi: u64 = gen_index(p, names, nt, head)
+                    if (hi != NONE) {          // K.hash(k), K = u64 : u64__hash
+                        var km3: u64 = mark(p)
+                        var tail_of: slice<u8> = fname[q..fname.len]
+                        put_ref(p, args[hi])
+                        put_str(p, tail_of)
+                        var key: u64 = since(p, km3)
+                        var meth: u64 = gen_method(p, l, key)
+                        if (meth == NONE) {
+                            l[0].gbad = 1
+                        } else {
+                            set(p, k, 2, meth)
+                            fname = text_of(p, meth)
+                        }
                     }
                 }
             }
@@ -2925,11 +2937,14 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
                 fns[nfn] = get(p, a, 2)
                 nfn += 1
             } else {
-                if (!word_is(pk, "type") || na == 8) {
-                    return NONE                // une interface, un nombre
-                }
-                if (!type_arg(p, l, get(p, a, 2))) {
+                if (na == 8 || !type_arg(p, l, get(p, a, 2))) {
                     return NONE
+                }
+                if (!word_is(pk, "type") && (has_angle(p, get(p, pr, 3)) || gen_iface(p, l, get(p, pr, 3)) == NONE)) {
+                    return NONE                // un nombre, une interface à paramètres (Iterator<T>)
+                }
+                if (!word_is(pk, "type") && !gen_implements(p, l, get(p, pr, 3), get(p, a, 2))) {
+                    return NONE                // l'erreur de generics : T n'implémente pas l'interface
                 }
                 args[na] = get(p, a, 2)
                 na += 1
@@ -2954,6 +2969,33 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
     return gen_instance(p, l, g, &args[0], na, nfn, gmod)
 }
 
+// Circle.area(p, i) : la méthode écrite Circle__area ; un Type.f inconnu, next(&it) : pas encore
+fn gen_called(p: ptr<P>, l: ptr<L>, cur: u64, k: u64) {
+    var name: u64 = get(p, k, 2)
+    var t: slice<u8> = text_of(p, name)
+    var dot: u64 = NONE
+    for (var q: u64 = 0; q < t.len; q += 1) {
+        if (t[q] == '.') {
+            dot = q
+        }
+    }
+    if (dot == NONE) {
+        if ((word_is(t, "next") || word_is(t, "next_chunk")) && gen_plain(p, l, name) == NONE) {
+            gen_poison(p, l, cur, 3)           // next(&it) : la méthode du type de it (generics.ADVANCE)
+        }
+        return
+    }
+    var m: u64 = gen_method(p, l, name)
+    if (m != NONE) {
+        set(p, k, 2, m)
+        return
+    }
+    var owner: u64 = text_ref((name >> 24), dot)
+    if (type_arg(p, l, owner)) {
+        gen_poison(p, l, cur, 3)               // une méthode d'un impl générique, ou une erreur pour generics
+    }
+}
+
 // generics.rewrite sur e (et la suite de sa liste si chain), dans la fonction cur
 fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
     var k: u64 = e
@@ -2970,6 +3012,9 @@ fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
         var g: u64 = NONE
         if (kd == N_FNCALL) {
             g = gen_named(p, l, get(p, k, 2))
+            if (g == NONE) {
+                gen_called(p, l, cur, k)       // u64.hash(a) : la méthode, u64__hash
+            }
         }
         if (g != NONE) {
             var keep: u64 = NIL                // les arguments qui ne sont pas des types, récrits d'abord
@@ -3063,7 +3108,8 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
             vec_push_or_exit(u64, &l[0].gfmod, &p[0].heap, vget(&l[0].fmod, j))
         }
     }
-    if (l[0].gfns.len == 0) {
+    gen_methods(p, l, km)
+    if (l[0].gfns.len == 0 && l[0].mfns.len == 0) {
         return
     }
     for (var j: u64 = f0; j < f1; j += 1) {
@@ -3071,6 +3117,10 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
         if (!generic_fn(p, f)) {
             gen_walk(p, l, f, get(p, f, 5), 1)
         }
+    }
+    for (var j: u64 = 0; j < l[0].mfns.len; j += 1) {   // les méthodes des impls, après les fonctions
+        var f: u64 = vget(&l[0].mfns, j)
+        gen_walk(p, l, f, get(p, f, 5), 1)
     }
     for (var j: u64 = l[0].t0[km]; j < l[0].t1[km]; j += 1) {
         var t: u64 = vget(&l[0].tst, j)
@@ -3099,6 +3149,10 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
             }
         }
         if (i == km) {
+            for (var j: u64 = 0; j < l[0].mfns.len; j += 1) {
+                vec_push_or_exit(u64, &nfns, &p[0].heap, vget(&l[0].mfns, j))
+                vec_push_or_exit(u64, &nmod, &p[0].heap, vget(&l[0].mmod, j))
+            }
             for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
                 vec_push_or_exit(u64, &nfns, &p[0].heap, vget(&l[0].insts, j))
                 vec_push_or_exit(u64, &nmod, &p[0].heap, vget(&l[0].imods, j))
@@ -3124,6 +3178,86 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
     @copy
     l[0].fmod = nmod
     merged_view(p, l, km)
+}
+
+// l'interface nommée r (Hash ; Iterator<u64> : Iterator), ou NONE
+fn gen_iface(p: ptr<P>, l: ptr<L>, r: u64) -> u64 {
+    var t: slice<u8> = text_of(p, r)
+    var n: u64 = 0
+    while (n < t.len && t[n] != '<') {
+        n += 1
+    }
+    for (var j: u64 = 0; j < l[0].ifs.len; j += 1) {
+        var i: u64 = vget(&l[0].ifs, j)
+        var nm: slice<u8> = text_of(p, get(p, i, 2))
+        if (nm.len == n && bytes_same(nm, t[0..n])) {
+            return i
+        }
+    }
+    return NONE
+}
+
+// generics._impls : chaque méthode d'un impl de la vue km renommée Type__f, dans l'ordre des méthodes
+// de l'interface ; l.mfns, l.mmod, l.mkeys ("u64.hash")
+fn gen_methods(p: ptr<P>, l: ptr<L>, km: u64) {
+    for (var j: u64 = l[0].i0[km]; j < l[0].i1[km]; j += 1) {
+        var im: u64 = vget(&l[0].ims, j)
+        var iface: u64 = gen_iface(p, l, get(p, im, 2))
+        if (iface == NONE) {
+            unsupported("impl : une interface inconnue (une erreur pour generics)")
+        }
+        var m: u64 = get(p, iface, 4)
+        while (m != NIL) {
+            var f: u64 = get(p, im, 4)
+            var found: u64 = NONE
+            while (f != NIL) {
+                if (same_text(p, get(p, f, 2), get(p, m, 2))) {
+                    found = f
+                }
+                f = get(p, f, 7)
+            }
+            if (found == NONE) {
+                unsupported("impl : une méthode manque (une erreur pour generics)")
+            }
+            var km2: u64 = mark(p)
+            put_ref(p, get(p, im, 3))
+            put_byte(p, '.')
+            put_ref(p, get(p, m, 2))
+            var key: u64 = since(p, km2)
+            var fm: u64 = mark(p)
+            gen_mangle(p, get(p, im, 3))
+            put_str(p, "__")
+            put_ref(p, get(p, m, 2))
+            var full: u64 = since(p, fm)
+            set(p, found, 2, full)
+            vec_push_or_exit(u64, &l[0].mfns, &p[0].heap, found)
+            vec_push_or_exit(u64, &l[0].mmod, &p[0].heap, vget(&l[0].imod, j))
+            vec_push_or_exit(u64, &l[0].mkeys, &p[0].heap, key)
+            m = get(p, m, 7)
+        }
+    }
+}
+
+// la méthode "u64.hash" : son nom (u64__hash), ou NONE
+fn gen_method(p: ptr<P>, l: ptr<L>, key: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].mkeys.len; j += 1) {
+        if (same_text(p, vget(&l[0].mkeys, j), key)) {
+            return get(p, vget(&l[0].mfns, j), 2)
+        }
+    }
+    return NONE
+}
+
+// t implémente l'interface écrite k (un impl de la vue du fichier)
+fn gen_implements(p: ptr<P>, l: ptr<L>, k: u64, t: u64) -> bool {
+    var km: u64 = l[0].gkm
+    for (var j: u64 = l[0].i0[km]; j < l[0].i1[km]; j += 1) {
+        var im: u64 = vget(&l[0].ims, j)
+        if (same_text(p, get(p, im, 2), k) && same_text(p, get(p, im, 3), t)) {
+            return 1
+        }
+    }
+    return 0
 }
 
 // instance="sum(T = u32)" de la fonction f, ou NONE
@@ -21641,6 +21775,14 @@ struct L {
     path: [u64; 64]         // les fichiers lus : leur chemin, leurs plages dans fns, gls et tst
     f0: [u64; 64]
     f1: [u64; 64]
+    ims: Vec<u64>           // les impls (N_IMPL), en vues comme fns : le fichier, puis ses imports
+    imod: Vec<u64>          // le module de chacun, NONE pour le fichier
+    i0: [u64; 64]
+    i1: [u64; 64]
+    ifs: Vec<u64>           // les interfaces de tous les fichiers (N_IFACE)
+    mfns: Vec<u64>          // generics._impls : les méthodes de la vue du fichier, renommées Type__f
+    mmod: Vec<u64>          // leur module
+    mkeys: Vec<u64>         // "u64.hash" de chacune
     g0: [u64; 64]
     g1: [u64; 64]
     t0: [u64; 64]
@@ -21825,6 +21967,27 @@ fn import_error(p: ptr<P>, ln: u64, name: u64, what: slice<u8>) {
 }
 
 // modules._merge : le fichier c (lu par l'import name) dans le fichier k, dont la liste est au bout
+// modules._merge : les impls de l'import c après ceux de k, chacun une fois (le module de ses méthodes)
+fn merge_impls(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64) {
+    for (var j: u64 = l[0].i0[c]; j < l[0].i1[c]; j += 1) {
+        var im: u64 = vget(&l[0].ims, j)
+        var origin: u64 = vget(&l[0].imod, j)
+        if (origin == NONE) {
+            origin = name
+        }
+        var have: u64 = 0
+        for (var i: u64 = l[0].i0[k]; i < l[0].ims.len; i += 1) {
+            if (vget(&l[0].ims, i) == im) {
+                have = 1
+            }
+        }
+        if (have == 0) {
+            vec_push_or_exit(u64, &l[0].ims, &p[0].heap, im)
+            vec_push_or_exit(u64, &l[0].imod, &p[0].heap, origin)
+        }
+    }
+}
+
 fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
     for (var j: u64 = l[0].s0[c]; j < l[0].s1[c]; j += 1) {
         var st: u64 = vget(&l[0].sts, j)
@@ -22092,8 +22255,8 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     if (p[0].schedules.len != 0) {
         unsupported("des schedules")
     }
-    // les interfaces et les impls d'un import : leurs méthodes (Type__f) ne sont pas reprises, un
-    // appel qui les atteint est refusé (une fonction hors du module) ; celles du fichier : refusées
+    // les interfaces et les impls d'un import : leurs méthodes renommées Type__f (generics._impls,
+    // gen_methods) ; celles du fichier : refusées
     if (p[0].impls.len + p[0].interfaces.len != 0) {   // generics._impls les vérifie, atteintes ou non :
         if (l[0].ns == 0 || !from_lib(p, l, path)) {   // celles de la bibliothèque le sont (ses tests)
             unsupported("des interfaces hors de la bibliothèque (std)")
@@ -22119,6 +22282,16 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
         if (twice == 0) {
             vec_push_or_exit(u64, &l[0].exs, &p[0].heap, es[j])
         }
+    }
+    var own_i: Vec<u64>                        // ses impls, mis de côté : un import relit p
+    vec_init(u64, &own_i)
+    var ips: slice<u64> = vec_slice(u64, &p[0].impls)
+    for (var j: u64 = 0; j < ips.len; j += 1) {
+        vec_push_or_exit(u64, &own_i, &p[0].heap, ips[j])
+    }
+    var ifc: slice<u64> = vec_slice(u64, &p[0].interfaces)
+    for (var j: u64 = 0; j < ifc.len; j += 1) {
+        vec_push_or_exit(u64, &l[0].ifs, &p[0].heap, ifc[j])
     }
     var own_s: Vec<u64>
     vec_init(u64, &own_s)
@@ -22193,6 +22366,11 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     l[0].t0[k] = t0
     l[0].t1[k] = t1
     l[0].f0[k] = l[0].fns.len
+    l[0].i0[k] = l[0].ims.len
+    for (var j: u64 = 0; j < own_i.len; j += 1) {
+        vec_push_or_exit(u64, &l[0].ims, &p[0].heap, vget(&own_i, j))
+        vec_push_or_exit(u64, &l[0].imod, &p[0].heap, NONE)
+    }
     l[0].g0[k] = l[0].gls.len
     l[0].s0[k] = l[0].sts.len
     for (var j: u64 = 0; j < own_s.len; j += 1) {
@@ -22216,8 +22394,10 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
         }
         if (twice == 0) {
             merge_into(p, l, k, kids[j], get(p, imps[j], 2), get(p, imps[j], 1))
+            merge_impls(p, l, k, kids[j], get(p, imps[j], 2))
         }
     }
+    l[0].i1[k] = l[0].ims.len
     l[0].f1[k] = l[0].fns.len
     l[0].g1[k] = l[0].gls.len
     l[0].s1[k] = l[0].sts.len
@@ -23259,6 +23439,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.sts)
     vec_init(u64, &ld.exs)
     vec_init(u64, &ld.ens)
+    vec_init(u64, &ld.ims)
+    vec_init(u64, &ld.imod)
+    vec_init(u64, &ld.ifs)
+    vec_init(u64, &ld.mfns)
+    vec_init(u64, &ld.mmod)
+    vec_init(u64, &ld.mkeys)
     vec_init(u64, &ld.gen)
     vec_init(u64, &ld.sps)
     ld.nm = 0
