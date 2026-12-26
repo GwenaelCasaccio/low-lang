@@ -1870,6 +1870,17 @@ fn bl_value(p: ptr<P>, l: ptr<L>, names: u64, e: u64) -> bool {
     if (bl_unit(p, e) || bl_name(p, names, e)) {
         return 1
     }
+    if (e != NIL && get(p, e, 0) == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^"))) {
+        var x: u64 = get(p, e, 4)              // lo & hi : deux bool, le résultat 0 ou 1 (canonical)
+        var y: u64 = get(p, e, 5)
+        if ((bl_unit(p, x) || bl_name(p, names, x)) && (bl_unit(p, y) || bl_name(p, names, y))) {
+            return 1
+        }
+    }
+    if (e != NIL && get(p, e, 0) == N_CONVERT && bl_kind(p, get(p, e, 2))) {
+        bl_none(p, l, names, get(p, e, 4))     // bool(x & 1) : x & 1 tel quel (normalize ne touche pas un bool)
+        return 1
+    }
     if (e != NIL && get(p, e, 0) == N_FNCALL) {
         var g: u64 = bl_fn(p, l, get(p, e, 2))
         if (g != NIL && bl_kind(p, get(p, g, 3))) {
@@ -1878,6 +1889,15 @@ fn bl_value(p: ptr<P>, l: ptr<L>, names: u64, e: u64) -> bool {
         }
     }
     return 0
+}
+
+// l'appel d'une fonction qui rend un bool
+fn bl_call(p: ptr<P>, l: ptr<L>, e: u64) -> bool {
+    if (e == NIL || get(p, e, 0) != N_FNCALL) {
+        return 0
+    }
+    var g: u64 = bl_fn(p, l, get(p, e, 2))
+    return g != NIL && bl_kind(p, get(p, g, 3))
 }
 
 // b = x < y : une comparaison d'entiers sans bool (setcc, cset ; boolflags.py après)
@@ -1997,6 +2017,20 @@ fn bl_cond(p: ptr<P>, l: ptr<L>, names: u64, c: u64) {
     }
     var lhs: u64 = get(p, c, 4)
     var rhs: u64 = get(p, c, 5)
+    if (bl_call(p, l, lhs) || bl_call(p, l, rhs)) {    // if (f(x)) : var __c: bool = f(x) (conditions)
+        var cop: slice<u8> = text_of(p, get(p, c, 2))
+        var cother: u64 = rhs
+        var call: u64 = lhs
+        if (bl_call(p, l, rhs)) {
+            cother = lhs
+            call = rhs
+        }
+        if (!(word_is(cop, "==") || word_is(cop, "!=")) || !bl_unit(p, cother)) {
+            unsupported("le résultat d'une fonction bool comparé à autre chose que 0 ou 1")
+        }
+        bl_args(p, l, names, call)
+        return
+    }
     if (bl_name(p, names, lhs) || bl_name(p, names, rhs)) {
         var op: slice<u8> = text_of(p, get(p, c, 2))
         var other: u64 = rhs
@@ -8498,6 +8532,9 @@ fn x_canonical(c: ptr<C>, e: u64, ty: u64) -> bool {
     if (kd == N_BINOP && is_cmp(p, e)) {
         return 1                               // 0 ou 1
     }
+    if (kd == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^")) && bl_kind(p, ty)) {
+        return 1                               // de deux bool : un bool
+    }
     if (kd == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^"))) {
         return (int_bits(p, ty) < 32 || x_signed(p, ty)) && x_canonical(c, get(p, e, 4), ty) && x_canonical(c, get(p, e, 5), ty)
     }
@@ -8508,7 +8545,7 @@ fn x_canonical(c: ptr<C>, e: u64, ty: u64) -> bool {
 fn x_normalize(c: ptr<C>, ty: u64, t: u64, force: u64) {
     var p: ptr<P> = c[0].p
     var w: u64 = int_bits(p, ty)
-    if (w == 64 || w == 0) {
+    if (w == 64 || w == 0 || bl_kind(p, ty)) {   // un bool : 0 ou 1, déjà là
         return
     }
     if (w == 32 && !x_signed(p, ty)) {

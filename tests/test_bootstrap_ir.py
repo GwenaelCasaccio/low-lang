@@ -131,6 +131,7 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     comptime_if.cl: comptime if decided by the consts, the chosen branch alone (comptime.decide);
     bools.cl: bool variables, parameters and results, like a u8 (never extended on aarch64);
     bool_flags.cl: b = x < y (setcc, cset), then boolflags.reuse: the test right after takes the flags;
+    bool_values.cl: if (f(x)) of a bool function (hoisted into a bool), lo & hi, bool(e) never normalized;
     imported_passes.cl: a file with imports, its comptime if decided and its bools checked;
     strings.cl: "texte" in the functions of the file and its imports, a const array .LstrN each
     (comptime._literals), even in a function never reached (mods/texts.cl);
