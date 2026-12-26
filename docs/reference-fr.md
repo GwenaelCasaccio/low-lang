@@ -8509,7 +8509,11 @@ un élément `c[i]` u64 / i64. x86-64 : le `mov` d'un load ou d'un store relaxed
 `atomic=1` (`consume=1`), jamais replié par `folds.fold_copies` ; `cas` : `lock cmpxchg` (l'attendu
 dans rax, qu'aucune variable vivante là n'occupe) puis `sete`. aarch64 : LSE (`ldadd*`, `swp*`,
 `cas*`, `ldapr`, `ldar`, `stlr`, `dmb`, `yield`), l'adresse seule dans un registre ; `cas` : x16,
-puis `cmp` et `cset`. Refusés : `rc_inc`, `rc_dec`, `lock(m[i]) { }`.
+puis `cmp` et `cset`. `lock(m[i]) { }` et ses sortes (`@ticket`, `@mcs`, `@seq`, `@read`,
+`@write`) : l'instruction qui prend le verrou porte `section="acquire"`, celle qui le rend
+`section="release"` (la dernière atomique ou `lock ...` de l'opération), et les boucles engendrées
+gardent leur rôle (« prise du verrou »...). Refusés : `rc_inc`, `rc_dec`, `@spin(n)` (futex, hors
+du module).
 `fn f() for x86_64` / `for aarch64` (`variants.select`) : pour chaque nom, la variante de la cible,
 sinon la définition sans `for`. Refusés : une variante pour un cœur (`for golden_cove`), des
 signatures différentes, `--target` contraire à la ligne `target` du fichier, l'appel d'une fonction

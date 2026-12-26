@@ -124,6 +124,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     x86/defers.cl: defer in functions written in instructions, copied before the written ret;
     nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>;
     unsafe.cl: unsafe { }, @unsafe, @trusted, @safety(ptr) with no raw operation outside: nothing in the IR;
+    lock_sections.cl: lock(m[i]) { }, @ticket, @mcs, @seq, @read / @write: section="acquire" / "release",
+    the generated loops' roles;
     atomics.cl: atomic_load / store / add / swap, fence, pause, ok = cas(...) (x86: lock, an index temporary held
     to the end, rax kept free for cmpxchg; aarch64: LSE, the address alone in a register);
     variants.cl: fn f() for x86_64 / for aarch64, the target's definition kept (variants.select);
@@ -296,7 +298,8 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     imported (--lib: where ir.cl finds std.*), its strings (.LstrN) kept though their functions are not;
     thread_calls.cl: std.thread called by hand; spawn.cl, spawn_calls.cl, spawn_narrow.cl: spawn written
     as thread_make + six words + thread_start, __spawn_f last, the stack checked (stacks.check: the
-    warning of a spawned function with neither loop nor call, after the sorted ones); tags.cl: std.mem
+    warning of a spawned function with neither loop nor call, after the sorted ones); spawn_refs.cl: &c[0]
+    passed to three spawns, c weighed by each (exprs._names reads through a Ref); tags.cl: std.mem
     imported (its interfaces and impls left aside), the tags of Option and Result kept (modules._merge)."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
