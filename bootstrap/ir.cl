@@ -20777,17 +20777,16 @@ fn pf_declared_in(p: ptr<P>, f: u64, owner: u64, fd: u64) {
 
 // --- fields.promote, sa seconde partie : les champs d'une struct tenue par valeur (var v: S) dans
 // des variables là où une boucle les lit (#393). Le graphe des instructions (_Flow), ce que chaque
-// champ gagne (des poids exacts : 8 par boucle, 1/2 par branche, en 2^-30), les copies autour des
-// appels qui reçoivent &v (_Rewriter), puis _without_copies. Pas encore : un match, un @branch avec
-// une probabilité, un poids qui ne tient pas : refusés.
+// champ gagne (des poids f64 calculés dans l'ordre de Python : 8.0 par boucle, taken ou 0.01 par
+// branche, 1/n par bras), les copies autour des appels qui reçoivent &v (_Rewriter), puis
+// _without_copies. Une somme de copies qui dépendrait de l'ordre d'un set : refusée.
 
-const FS_ONE = 1 << 30                         // le poids 1.0
 
 struct FS {
     nv: u64
     vname: [u64; 64]        // les structs tenues (_structs), dans l'ordre de walk
     vst: [u64; 64]          // leur struct (N_STRUCT)
-    weight: Vec<u64>        // par nœud : son poids (en 2^-30)
+    weight: Vec<f64>        // par nœud : son poids (8.0 par boucle, taken par branche, comme Python)
     inloop: Vec<u64>
     lends: Vec<u64>         // les structs dont l'adresse va à l'appel (bits)
     declares: Vec<u64>      // la struct déclarée (son rang), NONE
@@ -21093,8 +21092,8 @@ fn fs_scan(p: ptr<P>, fs: ptr<FS>, e: u64, n: u64) {
 }
 
 // _Flow.node : un nœud de plus (parts : une instruction, une condition, NIL), joint à ses prédécesseurs
-fn fs_node(p: ptr<P>, fs: ptr<FS>, parts: u64, preds: u64, weight: u64) -> u64 {
-    vec_push_or_exit(u64, &fs[0].weight, &p[0].heap, weight)
+fn fs_node(p: ptr<P>, fs: ptr<FS>, parts: u64, preds: u64, weight: f64) -> u64 {
+    vec_push_or_exit(f64, &fs[0].weight, &p[0].heap, weight)
     var il: u64 = 0
     if (fs[0].depth > 0) {
         il = 1
@@ -21123,36 +21122,93 @@ fn fs_node(p: ptr<P>, fs: ptr<FS>, parts: u64, preds: u64, weight: u64) -> u64 {
     return n
 }
 
-fn fs_half(fs: ptr<FS>, w: u64) -> u64 {
-    if ((w & 1) != 0) {
-        fs[0].bad = 1                          // un poids plus fin que 2^-30 : pas exact ici
+// float(t) d'un taken écrit (repr) : m / 10^k, m < 2^53 et k <= 22, exact (le chemin rapide de Clinger)
+fn fs_taken(p: ptr<P>, t: u64) -> f64 {
+    var ts: slice<u8> = text_of(p, t)
+    var m: u64 = 0
+    var digits: u64 = 0
+    var k: i64 = 0
+    var dot: u64 = 0
+    var i: u64 = 0
+    while (i < ts.len && ts[i] != 'e' && ts[i] != 'E') {
+        var cc: u8 = ts[i]
+        if (cc == '.') {
+            dot = 1
+        } else if (cc >= '0' && cc <= '9') {
+            if (m > 0 || cc != '0') {
+                digits += 1
+            }
+            if (digits > 15) {
+                unsupported("fields.promote : un @branch(taken) de plus de 15 chiffres")
+            }
+            m = m * 10 + u64(cc - '0')
+            if (dot == 1) {
+                k -= 1
+            }
+        } else {
+            unsupported("fields.promote : un @branch(taken) d'une autre forme")
+        }
+        i += 1
     }
-    return w >> 1
-}
-
-fn fs_eight(fs: ptr<FS>, w: u64) -> u64 {
-    if (w >= (1 << 52)) {
-        fs[0].bad = 1
-        return w
+    if (i < ts.len) {
+        i += 1
+        var neg: u64 = 0
+        if (i < ts.len && ts[i] == '-') {
+            neg = 1
+            i += 1
+        } else if (i < ts.len && ts[i] == '+') {
+            i += 1
+        }
+        var ex: i64 = 0
+        while (i < ts.len) {
+            if (ts[i] < '0' || ts[i] > '9' || ex > 100) {
+                unsupported("fields.promote : un @branch(taken) d'une autre forme")
+            }
+            ex = ex * 10 + i64(ts[i] - '0')
+            i += 1
+        }
+        if (neg == 1) {
+            k -= ex
+        } else {
+            k += ex
+        }
     }
-    return w << 3
+    if (k < -22 || k > 22) {
+        unsupported("fields.promote : un @branch(taken) hors du chemin exact")
+    }
+    var pw: f64 = 1.0
+    var a: i64 = k
+    if (a < 0) {
+        a = 0 - a
+    }
+    for (var j: i64 = 0; j < a; j += 1) {
+        pw = pw * 10.0
+    }
+    if (k < 0) {
+        return f64(m) / pw
+    }
+    return f64(m) * pw
 }
 
 // _Flow.block : les instructions dans l'ordre de l'exécution ; ses sorties (N_PAIR)
-fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: u64) -> u64 {
+fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: f64) -> u64 {
     var preds: u64 = preds0
     var st: u64 = stmts
     while (st != NIL) {
         var kd: u64 = get(p, st, 0)
         if (kd == N_IF) {
             var prof: u64 = get(p, st, 2)
-            if (get(p, st, 3) == 1 || (prof != NIL && prof != 0 && get(p, prof, 2) != NONE)) {
-                fs[0].bad = 1                  // @cold, @branch(taken = x) : pas encore
+            var taken: f64 = 0.5
+            if (prof != NIL && prof != 0 && get(p, prof, 2) != NONE) {
+                taken = fs_taken(p, get(p, prof, 2))
+            }
+            var tw: f64 = taken
+            if (get(p, st, 3) == 1) {
+                tw = 0.01                      // @cold
             }
             var at: u64 = fs_node(p, fs, get(p, st, 4), preds, weight)
-            var half: u64 = fs_half(fs, weight)
-            var a: u64 = fs_block(p, fs, get(p, st, 5), fs_list(p, at, NIL), half)
-            var b: u64 = fs_block(p, fs, get(p, st, 6), fs_list(p, at, NIL), half)
+            var a: u64 = fs_block(p, fs, get(p, st, 5), fs_list(p, at, NIL), weight * tw)
+            var b: u64 = fs_block(p, fs, get(p, st, 6), fs_list(p, at, NIL), weight * (1.0 - taken))
             preds = fs_join_lists(p, a, b)
         } else if (kd == N_LOOP) {
             fs[0].depth += 1
@@ -21163,7 +21219,7 @@ fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: u64) -> u64
             fs[0].jc[fs[0].nj] = NIL
             fs[0].nj += 1
             var head: u64 = fs_node(p, fs, NIL, preds, weight)
-            var w8: u64 = fs_eight(fs, weight)
+            var w8: f64 = weight * 8.0
             var out: u64 = fs_block(p, fs, get(p, st, 5), fs_list(p, head, NIL), w8)
             fs[0].nj -= 1
             var breaks: u64 = fs[0].jb[fs[0].nj]
@@ -21175,9 +21231,23 @@ fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: u64) -> u64
             fs[0].depth -= 1
             preds = fs_join_lists(p, fs_list(p, test, NIL), breaks)
         } else if (kd == N_MATCH) {
-            fs[0].bad = 1                      // le poids d'un bras : divisé par leur nombre, pas encore
             var mat: u64 = fs_node(p, fs, get(p, st, 4), preds, weight)
             preds = fs_list(p, mat, NIL)
+            var narms: u64 = 0
+            var arm: u64 = get(p, st, 5)
+            while (arm != NIL) {
+                narms += 1
+                arm = get(p, arm, 7)
+            }
+            if (narms == 0) {
+                narms = 1
+            }
+            var arm2: u64 = get(p, st, 5)
+            while (arm2 != NIL) {
+                var ao: u64 = fs_block(p, fs, get(p, arm2, 5), fs_list(p, mat, NIL), weight / f64(narms))
+                preds = fs_join_lists(p, ao, preds)
+                arm2 = get(p, arm2, 7)
+            }
         } else {
             var at2: u64 = fs_node(p, fs, st, preds, weight)
             var leaf: u64 = 0
@@ -21347,36 +21417,96 @@ fn fs_copies(p: ptr<P>, fs: ptr<FS>, key: u64, stores: ptr<Vec<u64>>, loads: ptr
     return 1
 }
 
-// _Flow.gain : ce que pèsent ses lectures et écritures, moins les copies autour des appels (i64)
-fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> i64 {
+// la somme des poids des nœuds de ks (n), la même dans tout ordre ; sinon refusée : Python les
+// parcourt dans l'ordre d'un set (stores, puis loads)
+fn fs_copy_sum(ws: slice<f64>, ks: ptr<u64>, n: u64) -> f64 {
+    if (n == 0) {
+        return 0.0
+    }
+    if (n > 5) {
+        unsupported("fields.promote : plus de 5 copies autour des appels (l'ordre d'un set)")
+    }
+    var perm: [u64; 5]
+    for (var j: u64 = 0; j < n; j += 1) {
+        perm[j] = j
+    }
+    var first: f64 = 0.0
+    var have: u64 = 0
+    while (1 == 1) {
+        var t: f64 = 0.0
+        for (var j: u64 = 0; j < n; j += 1) {
+            t = t + ws[ks[perm[j]]]
+        }
+        if (have == 0) {
+            first = t
+            have = 1
+        } else if (t != first) {
+            unsupported("fields.promote : une somme de poids qui dépend de l'ordre d'un set")
+        }
+        var a: u64 = n - 1                     // la permutation suivante (ordre lexicographique)
+        while (a > 0 && perm[a - 1] > perm[a]) {
+            a -= 1
+        }
+        if (a == 0) {
+            return first
+        }
+        var b: u64 = n - 1
+        while (perm[b] < perm[a - 1]) {
+            b -= 1
+        }
+        var sw: u64 = perm[a - 1]
+        perm[a - 1] = perm[b]
+        perm[b] = sw
+        var lo: u64 = a
+        var hi: u64 = n - 1
+        while (lo < hi) {
+            var s2: u64 = perm[lo]
+            perm[lo] = perm[hi]
+            perm[hi] = s2
+            lo += 1
+            hi -= 1
+        }
+    }
+    return first
+}
+
+// _Flow.gain : ce que pèsent ses lectures et écritures, moins les copies autour des appels
+fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> f64 {
     var n: u64 = fs[0].weight.len
+    var ws: slice<f64> = vec_slice(f64, &fs[0].weight)
     var any: u64 = 0
-    var sum: i64 = 0
+    var sum: f64 = 0.0
     for (var k: u64 = 0; k < n; k += 1) {
         var c: u64 = fs_has(fs, &fs[0].ukeys, vget(&fs[0].u0, k), vget(&fs[0].u1, k), key)
         c += fs_has(fs, &fs[0].dkeys, vget(&fs[0].d0, k), vget(&fs[0].d1, k), key)
         if (c > 0 && vget(&fs[0].inloop, k) == 1) {
             any = 1
         }
-        sum = sum + i64(vget(&fs[0].weight, k) * c)
+        sum = sum + ws[k] * f64(c)
     }
     if (any == 0) {
-        return 0
+        return 0.0
     }
     var st: Vec<u64>
     var ld: Vec<u64>
     if (!fs_copies(p, fs, key, &st, &ld)) {
-        return 0
+        return 0.0
+    }
+    var ks: [u64; 6]
+    var nk: u64 = 0
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (vget(&st, k) == 1 && nk < 6) {
+            ks[nk] = k
+            nk += 1
+        }
     }
     for (var k: u64 = 0; k < n; k += 1) {
-        if (vget(&st, k) == 1) {
-            sum = sum - i64(vget(&fs[0].weight, k))
-        }
-        if (vget(&ld, k) == 1) {
-            sum = sum - i64(vget(&fs[0].weight, k))
+        if (vget(&ld, k) == 1 && nk < 6) {
+            ks[nk] = k
+            nk += 1
         }
     }
-    return sum
+    return sum - fs_copy_sum(ws, &ks[0], nk)
 }
 
 // --- _lent : (fonction, paramètre) des pointeurs que la fonction ne garde pas
@@ -21980,6 +22110,14 @@ fn fs_rw_block(p: ptr<P>, fs: ptr<FS>, head: u64) -> u64 {
             fs[0].at += 1
             set(p, st, 4, fs_rw_expr(p, fs, get(p, st, 4)))
             out = append(p, out, st)
+        } else if (kd == N_MATCH) {
+            set(p, st, 4, fs_rw_expr(p, fs, get(p, st, 4)))
+            var arm: u64 = get(p, st, 5)
+            while (arm != NIL) {
+                set(p, arm, 5, fs_rw_block(p, fs, get(p, arm, 5)))
+                arm = get(p, arm, 7)
+            }
+            out = append(p, out, st)
         } else {
             var nn: u64 = fs[0].weight.len
             var line: u64 = get(p, st, 1)
@@ -22050,7 +22188,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
         taken = fs_list(p, get(p, pr, 2), taken)
         pr = get(p, pr, 7)
     }
-    vec_init(u64, &fs[0].weight)
+    vec_init(f64, &fs[0].weight)
     vec_init(u64, &fs[0].inloop)
     vec_init(u64, &fs[0].lends)
     vec_init(u64, &fs[0].declares)
@@ -22066,17 +22204,17 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
     fs[0].depth = 0
     fs[0].call = NIL
     fs[0].nj = 0
-    fs_block(p, fs, get(p, f, 5), NIL, FS_ONE)
+    fs_block(p, fs, get(p, f, 5), NIL, 1.0)
     fs_adjacency(p, fs)
     fs[0].nchosen = 0
     for (var vi: u64 = 0; vi < fs[0].nv; vi += 1) {
         if ((fs[0].refused & (1 << vi)) != 0) {
             continue
         }
-        var gains: [i64; 64]
+        var gains: [f64; 64]
         var fis: [u64; 64]
         for (var z: u64 = 0; z < 64; z += 1) {
-            gains[z] = 0
+            gains[z] = 0.0
             fis[z] = 0
         }
         var np: u64 = 0
@@ -22084,7 +22222,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
         var fi: u64 = 0
         while (fld != NIL && np < 64) {
             if (fs_promotable(p, get(p, fld, 3))) {
-                var g: i64 = fs_gain(p, fs, vi * 64 + fi)
+                var g: f64 = fs_gain(p, fs, vi * 64 + fi)
                 var at: u64 = np               // trié par gain décroissant, stable (sorted, -gain)
                 while (at > 0 && gains[at - 1] < g) {
                     gains[at] = gains[at - 1]
@@ -22105,7 +22243,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
             put_byte(p, '.')
             put_ref(p, get(p, fnode, 2))
             var nw: u64 = since(p, mk)
-            if (gains[j] > 0 && !fs_in_names(p, taken, nw) && fs[0].nchosen < 8) {
+            if (gains[j] > 0.0 && !fs_in_names(p, taken, nw) && fs[0].nchosen < 8) {
                 fs[0].ckey[fs[0].nchosen] = vi * 64 + fis[j]
                 fs[0].cname[fs[0].nchosen] = nw
                 fs[0].nchosen += 1
@@ -22113,7 +22251,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
         }
     }
     if (fs[0].bad == 1) {
-        unsupported("fields.promote : une forme pas encore portée (match, @branch(taken), un poids hors de 2^-30)")
+        unsupported("fields.promote : une forme que ce port ne parcourt pas")
     }
     if (fs[0].nchosen == 0) {
         return
@@ -30634,8 +30772,17 @@ fn sv_stmt(p: ptr<P>, sv: ptr<SV>, st: u64) -> u64 {
         set(p, st, 5, sv_whole(p, sv, value))
         return st
     }
+    if (kd == N_MATCH) {                       // la valeur, puis le corps de chaque bras
+        set(p, st, 4, sv_expr(p, sv, get(p, st, 4)))
+        var arm: u64 = get(p, st, 5)
+        while (arm != NIL) {
+            set(p, arm, 5, sv_block(p, sv, get(p, arm, 5)))
+            arm = get(p, arm, 7)
+        }
+        return st
+    }
     var rr: u64 = child_roles(kd)
-    if (rr == NONE || kd == N_MATCH) {
+    if (rr == NONE) {
         sv[0].bad = 1
         return st
     }
@@ -31192,7 +31339,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                 } else if (why == 2) {
                     unsupported("generics : max ou min d'une générique (max(T, xs))")
                 } else if (why == 8) {
-                    unsupported("structvars : une struct donnée ou rendue par valeur (structcalls.py), pas encore")
+                    unsupported("structvars : une forme pas encore portée (un résultat struct en argument, une union en mémoire, une instruction écrite)")
                 } else if (why == 7) {
                     unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
                 } else if (why == 3) {
