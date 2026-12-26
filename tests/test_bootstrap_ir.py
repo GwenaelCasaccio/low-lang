@@ -182,7 +182,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     pointer naming a place of another, folded into its accesses (views.fold); inline_tails.cl: an
     @inline function ending in return tail g(y), copied as plain calls, or kept as tail calls when
     its copy is the caller's last act (inline._jumps_on); multi_results.cl: -> (a, b), return (a, b)
-    into rax, rdx (x0, x1), a, b = f(x) received by parallel moves."""
+    into rax, rdx (x0, x1), a, b = f(x) received by parallel moves; inline_results.cl: @inline of
+    such a function, each return (a, b) one assignment per value (inline._received)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

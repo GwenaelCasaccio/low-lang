@@ -21134,8 +21134,23 @@ fn il_received(p: ptr<P>, st: u64, sink: u64) -> u64 {
     if (v == NIL) {
         return NIL
     }
-    if (get(p, sink, 0) == N_VALUES) {
-        unsupported("@inline : plusieurs résultats (pas encore)")
+    if (get(p, sink, 0) == N_VALUES && get(p, v, 0) == N_VALUES) {
+        var pairs: u64 = NIL                   // return (q, r) : une affectation chacune, dans l'ordre
+        var t: u64 = get(p, sink, 4)
+        var x: u64 = get(p, v, 4)
+        while (t != NIL && x != NIL) {
+            var tc: u64 = copy_node(p, t)
+            var xc: u64 = copy_node(p, x)
+            set(p, tc, 7, NIL)
+            set(p, xc, 7, NIL)
+            pairs = append(p, pairs, node(p, N_ASSIGN, get(p, st, 1), word_ref(p, ""), 0, tc, xc, 0))
+            t = get(p, t, 7)
+            x = get(p, x, 7)
+        }
+        if (t != NIL || x != NIL) {
+            unsupported("@inline : return (a, b) d'un autre nombre de valeurs (une erreur pour inline.py)")
+        }
+        return pairs
     }
     return node(p, N_ASSIGN, get(p, st, 1), word_ref(p, ""), 0, sink, v, 0)
 }
@@ -21571,10 +21586,24 @@ fn il_tails_fit(p: ptr<P>, e: u64, chain: u64, tails: ptr<u64>) -> bool {
 fn il_results(p: ptr<P>, st: ptr<IS>, c: u64, f: u64, line: u64, sink: ptr<u64>) -> u64 {
     var ret: u64 = get(p, f, 3)
     var rs: slice<u8> = text_of(p, ret)
-    if (rs.len > 0 && rs[0] == '(') {
-        unsupported("@inline : plusieurs résultats (pas encore)")
-    }
     var base: u64 = il_fresh(p, st, c, get(p, f, 2), 1)
+    if (rs.len > 0 && rs[0] == '(') {          // -> (u64, u64) : une variable par valeur, f.r.3.0, f.r.3.1
+        var decls: u64 = NIL
+        var names: u64 = NIL
+        var nr: u64 = ret_count(p, ret)
+        for (var q: u64 = 0; q < nr; q += 1) {
+            var kq: u64 = ret_kind_at(p, ret, q)
+            var mq: u64 = mark(p)
+            put_ref(p, base)
+            put_byte(p, '.')
+            put_number(p, q)
+            var nq: u64 = since(p, mq)
+            decls = append(p, decls, node(p, N_VARDECL, line, nq, kq, NIL, 0, 0))
+            names = append(p, names, node(p, N_NAME, 0, nq, 0, 0, 0, 0))
+        }
+        sink[0] = node(p, N_VALUES, 0, 0, 0, names, 0, 0)
+        return decls
+    }
     sink[0] = node(p, N_NAME, 0, base, 0, 0, 0, 0)
     return node(p, N_VARDECL, line, base, ret, NIL, 0, 0)
 }
