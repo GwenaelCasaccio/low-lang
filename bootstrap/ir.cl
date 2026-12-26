@@ -296,6 +296,7 @@ struct C {
     short: u64              // 1 : l'instruction abaissée a manqué d'un registre (abandonnée)
     xty: u64                // x86 : le type dans lequel l'instruction calcule (exprs.Lowerer.type)
     w32: u64                // 1 : calculé sur les registres 32 bits (eax...), un entier étroit
+    xcmps: u64              // 1 : la comparaison vérifiée est signée (exprs.Lowerer.cmp_signed)
     cvt_at: u64             // le type retenu de la conversion en cours (0 : à calculer)
     itemps: u64             // les temporaires des adresses de l'instruction (index_temps), libérés à sa fin
     nsc: u64                // ... calculés une fois par instruction (scaled) : clé, échelle, terme
@@ -1811,8 +1812,8 @@ fn defer_block(p: ptr<P>, fnode: u64, head: u64, outer: u64, loop: u64) -> u64 {
 // --- les bool (0 ou 1, un octet) : les formes où Python fait comme pour un u8 --------------------
 //
 // une constante 0 ou 1, un bool, l'appel d'une fonction qui rend un bool ; lus par if (b), b == 0,
-// b != 1, passés à un paramètre bool, rendus. Le reste est refusé (b = x < y : setcc et
-// boolflags.py, pas encore ; un calcul sur un bool : les règles de exprs.py).
+// b != 1, passés à un paramètre bool, rendus ; b = x < y (setcc, cset, puis bool_flags). Le reste
+// est refusé (un calcul sur un bool : les règles de exprs.py).
 
 fn bl_kind(p: ptr<P>, k: u64) -> bool {
     if (k == NONE || k == NIL) {
@@ -1877,6 +1878,25 @@ fn bl_value(p: ptr<P>, l: ptr<L>, names: u64, e: u64) -> bool {
         }
     }
     return 0
+}
+
+// b = x < y : une comparaison d'entiers sans bool (setcc, cset ; boolflags.py après)
+fn bl_compare(p: ptr<P>, l: ptr<L>, names: u64, e: u64) -> bool {
+    if (e == NIL || get(p, e, 0) != N_BINOP || !is_cmp(p, e)) {
+        return 0
+    }
+    bl_none(p, l, names, get(p, e, 4))
+    bl_none(p, l, names, get(p, e, 5))
+    return 1
+}
+
+fn is_cmp(p: ptr<P>, e: u64) -> bool {
+    var op: slice<u8> = text_of(p, get(p, e, 2))
+    return is_cmp_text(op)
+}
+
+fn is_cmp_text(op: slice<u8>) -> bool {
+    return word_is(op, "<") || word_is(op, "<=") || word_is(op, ">") || word_is(op, ">=") || word_is(op, "==") || word_is(op, "!=")
 }
 
 // les arguments d'un appel : bool pour un paramètre bool, sans bool ailleurs
@@ -2007,7 +2027,7 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
             unsupported("un type qui contient un bool (ptr<bool>, [bool; n])")
         }
         if (bl_kind(p, get(p, st, 3))) {
-            if (get(p, st, 4) != NIL && !bl_value(p, l, names, get(p, st, 4))) {
+            if (get(p, st, 4) != NIL && !bl_value(p, l, names, get(p, st, 4)) && !bl_compare(p, l, names, get(p, st, 4))) {
                 unsupported("un bool écrit d'autre chose que 0, 1, un bool ou un appel (setcc : pas encore)")
             }
         } else {
@@ -2019,7 +2039,7 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
         var target: u64 = get(p, st, 4)
         if (bl_name(p, names, target)) {
             var op: slice<u8> = text_of(p, get(p, st, 2))
-            if (op.len != 0 || !bl_value(p, l, names, get(p, st, 5))) {
+            if (op.len != 0 || (!bl_value(p, l, names, get(p, st, 5)) && !bl_compare(p, l, names, get(p, st, 5)))) {
                 unsupported("un bool écrit d'autre chose que 0, 1, un bool ou un appel (setcc : pas encore)")
             }
             return
@@ -7668,7 +7688,7 @@ fn plain_op(op: slice<u8>) -> bool {
 fn put_side(p: ptr<P>, e: u64, outer: slice<u8>, right: u64) {
     if (get(p, e, 0) == N_BINOP) {
         var inner: slice<u8> = text_of(p, get(p, e, 2))
-        if (plain_op(inner)) {
+        if (plain_op(inner) || is_cmp_text(inner)) {   // une comparaison : 0 (syntax.PRECEDENCE)
             var pi: u64 = precedence(inner)
             var po: u64 = precedence(outer)
             var wrap: u64 = 0
@@ -7744,7 +7764,7 @@ fn put_expr(p: ptr<P>, e: u64) {
     }
     if (kd == N_BINOP) {
         var op: slice<u8> = text_of(p, get(p, e, 2))
-        if (!plain_op(op)) {
+        if (!plain_op(op) && !is_cmp_text(op)) {
             unsupported("une opération écrite en fonction (min, max, fma...)")
         }
         put_side(p, get(p, e, 4), op, 0)
@@ -8033,6 +8053,14 @@ fn raw2(c: ptr<C>, mnemonic: slice<u8>, a: u64, b: u64) {
     var w: u64 = c[0].w32
     c[0].w32 = 0
     emit2(c, mnemonic, a, b)
+    c[0].w32 = w
+}
+
+fn raw1(c: ptr<C>, mnemonic: slice<u8>, a: u64) {
+    var w: u64 = c[0].w32
+    c[0].w32 = 0
+    set(c[0].p, a, 7, NIL)
+    emit(c, mnemonic, a)
     c[0].w32 = w
 }
 
@@ -8392,6 +8420,9 @@ fn x_canonical(c: ptr<C>, e: u64, ty: u64) -> bool {
     if (kd == I_MEM) {
         return get(p, e, 6) != NONE && widens(p, get(p, e, 6), ty)
     }
+    if (kd == N_BINOP && is_cmp(p, e)) {
+        return 1                               // 0 ou 1
+    }
     if (kd == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^"))) {
         return (int_bits(p, ty) < 32 || x_signed(p, ty)) && x_canonical(c, get(p, e, 4), ty) && x_canonical(c, get(p, e, 5), ty)
     }
@@ -8433,6 +8464,133 @@ fn x_normalize(c: ptr<C>, ty: u64, t: u64, force: u64) {
         raw2(c, mn2, reg_op(p, t, 64), reg_op(p, t, w))
     } else {
         raw2(c, "movzx", reg_op(p, t, 32), reg_op(p, t, w))
+    }
+}
+
+// b = x < y (exprs.Lowerer.check_compare_int) : des variables entières ou des constantes, ou un
+// élément de 64 bits ; signée si l'un l'est
+fn x_check_compare(c: ptr<C>, e: u64) {
+    var p: ptr<P> = c[0].p
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    var memory: u64 = 0
+    if (is_kind(p, lhs, N_INDEX)) {
+        memory += 1
+    }
+    if (is_kind(p, rhs, N_INDEX)) {
+        memory += 1
+    }
+    var sgn: u64 = 0
+    for (var k: u64 = 0; k < 2; k += 1) {
+        var o: u64 = lhs
+        if (k == 1) {
+            o = rhs
+        }
+        if (is_kind(p, o, N_INDEX) && memory == 1) {
+            var et: u64 = index_elem(c, o)
+            if (int_bits(p, et) != 64) {
+                unsupported("une comparaison sur un élément qui n'est pas de 64 bits (exprs : chargé d'abord)")
+            }
+            if (x_signed(p, et)) {
+                sgn = 1
+            }
+        } else if (is_kind(p, o, N_NAME)) {
+            var ot: u64 = c[0].vkind[var_of(c, o)]
+            if (int_bits(p, ot) == 0) {
+                unsupported("une comparaison qui n'est pas entre entiers (float_setcc : pas encore)")
+            }
+            if (x_signed(p, ot)) {
+                sgn = 1
+            }
+        } else if (!is_kind(p, o, N_IMM)) {
+            unsupported("une comparaison d'autre chose que des variables, des constantes ou un élément")
+        }
+    }
+    if (is_kind(p, lhs, N_IMM) && is_kind(p, rhs, N_IMM)) {
+        unsupported("une comparaison de deux constantes")
+    }
+    c[0].xcmps = sgn
+}
+
+// t = (a op b) : cmp puis setcc dans l'octet bas ; t mis à zéro avant quand la comparaison ne le
+// lit pas (exprs.Lowerer.setcc)
+fn x_setcc(c: ptr<C>, e: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    var op: slice<u8> = text_of(p, get(p, e, 2))
+    if (is_kind(p, lhs, N_IMM)) {
+        var x: u64 = lhs
+        lhs = rhs
+        rhs = x
+        if (word_is(op, "<")) {
+            op = ">"
+        } else if (word_is(op, "<=")) {
+            op = ">="
+        } else if (word_is(op, ">")) {
+            op = "<"
+        } else if (word_is(op, ">=")) {
+            op = "<="
+        }
+    }
+    var mn: slice<u8> = "sete"
+    if (word_is(op, "!=")) {
+        mn = "setne"
+    } else if (c[0].xcmps == 1) {
+        if (word_is(op, "<")) {
+            mn = "setl"
+        } else if (word_is(op, "<=")) {
+            mn = "setle"
+        } else if (word_is(op, ">")) {
+            mn = "setg"
+        } else if (word_is(op, ">=")) {
+            mn = "setge"
+        }
+    } else {
+        if (word_is(op, "<")) {
+            mn = "setb"
+        } else if (word_is(op, "<=")) {
+            mn = "setbe"
+        } else if (word_is(op, ">")) {
+            mn = "seta"
+        } else if (word_is(op, ">=")) {
+            mn = "setae"
+        }
+    }
+    var lmem: u64 = 0
+    if (is_kind(p, lhs, I_MEM) || is_kind(p, lhs, I_SLOT)) {
+        lmem = 1
+    }
+    var rmem: u64 = 0
+    if (is_kind(p, rhs, I_MEM) || is_kind(p, rhs, I_SLOT)) {
+        rmem = 1
+    }
+    if (lmem == 1 && rmem == 1) {                        // deux variables en mémoire : l'une chargée dans t
+        if ((regs_read(c, rhs) & (1 << t)) != 0) {
+            unsupported("une comparaison de deux opérandes en mémoire qui lit son résultat")
+        }
+        raw2(c, "mov", reg_op(p, t, 64), operand(c, lhs))
+        raw2(c, "cmp", reg_op(p, t, 64), operand(c, rhs))
+        raw1(c, mn, reg_op(p, t, 8))
+        raw2(c, "movzx", reg_op(p, t, 32), reg_op(p, t, 8))
+        return
+    }
+    var a: u64 = operand(c, lhs)
+    var b: u64 = operand(c, rhs)
+    if (get(p, a, 0) == O_MEM && get(p, b, 0) == O_IMM) {   // cmp qword ptr [...], 0 : la taille n'est pas dite
+        set(p, a, 4, 1)
+    }
+    var zero_first: u64 = 0
+    if ((regs_read(c, e) & (1 << t)) == 0) {
+        zero_first = 1
+    }
+    if (zero_first == 1) {
+        raw2(c, "xor", reg_op(p, t, 32), reg_op(p, t, 32))
+    }
+    raw2(c, "cmp", a, b)
+    raw1(c, mn, reg_op(p, t, 8))
+    if (zero_first == 0) {
+        raw2(c, "movzx", reg_op(p, t, 32), reg_op(p, t, 8))
     }
 }
 
@@ -8914,6 +9072,8 @@ fn x_check(c: ptr<C>, e: u64, ty: u64) {
         if (int_bits(p, get(p, e, 2)) > int_bits(p, ty)) {
             unsupported("une valeur plus large que sa destination, sans conversion")
         }
+    } else if (kd == N_BINOP && is_cmp(p, e)) {
+        x_check_compare(c, e)
     } else if (kd == N_BINOP) {
         x_check(c, get(p, e, 4), ty)
         x_check(c, get(p, e, 5), ty)
@@ -8930,6 +9090,10 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     }
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
+    if (kd == N_BINOP && is_cmp(p, e)) {
+        x_setcc(c, e, t)
+        return
+    }
     if (kd == N_BINOP) {
         int_binop(c, e, t)
         return
@@ -11949,6 +12113,1333 @@ fn fold_copies(p: ptr<P>, head: u64) -> u64 {
     return out
 }
 
+// --- boolflags.py : un bool lu une fois, juste après la comparaison qui l'a fait ---------------
+//
+// var neg: bool = b < 0 ; if (neg) : cmp b, 0 ; setl al ; cmp rax, 0 ; jne devient cmp b, 0 ; jl
+// (aarch64 : cmp ; cset ; cbnz devient cmp ; b.lt). Tant que rien entre les deux ne touche aux
+// drapeaux, ceux de la première tiennent ; la seconde comparaison s'en va, le bool aussi quand plus
+// rien ne le lit. Seulement les instructions engendrées. Les registres : un masque de 64 bits (x86 :
+// le numéro canonique ; aarch64 : xk au bit k, xzr 31, sp 32, les vecteurs ensemble au bit 40 : le
+// flot est bit à bit, les vecteurs ne changent rien aux réponses sur les entiers), les drapeaux au bit 48.
+
+const BF_FLAGS = 0x1000000000000
+const BF_EVERY = 0xFFFFFFFFFFFFFFFF
+
+struct BF {
+    p: ptr<P>
+    m: ptr<M>
+    a64: u64
+    results: u64
+    items: Vec<u64>         // calls.flatten : une boucle donne son étiquette, puis son corps
+    rd: Vec<u64>            // _Effect : lus
+    kl: Vec<u64>            // écrits en entier
+    wr: Vec<u64>            // écrits, peut-être en partie
+    fw: Vec<u64>            // 1 : les drapeaux peuvent être écrits
+    after: Vec<u64>         // _Live.after : lus plus tard
+    s0: Vec<u64>            // les suivants de l'élément k : sv[s0[k]..s1[k]]
+    s1: Vec<u64>
+    sv: Vec<u64>
+    lost: Vec<u64>          // 1 : il peut aller là où l'analyse ne voit pas
+    newn: Vec<u64>          // _Block.new : NONE inchangé, NIL retiré, sinon ce qui le remplace
+    ln: Vec<u64>            // le bloc en cours : ses nœuds
+    lf: Vec<u64>            // ... et leur place dans items
+}
+
+// isa.TABLE, ses mnémoniques à préfixe (lock add...), que isa_table laisse
+fn isa_table_lock() -> slice<u8> {
+    return "lock add=807,lock xadd=907,lock cmpxchg=100010807,lock xchg=903,"
+}
+
+fn bf_sem(mn: slice<u8>) -> u64 {
+    var s: u64 = isa_sem(mn)
+    if (s != NONE) {
+        return s
+    }
+    var t: slice<u8> = isa_table_lock()
+    return isa_find(t, mn)
+}
+
+fn bf_bit(b: ptr<BF>, r: u64) -> u64 {
+    if (r == NONE) {
+        return 0
+    }
+    if (b[0].a64 == 1) {
+        if (r >= AR && r <= AR + 30) {
+            return 1 << (r - AR)
+        }
+        if (r == A_ZR) {
+            return 1 << 31
+        }
+        if (r == A_SP) {
+            return 1 << 32
+        }
+        return 1 << 40
+    }
+    if (r < 48) {
+        return 1 << r
+    }
+    return 0
+}
+
+// le registre entier (canonique) d'un opérande, NONE sinon (_gpr)
+fn bf_gpr(b: ptr<BF>, o: u64) -> u64 {
+    var p: ptr<P> = b[0].p
+    if (o == NIL || get(p, o, 0) != O_REG) {
+        return NONE
+    }
+    var r: u64 = get(p, o, 2)
+    if (b[0].a64 == 1 && r >= AR && r <= A_SP) {
+        return r
+    }
+    if (b[0].a64 == 0 && r < 16) {
+        return r
+    }
+    return NONE
+}
+
+// les registres de l'adresse d'un O_MEM (MemOp.address_regs)
+fn bf_addr(b: ptr<BF>, o: u64) -> u64 {
+    var p: ptr<P> = b[0].p
+    var out: u64 = bf_bit(b, get(p, o, 2))
+    if (get(p, o, 6) != 0 && get(p, o, 5) != NONE) {
+        out = out | bf_bit(b, get(p, o, 5))
+    }
+    return out
+}
+
+// les registres nommés : opérandes registres, adresses
+fn bf_named(b: ptr<BF>, i: u64) -> u64 {
+    var p: ptr<P> = b[0].p
+    var out: u64 = 0
+    var o: u64 = get(p, i, 4)
+    while (o != NIL) {
+        if (get(p, o, 0) == O_REG) {
+            out = out | bf_bit(b, get(p, o, 2))
+        } else if (get(p, o, 0) == O_MEM) {
+            out = out | bf_addr(b, o)
+        }
+        o = get(p, o, 7)
+    }
+    return out
+}
+
+fn bf_origin(p: ptr<P>, i: u64) -> bool {
+    var o: u64 = get(p, i, 5)
+    if (o == NONE || o == NIL) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, o)
+    return t.len > 0
+}
+
+fn bf_starts(t: slice<u8>, w: slice<u8>) -> bool {
+    if (t.len < w.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < w.len; j += 1) {
+        if (t[j] != w[j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// isa.BRANCHES : jcc, b.cc, cbz, cbnz
+fn bf_branch(mn: slice<u8>) -> bool {
+    if (mn.len >= 2 && mn[0] == 'j' && !word_is(mn, "jmp")) {
+        return 1
+    }
+    return bf_starts(mn, "b.") || word_is(mn, "cbz") || word_is(mn, "cbnz")
+}
+
+// isa.CONTROL
+fn bf_control(mn: slice<u8>) -> bool {
+    if (bf_branch(mn) || word_is(mn, "jmp") || word_is(mn, "b") || word_is(mn, "br")) {
+        return 1
+    }
+    return word_is(mn, "call") || word_is(mn, "bl") || word_is(mn, "blr") || word_is(mn, "ret")
+}
+
+// x86 : rdi rsi rdx rcx r8 r9 ; aarch64 : x0..x7 ; les n premiers
+fn bf_arg_gpr(b: ptr<BF>, n: u64) -> u64 {
+    var out: u64 = 0
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (b[0].a64 == 1) {
+            out = out | (1 << k)
+        } else if (k == 0) {
+            out = out | (1 << R_DI)
+        } else if (k == 1) {
+            out = out | (1 << R_SI)
+        } else if (k == 2) {
+            out = out | (1 << R_DX)
+        } else if (k == 3) {
+            out = out | (1 << R_CX)
+        } else {
+            out = out | (1 << (k + 4))         // r8, r9
+        }
+    }
+    return out
+}
+
+// target.arg_regs : les entiers, rax (x86 : le nombre de vecteurs d'un variadique), les vecteurs
+fn bf_arg_regs(b: ptr<BF>) -> u64 {
+    if (b[0].a64 == 1) {
+        return 0xFF | (1 << 40)
+    }
+    return bf_arg_gpr(b, 6) | 1 | (0xFF << 16)
+}
+
+// les registres d'arguments qu'un appel lit : ceux de sa signature ; tous quand elle n'est pas
+// connue, variadique, ou que l'appel est écrit à la main (_passed)
+fn bf_passed(b: ptr<BF>, i: u64) -> u64 {
+    var p: ptr<P> = b[0].p
+    var to: u64 = get(p, i, 4)
+    if (to == NIL || get(p, to, 0) != O_LABEL || !bf_origin(p, i)) {
+        return bf_arg_regs(b)
+    }
+    var g: u64 = fn_index(b[0].m, p, get(p, to, 2))
+    if (g == NONE) {
+        return bf_arg_regs(b)
+    }
+    var f: u64 = b[0].m[0].fnode[g]
+    if (g >= b[0].m[0].n && (get(p, get(p, f, 6), 5) & F_VARIADIC) != 0) {
+        return bf_arg_regs(b)
+    }
+    var n: u64 = 0
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        var kt: slice<u8> = text_of(p, get(p, prm, 3))
+        if (int_bits(p, get(p, prm, 3)) != 0) {
+            n += 1
+        } else if (!word_is(kt, "f32") && !word_is(kt, "f64")) {
+            return bf_arg_regs(b)              // _integers : un type sans Type (une struct)
+        }
+        prm = get(p, prm, 7)
+    }
+    return bf_arg_gpr(b, n)
+}
+
+// les entiers que rend un type : 1 pour un entier ou un pointeur, ceux d'un tuple (u64, bool)
+fn bf_ints(p: ptr<P>, ret: u64) -> u64 {
+    if (ret == NONE || ret == NIL) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, ret)
+    if (t.len > 0 && t[0] == '(') {
+        var n: u64 = 0
+        var start: u64 = 1
+        for (var j: u64 = 1; j < t.len; j += 1) {
+            if (t[j] == ',' || t[j] == ')') {
+                var part: slice<u8> = t[start..j]
+                while (part.len > 0 && part[0] == ' ') {
+                    part = part[1..part.len]
+                }
+                if (part.len > 0 && !word_is(part, "f32") && !word_is(part, "f64")) {
+                    n += 1
+                }
+                start = j + 1
+            }
+        }
+        return n
+    }
+    if (int_bits(p, ret) != 0) {
+        return 1
+    }
+    return 0
+}
+
+// rax (rdx), x0 (x1) : les n premiers
+fn bf_pair(b: ptr<BF>, n: u64) -> u64 {
+    var second: u64 = 1 << R_DX
+    if (b[0].a64 == 1) {
+        second = 2
+    }
+    if (n == 0) {
+        return 0
+    }
+    if (n == 1) {
+        return 1
+    }
+    return 1 | second
+}
+
+// les registres où un appel rend son résultat, quand sa signature le dit (_given)
+fn bf_given(b: ptr<BF>, i: u64) -> u64 {
+    var p: ptr<P> = b[0].p
+    var to: u64 = get(p, i, 4)
+    if (to == NIL || get(p, to, 0) != O_LABEL) {
+        return 0
+    }
+    var g: u64 = fn_index(b[0].m, p, get(p, to, 2))
+    if (g == NONE) {
+        return 0
+    }
+    var n: u64 = bf_ints(p, get(p, b[0].m[0].fnode[g], 3))
+    return bf_pair(b, n)
+}
+
+// les registres où la fonction rend son résultat à qui l'appelle (_results), et les callee-saved
+// que son épilogue ne rendra pas (x86 : pas encore là ; aarch64 : tous)
+fn bf_results(c: ptr<C>, b: ptr<BF>) -> u64 {
+    var p: ptr<P> = b[0].p
+    var f: u64 = c[0].f
+    var ret: u64 = get(p, f, 3)
+    var out: u64 = 0
+    if (th_has(p, get(p, f, 5), N_INSTR)) {
+        out = bf_pair(b, 2)
+    } else if (ret != NONE && ret != NIL) {
+        var t: slice<u8> = text_of(p, ret)
+        if (int_bits(p, ret) != 0) {
+            out = 1
+        } else if (!word_is(t, "f32") && !word_is(t, "f64")) {
+            out = bf_pair(b, 2)                // (u64, bool), une struct : type_of None
+        }
+    }
+    if (b[0].a64 == 1) {
+        return out | (0x7FF << 19)             // x19 .. x29
+    }
+    var callee: u64 = (1 << 3) | (1 << 4) | (1 << 5) | (0xF << 12)   // rbx rsp rbp r12 .. r15
+    return out | (callee & (c[0].saved ^ BF_EVERY))
+}
+
+// x86 (calls.reads_writes, isa.semantics) ; eff : lus, écrits en entier, écrits, drapeaux
+fn bf_effect_x86(b: ptr<BF>, i: u64, eff: ptr<u64>) {
+    var p: ptr<P> = b[0].p
+    var mn: slice<u8> = text_of(p, get(p, i, 2))
+    var sem: u64 = bf_sem(mn)
+    if (sem == NONE) {
+        eff[0] = BF_EVERY
+        eff[1] = 0
+        eff[2] = BF_EVERY
+        eff[3] = 1
+        return
+    }
+    var nops: u64 = 0
+    var nregs: u64 = 0
+    var r1: u64 = NONE
+    var r2: u64 = NONE
+    var o: u64 = get(p, i, 4)
+    while (o != NIL) {
+        nops += 1
+        if (get(p, o, 0) == O_REG) {
+            nregs += 1
+            r1 = r2
+            r2 = get(p, o, 2)
+        }
+        o = get(p, o, 7)
+    }
+    var zero: u64 = 0
+    if ((sem & (S_ZERO | S_ONES)) != 0 && nregs == nops && nops >= 2 && r1 == r2) {
+        zero = 1
+    }
+    var reads: u64 = 0
+    var writes: u64 = 0
+    var at: u64 = 0
+    o = get(p, i, 4)
+    while (o != NIL) {
+        var kd: u64 = get(p, o, 0)
+        if (kd == O_MEM) {
+            reads = reads | bf_addr(b, o)
+        } else if (kd == O_REG && zero == 0) {
+            var r: u64 = get(p, o, 2)
+            var merges: u64 = 0
+            if (r < 16 && get(p, o, 3) != 64 && get(p, o, 3) != 32) {
+                merges = 1
+            }
+            if (at > 0 || (sem & S_DR) != 0 || merges == 1) {
+                reads = reads | bf_bit(b, r)
+            }
+        }
+        at += 1
+        o = get(p, o, 7)
+    }
+    for (var r3: u64 = 0; r3 < 16; r3 += 1) {
+        if (((sem >> (16 + r3)) & 1) == 1) {
+            reads = reads | (1 << r3)
+        }
+        if (((sem >> (32 + r3)) & 1) == 1) {
+            writes = writes | (1 << r3)
+        }
+    }
+    var first: u64 = get(p, i, 4)
+    if ((sem & S_DW) != 0 && first != NIL && get(p, first, 0) == O_REG) {
+        writes = writes | bf_bit(b, get(p, first, 2))
+    }
+    reads = reads & ((1 << R_SP) ^ BF_EVERY)
+    writes = writes & ((1 << R_SP) ^ BF_EVERY)
+    if ((sem & S_RF) != 0) {
+        reads = reads | BF_FLAGS
+    }
+    var kills: u64 = writes & (reads ^ BF_EVERY)
+    if (word_is(mn, "cmp") || word_is(mn, "test") || word_is(mn, "add") || word_is(mn, "sub") || word_is(mn, "and") || word_is(mn, "or") || word_is(mn, "xor") || word_is(mn, "mul") || word_is(mn, "imul") || word_is(mn, "vucomiss") || word_is(mn, "vucomisd")) {
+        kills = kills | BF_FLAGS
+    }
+    eff[0] = reads
+    eff[1] = kills
+    eff[2] = writes
+    eff[3] = 0
+    if ((sem & S_WF) != 0) {
+        eff[3] = 1
+    }
+}
+
+// _A64_RESULT : l'opérande 0 écrit, pas lu
+fn bf_a64_result(mn: slice<u8>) -> bool {
+    var t: slice<u8> = "add,sub,adds,subs,and,orr,eor,mvn,neg,mov,movz,movn,lsl,lsr,asr,ror,mul,madd,msub,umulh,smulh,sdiv,udiv,sxtb,sxth,sxtw,uxtb,uxth,ubfx,clz,rbit,rev,cset,csel,fmov,umov,adrp,"
+    return bf_in(t, mn)
+}
+
+fn bf_a64_load(mn: slice<u8>) -> bool {
+    var t: slice<u8> = "ldr,ldrb,ldrh,ldrsb,ldrsh,ldrsw,"
+    return bf_in(t, mn)
+}
+
+// _A64_PLAIN : sans drapeaux (les lectures aussi)
+fn bf_a64_plain(mn: slice<u8>) -> bool {
+    var t: slice<u8> = "str,strb,strh,stp,ldp,movk,prfm,"
+    return bf_in(t, mn) || bf_a64_load(mn)
+}
+
+fn bf_a64_flags(mn: slice<u8>) -> bool {
+    var t: slice<u8> = "cmp,tst,fcmp,adds,subs,"
+    return bf_in(t, mn)
+}
+
+// mn est l'un des mots de t (séparés par des virgules, une à la fin)
+fn bf_in(t: slice<u8>, mn: slice<u8>) -> bool {
+    var start: u64 = 0
+    for (var j: u64 = 0; j < t.len; j += 1) {
+        if (t[j] == ',') {
+            var w: slice<u8> = t[start..j]
+            if (word_is(mn, w)) {
+                return 1
+            }
+            start = j + 1
+        }
+    }
+    return 0
+}
+
+fn bf_effect_a64(b: ptr<BF>, i: u64, eff: ptr<u64>) {
+    var p: ptr<P> = b[0].p
+    var mn: slice<u8> = text_of(p, get(p, i, 2))
+    var reads: u64 = 0
+    var kills: u64 = 0
+    var based: u64 = 0
+    eff[3] = 0
+    if (word_is(mn, "b") || word_is(mn, "jmp") || bf_branch(mn) || word_is(mn, "br")) {
+        var o0: u64 = get(p, i, 4)
+        while (o0 != NIL) {
+            if (get(p, o0, 0) == O_REG) {
+                reads = reads | bf_bit(b, get(p, o0, 2))
+            }
+            o0 = get(p, o0, 7)
+        }
+        if (bf_starts(mn, "b.")) {
+            reads = reads | BF_FLAGS
+        }
+        eff[0] = reads
+        eff[1] = 0
+        eff[2] = 0
+        return
+    }
+    if (!bf_a64_result(mn) && !bf_a64_plain(mn) && !bf_a64_flags(mn)) {
+        var named: u64 = bf_named(b, i)        // sans modèle : tous lus, les drapeaux peut-être
+        eff[0] = named | BF_FLAGS
+        eff[1] = 0
+        eff[2] = named
+        eff[3] = 1
+        return
+    }
+    var results: u64 = 0
+    if (word_is(mn, "ldp")) {
+        results = 2
+    } else if (bf_a64_result(mn) || bf_a64_load(mn)) {
+        results = 1
+    }
+    var k: u64 = 0
+    var o: u64 = get(p, i, 4)
+    while (o != NIL) {
+        if (get(p, o, 0) == O_MEM) {
+            reads = reads | bf_addr(b, o)
+            var imm_after: u64 = 0             // [x, #16]! ou [x], #16 : la base bouge
+            var q: u64 = get(p, o, 7)
+            while (q != NIL) {
+                if (get(p, q, 0) == O_IMM) {
+                    imm_after = 1
+                }
+                q = get(p, q, 7)
+            }
+            if (get(p, o, 2) != NONE && (get(p, o, 4) == 2 || imm_after == 1)) {
+                based = based | bf_bit(b, get(p, o, 2))
+            }
+        } else if (get(p, o, 0) == O_REG) {
+            if (k < results) {
+                kills = kills | bf_bit(b, get(p, o, 2))
+            } else {
+                reads = reads | bf_bit(b, get(p, o, 2))
+            }
+        }
+        k += 1
+        o = get(p, o, 7)
+    }
+    var first: u64 = get(p, i, 4)
+    if (word_is(mn, "movk") && first != NIL) {
+        based = based | bf_bit(b, get(p, first, 2))
+    }
+    var writes: u64 = kills | based
+    if (word_is(mn, "cset") || word_is(mn, "csel")) {
+        reads = reads | BF_FLAGS
+    }
+    if (bf_a64_flags(mn)) {
+        kills = kills | BF_FLAGS
+        eff[3] = 1
+    }
+    eff[0] = reads
+    eff[1] = kills & (reads ^ BF_EVERY)
+    eff[2] = writes
+}
+
+fn bf_effect(b: ptr<BF>, i: u64, eff: ptr<u64>) {
+    var p: ptr<P> = b[0].p
+    var mn: slice<u8> = text_of(p, get(p, i, 2))
+    var kernel: u64 = 0
+    if (word_is(mn, "syscall") || word_is(mn, "svc")) {
+        kernel = 1
+    }
+    if (kernel == 1 || word_is(mn, "call") || word_is(mn, "bl") || word_is(mn, "blr")) {
+        var passed: u64 = 0
+        if (kernel == 1 && b[0].a64 == 1) {
+            passed = 0x3F | (1 << 8)           // x0 .. x5, x8
+        } else if (kernel == 1) {
+            passed = 1 | (1 << R_DI) | (1 << R_SI) | (1 << R_DX) | (1 << 10) | (1 << 8) | (1 << 9)
+        } else {
+            passed = bf_passed(b, i)
+        }
+        var given: u64 = 0
+        if (kernel == 0) {
+            given = bf_given(b, i)
+        }
+        eff[0] = passed | bf_named(b, i)
+        eff[1] = BF_FLAGS | given
+        eff[2] = BF_EVERY
+        eff[3] = 1
+        return
+    }
+    if (word_is(mn, "ret")) {
+        eff[0] = b[0].results
+        eff[1] = 0
+        eff[2] = 0
+        eff[3] = 0
+        return
+    }
+    if (b[0].a64 == 1) {
+        bf_effect_a64(b, i, eff)
+    } else {
+        bf_effect_x86(b, i, eff)
+    }
+}
+
+fn bf_push(b: ptr<BF>, v: ptr<Vec<u64>>, x: u64) {
+    vec_push_or_exit(u64, v, &b[0].p[0].heap, x)
+}
+
+fn bf_flatten(b: ptr<BF>, head: u64) {
+    var p: ptr<P> = b[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        bf_push(b, &b[0].items, k)
+        if (get(p, k, 0) == I_LOOP) {
+            bf_flatten(b, get(p, k, 4))
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// l'élément qui porte cette étiquette, NONE sinon
+fn bf_label_at(b: ptr<BF>, name: u64) -> u64 {
+    var p: ptr<P> = b[0].p
+    var its: slice<u64> = vec_slice(u64, &b[0].items)
+    var found: u64 = NONE
+    for (var j: u64 = 0; j < its.len; j += 1) {
+        var kd: u64 = get(p, its[j], 0)
+        if ((kd == I_LABEL || kd == I_LOOP) && same_text(p, get(p, its[j], 2), name)) {
+            found = j
+        }
+    }
+    return found
+}
+
+// _Live._successors, puis les effets et le point fixe (de la fin vers le début)
+fn bf_live(b: ptr<BF>) {
+    var p: ptr<P> = b[0].p
+    var its: slice<u64> = vec_slice(u64, &b[0].items)
+    var n: u64 = its.len
+    var eff: [u64; 4]
+    for (var k: u64 = 0; k < n; k += 1) {
+        var i: u64 = its[k]
+        bf_push(b, &b[0].s0, b[0].sv.len)
+        var falls: u64 = 1
+        var lost: u64 = 0
+        eff[0] = 0
+        eff[1] = 0
+        eff[2] = 0
+        eff[3] = 0
+        if (instr_kind(p, i)) {
+            bf_effect(b, i, &eff[0])
+            var mn: slice<u8> = text_of(p, get(p, i, 2))
+            var first: u64 = get(p, i, 4)
+            if (first != NIL && get(p, first, 0) == O_REG && get(p, first, 5) != 0 && (word_is(mn, "jmp") || word_is(mn, "br"))) {
+                var t: u64 = get(p, get(p, first, 5), 4)
+                while (t != NIL) {
+                    var j: u64 = bf_label_at(b, get(p, t, 2))
+                    if (j == NONE) {
+                        lost = 1
+                    } else {
+                        bf_push(b, &b[0].sv, j)
+                    }
+                    t = get(p, t, 7)
+                }
+                falls = 0
+            } else if (word_is(mn, "jmp") || word_is(mn, "b") || bf_branch(mn)) {
+                var seen: u64 = 0
+                var o: u64 = first
+                while (o != NIL) {
+                    if (get(p, o, 0) == O_LABEL) {
+                        seen = 1
+                        var j2: u64 = bf_label_at(b, get(p, o, 2))
+                        if (j2 == NONE) {
+                            lost = 1
+                        } else {
+                            bf_push(b, &b[0].sv, j2)
+                        }
+                    }
+                    o = get(p, o, 7)
+                }
+                if (seen == 0) {
+                    lost = 1
+                }
+                if (!bf_branch(mn)) {
+                    falls = 0
+                }
+            } else if (word_is(mn, "ret") || word_is(mn, "ud2") || word_is(mn, "brk")) {
+                falls = 0
+            } else if (word_is(mn, "br")) {
+                lost = 1
+                falls = 0
+            }
+        }
+        if (falls == 1) {
+            bf_push(b, &b[0].sv, k + 1)
+        }
+        bf_push(b, &b[0].s1, b[0].sv.len)
+        bf_push(b, &b[0].lost, lost)
+        bf_push(b, &b[0].rd, eff[0])
+        bf_push(b, &b[0].kl, eff[1])
+        bf_push(b, &b[0].wr, eff[2])
+        bf_push(b, &b[0].fw, eff[3])
+        bf_push(b, &b[0].after, 0)
+        bf_push(b, &b[0].newn, NONE)
+    }
+    bf_extended(b)
+    var before: Vec<u64>
+    vec_init(u64, &before)
+    for (var k2: u64 = 0; k2 < n; k2 += 1) {
+        bf_push(b, &before, 0)
+    }
+    bf_push(b, &before, BF_EVERY)               // au-delà de la fin : pas connu
+    var bs: slice<u64> = vec_slice(u64, &before)
+    var sv: slice<u64> = vec_slice(u64, &b[0].sv)
+    var s0: slice<u64> = vec_slice(u64, &b[0].s0)
+    var s1: slice<u64> = vec_slice(u64, &b[0].s1)
+    var lo: slice<u64> = vec_slice(u64, &b[0].lost)
+    var rd: slice<u64> = vec_slice(u64, &b[0].rd)
+    var kl: slice<u64> = vec_slice(u64, &b[0].kl)
+    var af: slice<u64> = vec_slice(u64, &b[0].after)
+    var changed: u64 = 1
+    while (changed == 1) {
+        changed = 0
+        for (var j3: u64 = n; j3 > 0; j3 -= 1) {
+            var k3: u64 = j3 - 1
+            var out: u64 = 0
+            for (var q: u64 = s0[k3]; q < s1[k3]; q += 1) {
+                out = out | bs[sv[q]]
+            }
+            if (lo[k3] == 1) {
+                out = BF_EVERY
+            }
+            if (instr_kind(p, its[k3])) {
+                af[k3] = out
+                out = (out & (kl[k3] ^ BF_EVERY)) | rd[k3]
+            }
+            if (out != bs[k3]) {
+                bs[k3] = out
+                changed = 1
+            }
+        }
+    }
+}
+
+// setl al puis movzx eax, al : les deux ensemble ne lisent rien de l'ancien rax (_extended)
+fn bf_extended(b: ptr<BF>) {
+    var p: ptr<P> = b[0].p
+    var its: slice<u64> = vec_slice(u64, &b[0].items)
+    var rd: slice<u64> = vec_slice(u64, &b[0].rd)
+    var kl: slice<u64> = vec_slice(u64, &b[0].kl)
+    for (var k: u64 = 0; k + 1 < its.len; k += 1) {
+        var i: u64 = its[k]
+        var nx: u64 = its[k + 1]
+        if (!instr_kind(p, i) || !instr_kind(p, nx)) {
+            continue
+        }
+        var mn: slice<u8> = text_of(p, get(p, i, 2))
+        if (!bf_starts(mn, "set") || !mnemonic_is(p, nx, "movzx")) {
+            continue
+        }
+        var reg: u64 = bf_gpr(b, get(p, i, 4))
+        if (reg == NONE) {
+            continue
+        }
+        var same: u64 = 1                      // {_gpr(o) for o in n.operands} == {reg}
+        var o: u64 = get(p, nx, 4)
+        while (o != NIL) {
+            if (bf_gpr(b, o) != reg) {
+                same = 0
+            }
+            o = get(p, o, 7)
+        }
+        if (same == 1) {
+            var bit: u64 = bf_bit(b, reg)
+            rd[k] = rd[k] & (bit ^ BF_EVERY)
+            kl[k] = kl[k] | bit
+        }
+    }
+}
+
+// --- _Block : une liste de nœuds, ses changements appliqués ensemble à la fin ---------------------
+
+fn bf_n(b: ptr<BF>) -> u64 {
+    return b[0].ln.len
+}
+
+// l'instruction à la place k du bloc, NIL sinon
+fn bf_instr(b: ptr<BF>, k: u64) -> u64 {
+    if (k >= b[0].ln.len) {
+        return NIL
+    }
+    var i: u64 = vget(&b[0].ln, k)
+    if (!instr_kind(b[0].p, i)) {
+        return NIL
+    }
+    return i
+}
+
+fn bf_flat(b: ptr<BF>, k: u64) -> u64 {
+    return vget(&b[0].lf, k)
+}
+
+fn bf_changed(b: ptr<BF>, k: u64) -> bool {
+    return vget(&b[0].newn, bf_flat(b, k)) != NONE
+}
+
+fn bf_set(b: ptr<BF>, k: u64, x: u64) {
+    vput(&b[0].newn, bf_flat(b, k), x)
+}
+
+fn bf_dead(b: ptr<BF>, what: u64, k: u64) -> bool {
+    return (vget(&b[0].after, bf_flat(b, k)) & what) == 0
+}
+
+fn bf_keeps(b: ptr<BF>, k: u64) -> bool {
+    return vget(&b[0].fw, bf_flat(b, k)) == 0
+}
+
+fn bf_reads(b: ptr<BF>, what: u64, k: u64) -> bool {
+    return (vget(&b[0].rd, bf_flat(b, k)) & what) != 0
+}
+
+fn bf_writes(b: ptr<BF>, what: u64, k: u64) -> bool {
+    return (vget(&b[0].wr, bf_flat(b, k)) & what) != 0
+}
+
+// engendrée, pas écrite dans le source (_made)
+fn bf_made(p: ptr<P>, i: u64) -> bool {
+    if (!instr_kind(p, i)) {
+        return 0
+    }
+    if (bf_origin(p, i)) {
+        return 1
+    }
+    var mn: slice<u8> = text_of(p, get(p, i, 2))
+    var src: slice<u8> = text_of(p, get(p, i, 3))
+    if (!bf_branch(mn)) {
+        return 0
+    }
+    for (var j: u64 = 0; j < src.len; j += 1) {
+        if (src[j] == '<') {
+            return 1
+        }
+    }
+    return 0
+}
+
+// x86 : OPPOSITE (ses clés) ; _SAME ramène c, nc, nae, nb, z, nz à b, ae, b, ae, e, ne
+fn bf_x86_cc(cc: slice<u8>) -> u64 {
+    var keys: slice<u8> = "o,no,b,ae,e,ne,be,a,s,ns,p,np,l,ge,le,g,"
+    if (bf_in(keys, cc)) {
+        return 1
+    }
+    return 0
+}
+
+fn bf_same(p: ptr<P>, cc: slice<u8>) -> u64 {
+    if (word_is(cc, "c") || word_is(cc, "nae")) {
+        return word_ref(p, "b")
+    }
+    if (word_is(cc, "nc") || word_is(cc, "nb")) {
+        return word_ref(p, "ae")
+    }
+    if (word_is(cc, "z")) {
+        return word_ref(p, "e")
+    }
+    if (word_is(cc, "nz")) {
+        return word_ref(p, "ne")
+    }
+    return word_ref(p, cc)
+}
+
+// (_condition) : 0 aucune ; 1 cset, 2 csel, 3 b., 4 cmov, 5 set, 6 j ; cc[0] : la condition (texte)
+fn bf_cond(p: ptr<P>, i: u64, cc: ptr<u64>) -> u64 {
+    var mn: slice<u8> = text_of(p, get(p, i, 2))
+    if (word_is(mn, "cset") || word_is(mn, "csel")) {
+        var last: u64 = get(p, i, 4)
+        while (last != NIL && get(p, last, 7) != NIL) {
+            last = get(p, last, 7)
+        }
+        if (last == NIL || get(p, last, 0) != O_LABEL) {
+            return 0
+        }
+        cc[0] = get(p, last, 2)
+        if (word_is(mn, "cset")) {
+            return 1
+        }
+        return 2
+    }
+    if (bf_starts(mn, "b.")) {
+        var rest: slice<u8> = mn[2..mn.len]
+        cc[0] = word_ref(p, rest)
+        return 3
+    }
+    if (bf_starts(mn, "cmov")) {
+        var r4: slice<u8> = mn[4..mn.len]
+        var s4: u64 = bf_same(p, r4)
+        var t4: slice<u8> = text_of(p, s4)
+        if (bf_x86_cc(t4) == 1) {
+            cc[0] = s4
+            return 4
+        }
+    }
+    if (bf_starts(mn, "set")) {
+        var r3: slice<u8> = mn[3..mn.len]
+        var s3: u64 = bf_same(p, r3)
+        var t3: slice<u8> = text_of(p, s3)
+        if (bf_x86_cc(t3) == 1) {
+            cc[0] = s3
+            return 5
+        }
+    }
+    if (bf_starts(mn, "j")) {
+        var r1: slice<u8> = mn[1..mn.len]
+        var s1: u64 = bf_same(p, r1)
+        var t1: slice<u8> = text_of(p, s1)
+        if (bf_x86_cc(t1) == 1) {
+            cc[0] = s1
+            return 6
+        }
+    }
+    return 0
+}
+
+// la condition contraire (OPPOSITE, OPPOSITE_A64)
+fn bf_opposite(p: ptr<P>, cc: u64, a64: u64) -> u64 {
+    var t: slice<u8> = text_of(p, cc)
+    var pairs: slice<u8> = "o,no,b,ae,e,ne,be,a,s,ns,p,np,l,ge,le,g,"
+    if (a64 == 1) {
+        pairs = "eq,ne,hs,lo,mi,pl,vs,vc,hi,ls,ge,lt,gt,le,"
+    }
+    var start: u64 = 0
+    var idx: u64 = 0
+    var prev: slice<u8> = pairs[0..0]
+    for (var j: u64 = 0; j < pairs.len; j += 1) {
+        if (pairs[j] == ',') {
+            var w: slice<u8> = pairs[start..j]
+            if ((idx & 1) == 1 && word_is(t, prev)) {
+                return word_ref(p, w)
+            }
+            if ((idx & 1) == 1 && word_is(t, w)) {
+                return word_ref(p, prev)
+            }
+            prev = w
+            idx += 1
+            start = j + 1
+        }
+    }
+    unsupported("boolflags : une condition sans contraire")
+    return cc
+}
+
+fn bf_copy(p: ptr<P>, n: u64) -> u64 {
+    return node(p, get(p, n, 0), get(p, n, 1), get(p, n, 2), get(p, n, 3), get(p, n, 4), get(p, n, 5), get(p, n, 6))
+}
+
+// l'instruction i avec la condition cc (_with) ; start : 1 cset, 2 csel, 3 b., 4 cmov, 5 set, 6 j
+fn bf_with(p: ptr<P>, i: u64, start: u64, cc: u64) -> u64 {
+    var out: u64 = bf_copy(p, i)
+    var src: slice<u8> = text_of(p, get(p, i, 3))
+    var cct: slice<u8> = text_of(p, cc)
+    if (start == 1 || start == 2) {
+        var ops: u64 = NIL                     // les opérandes, la dernière remplacée
+        var o: u64 = get(p, i, 4)
+        var oldlab: u64 = NONE
+        while (o != NIL) {
+            if (get(p, o, 7) == NIL) {
+                oldlab = get(p, o, 2)
+                ops = append(p, ops, node(p, O_LABEL, 0, cc, 0, 0, 0, 0))
+            } else {
+                ops = append(p, ops, bf_copy(p, o))
+            }
+            o = get(p, o, 7)
+        }
+        set(p, out, 4, ops)
+        var olt: slice<u8> = text_of(p, oldlab)
+        var keep: u64 = src.len
+        if (src.len >= olt.len) {
+            var endpart: slice<u8> = src[src.len - olt.len..src.len]
+            if (word_is(endpart, olt)) {
+                keep = src.len - olt.len
+            }
+        }
+        var head: slice<u8> = src[0..keep]
+        var m: u64 = mark(p)
+        put_str(p, head)
+        put_str(p, cct)
+        set(p, out, 3, since(p, m))
+        return out
+    }
+    var pre: slice<u8> = "j"
+    if (start == 3) {
+        pre = "b."
+    } else if (start == 4) {
+        pre = "cmov"
+    } else if (start == 5) {
+        pre = "set"
+    }
+    var mn: slice<u8> = text_of(p, get(p, i, 2))
+    var m2: u64 = mark(p)
+    put_str(p, pre)
+    put_str(p, cct)
+    var newmn: u64 = since(p, m2)
+    set(p, out, 2, newmn)
+    var rest: slice<u8> = src
+    if (bf_starts(src, mn)) {
+        rest = src[mn.len..src.len]
+    }
+    var m3: u64 = mark(p)
+    put_str(p, pre)
+    put_str(p, cct)
+    put_str(p, rest)
+    set(p, out, 3, since(p, m3))
+    return out
+}
+
+// r de xor r, r ou de mov r, 0 ; NONE sinon (_zeroed)
+fn bf_zeroed(b: ptr<BF>, i: u64) -> u64 {
+    var p: ptr<P> = b[0].p
+    var a: u64 = get(p, i, 4)
+    if (a == NIL) {
+        return NONE
+    }
+    var c2: u64 = get(p, a, 7)
+    if (c2 == NIL || get(p, c2, 7) != NIL) {
+        return NONE
+    }
+    if (mnemonic_is(p, i, "xor") && bf_gpr(b, a) == bf_gpr(b, c2)) {
+        return bf_gpr(b, a)
+    }
+    if (mnemonic_is(p, i, "mov") && get(p, c2, 0) == O_IMM && get(p, c2, 2) == 0) {
+        return bf_gpr(b, a)
+    }
+    return NONE
+}
+
+fn bf_has(v: ptr<Vec<u64>>, x: u64) -> bool {
+    var s: slice<u64> = vec_slice(u64, v)
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        if (s[j] == x) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// les lecteurs des drapeaux de la comparaison en at, tous pour == 0 ou != 0 ; vide sinon (readers)
+fn bf_readers(b: ptr<BF>, at: u64, out: ptr<Vec<u64>>) -> bool {
+    var p: ptr<P> = b[0].p
+    var k: u64 = at
+    var i: u64 = bf_instr(b, at)
+    while (i != NIL && !bf_dead(b, BF_FLAGS, k)) {
+        k += 1
+        i = bf_instr(b, k)
+        if (i == NIL || !bf_keeps(b, k)) {
+            return 0
+        }
+        if (bf_reads(b, BF_FLAGS, k)) {
+            var cc: [u64; 1]
+            var st: u64 = bf_cond(p, i, &cc[0])
+            if (st == 0) {
+                return 0
+            }
+            var ct: slice<u8> = text_of(p, cc[0])
+            if (!word_is(ct, "e") && !word_is(ct, "ne") && !word_is(ct, "eq")) {
+                return 0
+            }
+            bf_push(b, out, k)
+        }
+    }
+    return out[0].len > 0
+}
+
+// (le setcc / cset qui a donné sa valeur à reg, les movzx de reg après lui, les xor r, r entre) quand
+// les drapeaux qu'il a lus sont encore là en at (maker) ; rend la place du setcc, NONE sinon
+fn bf_maker(b: ptr<BF>, at: u64, reg: u64, ext: ptr<Vec<u64>>, zeros: ptr<Vec<u64>>) -> u64 {
+    var p: ptr<P> = b[0].p
+    var bit: u64 = bf_bit(b, reg)
+    for (var j: u64 = at; j > 0; j -= 1) {
+        var k: u64 = j - 1
+        var i: u64 = bf_instr(b, k)
+        if (i == NIL) {
+            return NONE
+        }
+        var mn: slice<u8> = text_of(p, get(p, i, 2))
+        if (bf_control(mn)) {
+            return NONE
+        }
+        if ((bf_starts(mn, "set") || word_is(mn, "cset")) && bf_gpr(b, get(p, i, 4)) == reg) {
+            if (bf_made(p, i) && !bf_changed(b, k)) {
+                return k
+            }
+            return NONE
+        }
+        if (bf_writes(b, bit, k)) {
+            var second: u64 = NIL
+            if (get(p, i, 4) != NIL) {
+                second = get(p, get(p, i, 4), 7)
+            }
+            if (!word_is(mn, "movzx") || bf_gpr(b, second) != reg || !bf_made(p, i)) {
+                return NONE
+            }
+            bf_push(b, ext, k)
+        } else if (!bf_keeps(b, k)) {
+            if (bf_zeroed(b, i) == NONE || !bf_made(p, i)) {
+                return NONE
+            }
+            if (!bf_changed(b, k)) {
+                bf_push(b, zeros, k)
+            }
+        }
+    }
+    return NONE
+}
+
+// le bool en made n'est lu par rien après at : retiré, avec sa mise à zéro, sauf si quelque chose
+// le lit avant (drop)
+fn bf_drop(b: ptr<BF>, made: u64, ext: ptr<Vec<u64>>, at: u64, reg: u64) {
+    var p: ptr<P> = b[0].p
+    var bit: u64 = bf_bit(b, reg)
+    for (var k: u64 = made + 1; k < at; k += 1) {
+        var i: u64 = bf_instr(b, k)
+        if (!bf_has(ext, k) && i != NIL && bf_reads(b, bit, k)) {
+            return
+        }
+    }
+    bf_set(b, made, NIL)
+    var es: slice<u64> = vec_slice(u64, ext)
+    for (var e: u64 = 0; e < es.len; e += 1) {
+        bf_set(b, es[e], NIL)
+    }
+    for (var j: u64 = made; j > 0; j -= 1) {
+        var k2: u64 = j - 1
+        var i2: u64 = bf_instr(b, k2)
+        if (i2 == NIL) {
+            return
+        }
+        var mn: slice<u8> = text_of(p, get(p, i2, 2))
+        if (bf_control(mn)) {
+            return
+        }
+        if (bf_zeroed(b, i2) == reg) {
+            if (bf_made(p, i2) && !bf_changed(b, k2) && (word_is(mn, "mov") || bf_dead(b, BF_FLAGS, k2))) {
+                bf_set(b, k2, NIL)
+            }
+            return
+        }
+        if (bf_reads(b, bit, k2) || bf_writes(b, bit, k2)) {
+            return
+        }
+    }
+}
+
+// la comparaison de reg avec 0 en at, retirée si reg est un bool que les drapeaux disent encore (reread)
+fn bf_reread(b: ptr<BF>, at: u64, reg: u64) {
+    var p: ptr<P> = b[0].p
+    if (reg == NONE) {
+        return
+    }
+    var test: u64 = bf_instr(b, at)
+    var readers: Vec<u64>
+    vec_init(u64, &readers)
+    if (mnemonic_is(p, test, "cbz") || mnemonic_is(p, test, "cbnz")) {
+        bf_push(b, &readers, at)
+    } else if (!bf_readers(b, at, &readers)) {
+        return
+    }
+    var ext: Vec<u64>
+    vec_init(u64, &ext)
+    var zeros: Vec<u64>
+    vec_init(u64, &zeros)
+    var made: u64 = bf_maker(b, at, reg, &ext, &zeros)
+    if (made == NONE || readers.len == 0) {
+        return
+    }
+    var rs: slice<u64> = vec_slice(u64, &readers)
+    for (var r: u64 = 0; r < rs.len; r += 1) {
+        if (!bf_made(p, vget(&b[0].ln, rs[r]))) {
+            return
+        }
+    }
+    var setter: u64 = bf_instr(b, made)
+    var cc: [u64; 1]
+    if (bf_cond(p, setter, &cc[0]) == 0) {
+        return
+    }
+    var a64: u64 = 0
+    if (mnemonic_is(p, setter, "cset")) {
+        a64 = 1
+    }
+    for (var r2: u64 = 0; r2 < rs.len; r2 += 1) {
+        var k: u64 = rs[r2]
+        var i: u64 = bf_instr(b, k)
+        if (mnemonic_is(p, i, "cbz") || mnemonic_is(p, i, "cbnz")) {
+            var to: u64 = cc[0]
+            if (mnemonic_is(p, i, "cbz")) {
+                to = bf_opposite(p, cc[0], 1)
+            }
+            var lab: u64 = get(p, i, 4)
+            var m: u64 = mark(p)
+            put_str(p, "b.")
+            put_ref(p, to)
+            var tmn: u64 = since(p, m)
+            var m2: u64 = mark(p)
+            put_ref(p, tmn)
+            put_str(p, " ")
+            put_ref(p, get(p, lab, 2))
+            var nw: u64 = bf_copy(p, i)
+            set(p, nw, 2, tmn)
+            set(p, nw, 3, since(p, m2))
+            var lc: u64 = bf_copy(p, lab)
+            set(p, nw, 4, lc)
+            bf_set(b, k, nw)
+            continue
+        }
+        var own: [u64; 1]
+        own[0] = NONE
+        var st: u64 = bf_cond(p, i, &own[0])
+        var want: u64 = NONE
+        var isne: u64 = 0
+        if (own[0] != NONE) {
+            var ot: slice<u8> = text_of(p, own[0])
+            if (word_is(ot, "ne")) {
+                isne = 1
+            }
+        }
+        if (isne == 1) {
+            want = cc[0]
+        } else {
+            want = bf_opposite(p, cc[0], a64)
+        }
+        bf_set(b, k, bf_with(p, i, st, want))
+    }
+    if (!bf_has(&readers, at)) {
+        bf_set(b, at, NIL)
+    }
+    var zs: slice<u64> = vec_slice(u64, &zeros)
+    for (var z: u64 = 0; z < zs.len; z += 1) {     // xor r, r écrit les drapeaux, mov non
+        var zi: u64 = bf_instr(b, zs[z])
+        var src: slice<u8> = text_of(p, get(p, zi, 3))
+        var comma: u64 = src.len
+        for (var q: u64 = 0; q < src.len; q += 1) {
+            if (src[q] == ',' && comma == src.len) {
+                comma = q
+            }
+        }
+        var name: slice<u8> = src[0..comma]
+        if (bf_starts(name, "xor")) {
+            name = name[3..name.len]
+        }
+        while (name.len > 0 && name[0] == ' ') {
+            name = name[1..name.len]
+        }
+        while (name.len > 0 && name[name.len - 1] == ' ') {
+            name = name[0..name.len - 1]
+        }
+        var m3: u64 = mark(p)
+        put_str(p, "mov ")
+        put_str(p, name)
+        put_str(p, ", 0")
+        var ztext: u64 = since(p, m3)
+        var zn: u64 = bf_copy(p, zi)
+        set(p, zn, 2, word_ref(p, "mov"))
+        set(p, zn, 3, ztext)
+        var z0: u64 = bf_copy(p, get(p, zi, 4))
+        set(p, z0, 7, imm_op(p, 0, 0))
+        set(p, zn, 4, z0)
+        bf_set(b, zs[z], zn)
+    }
+    if (bf_dead(b, bf_bit(b, reg), at)) {
+        bf_drop(b, made, &ext, at, reg)
+    }
+}
+
+// la liste a un setcc / cset engendré (_candidate)
+fn bf_candidate(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        if (instr_kind(p, k) && bf_origin(p, k)) {
+            var mn: slice<u8> = text_of(p, get(p, k, 2))
+            if (word_is(mn, "cset") || bf_starts(mn, "set")) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn bf_any(p: ptr<P>, head: u64) -> bool {
+    if (bf_candidate(p, head)) {
+        return 1
+    }
+    var k: u64 = head
+    while (k != NIL) {
+        if (get(p, k, 0) == I_LOOP && bf_any(p, get(p, k, 4))) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// un bloc : ses places dans items (dans l'ordre), run, puis la liste refaite
+fn bf_block(b: ptr<BF>, head: u64) -> u64 {
+    var p: ptr<P> = b[0].p
+    vec_init(u64, &b[0].ln)
+    vec_init(u64, &b[0].lf)
+    var its: slice<u64> = vec_slice(u64, &b[0].items)
+    var at: u64 = 0
+    var k: u64 = head
+    while (k != NIL) {
+        while (its[at] != k) {
+            at += 1
+        }
+        bf_push(b, &b[0].ln, k)
+        bf_push(b, &b[0].lf, at)
+        k = get(p, k, 7)
+    }
+    var n: u64 = bf_n(b)
+    for (var j: u64 = 0; j < n; j += 1) {     // run
+        var i: u64 = bf_instr(b, j)
+        if (i == NIL || bf_changed(b, j)) {
+            continue
+        }
+        var ops: u64 = get(p, i, 4)
+        if (mnemonic_is(p, i, "cmp") && ops != NIL && get(p, ops, 7) != NIL && get(p, get(p, ops, 7), 7) == NIL) {
+            var second: u64 = get(p, ops, 7)
+            if (get(p, second, 0) == O_IMM && get(p, second, 2) == 0) {
+                bf_reread(b, j, bf_gpr(b, ops))
+            }
+        } else if ((mnemonic_is(p, i, "cbz") || mnemonic_is(p, i, "cbnz")) && ops != NIL) {
+            bf_reread(b, j, bf_gpr(b, get(p, ops, 7)))
+        }
+    }
+    var out: u64 = NIL                         // result
+    var last: u64 = NIL
+    for (var j2: u64 = 0; j2 < n; j2 += 1) {
+        var x: u64 = vget(&b[0].ln, j2)
+        var nw: u64 = vget(&b[0].newn, vget(&b[0].lf, j2))
+        if (nw == NIL) {
+            continue
+        }
+        if (nw != NONE) {
+            x = nw
+        }
+        if (last == NIL) {
+            out = x
+        } else {
+            set(p, last, 7, x)
+        }
+        last = x
+    }
+    if (last != NIL) {
+        set(p, last, 7, NIL)
+    }
+    return out
+}
+
+// les listes (le corps, ceux des boucles), chacune refaite si elle a un setcc engendré
+fn bf_lists(b: ptr<BF>, head: u64) -> u64 {
+    var p: ptr<P> = b[0].p
+    var out: u64 = head
+    if (bf_candidate(p, head)) {
+        out = bf_block(b, head)
+    }
+    var k: u64 = out
+    while (k != NIL) {
+        if (get(p, k, 0) == I_LOOP) {
+            set(p, k, 4, bf_lists(b, get(p, k, 4)))
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// boolflags.reuse : le corps de la fonction, refait
+fn bool_flags(c: ptr<C>, head: u64, a64: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (!bf_any(p, head)) {
+        return head
+    }
+    var bf: BF
+    var b: ptr<BF> = &bf
+    b[0].p = p
+    b[0].m = c[0].m
+    b[0].a64 = a64
+    vec_init(u64, &b[0].items)
+    vec_init(u64, &b[0].rd)
+    vec_init(u64, &b[0].kl)
+    vec_init(u64, &b[0].wr)
+    vec_init(u64, &b[0].fw)
+    vec_init(u64, &b[0].after)
+    vec_init(u64, &b[0].s0)
+    vec_init(u64, &b[0].s1)
+    vec_init(u64, &b[0].sv)
+    vec_init(u64, &b[0].lost)
+    vec_init(u64, &b[0].newn)
+    b[0].results = bf_results(c, b)
+    bf_flatten(b, head)
+    bf_live(b)
+    return bf_lists(b, head)
+}
+
 // la vue d'un registre plus étroite que 32 bits, ou le registre lu comme valeur (folds._register_reads)
 fn reads_reg(p: ptr<P>, n: u64, r: u64) -> bool {
     var rd: u64 = reads_of(p, n)
@@ -13628,6 +15119,10 @@ const R_FLAGS = 48
 // la sémantique d'une mnémonique (isa.semantics), NONE si le modèle ne la connaît pas
 fn isa_sem(mn: slice<u8>) -> u64 {
     var t: slice<u8> = isa_table()
+    return isa_find(t, mn)
+}
+
+fn isa_find(t: slice<u8>, mn: slice<u8>) -> u64 {
     var j: u64 = 0
     while (j < t.len) {
         var e: u64 = j
@@ -14684,6 +16179,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         unsupported("plus de registre libre pour un résultat intermédiaire")
     }
     ir = fold_copies(p, ir)
+    ir = bool_flags(c, ir, 0)
     if (c[0].frame != 0) {
         ir = with_frame(c, ir)
     }
@@ -15500,6 +16996,16 @@ fn a_u64_name(c: ptr<C>, e: u64) -> u64 {
 
 fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    if (get(p, e, 0) == N_BINOP && is_cmp(p, e)) {   // un bool : cmp, puis cset
+        var rc: u64 = a_dest(c, dest)
+        var sgn: u64 = a_compare(c, e)
+        var cop: slice<u8> = text_of(p, get(p, e, 2))
+        var cc: slice<u8> = a_cc(cop, sgn, 0)
+        var cm: u64 = mark(p)
+        put_str(p, cc[2..cc.len])
+        a_emit2(c, "cset", reg_op(p, rc, 32), a_lab(c, since(p, cm)))
+        return a_val(rc, dest)
+    }
     if (get(p, e, 0) == N_ADDROF) {            // adrp pour sa page, add de :lo12:nom
         var ra: u64 = a_dest(c, dest)
         a_emit2(c, "adrp", a_reg(c, ra), a_lab(c, get(p, e, 2)))
@@ -17975,6 +19481,7 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         a_emit3(c, "add", a_reg(c, A_SP), a_reg(c, A_SP), a_imm(c, frame))
     }
     a_emit(c, "ret", NIL)
+    c[0].out = bool_flags(c, c[0].out, 1)
 }
 
 // les callee-saved par paires : stp x19, x20, [sp, #16]
