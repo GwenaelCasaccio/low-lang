@@ -303,6 +303,8 @@ struct C {
     cvt_at: u64             // le type retenu de la conversion en cours (0 : à calculer)
     itemps: u64             // les temporaires des adresses de l'instruction (index_temps), libérés à sa fin
     nsc: u64                // ... calculés une fois par instruction (scaled) : clé, échelle, terme
+    nmem: u64               // exprs.Lowerer.narrow : les accès étroits de l'instruction, une adresse
+    mems: [u64; 32]         // un seul type (le dernier écrit gagne, comme un dict clé s.Mem)
     sck: [u64; 16]
     scs: [u64; 16]
     scr: [u64; 16]
@@ -10721,7 +10723,7 @@ fn index_mem(c: ptr<C>, e: u64) -> u64 {
                 unsupported("views.globals_at : un indice variable")
             }
         }
-        return node(p, I_MEM, 0, G_RIP, NONE, word_ref(p, gt[1..gt.len]), k, narrow0)
+        return narrow_note(c, e, node(p, I_MEM, 0, G_RIP, NONE, word_ref(p, gt[1..gt.len]), k, narrow0))
     }
     var vs: [u64; 8]
     var cs: [u64; 8]
@@ -10762,7 +10764,103 @@ fn index_mem(c: ptr<C>, e: u64) -> u64 {
     if (int_bits(p, elem) < 64 && c[0].whole == 0) {
         narrow = elem
     }
-    return node(p, I_MEM, 0, base, idx, scale, k * stride + off, narrow)
+    return narrow_note(c, e, node(p, I_MEM, 0, base, idx, scale, k * stride + off, narrow))
+}
+
+// exprs.Lowerer.narrow, un dict clé s.Mem rempli par indexed sur toute l'expression avant d'en
+// écrire une instruction : u32@p[0] et p[0] (p: ptr<i32>) sont la même clé (dword [p]), le dernier
+// accès écrit donne son type aux deux ; m garde le type de ce dernier (narrow_pre l'a noté)
+fn narrow_note(c: ptr<C>, e: u64, m: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (get(p, m, 6) == NONE) {
+        return m
+    }
+    var j: u64 = c[0].nmem
+    while (j > 0) {
+        j -= 1
+        var o: u64 = c[0].mems[j]
+        if (o == e) {
+            return m                           // e lui-même, le dernier de sa clé
+        }
+        if (same_place(c, o, e)) {
+            set(p, m, 6, index_elem(c, o))
+            return m
+        }
+    }
+    return m
+}
+
+// exprs.Lowerer.indexed : les accès p[i] de e, dans son ordre (gauche, droite)
+fn narrow_pre(c: ptr<C>, e: u64) {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || e == NONE) {
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_BINOP) {
+        narrow_pre(c, get(p, e, 4))
+        narrow_pre(c, get(p, e, 5))
+    } else if (kd == N_CONVERT) {
+        narrow_pre(c, get(p, e, 4))
+    } else if (kd == N_INDEX && c[0].nmem < 32) {
+        c[0].mems[c[0].nmem] = e
+        c[0].nmem += 1
+    }
+}
+
+// deux accès a[i] au même s.Mem : même base, même indice affine, même déplacement, même taille
+fn same_place(c: ptr<C>, a: u64, b: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (!same_text(p, get(p, a, 2), get(p, b, 2))) {
+        return 0
+    }
+    var sa: u64 = 0
+    var oa: u64 = 0
+    var ea: u64 = index_place(c, a, &sa, &oa)
+    var sb: u64 = 0
+    var ob: u64 = 0
+    var eb: u64 = index_place(c, b, &sb, &ob)
+    if (int_bits(p, ea) != int_bits(p, eb)) {
+        return 0
+    }
+    var na: [u64; 8]
+    var ca: [u64; 8]
+    var nna: u64 = 0
+    var ka: u64 = 0
+    var nb: [u64; 8]
+    var cb: [u64; 8]
+    var nnb: u64 = 0
+    var kb: u64 = 0
+    if (!affine_of(p, get(p, a, 4), &na[0], &ca[0], &nna, &ka, 1)) {
+        return 0
+    }
+    if (!affine_of(p, get(p, b, 4), &nb[0], &cb[0], &nnb, &kb, 1)) {
+        return 0
+    }
+    if (ka * sa + oa != kb * sb + ob) {
+        return 0
+    }
+    for (var j: u64 = 0; j < nna; j += 1) {     // chaque nom de a : le même coefficient fois le pas dans b
+        if (ca[j] != 0 && !coef_in(p, na[j], ca[j] * sa, &nb[0], &cb[0], nnb, sb)) {
+            return 0
+        }
+    }
+    for (var j: u64 = 0; j < nnb; j += 1) {
+        if (cb[j] != 0 && !coef_in(p, nb[j], cb[j] * sb, &na[0], &ca[0], nna, sa)) {
+            return 0
+        }
+    }
+    return 1
+}
+
+fn coef_in(p: ptr<P>, name: u64, scaled: u64, ns: ptr<u64>, cs: ptr<u64>, n: u64, stride: u64) -> bool {
+    var total: u64 = 0
+    for (var j: u64 = 0; j < n; j += 1) {
+        if (same_text(p, ns[j], name)) {
+            total += cs[j] * stride
+        }
+    }
+    return total == scaled
 }
 
 // la clé d'un terme déjà calculé dans l'instruction (scaled), NONE sinon
@@ -10829,6 +10927,7 @@ fn release_index_temps(c: ptr<C>) {
     c[0].short = short
     c[0].itemps = 0
     c[0].nsc = 0
+    c[0].nmem = 0
 }
 
 // le registre d'une variable d'adresse : en mémoire, chargée d'abord dans un temporaire (in_register)
@@ -12799,6 +12898,11 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
     c[0].origin = stmt_text(p, st)
     var e: u64 = value
     var o: slice<u8> = text_of(p, op)
+    c[0].nmem = 0
+    if (o.len != 0 && is_kind(p, target, N_INDEX)) {
+        narrow_pre(c, target)                  // x op= v : indexed(BinOp(x, v))
+    }
+    narrow_pre(c, value)
     if (is_kind(p, value, N_ATOMIC)) {
         lower_atomic(c, target, o, value)
         section_mark(c, value)
@@ -14136,6 +14240,8 @@ fn lower_return(c: ptr<C>, st: u64) -> u64 {
         }
         c[0].xty = get(p, c[0].f, 3)
         x_check(c, value, c[0].xty)
+        c[0].nmem = 0
+        narrow_pre(c, value)                   // exprs.Lowerer.narrow : la clé s.Mem de toute l'expression
         var ready: u64 = unspill(c, x_indexed(c, value))  // ses adresses d'abord : un temporaire peut y prendre rax
         ready = unspill(c, x_indexed(c, ready))  // _load repasse indexed : u64(i64(r)) n'est plus que r
         var busy: u64 = 0
@@ -17953,6 +18059,7 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     c[0].lent = 0
     c[0].itemps = 0
     c[0].nsc = 0
+    c[0].nmem = 0
     c[0].tables = NIL
     c[0].thr_match = NONE
     c[0].if_count = 0
@@ -18384,6 +18491,7 @@ fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
     c[0].lent = 0
     c[0].itemps = 0
     c[0].nsc = 0
+    c[0].nmem = 0
     c[0].tables = NIL
     c[0].thr_match = NONE
     c[0].if_count = 0
