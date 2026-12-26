@@ -97,3 +97,45 @@ fn user(x: u64) -> u64 {
     }
     return 3
 }
+
+// les côtés que cmp ne prend pas (un élément u8 ou ptr, une constante de 64 bits, deux éléments,
+// x + 1) : rangés d'abord dans une variable __c (conditions.compared)
+fn a1(p: ptr<u8>, x: u64) -> u64 {
+    var b: bool = p[1] == x
+    if (b) {
+        return 1
+    }
+    return 0
+}
+
+fn a2(x: u64) -> u64 {
+    var b: bool = x < 0x123456789
+    if (b) {
+        return 1
+    }
+    return 0
+}
+
+fn a3(p: ptr<ptr<u64>>, q: ptr<u64>) -> u64 {
+    var b: bool = p[0] == q
+    if (b) {
+        return 1
+    }
+    return 0
+}
+
+fn a4(p: ptr<u64>, i: u64) -> u64 {
+    var b: bool = p[i] < p[1]
+    if (b) {
+        return 1
+    }
+    return 0
+}
+
+fn a5(x: u64, y: u64) -> u64 {
+    var b: bool = x + 1 < y
+    if (b) {
+        return 1
+    }
+    return 0
+}

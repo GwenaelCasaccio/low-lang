@@ -5815,6 +5815,75 @@ fn div_operand(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>
     return hoisted_name(p, h, x, kind, least, line, pre)
 }
 
+// une comparaison gardée dans un bool (kind bool) : ses côtés que cmp ne prend pas (un calcul, un
+// élément qui n'est pas u64 / i64, le gauche de deux éléments, une constante hors d'un imm32, un
+// flottant) rangés d'abord dans une variable (conditions._Hoister.compared)
+fn bool_compared(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
+    if (kind == NONE || kind == NIL || e == NIL || !is_kind(p, e, N_BINOP) || !is_cmp(p, e)) {
+        return e
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (!word_is(kt, "bool")) {
+        return e
+    }
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    var element: u64 = 0
+    if (is_kind(p, lhs, N_INDEX) && is_kind(p, rhs, N_INDEX)) {
+        element = 1
+    }
+    var l2: u64 = compared_side(p, h, lhs, rhs, element, line, pre)
+    var r2: u64 = compared_side(p, h, rhs, lhs, 0, line, pre)
+    return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l2, r2, get(p, e, 6))
+}
+
+fn compared_side(p: ptr<P>, h: ptr<H>, side: u64, other: u64, left_of_two: u64, line: u64, pre: ptr<u64>) -> u64 {
+    var held: u64 = kind_of_field(p, h, side)
+    if (held == NONE && !is_kind(p, other, N_IMM) && !is_kind(p, other, N_FLOAT)) {
+        held = kind_of_field(p, h, other)
+    }
+    var simple: u64 = 0
+    if (is_kind(p, side, N_NAME) || is_kind(p, side, N_IMM)) {
+        simple = 1
+    }
+    if (is_kind(p, side, N_IMM) && !fits32(p, side)) {
+        var high: u64 = 0                      // HIGH : un imm32 négatif, étendu de son signe
+        if (get(p, side, 3) == 0 && get(p, side, 2) >= 0xFFFFFFFF80000000) {
+            high = 1
+        }
+        if (high == 0) {
+            simple = 0
+            held = kind_of_field(p, h, other)
+        }
+    }
+    if (is_kind(p, side, N_INDEX)) {
+        simple = 0
+        if (held != NONE && held != NIL && left_of_two == 0) {
+            var ht: slice<u8> = text_of(p, held)
+            if (word_is(ht, "u64") || word_is(ht, "i64")) {
+                simple = 1
+            }
+        }
+    }
+    if (is_kind(p, side, N_FLOAT)) {
+        simple = 0
+        held = kind_of_field(p, h, other)
+        if (held == NONE) {
+            held = word_ref(p, "f64")
+        }
+    }
+    if (simple == 1) {
+        return side
+    }
+    if (is_kind(p, side, N_BINOP) && is_cmp(p, side)) {
+        unsupported("une comparaison d'une comparaison (conditions.named : un bool)")
+    }
+    if (held == NONE || held == NIL) {
+        held = word_ref(p, "u64")
+    }
+    return hoisted_name(p, h, side, held, NONE, line, pre)
+}
+
 // un côté de comparaison : ses appels et divisions avant, côté par côté (split)
 fn split(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
     var kd: u64 = get(p, e, 0)
@@ -6003,12 +6072,19 @@ fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
                 if (is_kind(p, target, N_NAME) || is_kind(p, target, N_INDEX)) {
                     held = kind_of_field(p, h, target)   // une chaîne : Kinds.of n'en sait rien
                 }
-                set(p, k, 5, hoist_expr(p, h, get(p, k, 5), line, top, held, &pre))
+                var hv: u64 = hoist_expr(p, h, get(p, k, 5), line, top, held, &pre)
+                var ck: u64 = held
+                if (op.len != 0) {
+                    ck = NONE
+                }
+                set(p, k, 5, bool_compared(p, h, hv, ck, line, &pre))
             }
         } else if (kd == N_VARDECL && get(p, k, 4) != NIL) {
-            set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, get(p, k, 3), &pre))
+            var dv: u64 = hoist_expr(p, h, get(p, k, 4), line, 1, get(p, k, 3), &pre)
+            set(p, k, 4, bool_compared(p, h, dv, get(p, k, 3), line, &pre))
         } else if (kd == N_RETURN && get(p, k, 4) != NIL) {
-            set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, h[0].ret, &pre))
+            var rv: u64 = hoist_expr(p, h, get(p, k, 4), line, 1, h[0].ret, &pre)
+            set(p, k, 4, bool_compared(p, h, rv, h[0].ret, line, &pre))
         } else if (kd == N_CALLSTMT) {
             set(p, k, 4, hoist_expr(p, h, get(p, k, 4), line, 1, NONE, &pre))
         }
@@ -8467,10 +8543,49 @@ fn x_normalize(c: ptr<C>, ty: u64, t: u64, force: u64) {
     }
 }
 
+// les côtés d'une comparaison gardée dans un bool, tels que conditions.compared les laisse : une
+// variable, une constante imm32, un élément u64 / i64 (pas les deux à gauche) ; un autre côté,
+// Python le range d'abord dans une variable (pas encore ici : refusé), sur les deux cibles
+fn cmp_simple(c: ptr<C>, e: u64) {
+    var p: ptr<P> = c[0].p
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    var both: u64 = 0
+    if (is_kind(p, lhs, N_INDEX) && is_kind(p, rhs, N_INDEX)) {
+        both = 1
+    }
+    for (var k: u64 = 0; k < 2; k += 1) {
+        var o: u64 = lhs
+        if (k == 1) {
+            o = rhs
+        }
+        if (is_kind(p, o, N_NAME)) {
+            if (int_bits(p, c[0].vkind[var_of(c, o)]) == 0) {
+                unsupported("une comparaison qui n'est pas entre entiers (float_setcc : pas encore)")
+            }
+        } else if (is_kind(p, o, N_IMM)) {
+            if (!fits32(p, o)) {
+                unsupported("une comparaison à une constante hors d'un imm32 (conditions.compared : rangée d'abord)")
+            }
+        } else if (is_kind(p, o, N_INDEX)) {
+            var et: slice<u8> = text_of(p, index_elem(c, o))
+            if ((!word_is(et, "u64") && !word_is(et, "i64")) || (both == 1 && k == 0)) {
+                unsupported("une comparaison sur un élément que conditions.compared range d'abord")
+            }
+        } else {
+            unsupported("une comparaison d'un côté calculé (conditions.compared : rangé d'abord)")
+        }
+    }
+    if (is_kind(p, lhs, N_IMM) && is_kind(p, rhs, N_IMM)) {
+        unsupported("une comparaison de deux constantes")
+    }
+}
+
 // b = x < y (exprs.Lowerer.check_compare_int) : des variables entières ou des constantes, ou un
 // élément de 64 bits ; signée si l'un l'est
 fn x_check_compare(c: ptr<C>, e: u64) {
     var p: ptr<P> = c[0].p
+    cmp_simple(c, e)
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
     var memory: u64 = 0
@@ -16997,6 +17112,7 @@ fn a_u64_name(c: ptr<C>, e: u64) -> u64 {
 fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
     if (get(p, e, 0) == N_BINOP && is_cmp(p, e)) {   // un bool : cmp, puis cset
+        cmp_simple(c, e)
         var rc: u64 = a_dest(c, dest)
         var sgn: u64 = a_compare(c, e)
         var cop: slice<u8> = text_of(p, get(p, e, 2))
