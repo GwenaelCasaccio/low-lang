@@ -16989,6 +16989,447 @@ fn sf_call(p: ptr<P>, m: ptr<M>, k: u64) -> bool {
     return 0
 }
 
+// le nom avant le premier point vaut t (unsafes._written : x.split(".")[0])
+fn sf_head_is(p: ptr<P>, name: u64, t: slice<u8>) -> bool {
+    var w: slice<u8> = text_of(p, name)
+    var n: u64 = 0
+    while (n < w.len && w[n] != '.') {
+        n += 1
+    }
+    if (n != t.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        if (w[j] != t[j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// un nom de la liste ops (N_NAME) dont la tête vaut t
+fn sf_names_head(p: ptr<P>, ops: u64, t: slice<u8>) -> bool {
+    var o: u64 = ops
+    while (o != NIL && o != NONE) {
+        if (is_kind(p, o, N_NAME) && sf_head_is(p, get(p, o, 2), t)) {
+            return 1
+        }
+        o = get(p, o, 7)
+    }
+    return 0
+}
+
+// t peut-il changer dans e (unsafes._written : affectation, instruction, &t, for, réduction) ;
+// un nœud que ce parcours ne connaît pas : oui, prudent
+fn sf_written(p: ptr<P>, e: u64, t: slice<u8>, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME) && sf_head_is(p, get(p, get(p, k, 4), 2), t)) {
+            return 1
+        }
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_VALUES) && sf_names_head(p, get(p, get(p, k, 4), 4), t)) {
+            return 1
+        }
+        if (kd == N_INSTR && sf_names_head(p, get(p, k, 4), t)) {
+            return 1
+        }
+        if (kd == N_REF && is_kind(p, get(p, k, 4), N_NAME) && sf_head_is(p, get(p, get(p, k, 4), 2), t)) {
+            return 1
+        }
+        if (kd == N_FOREACH && get(p, k, 2) != NONE && sf_head_is(p, get(p, k, 2), t)) {
+            return 1
+        }
+        if (kd == N_RED && (sf_head_is(p, get(p, k, 2), t) || sf_head_is(p, get(p, k, 3), t))) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            } else if (kd != N_MODE && kd != N_LABEL && kd != N_GOTO) {
+                return 1
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (sf_written(p, get(p, k, fd), t, 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (sf_written(p, get(p, k, fd), t, 1)) {
+                    return 1
+                }
+            }
+        }
+        if (kd == N_MATCH && sf_written(p, get(p, k, 5), t, 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// les déclarations de t dans e : leur nombre, la dernière (pointers._declared) ; un nœud inconnu : 99
+fn sf_decls(p: ptr<P>, e: u64, t: u64, chain: u64, last: ptr<u64>, n: ptr<u64>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), t)) {
+            last[0] = k
+            n[0] += 1
+        }
+        if (kd == N_CLET && same_text(p, get(p, k, 2), t)) {
+            n[0] += 99
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            } else if (kd != N_MODE && kd != N_LABEL && kd != N_GOTO && kd != N_CLET) {
+                n[0] += 99
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                sf_decls(p, get(p, k, fd), t, 0, last, n)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                sf_decls(p, get(p, k, fd), t, 1, last, n)
+            }
+        }
+        if (kd == N_MATCH) {
+            sf_decls(p, get(p, k, 5), t, 1, last, n)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// le type sûr de t : un paramètre jamais redéclaré, ou une seule déclaration ; NONE sinon
+fn sf_kind(p: ptr<P>, f: u64, t: u64) -> u64 {
+    var last: u64 = NIL
+    var n: u64 = 0
+    sf_decls(p, get(p, f, 5), t, 1, &last, &n)
+    var prm: u64 = vw_param(p, f, t)
+    var kind: u64 = NONE
+    if (prm != NIL && n == 0 && get(p, prm, 5) == 0) {
+        kind = get(p, prm, 3)
+    } else if (prm == NIL && n == 1) {
+        kind = get(p, last, 3)
+    }
+    if (kind == NIL || kt_starts(p, kind, "mut ")) {
+        return NONE
+    }
+    return kind
+}
+
+// T d'une variable slice<T> (unsafes._slice) : son texte, NONE sinon
+fn sf_slice_elem(p: ptr<P>, f: u64, a: u64) -> u64 {
+    var kind: u64 = sf_kind(p, f, a)
+    if (!kt_starts(p, kind, "slice<")) {
+        return NONE
+    }
+    var w: slice<u8> = text_of(p, kind)
+    if (w[w.len - 1] != '>') {
+        return NONE
+    }
+    var end: u64 = 6
+    while (end < w.len - 1 && w[end] != ',') {
+        end += 1
+    }
+    var lo: u64 = 6
+    while (lo < end && w[lo] == ' ') {
+        lo += 1
+    }
+    while (end > lo && w[end - 1] == ' ') {
+        end -= 1
+    }
+    return word_ref(p, w[lo..end])
+}
+
+// "a.ptr" : a, sinon NONE
+fn sf_ptr_of(p: ptr<P>, name: u64) -> u64 {
+    var w: slice<u8> = text_of(p, name)
+    if (w.len < 5 || w[w.len - 4] != '.' || w[w.len - 3] != 'p' || w[w.len - 2] != 't' || w[w.len - 1] != 'r') {
+        return NONE
+    }
+    return word_ref(p, w[0..w.len - 4])
+}
+
+// noms, constantes, + - * (unsafes._pure)
+fn sf_pure(p: ptr<P>, k: u64) -> bool {
+    if (is_kind(p, k, N_NAME) || is_kind(p, k, N_IMM)) {
+        return 1
+    }
+    if (is_kind(p, k, N_BINOP) && (op_is(p, k, "+") || op_is(p, k, "-") || op_is(p, k, "*"))) {
+        return sf_pure(p, get(p, k, 4)) && sf_pure(p, get(p, k, 5))
+    }
+    return 0
+}
+
+// un nom de k (sa tête) écrit dans le corps
+fn sf_any_written(p: ptr<P>, f: u64, k: u64) -> bool {
+    if (is_kind(p, k, N_NAME)) {
+        var w: slice<u8> = text_of(p, get(p, k, 2))
+        var n: u64 = 0
+        while (n < w.len && w[n] != '.') {
+            n += 1
+        }
+        return sf_written(p, get(p, f, 5), w[0..n], 1)
+    }
+    if (is_kind(p, k, N_BINOP)) {
+        return sf_any_written(p, f, get(p, k, 4)) || sf_any_written(p, f, get(p, k, 5))
+    }
+    return 0
+}
+
+// &a[k], &a.ptr[k], a.ptr, a une slice jamais écrite, k pur et ses noms jamais écrits (unsafes.origin) :
+// le T de a, NONE sinon
+fn sf_origin(p: ptr<P>, f: u64, e: u64) -> u64 {
+    var a: u64 = NONE
+    if (is_kind(p, e, N_NAME)) {
+        a = sf_ptr_of(p, get(p, e, 2))
+    } else if (is_kind(p, e, N_REF) && is_kind(p, get(p, e, 4), N_INDEX)) {
+        var ix: u64 = get(p, e, 4)
+        if (get(p, ix, 3) != NONE || !sf_pure(p, get(p, ix, 4)) || sf_any_written(p, f, get(p, ix, 4))) {
+            return NONE
+        }
+        a = sf_ptr_of(p, get(p, ix, 2))
+        if (a == NONE) {
+            a = get(p, ix, 2)
+        }
+    }
+    if (a == NONE) {
+        return NONE
+    }
+    var at: slice<u8> = text_of(p, a)
+    if (sf_written(p, get(p, f, 5), at, 1)) {
+        return NONE
+    }
+    return sf_slice_elem(p, f, a)
+}
+
+// les noms de n (leur tête) écrits dans le corps ; une autre forme que nom, constante, opération : oui
+fn sf_names_written(p: ptr<P>, f: u64, n: u64) -> bool {
+    if (is_kind(p, n, N_IMM)) {
+        return 0
+    }
+    if (is_kind(p, n, N_NAME)) {
+        return sf_any_written(p, f, n)
+    }
+    if (is_kind(p, n, N_BINOP)) {
+        return sf_names_written(p, f, get(p, n, 4)) || sf_names_written(p, f, get(p, n, 5))
+    }
+    return 1
+}
+
+// p: ptr<T> { p.len >= n }, p et les noms de n jamais écrits (slices.contracted, unsafes._origins) :
+// p vient de p.block
+fn sf_contracted(p: ptr<P>, f: u64, prm: u64) -> bool {
+    var c: u64 = get(p, prm, 6)
+    if (c == NIL || c == 0 || get(p, c, 7) != NIL || !is_kind(p, c, N_COND) || get(p, prm, 5) != 0 || !kt_starts(p, get(p, prm, 3), "ptr<")) {
+        return 0
+    }
+    var lm: u64 = mark(p)
+    put_ref(p, get(p, prm, 2))
+    put_str(p, ".len")
+    var plen: u64 = since(p, lm)
+    var n: u64 = NONE
+    if (op_is(p, c, ">=") && is_kind(p, get(p, c, 4), N_NAME) && same_text(p, get(p, get(p, c, 4), 2), plen)) {
+        n = get(p, c, 5)
+    } else if (op_is(p, c, "<=") && is_kind(p, get(p, c, 5), N_NAME) && same_text(p, get(p, get(p, c, 5), 2), plen)) {
+        n = get(p, c, 4)
+    }
+    if (n == NONE) {
+        return 0
+    }
+    var pt: slice<u8> = text_of(p, get(p, prm, 2))
+    return !sf_written(p, get(p, f, 5), pt, 1) && !sf_names_written(p, f, n)
+}
+
+// p vient d'une slice (unsafes.root) : a.ptr, ou var p: ptr<T> = &a[k] jamais écrite
+fn sf_root(p: ptr<P>, f: u64, base: u64) -> bool {
+    var a: u64 = sf_ptr_of(p, base)
+    if (a != NONE) {
+        return sf_slice_elem(p, f, a) != NONE
+    }
+    if (vw_param(p, f, base) != NIL) {
+        return sf_contracted(p, f, vw_param(p, f, base))
+    }
+    var last: u64 = NIL
+    var n: u64 = 0
+    sf_decls(p, get(p, f, 5), base, 1, &last, &n)
+    if (n != 1 || get(p, last, 4) == NIL || !kt_starts(p, get(p, last, 3), "ptr<")) {
+        return 0
+    }
+    var bt: slice<u8> = text_of(p, base)
+    if (sf_written(p, get(p, f, 5), bt, 1)) {
+        return 0
+    }
+    var elem: u64 = sf_origin(p, f, get(p, last, 4))
+    if (elem == NONE) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, get(p, last, 3))
+    var et: slice<u8> = text_of(p, elem)
+    if (kt.len != et.len + 5 || kt[kt.len - 1] != '>') {
+        return 0
+    }
+    for (var j: u64 = 0; j < et.len; j += 1) {
+        if (kt[4 + j] != et[j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// t sûrement pas un ptr<...> : son type connu en est un autre (unsafes._Raw.pointer)
+fn sf_not_ptr(p: ptr<P>, f: u64, t: u64) -> bool {
+    if (sf_ptr_of(p, t) != NONE) {
+        return 0
+    }
+    var kind: u64 = sf_kind(p, f, t)
+    return kind != NONE && !kt_starts(p, kind, "ptr<")
+}
+
+// e déjà une adresse (unsafes._Raw.address) : &x, une chaîne, une variable ptr, slice, tableau, ?ptr
+fn sf_address(p: ptr<P>, f: u64, e: u64) -> bool {
+    if (is_kind(p, e, N_REF) || is_kind(p, e, N_STR)) {
+        return 1
+    }
+    var kind: u64 = NONE
+    if (is_kind(p, e, N_INDEX) && get(p, e, 3) != NONE && !is_view(p, e)) {   // m[0].slots : le type du champ
+        var bk: u64 = sf_kind(p, f, get(p, e, 2))
+        if (!kt_starts(p, bk, "ptr<")) {
+            return 0
+        }
+        var st: u64 = struct_named(p, ptr_elem(p, bk))
+        if (st == NONE) {
+            return 0
+        }
+        var off: u64 = 0
+        kind = field_of(p, st, get(p, e, 3), &off)
+        if (kind == NONE) {
+            return 0
+        }
+        var fk: slice<u8> = text_of(p, kind)
+        return word_is(fk, "ptr") || kt_starts(p, kind, "ptr<") || kt_starts(p, kind, "slice<") || kt_starts(p, kind, "[") || kt_starts(p, kind, "?ptr")
+    }
+    if (!is_kind(p, e, N_NAME)) {
+        return 0
+    }
+    if (sf_ptr_of(p, get(p, e, 2)) != NONE) {
+        return sf_slice_elem(p, f, sf_ptr_of(p, get(p, e, 2))) != NONE
+    }
+    kind = sf_kind(p, f, get(p, e, 2))
+    if (kind == NONE) {
+        return 0
+    }
+    var w: slice<u8> = text_of(p, kind)
+    return word_is(w, "ptr") || kt_starts(p, kind, "ptr<") || kt_starts(p, kind, "slice<") || kt_starts(p, kind, "[") || kt_starts(p, kind, "?ptr")
+}
+
+// la taille d'un type entier par son nom, 0 sinon
+fn sf_int_size(p: ptr<P>, w: slice<u8>) -> u64 {
+    if (word_is(w, "u8") || word_is(w, "i8")) {
+        return 1
+    }
+    if (word_is(w, "u16") || word_is(w, "i16")) {
+        return 2
+    }
+    if (word_is(w, "u32") || word_is(w, "i32")) {
+        return 4
+    }
+    if (word_is(w, "u64") || word_is(w, "i64")) {
+        return 8
+    }
+    return 0
+}
+
+// ptr<U>(q), q un ptr<T>, U plus large que T ou de taille inconnue (unsafes._Raw.widened) ; prudent :
+// 1 quand ce n'est pas sûr
+fn sf_widened(p: ptr<P>, f: u64, kind: u64, arg: u64) -> bool {
+    var kw: slice<u8> = text_of(p, kind)
+    if (!kt_starts(p, kind, "ptr<") || kw[kw.len - 1] != '>') {
+        return 0                               // ptr, ?ptr : pas un ptr<U>
+    }
+    var nw: u64 = sf_int_size(p, kw[4..kw.len - 1])
+    if (nw == 1) {
+        return 0                               // des octets : jamais au-delà
+    }
+    if (is_kind(p, arg, N_STR)) {
+        return 1
+    }
+    if (!is_kind(p, arg, N_NAME)) {
+        return 1
+    }
+    var were: u64 = NONE
+    if (sf_ptr_of(p, get(p, arg, 2)) != NONE) {
+        var el: u64 = sf_slice_elem(p, f, sf_ptr_of(p, get(p, arg, 2)))
+        if (el == NONE) {
+            return 1
+        }
+        var em: u64 = mark(p)
+        put_str(p, "ptr<")
+        put_ref(p, el)
+        put_byte(p, '>')
+        were = since(p, em)
+    } else {
+        were = sf_kind(p, f, get(p, arg, 2))
+    }
+    if (were == NONE) {
+        return 1
+    }
+    var ww: slice<u8> = text_of(p, were)
+    if (!kt_starts(p, were, "ptr<") || ww[ww.len - 1] != '>') {
+        return 0                               // une slice, un tableau : pas un ptr<T>
+    }
+    if (same_text(p, kind, were)) {
+        return 0
+    }
+    var ow: u64 = sf_int_size(p, ww[4..ww.len - 1])
+    return nw == 0 || ow == 0 || nw > ow
+}
+
+// slice(q, n) sûrement pas brut : q vient d'une slice, ou q n'est pas un ptr<T> pour pointers._Checker
+// (s[0].v.data : un champ à points, inconnu) ; seulement slice(), pas une fonction @unsafe
+fn sf_plain_slice(p: ptr<P>, f: u64, k: u64) -> bool {
+    var name: slice<u8> = text_of(p, get(p, k, 2))
+    var q: u64 = get(p, k, 4)
+    if (!word_is(name, "slice") || q == NIL || get(p, q, 7) == NIL || get(p, get(p, q, 7), 7) != NIL) {
+        return 0
+    }
+    if (sf_origin(p, f, q) != NONE) {
+        return 1
+    }
+    if (is_kind(p, q, N_NAME) && sf_root(p, f, get(p, q, 2)) && sf_ptr_of(p, get(p, q, 2)) == NONE) {
+        return 1                               // un nom des origins
+    }
+    if (is_kind(p, q, N_REF) && is_kind(p, get(p, q, 4), N_INDEX) && sf_ptr_of(p, get(p, get(p, q, 4), 2)) == NONE && sf_root(p, f, get(p, get(p, q, 4), 2))) {
+        return 1                               // &p[k], p des origins
+    }
+    if (is_kind(p, q, N_INDEX) && get(p, q, 3) != NONE) {
+        var fw: slice<u8> = text_of(p, get(p, q, 3))
+        for (var j: u64 = 0; j < fw.len; j += 1) {
+            if (fw[j] == '.') {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
 // une opération qui pourrait être brute (unsafes._Raw), hors de unsafe
 fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
     var k: u64 = e
@@ -17005,14 +17446,26 @@ fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         if (kd == N_INDEX && (imm_is(p, get(p, k, 4), 0) || is_view(p, k) || !sf_ptr_name(p, f, get(p, k, 2)))) {
             raw = 0                            // p[0], a[i] d'un tableau : jamais brut (unsafes._zero, pointer)
         }
+        if ((kd == N_INDEX || kd == N_RANGE) && sf_root(p, f, get(p, k, 2))) {
+            raw = 0                            // p = &a[k], a.ptr : p[i] est a[k + i] (unsafes.root)
+        }
+        if (kd == N_RANGE && sf_not_ptr(p, f, get(p, k, 2))) {
+            raw = 0                            // t[..n] d'un tableau, d'une slice : pas un pointeur
+        }
         if (kd == N_CHAINED && imm_is(p, get(p, k, 5), 0)) {
             raw = 0
         }
         if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
             raw = 1
+            if (imm_is(p, get(p, k, 4), 0) || (sf_address(p, f, get(p, k, 4)) && !sf_widened(p, f, get(p, k, 2), get(p, k, 4)))) {
+                raw = 0                        // ptr<T>(0), ptr<u8>(q) d'une adresse : pas une adresse neuve
+            }
         }
         if (kd == N_FNCALL && sf_call(p, m, k)) {
             raw = 1
+            if (sf_plain_slice(p, f, k)) {
+                raw = 0                        // slice(&a[k], n), slice(s[0].v.data, n) : longueur connue, ou pas un ptr<T>
+            }
         }
         if (raw == 1 && !sf_inside(p, f, at)) {
             return 1

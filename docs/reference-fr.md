@@ -8597,7 +8597,13 @@ tableaux const `.LstrN` (`comptime._literals`), même dans les fonctions jamais 
 lue par une fonction abaissée reste refusée. Sous `@safety(ptr)`, seuls comptent comme bruts les
 appels que `unsafes.py` compte : `slice(p, n)`, une fonction `@unsafe`, une fonction dont un
 paramètre `ptr` porte un contrat ; `p[0]`, `a[i]` d'un tableau (local ou global) et `&x` ne sont
-pas bruts, `p[i]` d'un pointeur l'est.
+pas bruts, `p[i]` d'un pointeur l'est. Ne sont pas bruts non plus, comme pour `unsafes._Raw` :
+`ptr<T>(0)` ; `ptr<U>(q)` quand `q` est déjà une adresse (variable `ptr`, `slice`, tableau, `&x`, champ
+pointeur `b[0].data`) et que `U` n'est pas plus large que `T` (`ptr<u8>(q)` jamais) ; `p[i]`, `t[a..b]`
+d'un pointeur d'origine connue (`p: ptr<T> { p.len >= n }`, `var p: ptr<T> = &a[k]` ou `a.ptr`, `a`
+une slice, jamais réécrits) ; `slice(q, n)` d'une telle origine ou d'un champ à points
+(`s[0].v.data`, que `pointers._Checker` ne type pas) ; `t[..n]` d'un tableau ou d'une slice. Le
+reste, une opération que Python compterait peut-être, garde le refus.
 Un tableau global lu par une fonction lui donne un pointeur du même nom, posé à l'entrée
 (`comptime._with_globals` : `lea G, [G]`, `adrp` + `add :lo12:G` sur aarch64) ; `G` donné à une
 fonction, son adresse dans le registre de l'argument ; `&G`, le pointeur ; une chaîne, l'adresse de
