@@ -8488,6 +8488,14 @@ génériques. Refusés, dans une fonction atteinte seulement : un paramètre com
 interface, un nombre ou une fonction (`comptime f: fn(T) -> bool`), une slice donnée pour `ptr<T>, u64`,
 `max(T, xs)`, `T.f(...)`, `@copy` dans le corps d'une générique, une instruction que sa copie ne connaît
 pas encore.
+`@inline` et `inline f(x)` (`inline.py`) : après le hoisting, avant `views.fold`, chaque appel devient
+une copie du corps, ses paramètres et ses variables renommés (`add3.1.x`), chaque `return e` une
+affectation, le reste du corps dans la branche qui ne sort pas ; `return f(a)` d'un corps à un seul
+`return` rend sa valeur telle quelle, ailleurs une variable à lui (`add3.r.3`) ; un compte de décalage
+constant (`rotl(x, 7)`) écrit dans la copie. `noinline f(x)` reste un appel, montré avec son mode.
+Refusés : un `return` qui demanderait un saut à la fin de la copie (dans une boucle, un `match`), une
+fonction écrite en instructions, `return tail`, plusieurs résultats, un mode `@overflow` ou `@opt` dans
+le corps copié, une récursion.
 Des éléments pointeurs (`n[0].next`, `q[2]` d'un `ptr<ptr<u8>>`) lus et écrits comme des entiers de
 64 bits. `p[i].next[j].x` : le pointeur de chaque maillon chargé d'abord dans sa variable
 (`var __c12_0: ptr<Node> = p[i].next`, `_Hoister.chain`), dans une expression, un test (calculé avant,

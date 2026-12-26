@@ -181,6 +181,7 @@ struct MX {
     scalls: [u64; 256]      // les fonctions qu'elle appelle (N_PAIR a nom, c suivant) ; NONE : par un registre
     sneed: [u64; 256]       // stacks.needs : NONE pas encore, NONE - 1 en cours
     alias: [u64; 256]       // aarch64 : views.aliases de la fonction (N_PAIR a nom, b racine, c suivant), NIL
+    sraw: [u64; 256]        // 1 : écrite en instructions (prepare s'arrête là)
     finst: [u64; 256]       // instance="sum(T = u32)" (generics), ou NONE
 }
 
@@ -5856,8 +5857,8 @@ fn check_calls(p: ptr<P>, st: u64) {
     var kd: u64 = get(p, st, 0)
     var call: u64 = call_of(p, st)
     if (call != NIL) {
-        if (get(p, call, 3) != 0) {            // tail, inline (inline.py copie le corps), noinline
-            unsupported("un appel tail, inline ou noinline")
+        if (il_mode(p, call) == 3) {           // tail (tailcall.py) ; inline, noinline : inline.py
+            unsupported("un appel tail")
         }
         var a: u64 = get(p, call, 4)
         while (a != NIL) {
@@ -8518,6 +8519,10 @@ fn put_expr(p: ptr<P>, e: u64) {
         return
     }
     if (kd == N_FNCALL) {
+        if (get(p, e, 3) != 0 && get(p, e, 3) != NONE) {   // noinline f(x) : le mode d'abord (FnCall.__str__)
+            put_ref(p, get(p, e, 3))
+            put_byte(p, ' ')
+        }
         put_ref(p, get(p, e, 2))
         put_byte(p, '(')
         var a: u64 = get(p, e, 4)
@@ -14992,6 +14997,9 @@ fn collect(c: ptr<C>, head: u64) {
 // @unsafe, @trusted, unsafe { } : rien dans l'IR (unsafes.py ne fait que les compter), sans @safety
 fn plain_attrs(p: ptr<P>, a: u64) -> bool {
     var flags: u64 = get(p, a, 5)
+    if ((flags & F_INLINE) != 0) {             // @inline : inline.py copie ses appels
+        flags = flags - F_INLINE
+    }
     if ((flags & F_UNSAFE) != 0) {
         flags = flags - F_UNSAFE
     }
@@ -17322,6 +17330,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     }
     if (raw_fn(p, f, body)) {                  // écrite : ni types, ni hoisting
         set(p, f, 5, body)
+        m[0].x[0].sraw[j] = 1
         return
     }
     var hs: H
@@ -17343,8 +17352,19 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     kinds_collect(p, &hs, body)
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
-    var als: u64 = NIL                          // aarch64, views.aliases : d -> root, sans déclaration
     safety_check(p, m, f)                       // unsafes.warnings : avant views.fold (sema, puis l'abaissement)
+    set(p, f, 5, body)
+    m[0].x[0].sraw[j] = 0                       // la suite après inline.py (prepare_views)
+}
+
+// views.fold, après inline.py (sema.front, puis l'abaissement)
+fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
+    if (m[0].x[0].sraw[j] == 1) {
+        return
+    }
+    var f: u64 = m[0].fnode[j]
+    var body: u64 = get(p, f, 5)
+    var als: u64 = NIL                          // aarch64, views.aliases : d -> root, sans déclaration
     body = fold_views(p, f, body, m[0].a64)    // views.fold
     vw_scan(p, f, body, body, 1, m[0].a64, &als)  // ce que fold n'a pas décidé : refusé
     m[0].x[0].alias[j] = als
@@ -17352,6 +17372,934 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
         body = vw_undeclared(p, body, als)
     }
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
+}
+
+// --- inline.py : @inline f, inline f(x) : chaque appel remplacé par une copie du corps -------------
+//
+// Après le hoisting (les appels sont des instructions à eux : var t = f(a), x = f(a), f(a), return f(a)),
+// avant views.fold : les paramètres deviennent des variables (f.1.x), les variables du corps renommées,
+// chaque return e devient y = e (le reste du corps dans l'autre branche). Seule la forme typée ;
+// refusés : un return qui demanderait un saut à f.1.end (dans une boucle, un match), les fonctions en
+// registres, return tail, les modes @overflow / @opt dans le corps, plusieurs résultats, des
+// instructions écrites ou des étiquettes, une récursion.
+
+struct IS {
+    done: [u64; 256]        // le corps de la fonction, ses propres appels copiés (NONE : pas encore)
+    active: [u64; 256]      // 1 : en cours (un cycle : récursion)
+    copies: [u64; 256]      // les copies faites dans chaque appelant (f.1, f.r.2, ...)
+}
+
+struct IR {
+    names: [u64; 128]       // les noms renommés dans une copie
+    n: u64
+    tag: u64                // f.3
+}
+
+fn il_roles(kd: u64) -> u64 {
+    if (kd == N_LOOP) {
+        return (1 << 4) | (1 << 13) | (1 << 14)   // le latch aussi
+    }
+    return child_roles(kd)
+}
+
+fn il_flags(p: ptr<P>, f: u64) -> u64 {
+    var a: u64 = get(p, f, 6)
+    if (a == NIL) {
+        return 0
+    }
+    return get(p, a, 5)
+}
+
+// l'indice de la fonction nommée r (avec un corps), ou NONE
+fn il_index(p: ptr<P>, m: ptr<M>, r: u64) -> u64 {
+    for (var j: u64 = 0; j < m[0].n; j += 1) {
+        if (same_text(p, get(p, m[0].fnode[j], 2), r)) {
+            return j
+        }
+    }
+    return NONE
+}
+
+fn il_mode(p: ptr<P>, call: u64) -> u64 {     // 0 rien, 1 inline, 2 noinline, 3 tail
+    var md: u64 = get(p, call, 3)
+    if (md == 0 || md == NONE) {
+        return 0
+    }
+    var ms: slice<u8> = text_of(p, md)
+    if (word_is(ms, "inline")) {
+        return 1
+    }
+    if (word_is(ms, "noinline")) {
+        return 2
+    }
+    return 3
+}
+
+fn il_has(p: ptr<P>, e: u64, chain: u64, kind: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == kind) {
+            return 1
+        }
+        if (kind == N_ATOMIC + 1000 && kd == N_ATOMIC) {
+            var an: slice<u8> = text_of(p, get(p, k, 2))
+            if (word_is(an, "stack_alloc")) {
+                return 1
+            }
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && il_has(p, get(p, k, fd), 0, kind)) {
+                return 1
+            }
+            if (((rr >> (fd + 8)) & 1) != 0 && il_has(p, get(p, k, fd), 1, kind)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// _wanted : la fonction à copier à cet appel, ou NONE
+fn il_wanted(p: ptr<P>, m: ptr<M>, call: u64) -> u64 {
+    var j: u64 = il_index(p, m, get(p, call, 2))
+    var md: u64 = il_mode(p, call)
+    if (j == NONE) {
+        if (md == 1) {
+            unsupported("inline d'une fonction externe (une erreur pour inline.py)")
+        }
+        return NONE
+    }
+    var f: u64 = m[0].fnode[j]
+    if (md == 1 || ((il_flags(p, f) & F_INLINE) != 0 && md != 2)) {
+        if (il_has(p, get(p, f, 5), 1, N_ATOMIC + 1000)) {
+            unsupported("inline d'une fonction à tableaux sur la pile (une erreur pour inline.py)")
+        }
+        if (md == 3) {
+            unsupported("return tail d'une fonction @inline (inline.py, tailcall.py : pas encore)")
+        }
+        return j
+    }
+    return NONE
+}
+
+// f.r.3, f.4 : un nom neuf dans l'appelant c
+fn il_fresh(p: ptr<P>, st: ptr<IS>, c: u64, base: u64, r: u64) -> u64 {
+    st[0].copies[c] += 1
+    var mk: u64 = mark(p)
+    put_ref(p, base)
+    if (r == 1) {
+        put_str(p, ".r")
+    }
+    put_byte(p, '.')
+    put_number(p, st[0].copies[c])
+    return since(p, mk)
+}
+
+// une copie neuve de e (et de la suite de sa liste si chain)
+fn il_copy(p: ptr<P>, e: u64, chain: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            unsupported("@inline : un corps avec une instruction pas encore copiée")
+        }
+        var n: u64 = node(p, kd, get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                set(p, n, fd, il_copy(p, get(p, k, fd), 0))
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                set(p, n, fd, il_copy(p, get(p, k, fd), 1))
+            }
+        }
+        out = append(p, out, n)
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+fn il_renamed(p: ptr<P>, rn: ptr<IR>, r: u64) -> u64 {
+    for (var i: u64 = 0; i < rn[0].n; i += 1) {
+        if (same_text(p, rn[0].names[i], r)) {
+            var mk: u64 = mark(p)
+            put_ref(p, rn[0].tag)
+            put_byte(p, '.')
+            put_ref(p, r)
+            return since(p, mk)
+        }
+    }
+    return r
+}
+
+fn il_add(p: ptr<P>, rn: ptr<IR>, r: u64) {
+    for (var i: u64 = 0; i < rn[0].n; i += 1) {
+        if (same_text(p, rn[0].names[i], r)) {
+            return
+        }
+    }
+    if (rn[0].n == 128) {
+        unsupported("@inline : plus de 128 noms dans un corps copié")
+    }
+    rn[0].names[rn[0].n] = r
+    rn[0].n += 1
+}
+
+// _declared : les variables et étiquettes que le corps déclare
+fn il_declared(p: ptr<P>, rn: ptr<IR>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL || kd == N_LABEL) {
+            il_add(p, rn, get(p, k, 2))
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                il_declared(p, rn, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                il_declared(p, rn, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// _renamed, en place sur une copie
+fn il_rename(p: ptr<P>, rn: ptr<IR>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME || kd == N_VARDECL || kd == N_LABEL || kd == N_INDEX || kd == N_RANGE || kd == N_FNCALL) {
+            set(p, k, 2, il_renamed(p, rn, get(p, k, 2)))
+        } else if (kd == N_MTERM && get(p, k, 2) != NONE) {
+            set(p, k, 2, il_renamed(p, rn, get(p, k, 2)))
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                il_rename(p, rn, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                il_rename(p, rn, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// _one_return : un seul return, la dernière instruction, avec une valeur qui n'est pas un appel tail
+fn il_one_return(p: ptr<P>, body: u64) -> bool {
+    var count: u64 = il_count(p, body, 1, N_RETURN)
+    var last: u64 = last_of(p, body)
+    if (count != 1 || last == NIL || get(p, last, 0) != N_RETURN || get(p, last, 4) == NIL) {
+        return 0
+    }
+    var v: u64 = get(p, last, 4)
+    return !(get(p, v, 0) == N_FNCALL && il_mode(p, v) == 3)
+}
+
+fn il_count(p: ptr<P>, e: u64, chain: u64, kind: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == kind) {
+            n += 1
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                n += il_count(p, get(p, k, fd), 0, kind)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                n += il_count(p, get(p, k, fd), 1, kind)
+            }
+        }
+        if (chain == 0) {
+            return n
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+fn il_always(p: ptr<P>, stmts: u64) -> bool {
+    var last: u64 = last_of(p, stmts)
+    if (last == NIL) {
+        return 0
+    }
+    if (get(p, last, 0) == N_RETURN) {
+        return 1
+    }
+    return get(p, last, 0) == N_IF && il_always(p, get(p, last, 5)) && il_always(p, get(p, last, 6))
+}
+
+// la liste qui suit k (sans la toucher) : une copie de ses liens, les nœuds partagés (comme Python)
+fn il_rest(p: ptr<P>, k: u64) -> u64 {
+    var out: u64 = NIL
+    var r: u64 = get(p, k, 7)
+    while (r != NIL) {
+        out = append(p, out, copy_node(p, r))
+        r = get(p, r, 7)
+    }
+    return out
+}
+
+// la liste a puis la liste b, en nœuds neufs (les fils partagés)
+fn il_join(p: ptr<P>, a: u64, b: u64) -> u64 {
+    var out: u64 = NIL
+    var r: u64 = a
+    while (r != NIL) {
+        out = append(p, out, copy_node(p, r))
+        r = get(p, r, 7)
+    }
+    r = b
+    while (r != NIL) {
+        out = append(p, out, copy_node(p, r))
+        r = get(p, r, 7)
+    }
+    return out
+}
+
+// _received : return e devenu sink = e ; sink NIL : le résultat ignoré (un appel rendu s'exécute)
+fn il_received(p: ptr<P>, st: u64, sink: u64) -> u64 {
+    var v: u64 = get(p, st, 4)
+    if (v != NIL && get(p, v, 0) == N_FNCALL && il_mode(p, v) == 3) {
+        unsupported("@inline : return tail dans le corps copié (pas encore)")
+    }
+    if (sink == NIL) {
+        if (v != NIL && get(p, v, 0) == N_FNCALL) {
+            return node(p, N_CALLSTMT, get(p, st, 1), 0, 0, v, 0, 0)
+        }
+        return NIL
+    }
+    if (v == NIL) {
+        return NIL
+    }
+    if (get(p, sink, 0) == N_VALUES) {
+        unsupported("@inline : plusieurs résultats (pas encore)")
+    }
+    return node(p, N_ASSIGN, get(p, st, 1), word_ref(p, ""), 0, sink, v, 0)
+}
+
+// _tail : chaque return e devenu sink = e, ce qui suit une branche qui sort dans celle qui ne sort pas ;
+// 0 si un return est dans une boucle ou un match, ou si le reste déclarerait deux fois (_NeedJump)
+fn il_tail(p: ptr<P>, stmts: u64, sink: u64, out: ptr<u64>) -> bool {
+    var res: u64 = NIL
+    var k: u64 = stmts
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_RETURN) {
+            var got: u64 = il_received(p, k, sink)
+            if (got != NIL) {
+                res = append(p, res, got)
+            }
+            out[0] = res
+            return 1
+        }
+        if (kd == N_IF && il_count(p, k, 0, N_RETURN) > 0) {
+            var rest: u64 = il_rest(p, k)
+            var a: u64 = NIL
+            var b: u64 = NIL
+            if (il_always(p, get(p, k, 5))) {
+                a = get(p, k, 5)
+                b = il_join(p, get(p, k, 6), rest)
+            } else if (il_always(p, get(p, k, 6))) {
+                a = il_join(p, get(p, k, 5), rest)
+                b = get(p, k, 6)
+            } else {
+                var dn: IR
+                dn.n = 0
+                il_declared(p, &dn, rest, 1)
+                if (dn.n > 0) {
+                    return 0
+                }
+                a = il_join(p, get(p, k, 5), rest)
+                b = il_join(p, get(p, k, 6), il_rest(p, k))
+            }
+            var ta: u64 = NIL
+            var tb: u64 = NIL
+            if (!il_tail(p, a, sink, &ta) || !il_tail(p, b, sink, &tb)) {
+                return 0
+            }
+            var nif: u64 = copy_node(p, k)
+            set(p, nif, 5, ta)
+            set(p, nif, 6, tb)
+            res = append(p, res, nif)
+            out[0] = res
+            return 1
+        }
+        if (il_count(p, k, 0, N_RETURN) > 0) {
+            return 0
+        }
+        res = append(p, res, copy_node(p, k))
+        k = get(p, k, 7)
+    }
+    out[0] = res
+    return 1
+}
+
+// _acts : return g(x) + 1, plus qu'une valeur (un appel seul n'en est pas)
+fn il_acts(p: ptr<P>, body: u64, chain: u64) -> bool {
+    var k: u64 = body
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_RETURN) {
+            var v: u64 = get(p, k, 4)
+            if (v != NIL && get(p, v, 0) != N_FNCALL && il_has(p, v, 0, N_FNCALL)) {
+                return 1
+            }
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && il_acts(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn il_int_kind(p: ptr<P>, k: u64) -> bool {
+    return int_bits(p, k) != 0
+}
+
+// fold_constant (les k donnés écrits, u16(k) un nombre) : de 0 à 2^63, + - * / % << >> & | ; NONE sinon
+fn il_fold(p: ptr<P>, e: u64, given: ptr<u64>, vals: ptr<u64>, ng: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        if (get(p, e, 3) != 0) {
+            return NONE
+        }
+        return get(p, e, 2)
+    }
+    if (kd == N_NAME) {
+        for (var i: u64 = 0; i < ng; i += 1) {
+            if (same_text(p, given[i], get(p, e, 2))) {
+                return vals[i]
+            }
+        }
+        return NONE
+    }
+    if (kd == N_CONVERT) {                     // u16(k), k donné : le nombre (la conversion d'un calcul reste)
+        var inner: u64 = get(p, e, 4)
+        var ik: u64 = get(p, inner, 0)
+        if (!il_int_kind(p, get(p, e, 2)) || (ik != N_IMM && ik != N_NAME)) {
+            return NONE
+        }
+        return il_fold(p, inner, given, vals, ng)
+    }
+    if (kd != N_BINOP) {
+        return NONE
+    }
+    var a: u64 = il_fold(p, get(p, e, 4), given, vals, ng)
+    var b: u64 = il_fold(p, get(p, e, 5), given, vals, ng)
+    var op: slice<u8> = text_of(p, get(p, e, 2))
+    var top: u64 = 1 << 63
+    if (word_is(op, "*") && b == 1) {           // fold_constant : n * 1, x << 0... : x lui-même
+        return a
+    }
+    if ((word_is(op, "<<") || word_is(op, ">>") || word_is(op, "-") || word_is(op, "+")) && b == 0) {
+        return a
+    }
+    if (a == NONE || b == NONE || a >= top || b >= top) {
+        return NONE
+    }
+    var r: u64 = NONE
+    if (word_is(op, "+")) {
+        r = a + b
+    } else if (word_is(op, "-")) {
+        if (b <= a) {
+            r = a - b
+        }
+    } else if (word_is(op, "*")) {
+        if (a == 0 || b <= (top - 1) / a) {
+            r = a * b
+        }
+    } else if (word_is(op, "/")) {
+        if (b != 0) {
+            r = a / b
+        }
+    } else if (word_is(op, "%")) {
+        if (b != 0) {
+            r = a % b
+        }
+    } else if (word_is(op, "<<")) {
+        if (b < 64 && (a == 0 || (b < 63 && a < (top >> b)))) {
+            r = a << b
+        }
+    } else if (word_is(op, ">>")) {
+        r = 0
+        if (b < 64) {
+            r = a >> b
+        }
+    } else if (word_is(op, "&")) {
+        r = a & b
+    } else if (word_is(op, "|")) {
+        r = a | b
+    }
+    if (r >= top) {
+        return NONE
+    }
+    return r
+}
+
+fn il_counts_walk(p: ptr<P>, e: u64, chain: u64, given: ptr<u64>, vals: ptr<u64>, ng: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_BINOP) {
+            var op: slice<u8> = text_of(p, get(p, k, 2))
+            if ((word_is(op, "<<") || word_is(op, ">>")) && il_reads(p, get(p, k, 5), given, ng)) {
+                var v: u64 = il_fold(p, get(p, k, 5), given, vals, ng)
+                if (v != NONE && v < 64) {
+                    set(p, k, 5, node(p, N_IMM, get(p, get(p, k, 5), 1), v, 0, 0, 0, 0))
+                }
+            }
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                il_counts_walk(p, get(p, k, fd), 0, given, vals, ng)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                il_counts_walk(p, get(p, k, fd), 1, given, vals, ng)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn il_reads(p: ptr<P>, e: u64, given: ptr<u64>, ng: u64) -> bool {
+    for (var i: u64 = 0; i < ng; i += 1) {
+        if (dreads(p, e, given[i], 0)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// un nom écrit dans le corps (affecté, écrit par une instruction, son adresse prise) : une variable
+fn il_written(p: ptr<P>, e: u64, chain: u64, r: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_REF) {
+            var t: u64 = get(p, k, 4)
+            if (t != NIL && get(p, t, 0) == N_NAME && same_text(p, get(p, t, 2), r)) {
+                return 1
+            }
+        }
+        if (kd == N_ADDROF && same_text(p, get(p, k, 2), r)) {
+            return 1
+        }
+        if (kd == N_ASSIGN) {
+            var tg: u64 = get(p, k, 4)
+            if (get(p, tg, 0) == N_VALUES) {
+                tg = get(p, tg, 4)
+                while (tg != NIL) {
+                    if (get(p, tg, 0) == N_NAME && same_text(p, get(p, tg, 2), r)) {
+                        return 1
+                    }
+                    tg = get(p, tg, 7)
+                }
+            } else if (get(p, tg, 0) == N_NAME && same_text(p, get(p, tg, 2), r)) {
+                return 1
+            }
+        }
+        if (kd == N_INSTR) {
+            var o: u64 = get(p, k, 4)
+            while (o != NIL) {
+                if (get(p, o, 0) == N_NAME && same_text(p, get(p, o, 2), r)) {
+                    return 1
+                }
+                o = get(p, o, 7)
+            }
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && il_written(p, get(p, k, fd), 0, r)) {
+                return 1
+            }
+            if (((rr >> (fd + 8)) & 1) != 0 && il_written(p, get(p, k, fd), 1, r)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// _typed_copy : la copie de f à l'appel call (ligne line) ; sink : où va son résultat (NIL : ignoré) ;
+// last : la copie est le dernier acte de l'appelant (ses return restent)
+fn il_typed(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64, call: u64, line: u64, sink: u64) -> u64 {
+    var last: u64 = 0
+    if (sink == NONE) {
+        last = 1
+        sink = NIL
+    }
+    var f: u64 = m[0].fnode[j]
+    var np: u64 = 0
+    var na: u64 = 0
+    if (raw_fn(p, f, get(p, f, 5))) {
+        unsupported("@inline : une fonction écrite en instructions (inline.py, forme en registres : pas encore)")
+    }
+    var pr: u64 = get(p, f, 4)
+    while (pr != NIL) {
+        np += 1
+        pr = get(p, pr, 7)
+    }
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        na += 1
+        a = get(p, a, 7)
+    }
+    if (na != np) {
+        unsupported("@inline : un appel avec trop ou trop peu d'arguments (une erreur pour sema)")
+    }
+    var body: u64 = il_own(p, m, st, j)
+    if (il_has(p, body, 1, N_INSTR) || il_has(p, body, 1, N_GOTO) || il_has(p, body, 1, N_LABEL)) {
+        unsupported("@inline : un corps avec des instructions écrites ou des étiquettes (pas encore)")
+    }
+    if (il_has(p, body, 1, N_MODE) || il_has(p, body, 1, N_OPTMODE)) {
+        unsupported("@inline : un mode @overflow ou @opt dans le corps copié (pas encore)")
+    }
+    var unread: u64 = NIL
+    if (last == 0 && sink == NIL && get(p, f, 3) != NONE && il_acts(p, body, 1)) {
+        unread = il_results(p, st, c, f, line, &sink)
+    }
+    // _constant_counts : rotl(u64, x, 7) : 7 écrit dans les comptes de décalage de la copie
+    var given: [u64; 8]
+    var vals: [u64; 8]
+    var ng: u64 = 0
+    pr = get(p, f, 4)
+    a = get(p, call, 4)
+    while (pr != NIL) {
+        if (get(p, a, 0) == N_IMM && get(p, a, 3) == 0 && get(p, a, 2) < 64 && il_int_kind(p, get(p, pr, 3)) && ng < 8) {
+            if (!il_written(p, body, 1, get(p, pr, 2))) {
+                given[ng] = get(p, pr, 2)
+                vals[ng] = get(p, a, 2)
+                ng += 1
+            }
+        }
+        pr = get(p, pr, 7)
+        a = get(p, a, 7)
+    }
+    var copied: u64 = il_copy(p, body, 1)
+    var changed: u64 = 0
+    if (ng > 0) {
+        var before: u64 = p[0].nodes.len
+        il_counts_walk(p, copied, 1, &given[0], &vals[0], ng)
+        if (p[0].nodes.len != before) {
+            changed = 1
+        }
+    }
+    var tag: u64 = il_fresh(p, st, c, get(p, f, 2), 0)
+    var rn: IR
+    rn.n = 0
+    rn.tag = tag
+    il_declared(p, &rn, copied, 1)
+    pr = get(p, f, 4)
+    while (pr != NIL) {
+        il_add(p, &rn, get(p, pr, 2))
+        pr = get(p, pr, 7)
+    }
+    var params: u64 = NIL
+    pr = get(p, f, 4)
+    a = get(p, call, 4)
+    while (pr != NIL) {
+        var gone: u64 = 0
+        if (changed == 1) {
+            for (var i: u64 = 0; i < ng; i += 1) {
+                if (same_text(p, given[i], get(p, pr, 2)) && !dreads(p, copied, given[i], 1)) {
+                    gone = 1
+                }
+            }
+        }
+        var nxt: u64 = get(p, a, 7)
+        if (gone == 0) {
+            set(p, a, 7, NIL)
+            params = append(p, params, node(p, N_VARDECL, line, il_renamed(p, &rn, get(p, pr, 2)), get(p, pr, 3), a, 0, 0))
+        }
+        pr = get(p, pr, 7)
+        a = nxt
+    }
+    il_rename(p, &rn, copied, 1)
+    if (last == 1) {
+        return il_join(p, params, copied)
+    }
+    var tl: u64 = NIL
+    if (!il_tail(p, copied, sink, &tl)) {       // _jumps : un saut à f.1.end, pas encore
+        unsupported("@inline : un return dans une boucle ou un match, ou avant des déclarations (jmp f.1.end : pas encore)")
+    }
+    return il_join(p, unread, il_join(p, params, tl))
+}
+
+// _results : la variable f.r.3 qui reçoit le résultat ; sink la nomme
+fn il_results(p: ptr<P>, st: ptr<IS>, c: u64, f: u64, line: u64, sink: ptr<u64>) -> u64 {
+    var ret: u64 = get(p, f, 3)
+    var rs: slice<u8> = text_of(p, ret)
+    if (rs.len > 0 && rs[0] == '(') {
+        unsupported("@inline : plusieurs résultats (pas encore)")
+    }
+    var base: u64 = il_fresh(p, st, c, get(p, f, 2), 1)
+    sink[0] = node(p, N_NAME, 0, base, 0, 0, 0, 0)
+    return node(p, N_VARDECL, line, base, ret, NIL, 0, 0)
+}
+
+// _statement : st (une instruction de l'appelant c) avec ses appels copiés
+fn il_statement(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, k: u64) -> u64 {
+    var kd: u64 = get(p, k, 0)
+    var line: u64 = get(p, k, 1)
+    if (kd == N_INSTR) {                       // call f, f @inline : la forme en registres
+        var mn: slice<u8> = text_of(p, get(p, k, 2))
+        var o0: u64 = get(p, k, 4)
+        if (word_is(mn, "call") && o0 != NIL && get(p, o0, 0) == N_NAME) {
+            var rj: u64 = il_index(p, m, get(p, o0, 2))
+            if (rj != NONE && (il_mode(p, k) == 1 || ((il_flags(p, m[0].fnode[rj]) & F_INLINE) != 0 && il_mode(p, k) != 2))) {
+                unsupported("@inline : call f d'une fonction en registres (pas encore)")
+            }
+        }
+    }
+    var call: u64 = call_of(p, k)
+    var j: u64 = NONE
+    if (call != NIL) {
+        j = il_wanted(p, m, call)
+    }
+    if (j != NONE) {
+        if (kd == N_VARDECL) {
+            var decl: u64 = copy_node(p, k)
+            set(p, decl, 4, NIL)
+            var sink: u64 = node(p, N_NAME, 0, get(p, k, 2), 0, 0, 0, 0)
+            return il_join(p, decl, il_typed(p, m, st, c, j, call, line, sink))
+        }
+        if (kd == N_ASSIGN) {
+            var op: slice<u8> = text_of(p, get(p, k, 2))
+            var t: u64 = get(p, k, 4)
+            if (op.len == 0 && (get(p, t, 0) == N_NAME || get(p, t, 0) == N_VALUES)) {
+                return il_typed(p, m, st, c, j, call, line, t)
+            }
+        }
+        if (kd == N_CALLSTMT) {
+            return il_typed(p, m, st, c, j, call, line, NIL)
+        }
+        if (kd == N_RETURN) {
+            var f: u64 = m[0].fnode[j]
+            var cf: u64 = m[0].fnode[c]
+            var same: bool = 0
+            if (get(p, f, 3) == NONE && get(p, cf, 3) == NONE) {
+                same = 1
+            } else if (get(p, f, 3) != NONE && get(p, cf, 3) != NONE && same_text(p, get(p, f, 3), get(p, cf, 3))) {
+                same = 1
+            }
+            if (same && il_one_return(p, il_own(p, m, st, j))) {
+                return il_typed(p, m, st, c, j, call, line, NONE)
+            }
+        }
+        // ailleurs (a[i] = f(x), return f(x)) : par une variable à lui
+        var f2: u64 = m[0].fnode[j]
+        if (get(p, f2, 3) == NONE) {
+            unsupported("@inline : l'appel d'une fonction sans résultat sert de valeur (une erreur pour inline.py)")
+        }
+        var sink2: u64 = NIL
+        var decls: u64 = il_results(p, st, c, f2, line, &sink2)
+        var copy: u64 = il_typed(p, m, st, c, j, call, line, sink2)
+        var rebuilt: u64 = copy_node(p, k)
+        if (kd == N_ASSIGN) {
+            set(p, rebuilt, 5, sink2)
+        } else {
+            set(p, rebuilt, 4, sink2)
+        }
+        return il_join(p, decls, il_join(p, copy, rebuilt))
+    }
+    if (kd == N_LOOP || kd == N_IF || kd == N_MATCH) {
+        var n: u64 = copy_node(p, k)
+        if (kd == N_MATCH) {
+            var arms: u64 = NIL
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                var na: u64 = copy_node(p, am)
+                set(p, na, 5, il_block(p, m, st, c, get(p, am, 5)))
+                arms = append(p, arms, na)
+                am = get(p, am, 7)
+            }
+            set(p, n, 5, arms)
+        } else {
+            set(p, n, 5, il_block(p, m, st, c, get(p, k, 5)))
+            set(p, n, 6, il_block(p, m, st, c, get(p, k, 6)))
+        }
+        return n
+    }
+    if (il_inline_call_inside(p, m, k)) {
+        unsupported("@inline : un appel copié dans une autre place de l'instruction (pas encore)")
+    }
+    return copy_node(p, k)
+}
+
+// un appel à copier ailleurs que là où _statement le prend (argument, condition)
+fn il_inline_call_inside(p: ptr<P>, m: ptr<M>, k: u64) -> bool {
+    var kd: u64 = get(p, k, 0)
+    var rr: u64 = il_roles(kd)
+    if (rr == NONE) {
+        return 0
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0 && il_calls_wanted(p, m, get(p, k, fd))) {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn il_calls_wanted(p: ptr<P>, m: ptr<M>, e: u64) -> bool {
+    if (e == NIL || e == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_FNCALL) {
+        var j: u64 = il_index(p, m, get(p, e, 2))
+        if (j != NONE && (il_mode(p, e) == 1 || ((il_flags(p, m[0].fnode[j]) & F_INLINE) != 0 && il_mode(p, e) != 2))) {
+            return 1
+        }
+    }
+    var rr: u64 = il_roles(kd)
+    if (rr == NONE) {
+        return 0
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0 && il_calls_wanted(p, m, get(p, e, fd))) {
+            return 1
+        }
+        if (((rr >> (fd + 8)) & 1) != 0) {
+            var x: u64 = get(p, e, fd)
+            while (x != NIL) {
+                if (il_calls_wanted(p, m, x)) {
+                    return 1
+                }
+                x = get(p, x, 7)
+            }
+        }
+    }
+    return 0
+}
+
+fn il_block(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        out = il_join(p, out, il_statement(p, m, st, c, k))
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// _own : le corps de la fonction j, ses propres appels copiés (une fois)
+fn il_own(p: ptr<P>, m: ptr<M>, st: ptr<IS>, j: u64) -> u64 {
+    if (st[0].done[j] != NONE) {
+        return st[0].done[j]
+    }
+    if (st[0].active[j] == 1) {
+        unsupported("@inline récursif (une erreur pour inline.py)")
+    }
+    st[0].active[j] = 1
+    var body: u64 = il_block(p, m, st, j, get(p, m[0].fnode[j], 5))
+    st[0].active[j] = 0
+    st[0].done[j] = body
+    return body
+}
+
+fn copies_all(p: ptr<P>, m: ptr<M>) {
+    var asked: u64 = 0
+    for (var j: u64 = 0; j < m[0].n; j += 1) {
+        var f: u64 = m[0].fnode[j]
+        if ((il_flags(p, f) & F_INLINE) != 0 || il_count_inline_calls(p, get(p, f, 5), 1) > 0) {
+            asked = 1
+        }
+    }
+    if (asked == 0) {
+        return
+    }
+    var sts: IS
+    for (var j: u64 = 0; j < 256; j += 1) {
+        sts.done[j] = NONE
+        sts.active[j] = 0
+        sts.copies[j] = 0
+    }
+    for (var j: u64 = 0; j < m[0].n; j += 1) {
+        var body: u64 = il_own(p, m, &sts, j)
+        set(p, m[0].fnode[j], 5, body)
+    }
+}
+
+fn il_count_inline_calls(p: ptr<P>, e: u64, chain: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if ((kd == N_FNCALL || kd == N_INSTR) && il_mode(p, k) == 1) {
+            n += 1
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                n += il_count_inline_calls(p, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                n += il_count_inline_calls(p, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return n
+        }
+        k = get(p, k, 7)
+    }
+    return n
 }
 
 // un extern : ses paramètres et son résultat ; un appel écrit tous les caller-saved
@@ -22342,6 +23290,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     for (var j: u64 = 0; j < fns.len; j += 1) {
         prepare(&p, m, j, fns[j])
+    }
+    copies_all(&p, m)                          // inline.py : après le hoisting, avant views.fold
+    for (var j: u64 = 0; j < fns.len; j += 1) {
+        prepare_views(&p, m, j)
     }
     var rank: u64 = 0
     for (var j: u64 = 0; j < fns.len; j += 1) {
