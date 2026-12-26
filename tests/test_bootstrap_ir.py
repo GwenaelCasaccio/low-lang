@@ -123,6 +123,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     decides), instances after the functions in creation order, one of an imported module (mods/scales.cl);
     fn_params.cl: comptime f: fn(...) given a function's name, the instance named after its types then its
     functions (apply__u64_twice), each f(x) calling it, a comptime function passed on to another generic;
+    closures.cl: a closure given to comptime f, a function g__closureN__f made before the other arguments,
+    the instance g__u64_closure1 showing its text, its captures parameters f__k (g__k once passed on),
+    acc = f(acc, a[i]) and if (less(x, y)) written with its expression (_in_reductions), no function left;
     wide_compares.cl: a constant cmp cannot take loaded into a register, the condition rewritten with it
     (its text, a narrow element then loaded), a 64-bit element compared in place against it;
     chains.cl: pointer elements read and written, p[i].next[j].x with each link loaded into a variable;
