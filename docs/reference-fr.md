@@ -8508,6 +8508,9 @@ affectation simple ; une struct entière (`slots[i] = old[j]` de `std.map`) rest
 1 par un registre entier (`exprs.struct_copy`) ; sur aarch64 `ldp` / `stp` par x16, x17, puis `ldr`,
 `ldrh`, `ldrb` (`aarch64.copy`). La première lecture porte `copy=` la taille. Refusés : un champ
 struct (`p[i].pos = v[0]`), un tableau local de structs, deux structs différentes.
+
+`overflow(wrap) { }` est accepté : c'est le mode par défaut, sans instruction ; ses deux marques
+gardent chacune une position (`exprs.live_ranges`). `overflow(check)` et `bounds(...)` restent refusés.
 `@inline` et `inline f(x)` (`inline.py`) : après le hoisting, avant `views.fold`, chaque appel devient
 une copie du corps, ses paramètres et ses variables renommés (`add3.1.x`), chaque `return e` une
 affectation, le reste du corps dans la branche qui ne sort pas ; `return f(a)` d'un corps à un seul
