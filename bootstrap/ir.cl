@@ -2010,16 +2010,24 @@ fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
         bl_cond(p, l, names, e)
         return
     }
+    if (kd == N_CONVERT && int_bits(p, get(p, e, 2)) != 0 && bl_name(p, names, get(p, e, 4))) {
+        return                                 // u64(c), c un bool : son octet, 0 ou 1, étendu
+    }
     if (kd == N_CONVERT || kd == N_NOT || kd == N_REF) {
         bl_none(p, l, names, get(p, e, 4))
         return
     }
-    if (kd == N_ATOMIC || kd == N_VALUES) {
+    if (kd == N_ATOMIC || kd == N_VALUES || kd == N_BUILTIN) {   // popcount(x), ctz(x) : leurs arguments
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
             bl_none(p, l, names, a)
             a = get(p, a, 7)
         }
+        return
+    }
+    if (kd == N_CHAINED) {                     // p[i].next[j] : l'intérieur et l'indice
+        bl_none(p, l, names, get(p, e, 4))
+        bl_none(p, l, names, get(p, e, 5))
         return
     }
     unsupported("une expression d'une autre forme dans une fonction qui a des bool")
