@@ -142,6 +142,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     clets.cl: comptime N = v in a function, a number folded like a const until the end of its block;
     defers.cl: defer bodies copied before each exit of their block, return values kept in defer.rN;
     x86/defers.cl: defer in functions written in instructions, copied before the written ret;
+    x86/mixed.cl: typed variables named by written instructions, each its register, live as the ISA
+    reads and writes it; an @inline copy of such a function without the copies of its parameters
+    and result (fields.promote);
     tail_calls.cl: return tail g(x), jmp g (aarch64: b g) after the epilogue (tail=1, args=[...] on x86-64),
     no frame when the only calls are tail calls (refused to the function itself);
     nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>;
