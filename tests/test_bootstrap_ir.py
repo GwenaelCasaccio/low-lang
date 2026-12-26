@@ -118,6 +118,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     align_of(T) as numbers, n * 1 and x + 0 folded in their statement, blocks included; unions.cl: the tag
     at 0, every variant at one aligned offset, a match on p[i].tag noted "union U : n/n variantes";
     generics.cl: struct Pair(comptime T: type), Pair<u32> in a type replaced by the instance Pair__u32;
+    generic_fns.cl: fn sum(comptime T: type, ...), each call sum(u32, a, n) calling the instance sum__u32
+    (T replaced in the types, T(x) a conversion, size_of(T) and max_of(T) answered, the comptime if T
+    decides), instances after the functions in creation order, one of an imported module (mods/scales.cl);
     chains.cl: pointer elements read and written, p[i].next[j].x with each link loaded into a variable;
     clets.cl: comptime N = v in a function, a number folded like a const until the end of its block;
     defers.cl: defer bodies copied before each exit of their block, return values kept in defer.rN;

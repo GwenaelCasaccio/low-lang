@@ -8478,6 +8478,16 @@ type (paramètres, variables, conversions, résultats, globales, champs, `size_o
 `Pair__u32`, faite une fois, ses champs substitués (`generics._union_instances`), le plus intérieur
 d'abord (`ptr<Box<Pair<u8>>>`). Refusés : un paramètre numérique (`comptime N: u64`), un nom générique
 sans ses types, un argument qui n'est pas un type, plus de 64 instances.
+`fn sum(comptime T: type, a: ptr<T>, n: u64) -> T` : chaque appel `sum(u32, a, n)` appelle l'instance
+`sum__u32` (`generics.instantiate`), faite une fois : `T` remplacé dans les types, `T(x)` une
+conversion, `size_of(T)`, `max_of(T)`, `min_of(T)`, `is_signed(T)` et `is_float(T)` des nombres, le
+`comptime if` que `T` décide ; une instance appelle d'autres génériques avec ses types. Les instances
+suivent les fonctions, dans l'ordre où Python les fait, avec `instance="sum(T = u32)"` (et le module de
+la générique, `module="mods.scales"`). Un `comptime if (size_of(u8) == 8)` se décide aussi hors des
+génériques. Refusés, dans une fonction atteinte seulement : un paramètre comptime borné par une
+interface, un nombre ou une fonction (`comptime f: fn(T) -> bool`), une slice donnée pour `ptr<T>, u64`,
+`max(T, xs)`, `T.f(...)`, `@copy` dans le corps d'une générique, une instruction que sa copie ne connaît
+pas encore.
 Des éléments pointeurs (`n[0].next`, `q[2]` d'un `ptr<ptr<u8>>`) lus et écrits comme des entiers de
 64 bits. `p[i].next[j].x` : le pointeur de chaque maillon chargé d'abord dans sa variable
 (`var __c12_0: ptr<Node> = p[i].next`, `_Hoister.chain`), dans une expression, un test (calculé avant,

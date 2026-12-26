@@ -181,6 +181,7 @@ struct MX {
     scalls: [u64; 256]      // les fonctions qu'elle appelle (N_PAIR a nom, c suivant) ; NONE : par un registre
     sneed: [u64; 256]       // stacks.needs : NONE pas encore, NONE - 1 en cours
     alias: [u64; 256]       // aarch64 : views.aliases de la fonction (N_PAIR a nom, b racine, c suivant), NIL
+    finst: [u64; 256]       // instance="sum(T = u32)" (generics), ou NONE
 }
 
 struct M {
@@ -817,6 +818,13 @@ fn fn_module(p: ptr<P>, w: ptr<Writer>, module: u64) {
     if (module != NONE) {
         write_str(w, " module=")
         quoted_ref(p, w, module)
+    }
+}
+
+fn fn_instance(p: ptr<P>, w: ptr<Writer>, shown: u64) {
+    if (shown != NONE) {
+        write_str(w, " instance=")
+        quoted_ref(p, w, shown)
     }
 }
 
@@ -2266,7 +2274,10 @@ fn ct_subst(p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
 
 // un côté d'une condition comptime : son nombre (valeur, négatif) ; sinon refusé (un type aussi)
 fn ct_number(p: ptr<P>, l: ptr<L>, e: u64, neg: ptr<u64>) -> u64 {
-    var v: u64 = fold_consts(p, ct_subst(p, l, e))
+    var sub: u64 = ct_subst(p, l, e)
+    p[0].sized += 1                            // comptime if (size_of(T) == 8) : un nombre (comptime.holds)
+    var v: u64 = fold_consts(p, sub)
+    p[0].sized -= 1
     if (get(p, v, 0) != N_IMM) {
         unsupported("comptime if : une condition que les const ne décident pas")
     }
@@ -2430,11 +2441,11 @@ fn ct_scan(p: ptr<P>, head: u64) -> bool {
     return 0
 }
 
-// une fonction à paramètre comptime (generics : seules ses instances sont abaissées)
+// une fonction à paramètre comptime (generics : seules ses instances sont abaissées) ; noalias : 2
 fn generic_fn(p: ptr<P>, f: u64) -> bool {
     var prm: u64 = get(p, f, 4)
     while (prm != NIL) {
-        if (get(p, prm, 4) != 0) {
+        if (get(p, prm, 4) == 1) {
             return 1
         }
         prm = get(p, prm, 7)
@@ -2450,6 +2461,601 @@ fn comptime_all(p: ptr<P>, l: ptr<L>) {
             set(p, fs[j], 5, ct_block(p, l, get(p, fs[j], 5)))              // (refusée si atteinte)
         }
     }
+}
+
+// --- generics.instantiate : sum(u32, a, n) appelle l'instance sum__u32, le corps de sum où T est u32 ---
+//
+// Seuls les paramètres `comptime T: type` sont faits ici. Une instance qu'on ne sait pas faire (une
+// interface, un nombre, une fonction comptime, une instruction pas encore copiée), ou un appel qu'on
+// ne sait pas récrire, marque la fonction qui l'appelle (l.gpoison) : refusée si elle est atteinte.
+// Les génériques quittent l.fns ; les instances viennent au bout de la vue du fichier, dans l'ordre
+// où Python les crée (les fonctions, les tests, puis chaque instance à son tour).
+
+// les champs fils (child_roles), et ceux des instructions que copy et récriture traversent en plus
+fn gen_roles(kd: u64) -> u64 {
+    var rr: u64 = child_roles(kd)
+    if (rr != NONE) {
+        return rr
+    }
+    if (kd == N_FOREACH || kd == N_CFOR) {
+        return (1 << 4) | (1 << 5) | (1 << 14)
+    }
+    if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN || kd == N_CLET) {
+        return 1 << 4
+    }
+    if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+        return 1 << 12
+    }
+    if (kd == N_GENFOR) {
+        return (1 << 4) | (1 << 13)
+    }
+    if (kd == N_AWAIT) {
+        return (1 << 4) | (1 << 5)
+    }
+    if (kd == N_LABEL || kd == N_MODE || kd == N_ADDROF) {
+        return 0
+    }
+    return NONE
+}
+
+// la générique nommée r (de la vue du fichier), ou NONE
+fn gen_named(p: ptr<P>, l: ptr<L>, r: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].gfns.len; j += 1) {
+        var g: u64 = vget(&l[0].gfns, j)
+        if (same_text(p, get(p, g, 2), r)) {
+            return g
+        }
+    }
+    return NONE
+}
+
+// une copie neuve de e (et de la suite de sa liste si chain) ; l.gbad = 1 sur un nœud pas encore copié
+fn gen_copy(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = gen_roles(kd)
+        var n: u64 = node(p, kd, get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
+        if (rr == NONE) {
+            l[0].gbad = 1
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                set(p, n, fd, gen_copy(p, l, get(p, k, fd), 0))
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                set(p, n, fd, gen_copy(p, l, get(p, k, fd), 1))
+            }
+        }
+        out = append(p, out, n)
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// le texte k où chaque mot names[i] (ni précédé de [\w.] ni suivi de \w) devient args[i]
+fn gen_kind(p: ptr<P>, names: ptr<u64>, args: ptr<u64>, na: u64, k: u64) -> u64 {
+    if (k == NONE || na == 0) {
+        return k
+    }
+    var s: slice<u8> = text_of(p, k)
+    var m: u64 = mark(p)
+    var i: u64 = 0
+    var changed: u64 = 0
+    while (i < s.len) {
+        var hit: u64 = NONE
+        var hlen: u64 = 0
+        if (i == 0 || !(word_char(s[i - 1]) || s[i - 1] == '.')) {
+            for (var r: u64 = 0; r < na; r += 1) {
+                var nm: slice<u8> = text_of(p, names[r])
+                var end: u64 = i + nm.len
+                if (hit == NONE && end <= s.len && bytes_same(s[i..end], nm) && (end == s.len || !word_char(s[end]))) {
+                    hit = r
+                    hlen = nm.len
+                }
+            }
+        }
+        if (hit != NONE) {
+            put_ref(p, args[hit])
+            i += hlen
+            changed = 1
+        } else {
+            put_byte(p, s[i])
+            i += 1
+        }
+    }
+    var out: u64 = since(p, m)
+    if (changed == 0) {
+        return k
+    }
+    return out
+}
+
+fn gen_index(p: ptr<P>, names: ptr<u64>, na: u64, r: u64) -> u64 {
+    for (var i: u64 = 0; i < na; i += 1) {
+        if (same_text(p, names[i], r)) {
+            return i
+        }
+    }
+    return NONE
+}
+
+// comptime.asked : min_of, max_of, is_signed, is_float d'un type de nombre (T remplacé) : 1 et
+// out[0] la valeur, out[1] 1 si elle est négative ; 0 sinon (la question reste)
+fn gen_asked(p: ptr<P>, call: u64, names: ptr<u64>, args: ptr<u64>, na: u64, out: ptr<u64>) -> bool {
+    var fname: slice<u8> = text_of(p, get(p, call, 2))
+    var which: u64 = 0
+    if (word_is(fname, "min_of")) {
+        which = 1
+    } else if (word_is(fname, "max_of")) {
+        which = 2
+    } else if (word_is(fname, "is_signed")) {
+        which = 3
+    } else if (word_is(fname, "is_float")) {
+        which = 4
+    }
+    var a: u64 = get(p, call, 4)
+    if (which == 0 || a == NIL || get(p, a, 7) != NIL || get(p, a, 0) != N_NAME) {
+        return 0
+    }
+    var kind: u64 = get(p, a, 2)
+    var at: u64 = gen_index(p, names, na, kind)
+    if (at != NONE) {
+        kind = args[at]
+    }
+    var ks: slice<u8> = text_of(p, kind)
+    var fl: bool = 0
+    if (word_is(ks, "f32") || word_is(ks, "f64")) {
+        fl = 1
+    }
+    var bits: u64 = 0
+    if (ks.len >= 2 && (ks[0] == 'u' || ks[0] == 'i')) {
+        var rest: slice<u8> = ks[1..ks.len]
+        if (word_is(rest, "8")) {
+            bits = 8
+        } else if (word_is(rest, "16")) {
+            bits = 16
+        } else if (word_is(rest, "32")) {
+            bits = 32
+        } else if (word_is(rest, "64")) {
+            bits = 64
+        }
+    }
+    out[1] = 0
+    if (which >= 3) {
+        if (bits == 0 && !fl) {
+            return 0
+        }
+        out[0] = 0
+        if (fl || (which == 3 && ks[0] == 'i')) {
+            out[0] = 1
+        }
+        return 1
+    }
+    if (bits == 0) {
+        return 0
+    }
+    var one: u64 = 1
+    if (ks[0] == 'i') {
+        bits -= 1
+    }
+    out[0] = 0
+    if (which == 2) {
+        out[0] = 0xFFFFFFFFFFFFFFFF
+        if (bits < 64) {
+            out[0] = (one << bits) - 1
+        }
+    } else if (ks[0] == 'i') {
+        out[0] = 0 - (one << bits)
+        out[1] = 1
+    }
+    return 1
+}
+
+// generics._substituted sur la copie e (en place) : les types, T(x), size_of(T) ; l.gbad sur ce
+// qu'on ne fait pas encore (T.f(...) d'une interface, @copy)
+fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            set(p, k, 3, gen_kind(p, names, args, na, get(p, k, 3)))
+        } else if (kd == N_CONVERT) {
+            set(p, k, 2, gen_kind(p, names, args, na, get(p, k, 2)))
+        } else if (kd == N_CLET) {
+            set(p, k, 5, gen_kind(p, names, args, na, get(p, k, 5)))
+        } else if (kd == N_ASSIGN) {
+            var aop: slice<u8> = text_of(p, get(p, k, 2))
+            if (word_is(aop, "copy")) {
+                l[0].gbad = 1
+            }
+        } else if (kd == N_NAME) {
+            var at: u64 = gen_index(p, names, na, get(p, k, 2))
+            if (at != NONE) {
+                set(p, k, 2, args[at])
+            } else if (has_angle(p, get(p, k, 2))) {
+                set(p, k, 2, gen_kind(p, names, args, na, get(p, k, 2)))
+            }
+        } else if (kd == N_FNCALL) {
+            var fname: slice<u8> = text_of(p, get(p, k, 2))
+            for (var q: u64 = 0; q < fname.len; q += 1) {
+                if (fname[q] == '.') {
+                    var head: u64 = text_ref((get(p, k, 2) >> 24), q)
+                    if (gen_index(p, names, na, head) != NONE) {
+                        l[0].gbad = 1          // T.area(p, i) : l'interface, pas encore
+                    }
+                }
+            }
+            var qv: [u64; 2]
+            if (gen_asked(p, k, names, args, na, &qv[0])) {   // max_of(T) : un nombre (comptime.asked)
+                set(p, k, 0, N_IMM)
+                set(p, k, 2, qv[0])
+                set(p, k, 3, qv[1])
+                set(p, k, 4, NIL)
+                kd = N_IMM
+            }
+            var at2: u64 = gen_index(p, names, na, get(p, k, 2))
+            if (at2 != NONE) {                 // T(x) : une conversion
+                var a0: u64 = get(p, k, 4)
+                if (a0 == NIL || get(p, a0, 7) != NIL) {
+                    l[0].gbad = 1
+                } else {
+                    set(p, k, 0, N_CONVERT)
+                    set(p, k, 2, args[at2])
+                    kd = N_CONVERT
+                }
+            }
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                gen_sub(p, l, get(p, k, fd), names, args, na)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                var c: u64 = get(p, k, fd)
+                while (c != NIL) {
+                    gen_sub(p, l, c, names, args, na)
+                    c = get(p, c, 7)
+                }
+            }
+        }
+        return
+    }
+}
+
+// generics._mangled : Take<Upto> -> Take_Upto (les autres mots tels quels)
+fn gen_mangle(p: ptr<P>, a: u64) {
+    var s: slice<u8> = text_of(p, a)
+    if (!has_angle(p, a)) {
+        put_ref(p, a)
+        return
+    }
+    var lo: u64 = 0
+    var hi: u64 = s.len
+    while (lo < hi && (!word_char(s[lo]) || s[lo] == '_')) {
+        lo += 1
+    }
+    while (hi > lo && (!word_char(s[hi - 1]) || s[hi - 1] == '_')) {
+        hi -= 1
+    }
+    var gap: bool = 0
+    for (var q: u64 = lo; q < hi; q += 1) {
+        if (word_char(s[q])) {
+            if (gap) {
+                put_byte(p, '_')
+            }
+            gap = 0
+            put_byte(p, s[q])
+        } else {
+            gap = 1
+        }
+    }
+}
+
+// l'instance de g pour ces types (faite une fois) : son nom ; NONE si on ne sait pas la faire
+fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, gmod: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, get(p, g, 2))
+    put_str(p, "__")
+    for (var j: u64 = 0; j < na; j += 1) {
+        if (j > 0) {
+            put_byte(p, '_')
+        }
+        gen_mangle(p, args[j])
+    }
+    var name: u64 = since(p, m)
+    for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].insts, j), 2), name)) {
+            return name
+        }
+    }
+    if (l[0].insts.len >= 256) {
+        unsupported("plus de 256 instances de fonctions génériques (une erreur pour generics)")
+    }
+    var names: [u64; 8]
+    var nn: u64 = 0
+    var params: u64 = NIL
+    l[0].gbad = 0
+    var pr: u64 = get(p, g, 4)
+    while (pr != NIL) {
+        if (get(p, pr, 4) == 1) {
+            names[nn] = get(p, pr, 2)
+            nn += 1
+        }
+        pr = get(p, pr, 7)
+    }
+    pr = get(p, g, 4)
+    while (pr != NIL) {
+        if (get(p, pr, 4) != 1) {
+            var kd2: u64 = gen_kind(p, &names[0], args, nn, get(p, pr, 3))
+            params = append(p, params, node(p, N_PARAM, get(p, pr, 1), get(p, pr, 2), kd2, get(p, pr, 4), get(p, pr, 5), get(p, pr, 6)))
+        }
+        pr = get(p, pr, 7)
+    }
+    var body: u64 = gen_copy(p, l, get(p, g, 5), 1)
+    var c: u64 = body
+    while (c != NIL) {
+        gen_sub(p, l, c, &names[0], args, nn)
+        c = get(p, c, 7)
+    }
+    var ret: u64 = gen_kind(p, &names[0], args, nn, get(p, g, 3))
+    var f: u64 = node(p, N_FUNCTION, get(p, g, 1), name, ret, params, body, get(p, g, 6))
+    if (l[0].gbad == 1) {
+        set(p, f, 5, NIL)
+        gen_poison(p, l, f, 4)
+    } else if (ct_scan(p, body)) {
+        set(p, f, 5, ct_block(p, l, body))     // generics._chosen : le comptime if que ses types décident
+    }
+    vec_push_or_exit(u64, &l[0].insts, &p[0].heap, f)
+    vec_push_or_exit(u64, &l[0].imods, &p[0].heap, gmod)
+    var sm: u64 = mark(p)                      // instance="sum(T = u32)"
+    put_ref(p, get(p, g, 2))
+    put_byte(p, '(')
+    for (var j: u64 = 0; j < nn; j += 1) {
+        if (j > 0) {
+            put_str(p, ", ")
+        }
+        put_ref(p, names[j])
+        put_str(p, " = ")
+        put_ref(p, args[j])
+    }
+    put_byte(p, ')')
+    var shown: u64 = since(p, sm)
+    vec_push_or_exit(u64, &l[0].ishown, &p[0].heap, shown)
+    return name
+}
+
+// why : 1 une instruction pas encore parcourue, 2 max/min d'une générique, 3 un appel d'une autre
+// forme (une interface, un nombre, une fonction comptime, une slice pour ptr<T>, u64), 4 une instance
+// dont le corps a ce qu'on ne copie pas encore
+fn gen_poison(p: ptr<P>, l: ptr<L>, f: u64, why: u64) {
+    vec_push_or_exit(u64, &l[0].gpoison, &p[0].heap, f)
+    vec_push_or_exit(u64, &l[0].gpwhy, &p[0].heap, why)
+}
+
+// un appel de générique g : ses types (des noms de types), puis l'instance ; NONE si on ne sait pas
+fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
+    var np: u64 = 0
+    var pr: u64 = get(p, g, 4)
+    var a: u64 = get(p, call, 4)
+    var args: [u64; 8]
+    var na: u64 = 0
+    while (pr != NIL) {
+        if (a == NIL) {
+            return NONE                        // une slice pour ptr<T>, u64 (aligned), ou trop peu
+        }
+        if (get(p, pr, 4) == 1) {
+            var pk: slice<u8> = text_of(p, get(p, pr, 3))
+            if (!word_is(pk, "type") || get(p, a, 0) != N_NAME || na == 8) {
+                return NONE                    // une interface, un nombre, une fonction comptime
+            }
+            if (!type_arg(p, l, get(p, a, 2))) {
+                return NONE
+            }
+            args[na] = get(p, a, 2)
+            na += 1
+        }
+        np += 1
+        pr = get(p, pr, 7)
+        a = get(p, a, 7)
+    }
+    if (a != NIL) {
+        return NONE
+    }
+    var gmod: u64 = NONE
+    for (var j: u64 = 0; j < l[0].gfns.len; j += 1) {
+        if (vget(&l[0].gfns, j) == g) {
+            gmod = vget(&l[0].gfmod, j)
+        }
+    }
+    return gen_instance(p, l, g, &args[0], na, gmod)
+}
+
+// generics.rewrite sur e (et la suite de sa liste si chain), dans la fonction cur
+fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            gen_poison(p, l, cur, 1)           // un appel caché là ne serait pas récrit
+            rr = 0
+        }
+        if (kd == N_BINOP && gen_named(p, l, get(p, k, 2)) != NONE) {
+            gen_poison(p, l, cur, 2)           // max(f32, xs) : la générique max (pas encore)
+        }
+        var g: u64 = NONE
+        if (kd == N_FNCALL) {
+            g = gen_named(p, l, get(p, k, 2))
+        }
+        if (g != NONE) {
+            var keep: u64 = NIL                // les arguments qui ne sont pas des types, récrits d'abord
+            var pr: u64 = get(p, g, 4)
+            var a: u64 = get(p, k, 4)
+            while (a != NIL) {
+                var nx: u64 = get(p, a, 7)
+                if (pr == NIL || get(p, pr, 4) != 1) {
+                    gen_walk(p, l, cur, a, 0)
+                }
+                if (pr != NIL) {
+                    pr = get(p, pr, 7)
+                }
+                a = nx
+            }
+            var made: u64 = gen_call(p, l, g, k)
+            if (made == NONE) {
+                gen_poison(p, l, cur, 3)
+            } else {
+                pr = get(p, g, 4)
+                a = get(p, k, 4)
+                while (a != NIL) {
+                    var nx2: u64 = get(p, a, 7)
+                    set(p, a, 7, NIL)
+                    if (get(p, pr, 4) != 1) {
+                        keep = append(p, keep, a)
+                    }
+                    pr = get(p, pr, 7)
+                    a = nx2
+                }
+                set(p, k, 2, made)
+                set(p, k, 4, keep)
+            }
+        } else {
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0) {
+                    gen_walk(p, l, cur, get(p, k, fd), 0)
+                } else if (((rr >> (fd + 8)) & 1) != 0) {
+                    gen_walk(p, l, cur, get(p, k, fd), 1)
+                }
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// les nœuds d'une générique (qui n'est plus dans l.fns) : neutres pour instantiate_all et retype_all
+fn gen_kill(p: ptr<P>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                gen_kill(p, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                gen_kill(p, get(p, k, fd), 1)
+            }
+        }
+        if (kd != NIL) {
+            set(p, k, 0, N_BREAK)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
+    vec_init(u64, &l[0].gfns)
+    vec_init(u64, &l[0].insts)
+    vec_init(u64, &l[0].gpoison)
+    vec_init(u64, &l[0].gpwhy)
+    vec_init(u64, &l[0].gfmod)
+    vec_init(u64, &l[0].imods)
+    vec_init(u64, &l[0].ishown)
+    var f0: u64 = l[0].f0[km]
+    var f1: u64 = l[0].f1[km]
+    for (var j: u64 = f0; j < f1; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (generic_fn(p, f)) {
+            vec_push_or_exit(u64, &l[0].gfns, &p[0].heap, f)
+            vec_push_or_exit(u64, &l[0].gfmod, &p[0].heap, vget(&l[0].fmod, j))
+        }
+    }
+    if (l[0].gfns.len == 0) {
+        return
+    }
+    for (var j: u64 = f0; j < f1; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (!generic_fn(p, f)) {
+            gen_walk(p, l, f, get(p, f, 5), 1)
+        }
+    }
+    for (var j: u64 = l[0].t0[km]; j < l[0].t1[km]; j += 1) {
+        var t: u64 = vget(&l[0].tst, j)
+        gen_walk(p, l, t, get(p, t, 5), 1)
+    }
+    for (var j: u64 = 0; j < l[0].insts.len; j += 1) {   // une instance appelle d'autres génériques
+        var f: u64 = vget(&l[0].insts, j)
+        gen_walk(p, l, f, get(p, f, 5), 1)
+    }
+    // l.fns : les génériques ôtées de chaque vue, les instances au bout de celle du fichier
+    var nfns: Vec<u64>
+    var nmod: Vec<u64>
+    vec_init(u64, &nfns)
+    vec_init(u64, &nmod)
+    var at: u64 = 0
+    for (var i: u64 = 0; i < l[0].nm; i += 1) {
+        if (l[0].f0[i] != at) {
+            unsupported("des fonctions hors des vues des modules (generics)")
+        }
+        var b0: u64 = nfns.len
+        for (var j: u64 = l[0].f0[i]; j < l[0].f1[i]; j += 1) {
+            var f: u64 = vget(&l[0].fns, j)
+            if (!generic_fn(p, f)) {
+                vec_push_or_exit(u64, &nfns, &p[0].heap, f)
+                vec_push_or_exit(u64, &nmod, &p[0].heap, vget(&l[0].fmod, j))
+            }
+        }
+        if (i == km) {
+            for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
+                vec_push_or_exit(u64, &nfns, &p[0].heap, vget(&l[0].insts, j))
+                vec_push_or_exit(u64, &nmod, &p[0].heap, vget(&l[0].imods, j))
+            }
+        }
+        at = l[0].f1[i]
+        l[0].f0[i] = b0
+        l[0].f1[i] = nfns.len
+    }
+    if (at != l[0].fns.len) {
+        unsupported("des fonctions hors des vues des modules (generics)")
+    }
+    for (var j: u64 = 0; j < f1; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (generic_fn(p, f) && get(p, f, 0) == N_FUNCTION) {
+            gen_kill(p, get(p, f, 4), 1)
+            gen_kill(p, get(p, f, 5), 1)
+            set(p, f, 0, N_BREAK)
+        }
+    }
+    @copy
+    l[0].fns = nfns
+    @copy
+    l[0].fmod = nmod
+    merged_view(p, l, km)
+}
+
+// instance="sum(T = u32)" de la fonction f, ou NONE
+fn inst_shown(p: ptr<P>, l: ptr<L>, f: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
+        if (vget(&l[0].insts, j) == f) {
+            return vget(&l[0].ishown, j)
+        }
+    }
+    return NONE
 }
 
 // --- threads.rewrite : scope { } -> un bloc, sa liste de threads, un defer qui les attend ---------
@@ -16673,6 +17279,7 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     dump_nodes(p, w, ir)
     dump_tables(c, w)
     fn_module(p, w, m[0].fmod[me])
+    fn_instance(p, w, m[0].x[0].finst[me])
     write_str(w, ")\n")
 }
 
@@ -19942,6 +20549,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     dump_nodes(p, w, c[0].out)
     dump_tables(c, w)
     fn_module(p, w, c[0].m[0].fmod[c[0].me])
+    fn_instance(p, w, c[0].m[0].x[0].finst[c[0].me])
     write_str(w, ")\n")
 }
 
@@ -19988,6 +20596,14 @@ struct L {
     names: Vec<u64>         // ce que nomme une fonction (mentions)
     calls: Vec<u64>
     locals: Vec<u64>
+    gfns: Vec<u64>          // generics.instantiate : les fonctions génériques de la vue du fichier
+    gfmod: Vec<u64>         // leur module
+    insts: Vec<u64>         // les instances, dans l'ordre où elles sont faites
+    imods: Vec<u64>         // leur module (celui de la générique)
+    ishown: Vec<u64>        // instance="sum(T = u32)"
+    gpoison: Vec<u64>       // les fonctions refusées si elles sont atteintes (une instance pas encore faite)
+    gpwhy: Vec<u64>         // pourquoi (gen_poison)
+    gbad: u64
 }
 
 fn has_text(p: ptr<P>, v: ptr<Vec<u64>>, r: u64) -> bool {
@@ -21616,6 +22232,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.src = slice(src, u64(n))
     p.tk = main_tk
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
+    generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
@@ -21635,6 +22252,19 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         if (generic_fn(&p, rf[j])) {
             unsupported("une fonction générique atteinte (generics.instantiate : pas encore)")
         }
+        for (var q: u64 = 0; q < ld.gpoison.len; q += 1) {
+            if (vget(&ld.gpoison, q) == rf[j]) {
+                var why: u64 = vget(&ld.gpwhy, q)
+                if (why == 1) {
+                    unsupported("generics : une instruction que la récriture des appels ne parcourt pas encore")
+                } else if (why == 2) {
+                    unsupported("generics : max ou min d'une générique (max(T, xs))")
+                } else if (why == 3) {
+                    unsupported("generics : un appel de générique d'une autre forme (interface, nombre, fonction comptime, slice)")
+                }
+                unsupported("generics : une instance dont le corps a une instruction pas encore copiée, T.f(...) ou @copy")
+            }
+        }
     }
     var gs: slice<u64> = vec_slice(u64, &p.globals)
     for (var g: u64 = 0; g < gs.len; g += 1) {
@@ -21652,6 +22282,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var m: ptr<M> = &ms
     var mx: MX
     m[0].x = &mx
+    for (var j: u64 = 0; j < 256; j += 1) {
+        mx.finst[j] = NONE
+    }
     m[0].n = fns.len
     m[0].ne = fns.len + exs.len
     m[0].nmw = 0
@@ -21705,6 +22338,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     for (var j: u64 = 0; j < fns.len; j += 1) {  // les signatures, connues de chaque fonction (Kinds)
         m[0].fnode[j] = fns[j]
         m[0].fmod[j] = vget(&fmods, j)
+        m[0].x[0].finst[j] = inst_shown(&p, &ld, fns[j])
     }
     for (var j: u64 = 0; j < fns.len; j += 1) {
         prepare(&p, m, j, fns[j])
