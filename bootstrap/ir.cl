@@ -332,6 +332,7 @@ struct C {
     turns: Vec<u64>         // (position, comptes) des rotations par une variable (rcx y compte)
     calling: u64            // 1 : la fonction appelle (les variables vivantes à un appel le traversent)
     tails: u64              // ses return tail g(x) : pas des appels de notre cadre (ni strict ni aligned)
+    atail: u64              // aarch64 : 1 pendant a_call d'un return tail (b g, sans oublier les adresses)
     aligned: u64            // 1 : un appel qui n'est pas un syscall (rsp aligné sur 16 : un cadre)
     kernel: u64             // 1 : la fonction fait un syscall (aarch64 : x8 en dernier, il y va)
     nolive: u64             // 1 : un goto, pas de durées de vie (live_ranges None) : toutes vivantes partout
@@ -18139,6 +18140,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     globals_used(c, body)
     vec_init(u64, &c[0].calls)
     c[0].tails = 0
+    c[0].atail = 0
     vec_init(u64, &c[0].divs)
     vec_init(u64, &c[0].turns)
     vec_init(u64, &c[0].pos)
@@ -20262,6 +20264,11 @@ fn a_call(c: ptr<C>, call: u64) {
     if (g != NONE && g >= c[0].m[0].n) {
         set(p, lab, 3, 1)                      // un symbole C : (LabelOp "f" 1)
     }
+    if (c[0].atail == 1) {                     // return tail g(x) : b g, l'épilogue mis devant ensuite
+        set(p, lab, 6, 1)
+        a_emit(c, "b", lab)
+        return
+    }
     a_emit(c, "bl", lab)
     a_forget(c, NONE)                          // une adresse gardée par les arguments : x9-x15, écrits par l'appel (#792)
 }
@@ -21697,7 +21704,11 @@ fn a_statement(c: ptr<C>, st: u64) {
     } else if (kd == N_RETURN) {
         var tv: u64 = get(p, st, 4)
         if (tv != NIL && get(p, tv, 0) == N_FNCALL && il_mode(p, tv) == 3) {
-            unsupported("return tail sur aarch64, pas encore")
+            a_tail_checked(c, st, tv)
+            c[0].atail = 1
+            a_call(c, tv)
+            c[0].atail = 0
+            return
         }
         if (get(p, st, 4) != NIL) {
             var rt: u64 = get(p, c[0].f, 3)
@@ -22547,7 +22558,73 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         a_emit3(c, "add", a_reg(c, A_SP), a_reg(c, A_SP), a_imm(c, frame))
     }
     a_emit(c, "ret", NIL)
+    if (c[0].tails > 0 && frame != 0) {        // _tail_epilogues : l'épilogue devant chaque b d'un return tail
+        c[0].out = a_tail_epilogues(c, c[0].out, frame)
+    }
     c[0].out = bool_flags(c, c[0].out, 1)
+}
+
+// return tail g(x) sur aarch64 (aarch64.tail_call) : les refus de lower_tail
+fn a_tail_checked(c: ptr<C>, st: u64, call: u64) {
+    var p: ptr<P> = c[0].p
+    var m: ptr<M> = c[0].m
+    var g: u64 = fn_index(m, p, get(p, call, 2))
+    if (g == NONE || g >= m[0].n || g == m[0].sysg) {
+        unsupported("return tail d'une fonction hors du module")
+    }
+    if (g == c[0].me) {
+        unsupported("return tail de la fonction elle-même (une boucle)")
+    }
+    if (m[0].has_ret[g] != c[0].has_ret) {
+        unsupported("return tail d'une fonction qui ne rend pas la même chose")
+    }
+    if (c[0].has_ret == 1 && !same_text(p, get(p, m[0].fnode[g], 3), get(p, c[0].f, 3))) {
+        unsupported("return tail d'une fonction qui ne rend pas le même type")
+    }
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        if (get(p, a, 0) == N_REF) {
+            unsupported("return tail : une adresse en argument")
+        }
+        a = get(p, a, 7)
+    }
+}
+
+// l'épilogue (les callee-saved, x29 et x30, le cadre) avant chaque b d'un return tail, à sa ligne
+fn a_tail_epilogues(c: ptr<C>, head: u64, frame: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (get(p, k, 0) == I_LOOP) {
+            set(p, k, 4, a_tail_epilogues(c, get(p, k, 4), frame))
+        } else if (is_tail(p, k)) {
+            var kept: u64 = c[0].out
+            c[0].out = NIL
+            c[0].line = get(p, k, 1)
+            c[0].origin = word_ref(p, "")
+            a_saves(c, "ldp", "ldr")
+            if (frame <= 504) {
+                a_emit4(c, "ldp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0, 0), a_imm(c, frame))
+            } else {
+                a_emit3(c, "ldp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0, 0))
+                a_emit3(c, "add", a_reg(c, A_SP), a_reg(c, A_SP), a_imm(c, frame))
+            }
+            var e: u64 = c[0].out
+            c[0].out = kept
+            while (e != NIL) {
+                var en: u64 = get(p, e, 7)
+                set(p, e, 7, NIL)
+                out = append(p, out, e)
+                e = en
+            }
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
 }
 
 // les callee-saved par paires : stp x19, x20, [sp, #16]

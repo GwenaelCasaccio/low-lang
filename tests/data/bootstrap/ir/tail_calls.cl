@@ -1,4 +1,4 @@
-// return tail g(x) : les arguments comme pour un appel, puis jmp g au lieu de call g + ret, tail=1 et
+// return tail g(x) : les arguments comme pour un appel, puis jmp g (aarch64 : b g) au lieu de call g, tail=1 et
 // les registres de ses arguments ; l'épilogue devant (add rsp, les pop des callee-saved) ; sans
 // résultat ; sous un if, dans une boucle, après un bool ; aucun cadre pour une fonction dont les seuls
 // appels sont des return tail, un cadre si des variables y sont en mémoire.
