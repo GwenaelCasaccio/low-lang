@@ -24703,6 +24703,769 @@ fn instantiate_all(p: ptr<P>, l: ptr<L>, km: u64) {
     l[0].s1[km] = l[0].sts.len                 // les instances : des structs du module principal
 }
 
+// --- pointers.check : p + k sur un pointeur typé, un ptr<A> donné où un ptr<B> est voulu (#352, #479) ---
+// Les messages de Python (PointerError, une erreur du parseur : FICHIER:L:1: erreur: ...) ; ce que ce
+// port ne sait pas écrire pareil (un nom d'instance, un appel par une variable) : refusé.
+
+// la ligne d'un nœud qui en porte une (les expressions de Python n'en ont pas, sauf Cond)
+fn pk_line(p: ptr<P>, k: u64, line: u64) -> u64 {
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_NAME || kd == N_IMM || kd == N_STR || kd == N_BINOP || kd == N_FNCALL || kd == N_CONVERT || kd == N_REF || kd == N_INDEX || kd == N_RANGE || kd == N_VALUES || kd == N_BOOLOP || kd == N_NOT || kd == N_CHAINED) {
+        return line
+    }
+    if (get(p, k, 1) != 0) {
+        return get(p, k, 1)
+    }
+    return line
+}
+
+// le type d'un nom (pointers.check : kinds = globales | paramètres | déclarations, la dernière gagne)
+fn pk_decl(p: ptr<P>, e: u64, t: u64, chain: u64, found: ptr<u64>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), t)) {
+            found[0] = get(p, k, 3)
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                pk_decl(p, get(p, k, fd), t, 0, found)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                pk_decl(p, get(p, k, fd), t, 1, found)
+            }
+        }
+        if (kd == N_MATCH) {
+            pk_decl(p, get(p, k, 5), t, 1, found)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn pk_name_kind(p: ptr<P>, f: u64, t: u64) -> u64 {
+    var found: u64 = NONE
+    pk_decl(p, get(p, f, 5), t, 1, &found)
+    if (found != NONE) {
+        return found
+    }
+    var prm: u64 = vw_param(p, f, t)
+    if (prm != NIL) {
+        return get(p, prm, 3)
+    }
+    var g: u64 = global_named(p, t)
+    if (g != NONE) {
+        if (get(p, g, 4) != NONE) {
+            var m: u64 = mark(p)
+            put_byte(p, '[')
+            put_ref(p, get(p, g, 3))
+            put_byte(p, ']')
+            return since(p, m)
+        }
+        return get(p, g, 3)
+    }
+    return NONE
+}
+
+// le texte de k sans son préfixe w et son dernier caractère (ptr<T> -> T), NONE si k n'a pas ce préfixe
+fn pk_inner(p: ptr<P>, k: u64, w: slice<u8>) -> u64 {
+    if (!kt_starts(p, k, w)) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, k)
+    if (t[t.len - 1] != '>') {
+        return NONE
+    }
+    return word_ref(p, t[w.len..t.len - 1])
+}
+
+// slice<T> -> T (slices.elem : slice<T> ou slice<T, n>)
+fn pk_slice_elem(p: ptr<P>, k: u64) -> u64 {
+    var inner: u64 = pk_inner(p, k, "slice<")
+    if (inner == NONE) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, inner)
+    var end: u64 = 0
+    while (end < t.len && t[end] != ',') {
+        end += 1
+    }
+    return word_ref(p, t[0..end])
+}
+
+fn pk_ptr_of(p: ptr<P>, elem: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "ptr<")
+    if (elem == NONE) {
+        put_byte(p, '?')
+    } else {
+        put_ref(p, elem)
+    }
+    put_byte(p, '>')
+    return since(p, m)
+}
+
+// le type d'un champ de la struct nommée sk (pointers._Checker : structs.get(...).get(field)), NONE
+fn pk_field(p: ptr<P>, sk: u64, field: u64) -> u64 {
+    if (sk == NONE) {
+        return NONE
+    }
+    var ft: slice<u8> = text_of(p, field)
+    for (var j: u64 = 0; j < ft.len; j += 1) {
+        if (ft[j] == '.' || ft[j] == '@') {
+            return NONE                        // v.data, un champ à points : aucune entrée chez Python
+        }
+    }
+    var st: u64 = struct_named(p, sk)
+    if (st == NONE) {
+        return NONE
+    }
+    var fl: u64 = get(p, st, 4)
+    while (fl != NIL) {
+        if (same_text(p, get(p, fl, 2), field)) {
+            return get(p, fl, 3)
+        }
+        fl = get(p, fl, 7)
+    }
+    return NONE
+}
+
+// pointers._Checker.pointee : T d'un ptr<T> ou d'un tableau [T; n], NONE sinon
+fn pk_pointee(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> u64 {
+    var kind: u64 = pk_kind(p, l, f, e)
+    if (kind == NONE) {
+        return NONE
+    }
+    var inner: u64 = pk_inner(p, kind, "ptr<")
+    if (inner != NONE) {
+        return inner
+    }
+    var t: slice<u8> = text_of(p, kind)
+    if (t.len >= 2 && t[0] == '[') {
+        var end: u64 = 1
+        while (end < t.len - 1 && t[end] != ';') {
+            end += 1
+        }
+        var lo: u64 = 1
+        while (lo < end && t[lo] == ' ') {
+            lo += 1
+        }
+        while (end > lo && t[end - 1] == ' ') {
+            end -= 1
+        }
+        return word_ref(p, t[lo..end])
+    }
+    return NONE
+}
+
+// la signature d'une fonction ou d'un extern de ce nom, NONE
+fn pk_sig(p: ptr<P>, l: ptr<L>, name: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].fns, j), 2), name)) {
+            return vget(&l[0].fns, j)
+        }
+    }
+    for (var j: u64 = 0; j < l[0].exs.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].exs, j), 2), name)) {
+            return vget(&l[0].exs, j)
+        }
+    }
+    return NONE
+}
+
+// pointers._Checker.kind : le type d'une expression, NONE s'il est inconnu
+fn pk_kind(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var nt: slice<u8> = text_of(p, get(p, e, 2))
+        var dot: u64 = nt.len
+        for (var j: u64 = 0; j < nt.len; j += 1) {
+            if (nt[j] == '.') {
+                dot = j
+            }
+        }
+        if (dot < nt.len) {
+            var part: slice<u8> = nt[dot + 1..nt.len]
+            if (word_is(part, "ptr")) {        // slices.split : a.ptr, a une slice<T> : ptr<T>
+                var el: u64 = pk_slice_elem(p, pk_name_kind(p, f, word_ref(p, nt[0..dot])))
+                if (el != NONE) {
+                    return pk_ptr_of(p, el)
+                }
+            }
+            if (pk_name_kind(p, f, get(p, e, 2)) == NONE) {   // v.data, v une struct locale : son chemin
+                var first: u64 = 0
+                while (first < nt.len && nt[first] != '.') {
+                    first += 1
+                }
+                var kind: u64 = pk_name_kind(p, f, word_ref(p, nt[0..first]))
+                var at: u64 = first + 1
+                while (at <= nt.len) {
+                    var end: u64 = at
+                    while (end < nt.len && nt[end] != '.') {
+                        end += 1
+                    }
+                    kind = pk_field(p, kind, word_ref(p, nt[at..end]))
+                    at = end + 1
+                }
+                return kind
+            }
+        }
+        return pk_name_kind(p, f, get(p, e, 2))
+    }
+    if (kd == N_INDEX) {
+        var bn: u64 = node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0)
+        var elem: u64 = pk_pointee(p, l, f, bn)
+        if (get(p, e, 3) == NONE) {
+            return elem
+        }
+        return pk_field(p, elem, get(p, e, 3))
+    }
+    if (kd == N_CHAINED) {
+        var ce: u64 = pk_pointee(p, l, f, get(p, e, 4))
+        if (get(p, e, 2) == NONE) {
+            return ce
+        }
+        return pk_field(p, ce, get(p, e, 2))
+    }
+    if (kd == N_REF) {
+        return pk_ptr_of(p, pk_kind(p, l, f, get(p, e, 4)))
+    }
+    if (kd == N_STR) {
+        return word_ref(p, "ptr<u8>")
+    }
+    if (kd == N_FNCALL) {
+        var g: u64 = pk_sig(p, l, get(p, e, 2))
+        if (g == NONE) {
+            return NONE
+        }
+        return get(p, g, 3)
+    }
+    if (kd == N_CONVERT) {
+        return get(p, e, 2)
+    }
+    return NONE
+}
+
+// pointers._address : ptr<T>, slice<T> ; un tableau [T; n] comme ptr<T> ; NONE pour le reste
+fn pk_address(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kind)
+    if (t.len >= 2 && t[0] == '[') {
+        var semi: u64 = t.len
+        for (var j: u64 = 1; j < t.len - 1; j += 1) {
+            if (t[j] == ';') {
+                semi = j
+            }
+        }
+        var lo: u64 = 1
+        var hi: u64 = t.len - 1
+        if (semi < t.len) {
+            hi = semi
+            while (hi > lo && t[hi - 1] == ' ') {
+                hi -= 1
+            }
+            while (lo < hi && t[lo] == ' ') {
+                lo += 1
+            }
+            if (hi == lo) {
+                lo = 1
+                hi = t.len - 1
+            }
+        }
+        return pk_ptr_of(p, word_ref(p, t[lo..hi]))
+    }
+    if (kt_starts(p, kind, "ptr<[")) {
+        return pk_address(p, word_ref(p, t[4..t.len - 1]))
+    }
+    if (!kt_starts(p, kind, "ptr<") && !kt_starts(p, kind, "slice<")) {
+        return NONE
+    }
+    for (var j: u64 = 0; j < t.len; j += 1) {
+        if (t[j] == '?') {
+            return NONE
+        }
+        if (j + 6 <= t.len && t[j] == 'i' && t[j + 1] == 'n' && t[j + 2] == 'd' && t[j + 3] == 'e' && t[j + 4] == 'x' && t[j + 5] == '<') {
+            return NONE
+        }
+    }
+    return kind
+}
+
+// un nom d'instance (Ring__u64_4) : Python le montrerait Ring<u64, 4> (shown) ; pas encore
+fn pk_plain(p: ptr<P>, k: u64) {
+    var t: slice<u8> = text_of(p, k)
+    for (var j: u64 = 0; j + 1 < t.len; j += 1) {
+        if (t[j] == '_' && t[j + 1] == '_') {
+            unsupported("pointers.check : un message qui nommerait une instance générique")
+        }
+    }
+}
+
+// have et wanted : deux adresses de même genre et de types différents (la faute de pk_same)
+fn pk_differs(p: ptr<P>, have: u64, wanted: u64) -> bool {
+    var a: u64 = pk_address(p, have)
+    var b: u64 = pk_address(p, wanted)
+    if (a == NONE || b == NONE || same_text(p, a, b)) {
+        return 0
+    }
+    if (kt_starts(p, a, "ptr<") != kt_starts(p, b, "ptr<")) {
+        return 0
+    }
+    return 1
+}
+
+// pointers._Given.same : have et wanted, deux adresses de même genre et de types différents
+fn pk_same(p: ptr<P>, have: u64, wanted: u64, where: u64, what: u64, line: u64, hint: u64) {
+    var a: u64 = pk_address(p, have)
+    var b: u64 = pk_address(p, wanted)
+    if (a == NONE || b == NONE || same_text(p, a, b)) {
+        return
+    }
+    if (kt_starts(p, a, "ptr<") != kt_starts(p, b, "ptr<")) {
+        return                                 // ptr et slice : a.split("<")[0] != b.split("<")[0]
+    }
+    pk_plain(p, a)
+    pk_plain(p, b)
+    var m: u64 = mark(p)
+    put_str(p, "types incompatibles : ")
+    put_ref(p, what)
+    put_str(p, " est un ")
+    put_ref(p, a)
+    put_str(p, ", ")
+    put_ref(p, where)
+    put_byte(p, ' ')
+    put_ref(p, b)
+    if (hint != NONE && kt_starts(p, b, "ptr<")) {
+        put_str(p, " ; la même adresse lue autrement : ")
+        put_ref(p, b)
+        put_byte(p, '(')
+        put_ref(p, hint)
+        put_byte(p, ')')
+    }
+    pk_refuse(p, line, since(p, m))
+}
+
+// PointerError, montrée comme une erreur du parseur sur stderr, coupée comme rich la coupe
+fn pk_refuse(p: ptr<P>, line: u64, msg: u64) {
+    var mk: u64 = mark(p)
+    put_str(p, p[0].path)
+    put_byte(p, ':')
+    put_number(p, line)
+    put_str(p, ":1: erreur: ")
+    put_ref(p, msg)
+    var lt: slice<u8> = text_of(p, since(p, mk))
+    eprint_wrapped(lt)
+    sys_exit_group(2)                          // typer.Exit(2), comme la CLI sur une ParseError
+}
+
+fn pk_text(p: ptr<P>, e: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_expr(p, e)
+    return since(p, m)
+}
+
+// pointers._Given.given : e donné où wanted est voulu
+fn pk_given(p: ptr<P>, l: ptr<L>, f: u64, wanted: u64, e: u64, where: u64, line: u64) {
+    var have: u64 = pk_kind(p, l, f, e)
+    if (!pk_differs(p, have, wanted)) {
+        return                                 // les textes seulement pour une faute
+    }
+    if (get(p, e, 0) == N_REF && wanted != NONE) {
+        var wt: slice<u8> = text_of(p, wanted)
+        if (word_is(wt, "ptr<u8>")) {
+            return                             // &x donné comme ptr<u8> : ses octets
+        }
+    }
+    var again: u64 = e
+    if (get(p, e, 0) == N_CONVERT) {
+        again = get(p, e, 4)
+    }
+    pk_same(p, have, wanted, where, pk_text(p, e), line, pk_text(p, again))
+}
+
+// le k-ième type de -> (A, B) (exprs.ret_kinds), NONE
+fn pk_ret_at(p: ptr<P>, ret: u64, k: u64) -> u64 {
+    if (ret == NONE || !kt_starts(p, ret, "(")) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, ret)
+    var at: u64 = 1
+    var j: u64 = 0
+    while (at < t.len - 1) {
+        var end: u64 = at
+        while (end < t.len - 1 && t[end] != ',') {
+            end += 1
+        }
+        if (j == k) {
+            var lo: u64 = at
+            var hi: u64 = end
+            while (lo < hi && t[lo] == ' ') {
+                lo += 1
+            }
+            while (hi > lo && t[hi - 1] == ' ') {
+                hi -= 1
+            }
+            return word_ref(p, t[lo..hi])
+        }
+        j += 1
+        at = end + 1
+    }
+    return NONE
+}
+
+fn pk_where(p: ptr<P>, a: slice<u8>, name: u64, b: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, a)
+    put_ref(p, name)
+    put_str(p, b)
+    return since(p, m)
+}
+
+// generics._fn_kind : fn(A,B)->R, ses paramètres un à un contre les arguments ; « f prend un »
+fn pk_call_through(p: ptr<P>, l: ptr<L>, f: u64, c: u64, fk: u64, line: u64) {
+    if (!kt_starts(p, fk, "fn(")) {
+        return
+    }
+    var t: slice<u8> = text_of(p, fk)
+    var close: u64 = 3
+    while (close < t.len && t[close] != ')') {   // la première ), comme (.*?)
+        close += 1
+    }
+    if (close >= t.len) {
+        return
+    }
+    var a: u64 = get(p, c, 4)
+    var at: u64 = 3
+    while (at < close) {
+        var end: u64 = at
+        while (end < close && t[end] != ',') {
+            end += 1
+        }
+        if (end > at) {                        // [k for k in split(",") if k]
+            if (a == NIL) {
+                return
+            }
+            var kind: u64 = word_ref(p, t[at..end])
+            pk_given(p, l, f, kind, a, pk_where(p, "", get(p, c, 2), " prend un"), line)
+            a = get(p, a, 7)
+            t = text_of(p, fk)                 // word_ref a pu agrandir le texte
+        }
+        at = end + 1
+    }
+}
+
+// pointers._Given.call : chaque argument contre le paramètre qu'il remplit
+fn pk_call(p: ptr<P>, l: ptr<L>, f: u64, c: u64, line: u64) {
+    var args: u64 = get(p, c, 4)
+    var nargs: u64 = 0
+    var a0: u64 = args
+    while (a0 != NIL) {
+        nargs += 1
+        a0 = get(p, a0, 7)
+    }
+    var fk: u64 = pk_name_kind(p, f, get(p, c, 2))
+    if (fk != NONE) {                          // par une variable : fn(ptr<A>, u64) -> u64
+        pk_call_through(p, l, f, c, fk, line)
+        return
+    }
+    var g: u64 = pk_sig(p, l, get(p, c, 2))
+    if (g == NONE) {
+        return
+    }
+    var nw: u64 = 0
+    var pc: u64 = get(p, g, 4)
+    while (pc != NIL) {
+        nw += 1
+        pc = get(p, pc, 7)
+    }
+    var prm: u64 = get(p, g, 4)
+    var a: u64 = args
+    while (prm != NIL) {
+        if (a == NIL) {
+            return
+        }
+        var kind: u64 = get(p, prm, 3)
+        var where: u64 = pk_where(p, "", get(p, c, 2), "")
+        var wm: u64 = mark(p)
+        put_ref(p, get(p, c, 2))
+        put_str(p, "(... ")
+        put_ref(p, get(p, prm, 2))
+        put_str(p, " ...) prend un")
+        where = since(p, wm)
+        var have: u64 = pk_address(p, pk_kind(p, l, f, a))
+        var pair: bool = 0
+        if (kt_starts(p, kind, "slice<") && have != NONE) {
+            if (kt_starts(p, have, "ptr<")) {
+                pair = 1
+            }
+        }
+        var next: u64 = get(p, a, 7)
+        if (pair) {
+            var kt: slice<u8> = text_of(p, kind)
+            var pw: u64 = pk_ptr_of(p, word_ref(p, kt[6..kt.len - 1]))
+            pk_given(p, l, f, pw, a, where, line)
+            if (get(p, a, 0) != N_STR || nargs > nw) {
+                if (next != NIL) {
+                    next = get(p, next, 7)
+                }
+            }
+        } else {
+            pk_given(p, l, f, kind, a, where, line)
+        }
+        a = next
+        prm = get(p, prm, 7)
+    }
+}
+
+// une affectation simple (=, pas +=)
+fn pk_no_op(p: ptr<P>, k: u64) -> bool {
+    var t: slice<u8> = text_of(p, get(p, k, 2))
+    return t.len == 0
+}
+
+// pointers._Given.visit : avant les enfants
+fn pk_given_walk(p: ptr<P>, l: ptr<L>, f: u64, e: u64, line: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var ln: u64 = pk_line(p, k, line)
+        if (kd == N_FNCALL) {
+            pk_call(p, l, f, k, ln)
+        } else if (kd == N_VARDECL && get(p, k, 4) != NIL) {
+            pk_given(p, l, f, get(p, k, 3), get(p, k, 4), pk_where(p, "", get(p, k, 2), " est un"), ln)
+        } else if (kd == N_ASSIGN && copy_assign(p, k) == 0 && is_kind(p, get(p, k, 4), N_VALUES) && is_kind(p, get(p, k, 5), N_FNCALL) && pk_no_op(p, k)) {
+            var g: u64 = pk_sig(p, l, get(p, get(p, k, 5), 2))
+            if (g != NONE) {
+                var t: u64 = get(p, get(p, k, 4), 4)
+                var j: u64 = 0
+                while (t != NIL) {
+                    var rk: u64 = pk_ret_at(p, get(p, g, 3), j)
+                    if (rk == NONE) {
+                        t = NIL
+                    } else {
+                        var tk2: u64 = pk_kind(p, l, f, t)
+                        if (pk_differs(p, tk2, rk)) {
+                            pk_same(p, tk2, rk, pk_where(p, "", get(p, get(p, k, 5), 2), " renvoie là un"), pk_text(p, t), ln, NONE)
+                        }
+                        j += 1
+                        t = get(p, t, 7)
+                    }
+                }
+            }
+        } else if (kd == N_ASSIGN && !is_kind(p, get(p, k, 4), N_VALUES) && pk_no_op(p, k)) {
+            var tk: u64 = pk_kind(p, l, f, get(p, k, 4))   // avant la marque : pk_kind écrit des mots
+            if (pk_differs(p, pk_kind(p, l, f, get(p, k, 5)), tk)) {
+                var tw: u64 = mark(p)
+                put_expr(p, get(p, k, 4))
+                put_str(p, " est un")
+                var twr: u64 = since(p, tw)
+                pk_given(p, l, f, tk, get(p, k, 5), twr, ln)
+            }
+        } else if (kd == N_RETURN && is_kind(p, get(p, k, 4), N_VALUES)) {
+            var it: u64 = get(p, get(p, k, 4), 4)
+            var j2: u64 = 0
+            while (it != NIL) {
+                var rk2: u64 = pk_ret_at(p, get(p, f, 3), j2)
+                if (rk2 == NONE) {
+                    it = NIL
+                } else {
+                    pk_given(p, l, f, rk2, it, pk_where(p, "", get(p, f, 2), " renvoie là un"), ln)
+                    j2 += 1
+                    it = get(p, it, 7)
+                }
+            }
+        } else if (kd == N_RETURN && get(p, k, 4) != NIL) {
+            pk_given(p, l, f, get(p, f, 3), get(p, k, 4), pk_where(p, "", get(p, f, 2), " renvoie un"), ln)
+        }
+        pk_children(p, l, f, k, ln, 1)
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// les enfants de k, pour pk_given_walk (mode 1) ou pk_arith (mode 2) ; un nœud inconnu : refusé
+fn pk_children(p: ptr<P>, l: ptr<L>, f: u64, k: u64, ln: u64, mode: u64) {
+    var kd: u64 = get(p, k, 0)
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        rr = 0
+        if (kd == N_FOREACH || kd == N_CFOR) {
+            rr = (1 << 4) | (1 << 5) | (1 << 14)
+        } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+            rr = 1 << 12
+        } else if (kd == N_GOTO || kd == N_YIELD || kd == N_BIND || kd == N_MASKED) {
+            rr = 1 << 4
+        } else if (kd == N_SPAWN) {
+            rr = (1 << 4) | (1 << 13)
+        } else if (kd == N_PARALLEL) {
+            rr = (1 << 12) | (1 << 5)
+        } else if (kd == N_AWAIT) {
+            rr = (1 << 4) | (1 << 5)
+        } else if (kd == N_RED) {
+            rr = (1 << 4) | (1 << 5) | (1 << 6)
+        } else if (kd == N_RED2) {
+            rr = 1 << 3
+        } else if (kd == N_GENFOR) {
+            rr = (1 << 4) | (1 << 13)
+        } else if (kd == N_CLOSURE) {
+            rr = 1 << 5
+        } else if (kd != N_MODE && kd != N_LABEL && kd != N_CLET && kd != N_OPTMODE && kd != N_PROFILE && kd != N_EXPECT && kd != N_EXPECT2 && kd != N_OPTPASS && kd != N_PAIR) {
+            unsupported("pointers.check : une instruction que ce contrôle ne parcourt pas")
+        }
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        var how: u64 = 2
+        if (((rr >> fd) & 1) != 0) {
+            how = 0
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            how = 1
+        }
+        if (how != 2 && mode == 1) {
+            pk_given_walk(p, l, f, get(p, k, fd), ln, how)
+        } else if (how != 2) {
+            pk_arith(p, l, f, get(p, k, fd), ln, how)
+        }
+    }
+    if (kd == N_MATCH && mode == 1) {
+        pk_given_walk(p, l, f, get(p, k, 5), ln, 1)
+    } else if (kd == N_MATCH) {
+        pk_arith(p, l, f, get(p, k, 5), ln, 1)
+    }
+}
+
+// pointers._Checker.visit : les enfants d'abord, puis p + k, p - k sur un pointeur typé
+fn pk_arith(p: ptr<P>, l: ptr<L>, f: u64, e: u64, line: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var ln: u64 = pk_line(p, k, line)
+        pk_children(p, l, f, k, ln, 2)
+        if (is_kind(p, k, N_BINOP) && (op_is(p, k, "+") || op_is(p, k, "-"))) {
+            var left: u64 = pk_pointee(p, l, f, get(p, k, 4))
+            var right: u64 = pk_pointee(p, l, f, get(p, k, 5))
+            if (left != NONE || right != NONE) {
+                pk_arith_error(p, f, k, left, right, ln)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// pointers._Checker.message
+fn pk_arith_error(p: ptr<P>, f: u64, e: u64, left: u64, right: u64, line: u64) {
+    var plus: bool = op_is(p, e, "+")
+    var q: u64 = get(p, e, 4)
+    var by: u64 = get(p, e, 5)
+    var elem: u64 = left
+    if (left == NONE) {
+        q = get(p, e, 5)
+        by = get(p, e, 4)
+        elem = right
+    }
+    var km: u64 = mark(p)                      // k, entre parenthèses pour p - (a + b)
+    if (!plus && is_kind(p, by, N_BINOP)) {
+        put_byte(p, '(')
+        put_expr(p, by)
+        put_byte(p, ')')
+    } else {
+        put_expr(p, by)
+    }
+    var kt: u64 = since(p, km)
+    var m: u64 = mark(p)
+    put_expr(p, e)
+    if (left != NONE && right != NONE) {
+        if (plus) {
+            put_str(p, " : deux adresses ne s'additionnent pas")
+        } else {
+            put_str(p, " : en octets ou en éléments ? Écris u64(")
+            put_expr(p, get(p, e, 4))
+            put_str(p, ") - u64(")
+            put_expr(p, get(p, e, 5))
+            put_str(p, ") pour des octets")
+        }
+    } else if (left == NONE && !plus) {
+        put_str(p, " : une adresse ne se soustrait pas d'un nombre")
+    } else {
+        put_str(p, " : en octets ou en éléments ? Écris ")
+        var indexed: bool = 0
+        if (is_kind(p, q, N_NAME)) {
+            var qt: slice<u8> = text_of(p, get(p, q, 2))
+            indexed = pk_name_kind(p, f, get(p, q, 2)) != NONE
+            if (qt.len > 4 && qt[qt.len - 4] == '.' && qt[qt.len - 3] == 'p' && qt[qt.len - 2] == 't' && qt[qt.len - 1] == 'r') {
+                indexed = 1
+            }
+        }
+        if (indexed) {
+            put_byte(p, '&')
+            put_expr(p, q)
+            put_byte(p, '[')
+            if (plus) {
+                put_ref(p, kt)
+            } else if (is_kind(p, by, N_IMM)) {
+                put_byte(p, '-')
+                put_ref(p, kt)
+            } else {
+                put_str(p, "0 - ")
+                put_ref(p, kt)
+            }
+            put_byte(p, ']')
+        } else {
+            put_str(p, "q ")
+            put_ref(p, get(p, e, 2))
+            put_str(p, "= ")
+            put_ref(p, kt)
+            put_str(p, " sur une variable q")
+        }
+        put_str(p, " pour des éléments, ")
+        var et: slice<u8> = text_of(p, elem)
+        if (word_is(et, "?")) {
+            put_str(p, "ptr<T>")
+        } else {
+            put_str(p, "ptr<")
+            put_ref(p, elem)
+            put_byte(p, '>')
+        }
+        put_str(p, "(u64(")
+        put_expr(p, q)
+        put_str(p, ") ")
+        put_ref(p, get(p, e, 2))
+        put_byte(p, ' ')
+        put_ref(p, kt)
+        put_str(p, ") pour des octets")
+    }
+    pk_plain(p, since(p, m))
+    pk_refuse(p, line, since(p, m))
+}
+
+// pointers.check : chaque fonction (pas les génériques, remplacées par leurs instances chez Python),
+// l'arithmétique puis les pointeurs donnés
+fn pointers_all(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (generic_fn(p, f)) {
+            continue
+        }
+        pk_arith(p, l, f, get(p, f, 5), get(p, f, 1), 1)
+        pk_given_walk(p, l, f, get(p, f, 5), get(p, f, 1), 1)
+    }
+}
+
 // enums._Checker.match, avant que les types soient remplacés : le match sur une variable de type
 // enum note l'enum (a : son nœud + 1) et le nombre de variantes qu'aucun bras ne nomme (b) ; sans
 // else, Python refuse (une variante sans bras, ou une valeur hors de l'enum)
@@ -25480,6 +26243,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
     strings_all(&p, &ld, km)                   // comptime._literals : les .LstrN
     instantiate_all(&p, &ld, km)
+    pointers_all(&p, &ld)                      // pointers.check : après generics.instantiate, avant unsafes.mark
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
     p.path = slice(name, len)

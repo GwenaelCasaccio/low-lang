@@ -461,6 +461,36 @@ def test_null_errors_are_pythons_in_files_with_imports(tmp_path: Path, x86_ir: l
     assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
 
 
+POINTER_ERRORS = [
+    "fn f(p: ptr<u32>, k: u64) -> u64 {\n    var q: ptr<u32> = p + k\n    return u64(q[0])\n}\n",
+    "fn f(p: ptr<u32>, k: u64) -> u64 {\n    var q: ptr<u32> = p - (k + 1)\n    return u64(q[0])\n}\n",
+    "fn f(p: ptr<u16>, q: ptr<u16>) -> u64 {\n    return u64(q - p)\n}\n",
+    "fn f(k: u64) -> u64 {\n    var a: [u32; 4]\n    a[0] = 1\n    var q: ptr<u32> = a + 1\n    return u64(q[0])\n}\n",
+    "fn g(q: ptr<u16>) -> u16 {\n    return q[1]\n}\n\nfn f(p: ptr<u32>) -> u16 {\n    return g(p)\n}\n",
+    "fn f(p: ptr<u32>) -> ptr<u8> {\n    return p\n}\n",
+    "fn f(p: ptr<u32>) -> u64 {\n    var w: ptr<u16> = p\n    return u64(w[1])\n}\n",
+    "struct Pt {\n    x: u32\n    q: ptr<u16>\n}\n\nfn f(p: ptr<u64>) -> u64 {\n    var z: Pt\n    z.x = 1\n"
+    "    z.q = p\n    return 0\n}\n",
+    "fn g(q: ptr<u16>) -> u16 {\n    return q[1]\n}\n\nfn f() -> u64 {\n    var x: u64 = 3\n    return u64(g(&x))\n}\n",
+]
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_pointer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """What pointers.check refuses (p + k, p - k, q - p, an array plus a number on a typed pointer;
+    a ptr<A> given, returned, declared or put in a field where a ptr<B> is wanted): Python's
+    message on stderr, wrapped as rich wraps it; &x given as a ptr<u8> stays allowed."""
+    for k, source in enumerate(POINTER_ERRORS):
+        path = tmp_path / f"p{k}.cl"
+        path.write_text(source)
+        got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+        res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+        assert res.exit_code != 0, k
+        assert got.returncode == res.exit_code, (k, got.stderr)
+        assert got.stderr.decode() + got.stdout.decode() == res.output, k
+
+
 VIEWS = [
     "fn f(p: ptr<u64>) -> u64 {\n    var d: ptr<u64> = p\n    return d[1]\n}\n",
     "fn f(p: ptr<u64>, i: u64) -> u64 {\n    var d: ptr<u64> = &p[i]\n    return d[1]\n}\n",
