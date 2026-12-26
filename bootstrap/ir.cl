@@ -2663,12 +2663,13 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
+        var nt: u64 = l[0].gtypes
         if (kd == N_VARDECL) {
-            set(p, k, 3, gen_kind(p, names, args, na, get(p, k, 3)))
+            set(p, k, 3, gen_kind(p, names, args, nt, get(p, k, 3)))
         } else if (kd == N_CONVERT) {
-            set(p, k, 2, gen_kind(p, names, args, na, get(p, k, 2)))
+            set(p, k, 2, gen_kind(p, names, args, nt, get(p, k, 2)))
         } else if (kd == N_CLET) {
-            set(p, k, 5, gen_kind(p, names, args, na, get(p, k, 5)))
+            set(p, k, 5, gen_kind(p, names, args, nt, get(p, k, 5)))
         } else if (kd == N_ASSIGN) {
             var aop: slice<u8> = text_of(p, get(p, k, 2))
             if (word_is(aop, "copy")) {
@@ -2676,23 +2677,23 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
             }
         } else if (kd == N_NAME) {
             var at: u64 = gen_index(p, names, na, get(p, k, 2))
-            if (at != NONE) {
+            if (at != NONE) {                  // un type, ou une fonction comptime passée à son tour
                 set(p, k, 2, args[at])
             } else if (has_angle(p, get(p, k, 2))) {
-                set(p, k, 2, gen_kind(p, names, args, na, get(p, k, 2)))
+                set(p, k, 2, gen_kind(p, names, args, nt, get(p, k, 2)))
             }
         } else if (kd == N_FNCALL) {
             var fname: slice<u8> = text_of(p, get(p, k, 2))
             for (var q: u64 = 0; q < fname.len; q += 1) {
                 if (fname[q] == '.') {
                     var head: u64 = text_ref((get(p, k, 2) >> 24), q)
-                    if (gen_index(p, names, na, head) != NONE) {
+                    if (gen_index(p, names, nt, head) != NONE) {
                         l[0].gbad = 1          // T.area(p, i) : l'interface, pas encore
                     }
                 }
             }
             var qv: [u64; 2]
-            if (gen_asked(p, k, names, args, na, &qv[0])) {   // max_of(T) : un nombre (comptime.asked)
+            if (gen_asked(p, k, names, args, nt, &qv[0])) {   // max_of(T) : un nombre (comptime.asked)
                 set(p, k, 0, N_IMM)
                 set(p, k, 2, qv[0])
                 set(p, k, 3, qv[1])
@@ -2700,7 +2701,9 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
                 kd = N_IMM
             }
             var at2: u64 = gen_index(p, names, na, get(p, k, 2))
-            if (at2 != NONE) {                 // T(x) : une conversion
+            if (at2 != NONE && at2 >= nt) {    // free(ctx, x), free une fonction comptime : son nom
+                set(p, k, 2, args[at2])
+            } else if (at2 != NONE) {          // T(x) : une conversion
                 var a0: u64 = get(p, k, 4)
                 if (a0 == NIL || get(p, a0, 7) != NIL) {
                     l[0].gbad = 1
@@ -2760,7 +2763,8 @@ fn gen_mangle(p: ptr<P>, a: u64) {
 }
 
 // l'instance de g pour ces types (faite une fois) : son nom ; NONE si on ne sait pas la faire
-fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, gmod: u64) -> u64 {
+fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64, gmod: u64) -> u64 {
+    var na: u64 = nt + nfn
     var m: u64 = mark(p)
     put_ref(p, get(p, g, 2))
     put_str(p, "__")
@@ -2779,13 +2783,22 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, gmod: u64
     if (l[0].insts.len >= 256) {
         unsupported("plus de 256 instances de fonctions génériques (une erreur pour generics)")
     }
-    var names: [u64; 8]
+    var names: [u64; 8]                        // les types, puis les fonctions comptime
     var nn: u64 = 0
     var params: u64 = NIL
     l[0].gbad = 0
+    l[0].gtypes = nt
     var pr: u64 = get(p, g, 4)
     while (pr != NIL) {
-        if (get(p, pr, 4) == 1) {
+        if (get(p, pr, 4) == 1 && !gen_fn_param(p, get(p, pr, 3))) {
+            names[nn] = get(p, pr, 2)
+            nn += 1
+        }
+        pr = get(p, pr, 7)
+    }
+    pr = get(p, g, 4)
+    while (pr != NIL) {
+        if (get(p, pr, 4) == 1 && gen_fn_param(p, get(p, pr, 3))) {
             names[nn] = get(p, pr, 2)
             nn += 1
         }
@@ -2794,7 +2807,7 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, gmod: u64
     pr = get(p, g, 4)
     while (pr != NIL) {
         if (get(p, pr, 4) != 1) {
-            var kd2: u64 = gen_kind(p, &names[0], args, nn, get(p, pr, 3))
+            var kd2: u64 = gen_kind(p, &names[0], args, nt, get(p, pr, 3))
             params = append(p, params, node(p, N_PARAM, get(p, pr, 1), get(p, pr, 2), kd2, get(p, pr, 4), get(p, pr, 5), get(p, pr, 6)))
         }
         pr = get(p, pr, 7)
@@ -2805,7 +2818,7 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, gmod: u64
         gen_sub(p, l, c, &names[0], args, nn)
         c = get(p, c, 7)
     }
-    var ret: u64 = gen_kind(p, &names[0], args, nn, get(p, g, 3))
+    var ret: u64 = gen_kind(p, &names[0], args, nt, get(p, g, 3))
     var f: u64 = node(p, N_FUNCTION, get(p, g, 1), name, ret, params, body, get(p, g, 6))
     if (l[0].gbad == 1) {
         set(p, f, 5, NIL)
@@ -2841,33 +2854,96 @@ fn gen_poison(p: ptr<P>, l: ptr<L>, f: u64, why: u64) {
 }
 
 // un appel de générique g : ses types (des noms de types), puis l'instance ; NONE si on ne sait pas
+// comptime f: fn(u64, T) -> T : un paramètre fonction
+fn gen_fn_param(p: ptr<P>, k: u64) -> bool {
+    var t: slice<u8> = text_of(p, k)
+    return t.len >= 3 && t[0] == 'f' && t[1] == 'n' && t[2] == '('
+}
+
+// le nombre d'arguments de fn(a, b) -> r
+fn gen_arity(p: ptr<P>, k: u64) -> u64 {
+    var t: slice<u8> = text_of(p, k)
+    var n: u64 = 0
+    var words: u64 = 0
+    var depth: u64 = 0
+    for (var i: u64 = 3; i < t.len; i += 1) {
+        if (t[i] == '(' || t[i] == '<') {
+            depth += 1
+        } else if ((t[i] == ')' || t[i] == '>') && depth > 0) {
+            depth -= 1
+        } else if (t[i] == ')') {
+            return n + words
+        } else if (t[i] == ',' && depth == 0) {
+            n += 1
+            words = 0
+        } else if (t[i] != ' ') {
+            words = 1
+        }
+    }
+    return NONE
+}
+
+// une fonction (ni générique) de la vue du fichier, ou un extern : son nœud ; NONE sinon (generics : plain)
+fn gen_plain(p: ptr<P>, l: ptr<L>, r: u64) -> u64 {
+    for (var j: u64 = l[0].f0[l[0].gkm]; j < l[0].f1[l[0].gkm]; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (same_text(p, get(p, f, 2), r) && !generic_fn(p, f)) {
+            return f
+        }
+    }
+    for (var j: u64 = 0; j < l[0].exs.len; j += 1) {
+        var e: u64 = vget(&l[0].exs, j)
+        if (same_text(p, get(p, e, 2), r)) {
+            return e
+        }
+    }
+    return NONE
+}
+
 fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
     var np: u64 = 0
     var pr: u64 = get(p, g, 4)
     var a: u64 = get(p, call, 4)
     var args: [u64; 8]
     var na: u64 = 0
+    var fns: [u64; 4]                          // comptime f: fn(...) : le nom d'une fonction donné
+    var nfn: u64 = 0
     while (pr != NIL) {
         if (a == NIL) {
             return NONE                        // une slice pour ptr<T>, u64 (aligned), ou trop peu
         }
         if (get(p, pr, 4) == 1) {
             var pk: slice<u8> = text_of(p, get(p, pr, 3))
-            if (!word_is(pk, "type") || get(p, a, 0) != N_NAME || na == 8) {
-                return NONE                    // une interface, un nombre, une fonction comptime
+            if (get(p, a, 0) != N_NAME) {
+                return NONE                    // une closure, un nombre
             }
-            if (!type_arg(p, l, get(p, a, 2))) {
-                return NONE
+            if (gen_fn_param(p, get(p, pr, 3))) {
+                var callee: u64 = gen_plain(p, l, get(p, a, 2))
+                if (callee == NONE || nfn == 4 || gen_arity(p, get(p, pr, 3)) != count(p, get(p, callee, 4))) {
+                    return NONE                // une closure, une fonction comptime passée (_Passed)
+                }
+                fns[nfn] = get(p, a, 2)
+                nfn += 1
+            } else {
+                if (!word_is(pk, "type") || na == 8) {
+                    return NONE                // une interface, un nombre
+                }
+                if (!type_arg(p, l, get(p, a, 2))) {
+                    return NONE
+                }
+                args[na] = get(p, a, 2)
+                na += 1
             }
-            args[na] = get(p, a, 2)
-            na += 1
         }
         np += 1
         pr = get(p, pr, 7)
         a = get(p, a, 7)
     }
-    if (a != NIL) {
+    if (a != NIL || na + nfn > 8) {
         return NONE
+    }
+    for (var j: u64 = 0; j < nfn; j += 1) {    // generics.instance : les types d'abord, puis les fonctions
+        args[na + j] = fns[j]
     }
     var gmod: u64 = NONE
     for (var j: u64 = 0; j < l[0].gfns.len; j += 1) {
@@ -2875,7 +2951,7 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64) -> u64 {
             gmod = vget(&l[0].gfmod, j)
         }
     }
-    return gen_instance(p, l, g, &args[0], na, gmod)
+    return gen_instance(p, l, g, &args[0], na, nfn, gmod)
 }
 
 // generics.rewrite sur e (et la suite de sa liste si chain), dans la fonction cur
@@ -2977,6 +3053,7 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
     vec_init(u64, &l[0].gfmod)
     vec_init(u64, &l[0].imods)
     vec_init(u64, &l[0].ishown)
+    l[0].gkm = km
     var f0: u64 = l[0].f0[km]
     var f1: u64 = l[0].f1[km]
     for (var j: u64 = f0; j < f1; j += 1) {
@@ -10658,11 +10735,19 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         if (wide == 1 && is_kind(p, rhs, N_IMM) && !is_kind(p, lhs, N_IMM) && !side_ok(p, lhs) && int_bits(p, x_source(c, lhs)) == 64) {
             // (p7 >> p6) * x < (1 << 40) : l'expression d'abord (comparée à 0, pour son texte), puis la constante
             c[0].origin = cond_text_s(p, written_l, op, imm_node(p, 0, 0), named)
-            tl = temp(c)
-            lok = 1 - c[0].short
-            c[0].xty = side_type(c, lhs)
-            gen_typed(c, unspill(c, x_indexed(c, lhs)), tl)
-            lop = reg_op(p, tl, 64)
+            if (is_kind(p, lhs, N_INDEX)) {    // b[n] < 0 d'abord : l'élément comparé en place, ses indices gardés
+                lop = cond_element(c, lhs, imm_node(p, 0, 0), &tl, &lok)
+                if (tl == NONE) {
+                    kept_idx = kept_idx | c[0].itemps
+                    c[0].itemps = 0
+                }
+            } else {
+                tl = temp(c)
+                lok = 1 - c[0].short
+                c[0].xty = side_type(c, lhs)
+                gen_typed(c, unspill(c, x_indexed(c, lhs)), tl)
+                lop = reg_op(p, tl, 64)
+            }
             tr = temp(c)
             rok = 1 - c[0].short
             rop = imm_op(p, get(p, rhs, 2), get(p, rhs, 3))
@@ -10690,11 +10775,26 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
                 rok = 1 - c[0].short
                 emit2(c, "mov", reg_op(p, tr, 64), operand(c, rhs))
             }
+            var other_l: u64 = ul              // lower_cond_sides sur la condition récrite : rcx à la place de la constante
+            var other_r: u64 = ur
+            if (tl != NONE || tr != NONE) {
+                var shown_l: u64 = written_l
+                var shown_r: u64 = written_r
+                if (tl != NONE) {
+                    shown_l = reg_name_node(p, tl, get(p, e, 1))
+                    other_l = shown_l
+                }
+                if (tr != NONE) {
+                    shown_r = reg_name_node(p, tr, get(p, e, 1))
+                    other_r = shown_r
+                }
+                c[0].origin = cond_text_s(p, shown_l, op, shown_r, named)
+            }
             // un côté après l'autre (lower_cond_sides) : a[i] comparé en place contre une constante ou
             // un nom, ses indices gardés jusqu'au cmp ; sinon chargé ; une expression : calculée dans
             // un temporaire, au moment du test, ses indices rendus aussitôt
             if (tl == NONE && is_kind(p, lhs, N_INDEX)) {
-                lop = cond_element(c, lhs, ur, &tl, &lok)
+                lop = cond_element(c, lhs, other_r, &tl, &lok)
                 if (tl == NONE) {
                     kept_idx = kept_idx | c[0].itemps
                     c[0].itemps = 0
@@ -10708,7 +10808,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
                 release_index_temps(c)
             }
             if (tr == NONE && is_kind(p, rhs, N_INDEX)) {
-                rop = cond_element(c, rhs, ul, &tr, &rok)
+                rop = cond_element(c, rhs, other_l, &tr, &rok)
                 if (tr == NONE) {
                     kept_idx = kept_idx | c[0].itemps
                     c[0].itemps = 0
@@ -10872,6 +10972,14 @@ fn cond_text(p: ptr<P>, lhs: u64, op: u64, rhs: u64) -> u64 {
 }
 
 // le texte d'une comparaison, `signed ` devant si elle l'est (str(s.Cond))
+// un N_NAME du registre r (rcx) : pour le texte d'une condition récrite
+fn reg_name_node(p: ptr<P>, r: u64, ln: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, reg64(r))
+    var t: u64 = since(p, m)
+    return node(p, N_NAME, ln, t, 0, 0, 0, 0)
+}
+
 fn cond_text_s(p: ptr<P>, lhs: u64, op: u64, rhs: u64, sgn: u64) -> u64 {
     var m: u64 = mark(p)
     if (sgn == 1) {
@@ -21552,6 +21660,8 @@ struct L {
     gpoison: Vec<u64>       // les fonctions refusées si elles sont atteintes (une instance pas encore faite)
     gpwhy: Vec<u64>         // pourquoi (gen_poison)
     gbad: u64
+    gtypes: u64                                // generics : combien de names sont des types
+    gkm: u64                                   // la vue du fichier (generics : ses fonctions)
 }
 
 fn has_text(p: ptr<P>, v: ptr<Vec<u64>>, r: u64) -> bool {

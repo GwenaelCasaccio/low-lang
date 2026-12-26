@@ -8484,8 +8484,11 @@ conversion, `size_of(T)`, `max_of(T)`, `min_of(T)`, `is_signed(T)` et `is_float(
 `comptime if` que `T` décide ; une instance appelle d'autres génériques avec ses types. Les instances
 suivent les fonctions, dans l'ordre où Python les fait, avec `instance="sum(T = u32)"` (et le module de
 la générique, `module="mods.scales"`). Un `comptime if (size_of(u8) == 8)` se décide aussi hors des
-génériques. Refusés, dans une fonction atteinte seulement : un paramètre comptime borné par une
-interface, un nombre ou une fonction (`comptime f: fn(T) -> bool`), une slice donnée pour `ptr<T>, u64`,
+génériques. Un paramètre `comptime f: fn(T, T) -> bool` reçoit le nom d'une fonction : l'instance est
+nommée d'après ses types puis ses fonctions (`apply__u64_twice`, `instance="apply(T = u64, f = twice)"`),
+chaque `f(x)` appelle la fonction donnée, et `f` se repasse à une autre générique. Refusés, dans une
+fonction atteinte seulement : un paramètre comptime borné par une interface ou un nombre, une closure
+donnée à `comptime f`, une slice donnée pour `ptr<T>, u64`,
 `max(T, xs)`, `T.f(...)`, `@copy` dans le corps d'une générique, une instruction que sa copie ne connaît
 pas encore.
 `@inline` et `inline f(x)` (`inline.py`) : après le hoisting, avant `views.fold`, chaque appel devient

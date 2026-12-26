@@ -121,6 +121,10 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     generic_fns.cl: fn sum(comptime T: type, ...), each call sum(u32, a, n) calling the instance sum__u32
     (T replaced in the types, T(x) a conversion, size_of(T) and max_of(T) answered, the comptime if T
     decides), instances after the functions in creation order, one of an imported module (mods/scales.cl);
+    fn_params.cl: comptime f: fn(...) given a function's name, the instance named after its types then its
+    functions (apply__u64_twice), each f(x) calling it, a comptime function passed on to another generic;
+    wide_compares.cl: a constant cmp cannot take loaded into a register, the condition rewritten with it
+    (its text, a narrow element then loaded), a 64-bit element compared in place against it;
     chains.cl: pointer elements read and written, p[i].next[j].x with each link loaded into a variable;
     clets.cl: comptime N = v in a function, a number folded like a const until the end of its block;
     defers.cl: defer bodies copied before each exit of their block, return values kept in defer.rN;
