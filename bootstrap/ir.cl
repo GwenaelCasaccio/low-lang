@@ -443,6 +443,26 @@ fn max_outgoing(c: ptr<C>, g: u64, have: u64) -> u64 {
     return have
 }
 
+// les registres de deux résultats (exprs.result_registers) : 2 rax, rdx ; 3 xmm0, rax ; 4 rax, xmm0 ;
+// 5 xmm0, xmm1 ; 0 sinon
+fn res_code(p: ptr<P>, ret: u64) -> u64 {
+    if (ret == NONE || ret_count(p, ret) != 2) {
+        return 0
+    }
+    var f0: u64 = float_bits(p, ret_kind_at(p, ret, 0))
+    var f1: u64 = float_bits(p, ret_kind_at(p, ret, 1))
+    if (f0 == 0 && f1 == 0) {
+        return 2
+    }
+    if (f0 != 0 && f1 == 0) {
+        return 3
+    }
+    if (f0 == 0) {
+        return 4
+    }
+    return 5
+}
+
 // les registres qu'un appel à g écrit : les siens, rax, ses arguments (sema : call_writes)
 fn call_writes(c: ptr<C>, g: u64) -> u64 {
     if (g == c[0].m[0].sysg) {                 // le noyau garde tout sauf rax, rcx, r11 ; ses registres
@@ -452,8 +472,10 @@ fn call_writes(c: ptr<C>, g: u64) -> u64 {
     if (c[0].m[0].a64 == 0) {
         out = out | (1 << XR)                  // RETURN_REGS : rax et zmm0
     }
-    if (g < c[0].m[0].n && ret_count(c[0].p, get(c[0].p, c[0].m[0].fnode[g], 3)) == 2) {
+    if (g < c[0].m[0].n && res_code(c[0].p, get(c[0].p, c[0].m[0].fnode[g], 3)) == 2) {
         out = out | (1 << R_DX)                // results_of : rax, rdx
+    } else if (g < c[0].m[0].n && res_code(c[0].p, get(c[0].p, c[0].m[0].fnode[g], 3)) == 5) {
+        out = out | (1 << (XR + 1))            // xmm0, xmm1
     }
     for (var k: u64 = 0; k < c[0].m[0].nparams[g]; k += 1) {
         var r: u64 = arg_place(c[0].p, c[0].m, g, k)
@@ -654,6 +676,10 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     var flag: u64 = 0
     var fb: u64 = float_bits(p, kind)
     var vb: u64 = vec_bits(p, kind)
+    var pe: u64 = ptr_elem(p, kind)
+    if (pe != NONE && float_bits(p, pe) != 0 && c[0].m[0].a64 == 0) {
+        c[0].floats = 1                        // ptr<f32> : ses éléments passent par xmm
+    }
     if (word_is(kt, "u8") && is_flag_name(p, name)) {
         flag = 1
     } else if (fb != 0 && c[0].m[0].a64 == 0) {
@@ -761,7 +787,10 @@ fn add_global_var(c: ptr<C>, g: u64) {
     c[0].vparam[v] = 0
     c[0].vflag[v] = 0
     c[0].vkind[v] = get(p, g, 3)
-    c[0].vflt[v] = 0
+    c[0].vflt[v] = float_bits(p, get(p, g, 3))  // un f32, un f64 : lu sur place ([rip + nom], adrp)
+    if (c[0].vflt[v] != 0 && c[0].m[0].a64 == 0) {
+        c[0].floats = 1
+    }
     c[0].valias[v] = 0
     c[0].seg[v] = NIL
     c[0].declared[v] = NONE
@@ -1004,8 +1033,8 @@ fn check_global(p: ptr<P>, g: u64) {
     var vals: u64 = values_count(p, get(p, g, 5))
     if (n == NONE) {
         var kt: slice<u8> = text_of(p, get(p, g, 3))
-        if ((get(p, g, 6) & 1) == 0 && !(word_is(kt, "u64") || word_is(kt, "i64"))) {
-            unsupported("une globale modifiable qui n'est pas un u64 ou un i64")
+        if ((get(p, g, 6) & 1) == 0 && !(word_is(kt, "u64") || word_is(kt, "i64") || word_is(kt, "f64") || word_is(kt, "f32"))) {
+            unsupported("une globale modifiable qui n'est pas un u64, un i64, un f32 ou un f64")
         }
         if (vals > 1) {
             unsupported("une globale hors du premier jalon")
@@ -10177,7 +10206,7 @@ fn visit(c: ptr<C>, head: u64) {
                 c[0].tails += 1
             }
         }
-        if (div_of(p, k) != NIL && !(c[0].floats == 1 && f_target(c, k))) {   // une division flottante : vdivsd
+        if (div_of(p, k) != NIL && !(c[0].floats == 1 && f_target(c, k) && !glob_int_div(c, k))) {   // une division flottante : vdivsd
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)
         } else if (cas_of(p, k)) {             // lock cmpxchg : rax seul (taken_at), le bit 62
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at | (1 << 62))
@@ -11143,17 +11172,40 @@ fn pair_hints(c: ptr<C>, head: u64) {
 
 // exprs._parallel_moves, vers des registres : dest <- src tous à la fois ; une destination source d'un
 // autre attend ; un échange, xchg. dests[k] : le registre, NONE pour une case (ops[k] : son opérande)
-fn x_parallel(c: ptr<C>, n: u64, dests: ptr<u64>, mops: ptr<u64>, srcs: ptr<u64>) {
+// une copie de x_parallel : mov, ou vmovapd / vmovsd d'un flottant (fk : 32, 64 ; 0 un entier)
+fn x_pmove(c: ptr<C>, d: u64, mop: u64, s: u64, fk: u64) {
+    var p: ptr<P> = c[0].p
+    if (fk == 0) {
+        if (d == NONE) {
+            emit2(c, "mov", mop, reg_op(p, s, 64))
+        } else {
+            emit2(c, "mov", reg_op(p, d, 64), reg_op(p, s, 64))
+        }
+        return
+    }
+    var was: u64 = c[0].fkind
+    c[0].fkind = fk
+    if (d == NONE) {
+        emit2(c, f_mov_mem(c), mop, reg_op(p, s, 128))
+    } else {
+        f_mov(c, d, s)
+    }
+    c[0].fkind = was
+}
+
+fn x_parallel(c: ptr<C>, n: u64, dests: ptr<u64>, mops: ptr<u64>, srcs: ptr<u64>, fks: ptr<u64>) {
     var p: ptr<P> = c[0].p
     var pd: [u64; 4]
     var ps: [u64; 4]
+    var pk: [u64; 4]
     var np: u64 = 0
     for (var k: u64 = 0; k < n; k += 1) {
         if (dests[k] == NONE) {
-            emit2(c, "mov", mops[k], reg_op(p, srcs[k], 64))
+            x_pmove(c, NONE, mops[k], srcs[k], fks[k])
         } else if (dests[k] != srcs[k]) {
             pd[np] = dests[k]
             ps[np] = srcs[k]
+            pk[np] = fks[k]
             np += 1
         }
     }
@@ -11171,19 +11223,28 @@ fn x_parallel(c: ptr<C>, n: u64, dests: ptr<u64>, mops: ptr<u64>, srcs: ptr<u64>
             }
         }
         if (ready != NONE) {
-            emit2(c, "mov", reg_op(p, pd[ready], 64), reg_op(p, ps[ready], 64))
+            x_pmove(c, pd[ready], NIL, ps[ready], pk[ready])
             for (var j: u64 = ready; j + 1 < np; j += 1) {
                 pd[j] = pd[j + 1]
                 ps[j] = ps[j + 1]
+                pk[j] = pk[j + 1]
             }
             np -= 1
         } else {
             var held: u64 = pd[0]              // un échange
             var moved: u64 = ps[0]
-            emit2(c, "xchg", reg_op(p, held, 64), reg_op(p, moved, 64))
+            if (pk[0] == 0) {
+                emit2(c, "xchg", reg_op(p, held, 64), reg_op(p, moved, 64))
+            } else {                           // un flottant : par un temporaire
+                var ft: u64 = ftemp(c)
+                x_pmove(c, ft, NIL, held, pk[0])
+                x_pmove(c, held, NIL, moved, pk[0])
+                moved = ft
+            }
             for (var j: u64 = 0; j + 1 < np; j += 1) {
                 pd[j] = pd[j + 1]
                 ps[j] = ps[j + 1]
+                pk[j] = pk[j + 1]
             }
             np -= 1
             var keep: u64 = 0
@@ -11194,11 +11255,24 @@ fn x_parallel(c: ptr<C>, n: u64, dests: ptr<u64>, mops: ptr<u64>, srcs: ptr<u64>
                 if (pd[j] != ps[j]) {
                     pd[keep] = pd[j]
                     ps[keep] = ps[j]
+                    pk[keep] = pk[j]
                     keep += 1
                 }
             }
             np = keep
         }
+    }
+}
+
+// rax, rdx, xmm0, xmm1 : le nom d'un registre de résultat
+fn x_result_text(p: ptr<P>, r: u64) {
+    if (r == R_AX) {
+        put_str(p, "rax")
+    } else if (r == R_DX) {
+        put_str(p, "rdx")
+    } else {
+        put_str(p, "xmm")
+        put_number(p, r - XR)
     }
 }
 
@@ -11219,7 +11293,10 @@ fn x_receive(c: ptr<C>, st: u64, call: u64, target: u64, got: u64) -> u64 {
     var dests: [u64; 2]
     var mops: [u64; 2]
     var srcs: [u64; 2]
+    var fks: [u64; 2]
     var it: u64 = items
+    var ni: u64 = 0
+    var nf: u64 = 0
     for (var k: u64 = 0; k < nk; k += 1) {
         if (!is_kind(p, it, N_NAME)) {
             unsupported("a, b = f(x) hors des variables (une erreur pour exprs)")
@@ -11229,11 +11306,21 @@ fn x_receive(c: ptr<C>, st: u64, call: u64, target: u64, got: u64) -> u64 {
         if (!same_text(p, c[0].vkind[v], kt)) {
             unsupported("a, b = f(x) : une variable d'un autre type que son résultat (une erreur pour exprs)")
         }
-        srcs[k] = R_AX
-        if (k == 1) {
-            srcs[k] = R_DX
+        fks[k] = float_bits(p, kt)
+        if (fks[k] != 0) {                     // xmm0, xmm1 : comptés à part
+            srcs[k] = XR + nf
+            nf += 1
+        } else {
+            srcs[k] = R_AX
+            if (ni == 1) {
+                srcs[k] = R_DX
+            }
+            ni += 1
         }
-        if (c[0].slot[v] != NONE) {
+        if (fks[k] != 0 && c[0].vreg[v] == NONE) {
+            dests[k] = NONE
+            mops[k] = f_slot_op(c, v)
+        } else if (c[0].slot[v] != NONE && fks[k] == 0) {
             dests[k] = NONE
             mops[k] = slot_op(c, v)
         } else {
@@ -11254,16 +11341,12 @@ fn x_receive(c: ptr<C>, st: u64, call: u64, target: u64, got: u64) -> u64 {
         }
         put_ref(p, get(p, it, 2))
         put_str(p, " <- ")
-        if (k == 0) {
-            put_str(p, "rax")
-        } else {
-            put_str(p, "rdx")
-        }
+        x_result_text(p, srcs[k])
         it = get(p, it, 7)
     }
     put_str(p, "]")
     c[0].origin = since(p, mk)
-    x_parallel(c, nk, &dests[0], &mops[0], &srcs[0])
+    x_parallel(c, nk, &dests[0], &mops[0], &srcs[0], &fks[0])
     return c[0].out
 }
 
@@ -11276,12 +11359,33 @@ fn x_return_values(c: ptr<C>, values: u64) {
     if (count(p, items) != c[0].nrets) {
         unsupported("return (...) d'un autre nombre de valeurs (une erreur pour exprs)")
     }
-    var busy: u64 = ((1 << R_AX) | (1 << R_DX)) & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
-    c[0].temps = c[0].temps | busy             // les temporaires évitent rax, rdx
     var dests: [u64; 2]
     var mops: [u64; 2]
     var srcs: [u64; 2]
     var tmps: [u64; 2]
+    var fks: [u64; 2]
+    var ni: u64 = 0
+    var nf: u64 = 0
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {   // rax, rdx / xmm0, xmm1 : comptés à part
+        fks[k] = float_bits(p, ret_kind_at(p, ret, k))
+        if (fks[k] != 0) {
+            dests[k] = XR + nf
+            nf += 1
+        } else {
+            dests[k] = R_AX
+            if (ni == 1) {
+                dests[k] = R_DX
+            }
+            ni += 1
+        }
+        mops[k] = NIL
+    }
+    var busy: u64 = 0
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+        busy = busy | (1 << dests[k])
+    }
+    busy = busy & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
+    c[0].temps = c[0].temps | busy             // les temporaires évitent les registres des résultats
     var nt: u64 = 0
     var base: u64 = c[0].origin
     c[0].nmem = 0
@@ -11289,6 +11393,25 @@ fn x_return_values(c: ptr<C>, values: u64) {
     for (var k: u64 = 0; k < c[0].nrets; k += 1) {
         if (get(p, it, 0) == N_FNCALL) {
             unsupported("un appel dans return (...) (une erreur pour exprs)")
+        }
+        if (fks[k] != 0) {                     // un flottant : son registre, ou calculé dans un temporaire
+            c[0].fkind = fks[k]
+            if (!f_ok(c, it, fks[k])) {
+                unsupported("return (...) : un flottant d'une autre forme")
+            }
+            var fready: u64 = f_indexed(c, it)
+            if (is_kind(p, fready, N_NAME) && vindex(c, get(p, fready, 2)) != NONE && c[0].vreg[vindex(c, get(p, fready, 2))] != NONE) {
+                srcs[k] = c[0].vreg[vindex(c, get(p, fready, 2))]
+            } else {
+                var ftr: u64 = ftemp(c)
+                tmps[nt] = ftr
+                nt += 1
+                gen_f(c, fready, ftr)
+                srcs[k] = ftr
+            }
+            release_index_temps(c)
+            it = get(p, it, 7)
+            continue
         }
         c[0].xty = ret_kind_at(p, ret, k)
         x_check(c, it, c[0].xty)
@@ -11305,24 +11428,30 @@ fn x_return_values(c: ptr<C>, values: u64) {
             srcs[k] = tr
         }
         release_index_temps(c)
-        dests[k] = R_AX
-        if (k == 1) {
-            dests[k] = R_DX
-        }
-        mops[k] = NIL
         it = get(p, it, 7)
     }
     var mk: u64 = mark(p)
     put_ref(p, base)
-    if (c[0].nrets == 2) {
-        put_str(p, "  [résultats dans rax, rdx]")
-    } else {
-        put_str(p, "  [résultats dans rax]")
+    put_str(p, "  [résultats dans ")
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+        if (k > 0) {
+            put_str(p, ", ")
+        }
+        x_result_text(p, dests[k])
     }
+    put_str(p, "]")
     c[0].origin = since(p, mk)
     c[0].temps = c[0].temps & (busy ^ 0xFFFFFFFFFFFFFFFF)
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {   // xmm0 se montre lui-même, pas comme une variable
+        if (fks[k] != 0) {                     // sauf celui d'une variable que return lit (fn.returned)
+            var fo: u64 = c[0].owner[dests[k]]
+            if (fo == NONE || fo == SELF || !vs_has(&c[0].retv[0], fo)) {
+                c[0].owner[dests[k]] = SELF
+            }
+        }
+    }
     if (c[0].short == 0) {
-        x_parallel(c, c[0].nrets, &dests[0], &mops[0], &srcs[0])
+        x_parallel(c, c[0].nrets, &dests[0], &mops[0], &srcs[0], &fks[0])
     }
     for (var j: u64 = 0; j < nt; j += 1) {
         release(c, tmps[j])
@@ -11954,15 +12083,64 @@ fn allocate(c: ptr<C>, free_params: u64) {
     place_memory(c)
 }
 
+// allocate : raw, les variables qu'une instruction écrite nomme (ses registres, ses adresses)
+fn raw_vars(c: ptr<C>, head: u64, s: ptr<u64>) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_INSTR) {
+            var o: u64 = get(p, k, 4)
+            while (o != NIL) {
+                if (get(p, o, 0) == N_NAME) {
+                    vs_put(s, vindex(c, get(p, o, 2)))
+                } else if (get(p, o, 0) == N_MEM) {
+                    var tm: u64 = get(p, o, 4)
+                    while (tm != NIL) {
+                        if (get(p, tm, 2) != NONE) {
+                            vs_put(s, vindex(c, get(p, tm, 2)))
+                        }
+                        tm = get(p, tm, 7)
+                    }
+                }
+                o = get(p, o, 7)
+            }
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            raw_vars(c, get(p, k, 5), s)
+            raw_vars(c, get(p, k, 6), s)
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// a passe avant b : nommée par une instruction écrite d'abord (raw), puis la plus utilisée
+fn raw_before(c: ptr<C>, raw: ptr<u64>, a: u64, b: u64) -> bool {
+    var ra: u64 = 0
+    if (vs_has(raw, a)) {
+        ra = 1
+    }
+    var rb: u64 = 0
+    if (vs_has(raw, b)) {
+        rb = 1
+    }
+    if (ra != rb) {
+        return ra == 1
+    }
+    return c[0].weight[a] > c[0].weight[b]
+}
+
 fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>, pool: ptr<u64>) {
-    if (c[0].mixed == 1) {                     // allocate : raw passe d'abord ; pas encore
-        unsupported("trop de variables dans une fonction à instructions écrites")
+    var raw: [u64; 6]                          // allocate : raw passe d'abord (une fonction à instructions écrites)
+    vs_zero(&raw[0])
+    if (c[0].mixed == 1) {
+        raw_vars(c, get(c[0].p, c[0].f, 5), &raw[0])
     }
     // les plus utilisées d'abord (une lecture dans une boucle pèse plus ; à usage égal, la première déclarée)
     for (var i: u64 = 1; i < n; i += 1) {
         var x: u64 = order[i]
         var j: u64 = i
-        while (j > 0 && c[0].weight[order[j - 1]] < c[0].weight[x]) {
+        while (j > 0 && raw_before(c, &raw[0], x, order[j - 1])) {
             order[j] = order[j - 1]
             j -= 1
         }
@@ -11976,7 +12154,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
     var eligible: [u64; 384]
     var ne: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
-        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8 * c[0].wscale)) {
+        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8 * c[0].wscale || vs_has(&raw[0], order[i]))) {
             eligible[ne] = order[i]
             ne += 1
         }
@@ -13464,6 +13642,9 @@ fn x_normalize(c: ptr<C>, ty: u64, t: u64, force: u64) {
 // Python le range d'abord dans une variable (pas encore ici : refusé), sur les deux cibles
 fn cmp_simple(c: ptr<C>, e: u64) {
     var p: ptr<P> = c[0].p
+    if (f_bool_cmp(c, e)) {                    // deux f32 ou deux f64 : float_setcc
+        return
+    }
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
     var both: u64 = 0
@@ -13497,10 +13678,76 @@ fn cmp_simple(c: ptr<C>, e: u64) {
     }
 }
 
+// G = a / b vers une globale (exprs.int_divisions) : son type n'est pas connu de la fonction seule,
+// les côtés disent si la division est flottante (un littéral flottant, une variable ou un élément
+// f32 / f64 ; f64(x) n'en est pas un) ; sinon rax et rdx y sont pris comme pour une division entière
+fn glob_int_div(c: ptr<C>, k: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (get(p, k, 0) != N_ASSIGN || !is_kind(p, get(p, k, 4), N_NAME)) {
+        return 0
+    }
+    var gv: u64 = vindex(c, get(p, get(p, k, 4), 2))
+    if (gv == NONE || c[0].vglob[gv] == NONE) {
+        return 0
+    }
+    var sides: [u64; 2]
+    var ns: u64 = 1
+    sides[0] = get(p, k, 5)
+    var aop: slice<u8> = text_of(p, get(p, k, 2))
+    if (aop.len == 0 && is_kind(p, sides[0], N_BINOP)) {
+        sides[1] = get(p, sides[0], 5)
+        sides[0] = get(p, sides[0], 4)
+        ns = 2
+    }
+    for (var j: u64 = 0; j < ns; j += 1) {
+        var x: u64 = sides[j]
+        if (is_kind(p, x, N_FLOAT)) {
+            return 0
+        }
+        if (is_kind(p, x, N_NAME)) {
+            var xv: u64 = vindex(c, get(p, x, 2))
+            if (xv != NONE && c[0].vglob[xv] == NONE && c[0].vflt[xv] != 0 && c[0].vflt[xv] < 128) {
+                return 0
+            }
+        }
+        if (is_kind(p, x, N_INDEX)) {
+            var xt: u64 = f_type(c, x)
+            if (xt != 0 && xt != NONE) {
+                return 0
+            }
+        }
+    }
+    return 1
+}
+
+// b = x < y avec deux variables flottantes du même type (exprs.Lowerer.setcc : float_setcc)
+fn f_bool_cmp(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (get(p, e, 0) != N_BINOP || !is_cmp(p, e)) {
+        return 0
+    }
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    if (!is_kind(p, lhs, N_NAME) || !is_kind(p, rhs, N_NAME)) {
+        return 0
+    }
+    var a: u64 = vindex(c, get(p, lhs, 2))
+    var b: u64 = vindex(c, get(p, rhs, 2))
+    if (a == NONE || b == NONE) {
+        return 0
+    }
+    var fa: u64 = float_bits(p, c[0].vkind[a])
+    return fa != 0 && fa == float_bits(p, c[0].vkind[b])
+}
+
 // b = x < y (exprs.Lowerer.check_compare_int) : des variables entières ou des constantes, ou un
 // élément de 64 bits ; signée si l'un l'est
 fn x_check_compare(c: ptr<C>, e: u64) {
     var p: ptr<P> = c[0].p
+    if (f_bool_cmp(c, e)) {
+        c[0].xcmps = 2                         // float_setcc
+        return
+    }
     cmp_simple(c, e)
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
@@ -13550,6 +13797,13 @@ fn x_setcc(c: ptr<C>, e: u64, t: u64) {
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
     var op: slice<u8> = text_of(p, get(p, e, 2))
+    if (f_bool_cmp(c, e)) {
+        x_float_setcc(c, e, t)
+        return
+    }
+    if (c[0].xcmps == 2) {                     // un côté en mémoire : Python compare alors en entier (cmp xmm)
+        unsupported("une comparaison flottante rangée d'une variable en mémoire")
+    }
     if (is_kind(p, lhs, N_IMM)) {
         var x: u64 = lhs
         lhs = rhs
@@ -13622,6 +13876,57 @@ fn x_setcc(c: ptr<C>, e: u64, t: u64) {
     raw1(c, mn, reg_op(p, t, 8))
     if (zero_first == 0) {
         raw2(c, "movzx", reg_op(p, t, 32), reg_op(p, t, 8))
+    }
+}
+
+// t = (x op y), faux avec un NaN sauf pour != (comme C) : vucomis puis seta / setae, dont les
+// drapeaux disent faux quand non ordonné (x < y : y > x) ; == et != : le masque de vcmp, son bit bas
+// (exprs.Lowerer.float_setcc)
+fn x_float_setcc(c: ptr<C>, e: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var op: slice<u8> = text_of(p, get(p, e, 2))
+    var xa: u64 = c[0].vreg[vindex(c, get(p, get(p, e, 4), 2))]
+    var xb: u64 = c[0].vreg[vindex(c, get(p, get(p, e, 5), 2))]
+    if (xa == NONE || xb == NONE || xa < XR || xb < XR) {
+        unsupported("une comparaison flottante rangée d'une variable hors de son registre")
+    }
+    var dbl: u64 = 0
+    if (float_bits(p, c[0].vkind[vindex(c, get(p, get(p, e, 4), 2))]) == 64) {
+        dbl = 1
+    }
+    if (word_is(op, "==") || word_is(op, "!=")) {
+        var mask: u64 = ftemp(c)
+        var pred: u64 = 0
+        if (word_is(op, "!=")) {
+            pred = 4
+        }
+        var cmn: slice<u8> = "vcmpss"
+        if (dbl == 1) {
+            cmn = "vcmpsd"
+        }
+        var o3: u64 = reg_op(p, xb, 128)
+        set(p, o3, 7, imm_op(p, pred, 0))
+        emit3(c, cmn, reg_op(p, mask, 128), reg_op(p, xa, 128), o3)
+        raw2(c, "vmovd", reg_op(p, t, 32), reg_op(p, mask, 128))
+        raw2(c, "and", reg_op(p, t, 32), imm_op(p, 1, 0))
+        release(c, mask)
+        return
+    }
+    if (word_is(op, "<") || word_is(op, "<=")) {
+        var sw: u64 = xa
+        xa = xb
+        xb = sw
+    }
+    raw2(c, "xor", reg_op(p, t, 32), reg_op(p, t, 32))
+    var umn: slice<u8> = "vucomiss"
+    if (dbl == 1) {
+        umn = "vucomisd"
+    }
+    raw2(c, umn, reg_op(p, xa, 128), reg_op(p, xb, 128))
+    if (word_is(op, ">") || word_is(op, "<")) {
+        raw1(c, "seta", reg_op(p, t, 8))
+    } else {
+        raw1(c, "setae", reg_op(p, t, 8))
     }
 }
 
@@ -13884,8 +14189,8 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
     } else if (c[0].whole == 1 && struct_named(p, elem) != NONE) {
         stride[0] = struct_size(p, struct_named(p, elem))
         return elem                            // @copy : la struct entière, son adresse seule
-    } else if (elem != NONE && c[0].fidx == 1 && float_bits(p, elem) != 0) {
-        stride[0] = float_bits(p, elem) >> 3   // un élément flottant (une instruction flottante)
+    } else if (elem != NONE && (c[0].fidx == 1 || c[0].whole == 1) && float_bits(p, elem) != 0) {
+        stride[0] = float_bits(p, elem) >> 3   // un élément flottant (une instruction flottante, ou &p[i])
         return elem
     } else if (elem != NONE) {
         stride[0] = int_bits(p, elem) >> 3
@@ -14289,7 +14594,7 @@ fn scaled_index(c: ptr<C>, v: u64, sc: u64, idx: ptr<u64>, scale: ptr<u64>) {
     }
     if (done == 0) {
         raw2(c, "mov", reg_op(p, r, 64), reg_op(p, src, 64))
-        raw2(c, "imul", reg_op(p, r, 64), imm_op(p, sc, 0))
+        raw2(c, "imul", reg_op(p, r, 64), imm_op(p, sc, sc >> 63))
         idx[0] = TEMPREG | r
         scale[0] = 1
     }
@@ -14395,7 +14700,7 @@ fn summed_index(c: ptr<C>, vs: ptr<u64>, cs: ptr<u64>, m: u64, stride: u64, idx:
     }
     var sc: u64 = unit * stride
     if (sc != 1 && sc != 2 && sc != 4 && sc != 8) {
-        raw2(c, "imul", reg_op(p, tr, 64), imm_op(p, sc, 0))
+        raw2(c, "imul", reg_op(p, tr, 64), imm_op(p, sc, sc >> 63))   // 0 - q : imul r8, -8
         sc = 1
     }
     idx[0] = TEMPREG | tr
@@ -16753,6 +17058,9 @@ fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
         if (!float_text_short(rt)) {
             return 0
         }
+        if (t == 64) {                         // f64 : le texte est le repr, .LCk le garde tel quel
+            return 1
+        }
         var digits: u64 = 0                    // f32 : un littéral trop grand est une erreur (too_big_for_f32)
         for (var j: u64 = 0; j < rt.len; j += 1) {
             if (rt[j] == 'e' || rt[j] == 'n' || rt[j] == 'i') {
@@ -17311,6 +17619,16 @@ fn lower_freturn(c: ptr<C>, st: u64) -> u64 {
 // qword [rsp + 16], dword [rsp - 16] : la case d'un flottant en mémoire, comme str(s.Mem)
 fn f_slot_text(c: ptr<C>, v: u64) {
     var p: ptr<P> = c[0].p
+    if (c[0].vglob[v] != NONE) {               // qword [nom] : une globale
+        if (c[0].vflt[v] == 32) {
+            put_str(p, "dword [")
+        } else {
+            put_str(p, "qword [")
+        }
+        put_ref(p, c[0].vname[v])
+        put_byte(p, ']')
+        return
+    }
     if (c[0].vflt[v] == 32) {
         put_str(p, "dword [rsp")
     } else {
@@ -17555,7 +17873,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
         }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 0 && c[0].vflt[v] != 0) {
+        if (c[0].vparam[v] == 0 && c[0].vflt[v] != 0 && c[0].vglob[v] == NONE) {   // une globale : sur place
             if (c[0].vaddr[v] == 1) {
                 unsupported("&x d'un flottant")
             }
@@ -18925,6 +19243,13 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         ga[0].dt[ga[0].nd] = tmp
         ga[0].dd[ga[0].nd] = ga[0].pd[first]
         ga[0].dk[ga[0].nd] = float_bits(p, param_kind(p, m, get(p, call, 2), first))
+        if (ga[0].dk[ga[0].nd] == 0 && pfl[first] == 1) {   // printf(fmt, x) : un argument variadique, son type
+            var vt: u64 = f_type(c, pa[first])
+            if (vt == 0 || vt == NONE) {
+                vt = 64
+            }
+            ga[0].dk[ga[0].nd] = vt
+        }
         ga[0].nd += 1
     }
     if (c[0].short == 0 && kernel == 1) {
@@ -18944,12 +19269,16 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
             emit2(c, "xor", reg_op(p, R_AX, 32), reg_op(p, R_AX, 32))
         }
         var cmn: u64 = word_ref(p, "call")
+        var rcode: u64 = 0                     // avant mark : ret_kind_at écrit des textes
+        if (g < m[0].n) {
+            rcode = res_code(p, get(p, m[0].fnode[g], 3))
+        }
         var mk: u64 = mark(p)
         put_str(p, "call ")
         put_ref(p, get(p, call, 2))
         var lab: u64 = node(p, O_LABEL, 0, get(p, call, 2), 0, 0, 0, 0)
-        if (g < m[0].n && ret_count(p, get(p, m[0].fnode[g], 3)) == 2) {
-            set(p, lab, 5, 2)                  // results=["rax" "rdx"]
+        if (rcode != 0) {
+            set(p, lab, 5, rcode)              // results=["rax" "rdx"], ["xmm0" "rax"]...
         }
         if (g >= m[0].n && g != m[0].cloneg) {   // cl_clone3 : du programme, pas de la libc (x86)
             set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
@@ -19161,7 +19490,14 @@ fn lower_tail(c: ptr<C>, st: u64, call: u64) -> u64 {
         unsupported("return tail : l'appel ne finit pas par call")
     }
     var lab: u64 = get(p, last, 4)
-    set(p, lab, 6, 1 + m[0].nparams[g])        // tail=1, args : ses nparams registres
+    var fmask: u64 = 0                         // bit 32 + k : le k-ième argument est un flottant (zmm)
+    for (var k: u64 = 0; k < m[0].nparams[g]; k += 1) {
+        var ap: u64 = arg_place(p, m, g, k)
+        if (ap != NONE && ap >= XR) {
+            fmask = fmask | (1 << (32 + k))
+        }
+    }
+    set(p, lab, 6, (1 + m[0].nparams[g]) | fmask)   // tail=1, args : ses nparams registres
     set(p, last, 2, word_ref(p, "jmp"))
     var mk: u64 = mark(p)
     put_str(p, "jmp ")
@@ -19316,12 +19652,18 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         fl = 1
     } else if (c[0].floats == 1 && kd == N_RETURN && c[0].fret != 0) {
         fl = 2
+    } else if (c[0].floats == 1 && kd == N_RETURN && c[0].nrets > 0) {
+        fl = 0                                 // return (x, n) : x_return_values
+    } else if (c[0].floats == 1 && (kd == N_VARDECL || kd == N_RETURN) && get(p, k, 4) != NIL && f_bool_cmp(c, get(p, k, 4))) {
+        fl = 0                                 // var b: bool = x < y : float_setcc
+    } else if (c[0].floats == 1 && kd == N_ASSIGN && f_bool_cmp(c, get(p, k, 5)) && !f_mentions(c, get(p, k, 4))) {
+        fl = 0
     } else if (c[0].floats == 1 && (kd == N_VARDECL || kd == N_RETURN) && f_hidden(c, get(p, k, 4))) {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
     } else if (c[0].floats == 1 && kd == N_ASSIGN && (f_hidden(c, get(p, k, 5)) || f_mentions(c, get(p, k, 4)))) {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
     } else if (c[0].floats == 1 && kd == N_RETURN && is_kind(p, get(p, k, 4), N_FNCALL) && f_args(c, get(p, k, 4))) {
-        unsupported("un flottant donné à un return tail (les registres xmm d'argument : pas encore)")
+        fl = 0                                 // return f(x), return tail f(x) : lower_call, ses xmm
     }
     if (fl == 3) {
         got = lower_vec(c, k)
@@ -19407,13 +19749,14 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         got = lower_call(c, k, get(p, k, 4), NONE)
     } else if (kd == N_RETURN) {
         focus_once(c, get(p, k, 4))
-        if (c[0].has_ret == 1 || c[0].nrets > 0) {   // le registre du résultat se montre lui-même
+        var rcode: u64 = res_code(p, get(p, c[0].f, 3))   // 3, 4 : un entier ; 5 : deux flottants
+        if (c[0].has_ret == 1 || (c[0].nrets > 0 && rcode != 5)) {   // le registre du résultat se montre lui-même
             var o: u64 = c[0].owner[R_AX]
             if (o == NONE || o == SELF || !vs_has(&c[0].retv[0], o)) {
                 c[0].owner[R_AX] = SELF
             }
         }
-        if (c[0].nrets > 1) {                  // rax, rdx
+        if (c[0].nrets > 1 && rcode == 2) {    // rax, rdx
             var o2: u64 = c[0].owner[R_DX]
             if (o2 == NONE || o2 == SELF || !vs_has(&c[0].retv[0], o2)) {
                 c[0].owner[R_DX] = SELF
@@ -19463,29 +19806,23 @@ fn mnemonic_is(p: ptr<P>, n: u64, w: slice<u8>) -> bool {
     return word_is(mn, w)
 }
 
-// aucune instruction à partir de n ne lit les drapeaux avant qu'une les écrive (dans la suite)
+// aucune instruction à partir de n ne lit les drapeaux avant qu'une les écrive (dans la suite) :
+// folds._flags_dead, par isa.TABLE (bit 2 les écrit, 3 les lit, 7 un saut ; push, pop : la pile)
 fn flags_dead(p: ptr<P>, n: u64) -> bool {
     var k: u64 = n
     while (k != NIL) {
         if (get(p, k, 0) != I_INSTR) {
             return 0                           // une étiquette, une boucle, un saut conditionnel
         }
-        if (mnemonic_is(p, k, "jmp") || mnemonic_is(p, k, "ret") || mnemonic_is(p, k, "call")) {
+        var mn: slice<u8> = text_of(p, get(p, k, 2))
+        var sem: u64 = bf_sem(mn)
+        if (sem == NONE || (sem & 8) != 0 || (sem & 0x80) != 0) {
             return 0
         }
-        if (mnemonic_is(p, k, "add") || mnemonic_is(p, k, "sub") || mnemonic_is(p, k, "imul") || mnemonic_is(p, k, "cmp")) {
-            return 1
+        if (word_is(mn, "push") || word_is(mn, "pop")) {
+            return 0
         }
-        if (mnemonic_is(p, k, "and") || mnemonic_is(p, k, "or") || mnemonic_is(p, k, "xor")) {
-            return 1
-        }
-        if (mnemonic_is(p, k, "shl") || mnemonic_is(p, k, "shr") || mnemonic_is(p, k, "div") || mnemonic_is(p, k, "mul")) {
-            return 1
-        }
-        if (mnemonic_is(p, k, "sar") || mnemonic_is(p, k, "neg") || mnemonic_is(p, k, "idiv")) {
-            return 1
-        }
-        if (mnemonic_is(p, k, "lock add") || mnemonic_is(p, k, "lock xadd") || mnemonic_is(p, k, "lock cmpxchg")) {
+        if ((sem & 4) != 0) {
             return 1
         }
         k = get(p, k, 7)
@@ -21211,6 +21548,14 @@ fn reads_reg(p: ptr<P>, n: u64, r: u64) -> bool {
     if (mnemonic_is(p, n, "movsx") || mnemonic_is(p, n, "movsxd")) {
         dest_read = 0
     }
+    var mnt: slice<u8> = text_of(p, get(p, n, 2))
+    var sem: u64 = isa_sem(mnt)                // folds._register_reads : dest_read, ou pas écrite
+    if (sem != NONE) {
+        dest_read = 0
+        if ((sem & 2) != 0 || (sem & 1) == 0) {
+            dest_read = 1
+        }
+    }
     var o: u64 = get(p, n, 4)
     var at: u64 = 0
     while (o != NIL) {
@@ -21461,6 +21806,12 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
         }
         if (get(p, o, 5) == 2) {
             write_str(w, " results=[\"rax\" \"rdx\"]")
+        } else if (get(p, o, 5) == 3) {
+            write_str(w, " results=[\"xmm0\" \"rax\"]")
+        } else if (get(p, o, 5) == 4) {
+            write_str(w, " results=[\"rax\" \"xmm0\"]")
+        } else if (get(p, o, 5) == 5) {
+            write_str(w, " results=[\"xmm0\" \"xmm1\"]")
         }
     } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_FS) {
         write_str(w, "(MemOp nil nil size=\"qword\" segment=\"fs\"")
@@ -21722,15 +22073,25 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
     }
     if (kd == I_INSTR && is_tail(p, n)) {       // tail=1 args=["rdi" "rsi"]
         write_str(w, " tail=1")
-        var na: u64 = get(p, get(p, n, 4), 6) - 1
+        var tf: u64 = get(p, get(p, n, 4), 6)
+        var na: u64 = (tf & 0xFFFFFFFF) - 1
         if (na > 0) {
             write_str(w, " args=[")
+            var ti: u64 = 0
+            var tff: u64 = 0
             for (var k: u64 = 0; k < na; k += 1) {
                 if (k > 0) {
                     write_byte(w, ' ')
                 }
                 write_byte(w, '"')
-                write_str(w, reg_name(abi_reg(k), 64))
+                if (((tf >> (32 + k)) & 1) == 1) {   // un flottant : zmm0, zmm1... (calls.ARG_REGS)
+                    write_str(w, "zmm")
+                    write_u64(w, tff)
+                    tff += 1
+                } else {
+                    write_str(w, reg_name(abi_reg(ti), 64))
+                    ti += 1
+                }
                 write_byte(w, '"')
             }
             write_byte(w, ']')
@@ -24058,6 +24419,12 @@ fn raw_name(c: ptr<C>, name: u64) -> u64 {
     if (v != NONE && c[0].valias[v] != 0) {
         return c[0].valias[v] & 0xFFFFFF
     }
+    if (v != NONE && c[0].mixed == 1 && c[0].vflt[v] != 0) {   // un flottant : son xmm
+        if (c[0].vreg[v] == NONE || c[0].vreg[v] < XR) {
+            unsupported("une variable flottante d'une instruction écrite en mémoire (une erreur pour sema)")
+        }
+        return (128 << 8) | c[0].vreg[v]
+    }
     if (v != NONE && c[0].mixed == 1) {        // sema.resolve_reg : le registre que l'allocateur lui donne
         if (c[0].vreg[v] >= 16) {
             unsupported("une variable d'une instruction écrite en mémoire (une erreur pour sema)")
@@ -24238,7 +24605,17 @@ fn x_instr(c: ptr<C>, st: u64) -> u64 {
             unsupported("un décalage par autre chose que cl ou une constante")
         }
     }
-    return node(p, I_INSTR, get(p, st, 1), get(p, st, 2), instr_text(p, st), ops, NONE, P_NONE)
+    var ir: u64 = node(p, I_INSTR, get(p, st, 1), get(p, st, 2), instr_text(p, st), ops, NONE, P_NONE)
+    var y: u64 = get(p, st, 4)                 // sema._signed_vmovd : vmovd y, x, y un i32 étendu à 64 bits
+    if (vmovd && is_kind(p, y, N_NAME) && vindex(c, get(p, y, 2)) != NONE) {
+        var yv: u64 = vindex(c, get(p, y, 2))
+        if (c[0].vflt[yv] == 0 && x_signed(p, c[0].vkind[yv]) && c[0].vreg[yv] < 16) {
+            var r64: u64 = reg_op(p, c[0].vreg[yv], 64)
+            set(p, r64, 7, reg_op(p, c[0].vreg[yv], 32))
+            set(p, ir, 7, node(p, I_INSTR, get(p, st, 1), word_ref(p, "movsxd"), instr_text(p, st), r64, NONE, P_NONE))
+        }
+    }
+    return ir
 }
 
 // l'IR d'une fonction écrite (sema.lower_function sans allocation) : ses instructions telles
@@ -24512,6 +24889,8 @@ fn raw_track(c: ptr<C>, head: u64) {
                 c[0].defined = c[0].defined | 1 | (1 << 16)
                 if (first != NIL && get(p, first, 0) == O_LABEL && get(p, first, 5) == 2) {
                     c[0].defined = c[0].defined | (1 << R_DX)   // -> (u64, u64) : rdx aussi
+                } else if (first != NIL && get(p, first, 0) == O_LABEL && get(p, first, 5) == 5) {
+                    c[0].defined = c[0].defined | (1 << 17)     // -> (f64, f64) : xmm1 aussi
                 }
             }
             if (mnemonic_is(p, k, "push") && first != NIL && get(p, first, 0) == O_REG) {
@@ -24820,8 +25199,13 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             unsupported("plus de deux résultats (une erreur pour exprs.result_registers)")
         }
         for (var rk: u64 = 0; rk < c[0].nrets; rk += 1) {
-            if (int_bits(p, ret_kind_at(p, ret, rk)) == 0) {
-                unsupported("un résultat qui n'est pas un entier")
+            var rkt: u64 = ret_kind_at(p, ret, rk)
+            if (float_bits(p, rkt) != 0) {
+                if (m[0].a64 == 0) {
+                    c[0].floats = 1            // -> (f64, u64) : xmm0, rax
+                }
+            } else if (int_bits(p, rkt) == 0) {
+                unsupported("un résultat qui n'est ni un entier ni un flottant")
             }
         }
     } else if (ret != NONE) {
@@ -24946,8 +25330,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (plain > c[0].tails) {
         c[0].aligned = 1
     }
-    if (c[0].floats == 1 && (c[0].mixed == 1 || has_goto(p, body))) {
-        unsupported("des flottants avec des instructions écrites ou un goto")
+    if (c[0].floats == 1 && has_goto(p, body)) {
+        unsupported("des flottants avec un goto")
     }
     var nc: u64 = 0                            // ceux qu'aucun appel n'écrit d'abord (allocate : caller)
     for (var pass: u64 = 0; pass < 2; pass += 1) {
@@ -29350,15 +29734,13 @@ fn prepare_extern(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     }
 }
 
-// un appel à un extern variadique (printf : al, le nombre de registres vecteurs) ou noreturn (abort)
+// un appel à un extern variadique (printf : al, le nombre de registres vecteurs sur x86-64 ; un appel
+// ordinaire sur aarch64, AAPCS64 de Linux) ou noreturn (abort)
 fn extern_call_checked(p: ptr<P>, m: ptr<M>, g: u64) {
     if (g == NONE || g < m[0].n) {
         return
     }
     var f: u64 = m[0].fnode[g]
-    if ((get(p, get(p, f, 6), 5) & F_VARIADIC) != 0 && m[0].a64 == 1) {
-        unsupported("un appel d'un extern variadique (aarch64)")
-    }
     if (get(p, f, 3) != NONE) {
         var rt: slice<u8> = text_of(p, get(p, f, 3))
         if (word_is(rt, "noreturn")) {
@@ -29984,11 +30366,17 @@ fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
     var view: u64 = fb + 1
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, e, 2))
-        if (v == NONE || c[0].vglob[v] != NONE) {
-            unsupported("aarch64 : une globale flottante (pas encore)")
+        if (v == NONE) {
+            unsupported("aarch64 : un nom flottant inconnu")
         }
         if (c[0].vflt[v] != fb) {
             unsupported("aarch64 : types incompatibles (une erreur pour check)")
+        }
+        if (c[0].vglob[v] != NONE) {           // global_value : adrp x17, ldr d16, [x17, :lo12:nom]
+            var gr: u64 = a_fdest(c, dest)
+            a_emit2(c, "adrp", a_reg(c, A_X17), a_lab(c, c[0].vname[v]))
+            a_emit2(c, "ldr", reg_op(p, gr, view), a_mem(c, A_X17, c[0].vname[v], A_SYM))
+            return a_val(gr, dest)
         }
         var home: u64 = c[0].vreg[v]
         if (home != NONE) {
@@ -30594,7 +30982,7 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     if (t0 != NONE && float_bits(p, t0) != 0) {
         return a_fvalue(c, e, float_bits(p, t0), dest)
     }
-    if (a_floaty(c, e)) {
+    if (a_floaty(c, e) && !f_bool_cmp(c, e)) {
         unsupported("aarch64 : un flottant dans un calcul entier (une erreur pour check)")
     }
     if (a_vec_name(c, e) != NONE) {
@@ -32244,12 +32632,13 @@ fn a_store(c: ptr<C>, v: u64, e: u64) {
     if (c[0].vglob[v] != NONE) {               // une globale : la valeur, puis adrp x17 et str à :lo12:
         var g: u64 = a_value(c, e, t, NONE)
         a_emit2(c, "adrp", a_reg(c, A_X17), a_lab(c, c[0].vname[v]))
-        a_emit2(c, "str", a_reg(c, g & 0xFFFF), a_mem(c, A_X17, c[0].vname[v], A_SYM))
+        var gs: u64 = a_reg(c, g & 0xFFFF)
+        if (c[0].vflt[v] != 0) {
+            gs = reg_op(c[0].p, g & 0xFFFF, c[0].vflt[v] + 1)
+        }
+        a_emit2(c, "str", gs, a_mem(c, A_X17, c[0].vname[v], A_SYM))
         a_release(c, g)
         return
-    }
-    if (c[0].vflt[v] != 0 && c[0].vglob[v] != NONE) {
-        unsupported("aarch64 : une globale flottante (pas encore)")
     }
     if (c[0].vflt[v] != 0 && c[0].vreg[v] == NONE) {   // dans un temporaire, puis str d16, [x29, #k]
         var fr: u64 = a_ftemp(c)
@@ -32714,13 +33103,25 @@ fn a_statement(c: ptr<C>, st: u64) {
     }
 }
 
+// un opérande de fmov : s / d d'un registre vecteur, w / x d'un registre général
+fn a_fmov_op(c: ptr<C>, r: u64, v: u64, narrow: u64) -> u64 {
+    if (c[0].vflt[v] != 0) {
+        if (narrow == 1) {
+            return reg_op(c[0].p, r, 33)
+        }
+        return reg_op(c[0].p, r, 65)
+    }
+    return a_view(c[0].p, r, narrow)
+}
+
 // aarch64.raw_spilled : rbit / clz / rev sur des variables entières ; celles du cadre chargées avant
 // dans un temporaire (pas le premier opérande, seulement écrit), le premier rangé après
 fn a_raw_spilled(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var mn: slice<u8> = text_of(p, get(p, st, 2))
-    if (!(word_is(mn, "rbit") || word_is(mn, "clz") || word_is(mn, "rev"))) {
-        unsupported("aarch64 : une instruction écrite autre que rbit, clz, rev (pas encore)")
+    var fm: bool = word_is(mn, "fmov")         // fmov x <- d, ou retour (les 64 bits bas d'un vecteur)
+    if (!(word_is(mn, "rbit") || word_is(mn, "clz") || word_is(mn, "rev") || fm)) {
+        unsupported("aarch64 : une instruction écrite autre que rbit, clz, rev, fmov (pas encore)")
     }
     var o0: u64 = get(p, st, 4)
     if (o0 == NIL || get(p, o0, 7) == NIL || get(p, get(p, o0, 7), 7) != NIL) {
@@ -32740,6 +33141,12 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     }
     var r0: u64 = c[0].vreg[v0]
     var r1: u64 = c[0].vreg[v1]
+    if ((c[0].vflt[v0] != 0 && r0 == NONE) || (c[0].vflt[v1] != 0 && r1 == NONE)) {
+        unsupported("aarch64 : un flottant du cadre dans une instruction écrite (une erreur pour aarch64.raw)")
+    }
+    if (!fm && (c[0].vflt[v0] != 0 || c[0].vflt[v1] != 0)) {
+        unsupported("aarch64 : rbit, clz, rev sur un flottant (une erreur pour l'assembleur)")
+    }
     var t0: u64 = NONE                         // waiting : le temporaire de chaque variable du cadre
     var t1: u64 = NONE
     if (r0 == NONE) {
@@ -32756,7 +33163,21 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
         r1 = t1
         a_value(c, o1, c[0].vkind[v1], t1)
     }
-    a_emit2(c, mn, a_reg(c, r0), a_reg(c, r1))
+    if (fm) {                                  // 32 bits si l'un est un f32 ou un entier de 32 bits : s, w
+        var narrow: u64 = 0
+        if (c[0].vflt[v0] == 32 || c[0].vflt[v1] == 32) {
+            narrow = 1
+        }
+        if ((c[0].vflt[v0] == 0 && a_bits(c, c[0].vkind[v0]) == 32) || (c[0].vflt[v1] == 0 && a_bits(c, c[0].vkind[v1]) == 32)) {
+            narrow = 1
+        }
+        a_emit2(c, "fmov", a_fmov_op(c, r0, v0, narrow), a_fmov_op(c, r1, v1, narrow))
+        if (narrow == 1 && c[0].vflt[v0] == 0 && a_signed(c, c[0].vkind[v0])) {
+            a_normalize(c, r0, c[0].vkind[v0])   // sinon l'écriture sur 32 bits a vidé le haut
+        }
+    } else {
+        a_emit2(c, mn, a_reg(c, r0), a_reg(c, r1))
+    }
     if (t0 != NONE) {
         a_emit2(c, "str", a_reg(c, t0), a_mem(c, A_FP, a_slot(c, c[0].slot[v0]), 0))
         a_release(c, t0 | A_T)
@@ -32770,6 +33191,15 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
 fn a_int_res(c: ptr<C>) -> u64 {
     if (c[0].fret != 0) {
         return 0
+    }
+    if (c[0].nrets > 0) {                      // -> (f64, u64) : x0 seul (_result_registers)
+        var ints: u64 = 0
+        for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+            if (float_bits(c[0].p, ret_kind_at(c[0].p, get(c[0].p, c[0].f, 3), k)) == 0) {
+                ints += 1
+            }
+        }
+        return ints
     }
     return a_nres(c)
 }
@@ -32793,10 +33223,18 @@ fn a_return_values(c: ptr<C>, values: u64) {
     if (count(p, it) != c[0].nrets) {
         unsupported("return (...) d'un autre nombre de valeurs")
     }
-    for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+    var ni: u64 = 0
+    var nf: u64 = 0
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {   // x0, x1... / d0, d1... comptés à part
         var kt: u64 = ret_kind_at(p, ret, k)
-        a_value(c, it, kt, AR + k)
-        a_narrowed(c, AR + k, kt, it)
+        if (float_bits(p, kt) != 0) {
+            a_value(c, it, kt, AQ + nf)
+            nf += 1
+        } else {
+            a_value(c, it, kt, AR + ni)
+            a_narrowed(c, AR + ni, kt, it)
+            ni += 1
+        }
         it = get(p, it, 7)
     }
 }
@@ -32832,14 +33270,40 @@ fn a_receive(c: ptr<C>, target: u64, call: u64) {
     }
     a_call(c, call)
     var held: [u64; 2]
-    for (var k: u64 = 0; k < nk; k += 1) {
-        held[k] = a_temp(c)
-        a_emit2(c, "mov", a_reg(c, held[k]), a_reg(c, AR + k))
+    var ni: u64 = 0
+    var nf: u64 = 0
+    for (var k: u64 = 0; k < nk; k += 1) {     // hors de x0 / d0 d'abord : en ranger un peut les demander
+        var hk: u64 = float_bits(p, ret_kind_at(p, ret, k))
+        if (hk != 0) {
+            held[k] = a_ftemp(c)
+            a_emit2(c, "fmov", reg_op(p, held[k], hk + 1), reg_op(p, AQ + nf, hk + 1))
+            nf += 1
+        } else {
+            held[k] = a_temp(c)
+            a_emit2(c, "mov", a_reg(c, held[k]), a_reg(c, AR + ni))
+            ni += 1
+        }
     }
     it = items
     for (var k: u64 = 0; k < nk; k += 1) {
         var v: u64 = vindex(c, get(p, it, 2))
         var home: u64 = c[0].vreg[v]
+        var fk: u64 = c[0].vflt[v]
+        if (fk != 0) {                         // store : fmov d31, d16, ou str d16 dans sa case
+            if (home != NONE) {
+                if (home != held[k]) {
+                    a_emit2(c, "fmov", reg_op(p, home, fk + 1), reg_op(p, held[k], fk + 1))
+                }
+            } else {
+                var fr: u64 = a_ftemp(c)
+                a_emit2(c, "fmov", reg_op(p, fr, fk + 1), reg_op(p, held[k], fk + 1))
+                a_emit2(c, "str", reg_op(p, fr, fk + 1), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+                a_release(c, fr | A_T)
+            }
+            a_release(c, held[k] | A_T)
+            it = get(p, it, 7)
+            continue
+        }
         if (home != NONE) {
             if (home != held[k]) {
                 a_emit2(c, "mov", a_reg(c, home), a_reg(c, held[k]))

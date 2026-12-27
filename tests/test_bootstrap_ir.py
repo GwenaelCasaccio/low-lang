@@ -346,8 +346,11 @@ def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], ta
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
     runner = x86_ir
-    path = tmp_path / "f64.cl"  # a float comparison kept in a bool (float_setcc: not yet)
-    path.write_text("fn f(x: f64, y: f64) -> bool {\n    var b: bool = x < y\n    return b\n}\n")
+    path = tmp_path / "f32.cl"  # a while under @vectorize (a vector of elements per test: not yet)
+    path.write_text(
+        "fn find(a: ptr<f32>, n: u64, x: f32) -> u64 {\n    var i: u64 = 0\n    @vectorize\n"
+        "    while (i < n && a[i] <= x) {\n        i += 1\n    }\n    return i\n}\n"
+    )
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr
