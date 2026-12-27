@@ -30085,7 +30085,20 @@ fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
         a_emit2(c, imn, reg_op(p, io, view), a_reg(c, ia & 0xFFFF))
         return a_val(io, dest)
     }
-    unsupported("aarch64 : un calcul flottant d'une autre forme (appel : pas encore)")
+    if (kd == N_FNCALL) {                      // le résultat dans d0 : fmov d16, d0 (même vers d0)
+        if (il_mode(p, e) == 3) {
+            unsupported("aarch64 : return tail dans un calcul flottant")
+        }
+        var fg: u64 = fn_index(c[0].m, p, get(p, e, 2))
+        if (fg != NONE && fg < c[0].m[0].n && ret_count(p, get(p, c[0].m[0].fnode[fg], 3)) > 1) {
+            unsupported("un seul résultat reçu d'une fonction qui en rend plusieurs (aarch64.one_result)")
+        }
+        a_call(c, e)
+        var cr: u64 = a_fdest(c, dest)
+        a_emit2(c, "fmov", reg_op(p, cr, view), reg_op(p, AQ, view))
+        return a_val(cr, dest)
+    }
+    unsupported("aarch64 : un calcul flottant d'une autre forme")
     return NONE
 }
 
@@ -30681,34 +30694,33 @@ fn a_call(c: ptr<C>, call: u64) {
         extern_call_checked(p, c[0].m, g)
     }
     var args: u64 = get(p, call, 4)
-    var cf: u64 = fn_node(p, c[0].m, get(p, call, 2))
-    var fa: u64 = args
-    while (fa != NIL) {
-        if (a_float_expr(c, fa)) {
-            unsupported("aarch64 : un argument flottant (v0-v7 : pas encore)")
-        }
-        fa = get(p, fa, 7)
-    }
-    if (cf != NIL) {
-        var cprm: u64 = get(p, cf, 4)
-        while (cprm != NIL) {
-            if (float_bits(p, get(p, cprm, 3)) != 0) {
-                unsupported("aarch64 : un appel d'une fonction à paramètre flottant (pas encore)")
-            }
-            cprm = get(p, cprm, 7)
-        }
-        if (get(p, cf, 3) != NONE && float_bits(p, get(p, cf, 3)) != 0) {
-            unsupported("aarch64 : un appel d'une fonction qui rend un flottant (pas encore)")
-        }
-    }
     var pend_dest: [u64; 8]
     var pend_val: [u64; 8]
     var np: u64 = 0
     var ints: u64 = 0
+    var kidx: u64 = 0                          // le rang de l'argument (les types de la signature)
+    var floats: u64 = 0                        // v0-v7 : comptés à part (AAPCS64)
     var a: u64 = args
     while (a != NIL) {
         if (is_kind(p, a, N_FNCALL)) {
             unsupported("un appel en argument")
+        }
+        var fat: u64 = param_kind(p, c[0].m, get(p, call, 2), kidx)
+        if (fat == NONE) {
+            fat = a_type(c, a)
+        }
+        if (fat != NONE && (float_bits(p, fat) != 0 || a64_is_vec(p, fat))) {
+            if (kernel == 1 || a64_is_vec(p, fat)) {
+                unsupported("aarch64 : un vecteur en argument, ou un flottant à un syscall (pas encore)")
+            }
+            if (floats == 8) {
+                unsupported("plus de 8 arguments flottants (la pile)")
+            }
+            a_value(c, a, fat, AQ + floats)    // calculé dans son registre : rien d'autre n'y vit
+            floats += 1
+            kidx += 1
+            a = get(p, a, 7)
+            continue
         }
         if (ints == 8) {
             unsupported("plus de 8 arguments entiers (la pile)")
@@ -30721,10 +30733,7 @@ fn a_call(c: ptr<C>, call: u64) {
             dest = a64_sys_reg(ints)
             sys_arg_checked(c, ints, a)
         }
-        var at: u64 = param_kind(p, c[0].m, get(p, call, 2), ints)
-        if (at == NONE) {
-            at = a_type(c, a)
-        }
+        var at: u64 = fat
         var lives: u64 = 0
         var la: u64 = a                        // _lives_in : un pointeur vu comme un autre type aussi
         while (is_kind(p, la, N_CONVERT) && kt_starts(p, get(p, la, 2), "ptr<")) {
@@ -30738,10 +30747,11 @@ fn a_call(c: ptr<C>, call: u64) {
         }
         if (lives == 1) {                      // déjà là où il arrive
             ints += 1
+            kidx += 1
             a = get(p, a, 7)
             continue
         }
-        if (a_still_read(c, args, ints, dest)) {   // une variable vit là : la valeur attend
+        if (a_still_read(c, args, kidx, dest)) {   // une variable vit là : la valeur attend
             var got: u64 = a_value(c, a, at, NONE)
             if ((got & A_T) == 0) {
                 var copy: u64 = a_temp(c)
@@ -30752,6 +30762,7 @@ fn a_call(c: ptr<C>, call: u64) {
             pend_val[np] = got
             np += 1
             ints += 1
+            kidx += 1
             a = get(p, a, 7)
             continue
         }
@@ -30760,6 +30771,7 @@ fn a_call(c: ptr<C>, call: u64) {
             a_emit2(c, "mov", a_reg(c, dest), a_reg(c, put & 0xFFFF))
         }
         ints += 1
+        kidx += 1
         a = get(p, a, 7)
     }
     for (var k: u64 = 0; k < np; k += 1) {     // tous calculés : leurs registres peuvent être écrits
