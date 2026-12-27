@@ -19662,8 +19662,8 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
     } else if (c[0].floats == 1 && kd == N_ASSIGN && (f_hidden(c, get(p, k, 5)) || f_mentions(c, get(p, k, 4)))) {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
-    } else if (c[0].floats == 1 && kd == N_RETURN && is_kind(p, get(p, k, 4), N_FNCALL) && f_args(c, get(p, k, 4)) && il_mode(p, get(p, k, 4)) != 3) {
-        unsupported("un flottant donné à return f(x) (pas encore)")
+    } else if (c[0].floats == 1 && kd == N_RETURN && is_kind(p, get(p, k, 4), N_FNCALL) && f_args(c, get(p, k, 4))) {
+        fl = 0                                 // return f(x), return tail f(x) : lower_call, ses xmm
     }
     if (fl == 3) {
         got = lower_vec(c, k)
@@ -19806,29 +19806,23 @@ fn mnemonic_is(p: ptr<P>, n: u64, w: slice<u8>) -> bool {
     return word_is(mn, w)
 }
 
-// aucune instruction à partir de n ne lit les drapeaux avant qu'une les écrive (dans la suite)
+// aucune instruction à partir de n ne lit les drapeaux avant qu'une les écrive (dans la suite) :
+// folds._flags_dead, par isa.TABLE (bit 2 les écrit, 3 les lit, 7 un saut ; push, pop : la pile)
 fn flags_dead(p: ptr<P>, n: u64) -> bool {
     var k: u64 = n
     while (k != NIL) {
         if (get(p, k, 0) != I_INSTR) {
             return 0                           // une étiquette, une boucle, un saut conditionnel
         }
-        if (mnemonic_is(p, k, "jmp") || mnemonic_is(p, k, "ret") || mnemonic_is(p, k, "call")) {
+        var mn: slice<u8> = text_of(p, get(p, k, 2))
+        var sem: u64 = bf_sem(mn)
+        if (sem == NONE || (sem & 8) != 0 || (sem & 0x80) != 0) {
             return 0
         }
-        if (mnemonic_is(p, k, "add") || mnemonic_is(p, k, "sub") || mnemonic_is(p, k, "imul") || mnemonic_is(p, k, "cmp")) {
-            return 1
+        if (word_is(mn, "push") || word_is(mn, "pop")) {
+            return 0
         }
-        if (mnemonic_is(p, k, "and") || mnemonic_is(p, k, "or") || mnemonic_is(p, k, "xor")) {
-            return 1
-        }
-        if (mnemonic_is(p, k, "shl") || mnemonic_is(p, k, "shr") || mnemonic_is(p, k, "div") || mnemonic_is(p, k, "mul")) {
-            return 1
-        }
-        if (mnemonic_is(p, k, "sar") || mnemonic_is(p, k, "neg") || mnemonic_is(p, k, "idiv")) {
-            return 1
-        }
-        if (mnemonic_is(p, k, "lock add") || mnemonic_is(p, k, "lock xadd") || mnemonic_is(p, k, "lock cmpxchg")) {
+        if ((sem & 4) != 0) {
             return 1
         }
         k = get(p, k, 7)
