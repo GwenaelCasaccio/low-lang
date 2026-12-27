@@ -46,6 +46,9 @@ const I_MEM = 206        // dans une expression : a[i] abaissé, a base, b indic
 const TEMPREG = 0x10000
 const STK_ARG = 0x10000000000  // abi d'un paramètre passé par la pile : | son déplacement à l'entrée (8, 16...)
 const A_SYM = 6            // la taille d'un O_MEM aarch64 sur une globale : [xN, :lo12:nom], le déplacement est le nom
+const G_FS = 0xFFFD        // la base d'un O_MEM qword fs:[0] (le bloc tls du thread) : écrit qword [0]
+const A_TPOFF = 10         // la taille d'un O_MEM [r + nom@tpoff] (tls, x86) : le déplacement est le nom
+const TLS_ADDR = 0x544C53  // N_ADDROF b : l'adresse de la copie du thread (comptime._with_tls)
 const G_RIP = 0xFFFE       // la base d'un O_MEM sur une globale : [rip + nom], le déplacement est le nom
 const I_SLOT = 205       // dans une expression : une variable en mémoire, sa case (a variable)
 const N_ADDROF = 220     // l'adresse d'un symbole (comptime : AddrOf) : a son nom ; lea [rip + nom], adrp + :lo12:
@@ -627,8 +630,8 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     if (vindex(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
     }
-    if (global_named(p, name) != NONE && get(p, global_named(p, name), 4) == NONE) {
-        unsupported("une variable qui porte le nom d'une globale")   // un tableau : son pointeur, ou caché
+    if (global_named(p, name) != NONE && get(p, global_named(p, name), 4) == NONE && (get(p, global_named(p, name), 6) & G_TLS) == 0) {
+        unsupported("une variable qui porte le nom d'une globale")   // un tableau, une tls var : son pointeur, ou caché
     }
     if (c[0].nv == MAXV) {
         refuse_in(c, "plus de 384 variables", NONE)
@@ -936,8 +939,8 @@ fn values_count(p: ptr<P>, head: u64) -> u64 {
 // ce que sema refuse d'une globale (une scalaire modifiable : u64 ou i64 ; autant de valeurs que
 // d'éléments), et ce qui n'est pas encore porté (align, tls, shared, une table remplie |i|)
 fn check_global(p: ptr<P>, g: u64) {
-    if ((get(p, g, 6) & G_TLS) != 0 || (get(p, g, 6) >> 8) != 0) {
-        unsupported("une globale alignée ou tls")   // shared, frozen : seulement écrits (sharing.py vérifie)
+    if ((get(p, g, 6) >> 8) != 0) {
+        unsupported("une globale alignée")     // tls, shared, frozen : seulement écrits
     }
     var v: u64 = get(p, g, 5)
     while (v != NIL) {
@@ -1022,6 +1025,9 @@ fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64, module: u64) {
     if (module != NONE) {                      // module="std.mem" : une globale importée
         write_str(w, " module=")
         quoted_ref(p, w, module)
+    }
+    if ((get(p, g, 6) & G_TLS) != 0) {
+        write_str(w, " tls=1")
     }
     var share: u64 = (get(p, g, 6) >> 2) & 3   // shared global, frozen global (sharing.py)
     if (share == 1) {
@@ -12778,6 +12784,16 @@ fn put_operand(c: ptr<C>, o: u64) {
         put_signed(p, get(p, o, 2), get(p, o, 3))
         return
     }
+    if (kd == O_MEM && get(p, o, 2) == G_FS) {    // fs:[0] : le texte n'a pas le segment
+        put_str(p, "qword [0]")
+        return
+    }
+    if (kd == O_MEM && get(p, o, 4) == A_TPOFF) {  // [r + x@tpoff] : le texte, le symbole seul
+        put_byte(p, '[')
+        put_ref(p, get(p, o, 3))
+        put_byte(p, ']')
+        return
+    }
     if (kd == O_MEM && get(p, o, 2) == G_RIP) {   // qword [nom], [nom + k]
         put_size(p, get(p, o, 4))
         put_byte(p, '[')
@@ -14308,6 +14324,15 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     if (kd == N_CONVERT) {
         c[0].cvt_at = get(p, e, 3)
         convert_int(c, get(p, e, 2), get(p, e, 4), t)
+        return
+    }
+    if (kd == N_ADDROF && get(p, e, 3) == TLS_ADDR) {   // la copie du thread : fs:0 tient l'adresse du bloc
+        raw2(c, "mov", reg_op(p, t, 64), node(p, O_MEM, 0, G_FS, 0, 1, NONE, 0))
+        var tm: u64 = mark(p)
+        put_ref(p, get(p, e, 2))
+        put_str(p, "@tpoff")
+        var tsym: u64 = since(p, tm)
+        raw2(c, "lea", reg_op(p, t, 64), node(p, O_MEM, 0, t, tsym, A_TPOFF, NONE, 0))
         return
     }
     if (kd == N_ADDROF) {                      // lea t, [rip + nom]
@@ -20933,6 +20958,14 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
         if (get(p, o, 5) == 2) {
             write_str(w, " results=[\"rax\" \"rdx\"]")
         }
+    } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_FS) {
+        write_str(w, "(MemOp nil nil size=\"qword\" segment=\"fs\"")
+    } else if (get(p, o, 0) == O_MEM && get(p, o, 4) == A_TPOFF) {
+        write_str(w, "(MemOp ")
+        var tb: slice<u8> = reg64(get(p, o, 2))
+        quoted_str(w, tb)
+        write_str(w, " nil symbol=")
+        quoted_ref(p, w, get(p, o, 3))
     } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_RIP && get(p, o, 6) != 0) {
         write_str(w, "(MemOp \"rip\" nil disp=")  // [rip + G + k] (views.globals_at)
         signed_out(w, get(p, o, 6))
@@ -21521,10 +21554,57 @@ fn strings_all(p: ptr<P>, l: ptr<L>, km: u64) {
 
 fn wg_array(p: ptr<P>, name: u64) -> u64 {
     var g: u64 = global_named(p, name)
-    if (g == NONE || get(p, g, 4) == NONE) {
-        return NONE                            // pas un tableau (count None : un scalaire, une const)
+    if (g == NONE || get(p, g, 4) == NONE || (get(p, g, 6) & G_TLS) != 0) {
+        return NONE                            // pas un tableau (count None : un scalaire, une const ; tls à part)
     }
     return g
+}
+
+// une tls var visible (pas cachée) : son nœud, NONE sinon
+fn tls_visible(p: ptr<P>, f: u64, name: u64) -> u64 {
+    var g: u64 = global_named(p, name)
+    if (g == NONE || (get(p, g, 6) & G_TLS) == 0 || wg_hidden(p, f, name)) {
+        return NONE
+    }
+    return g
+}
+
+// comptime._with_tls : les tls var lues (used), x -> x[0] pour un scalaire (&x : &x[0])
+fn tls_walk(p: ptr<P>, f: u64, e: u64, chain: u64, used: ptr<Vec<u64>>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if ((kd == N_NAME || kd == N_INDEX) && tls_visible(p, f, get(p, k, 2)) != NONE) {
+            var g: u64 = tls_visible(p, f, get(p, k, 2))
+            if (!has_text(p, used, get(p, k, 2))) {
+                vec_push_or_exit(u64, used, &p[0].heap, get(p, k, 2))
+            }
+            if (kd == N_NAME && get(p, g, 4) == NONE) {
+                set(p, k, 0, N_INDEX)          // Index(x, Imm(0)) : la copie du thread, par son pointeur
+                set(p, k, 3, NONE)
+                set(p, k, 4, imm(p, 0))
+                kd = N_INDEX
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            unsupported("une tls var, et une instruction que son parcours ne connaît pas (comptime._with_tls)")
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                tls_walk(p, f, get(p, k, fd), 0, used)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                tls_walk(p, f, get(p, k, fd), 1, used)
+            }
+        }
+        if (kd == N_MATCH) {
+            tls_walk(p, f, get(p, k, 5), 1, used)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
 }
 
 // les noms que la fonction déclare (paramètres, variables), hors le pointeur d'un tableau global
@@ -21914,15 +21994,46 @@ fn fn_addrs(p: ptr<P>, m: ptr<M>, f: u64, e: u64, chain: u64) {
 // avant tout le reste (comptime.expand) : les pointeurs des tableaux globaux en tête du corps
 fn with_globals(p: ptr<P>, f: u64) {
     var any: u64 = 0
+    var tany: u64 = 0
     var gs: slice<u64> = vec_slice(u64, &p[0].globals)
     for (var j: u64 = 0; j < gs.len; j += 1) {
-        if (get(p, gs[j], 4) != NONE) {
+        if ((get(p, gs[j], 6) & G_TLS) != 0) {
+            tany = 1
+        } else if (get(p, gs[j], 4) != NONE) {
             any = 1
         }
     }
     var body: u64 = get(p, f, 5)
-    if (any == 0 || body == NIL) {
+    if ((any == 0 && tany == 0) || body == NIL) {
         return
+    }
+    if (tany == 1) {                           // _with_tls d'abord : son pointeur en tête du corps
+        var tused: Vec<u64>
+        vec_init(u64, &tused)
+        tls_walk(p, f, body, 1, &tused)
+        var tfirst: u64 = get(p, body, 1)
+        var thead: u64 = NIL
+        for (var j: u64 = 0; j < gs.len; j += 1) {
+            var tn: u64 = get(p, gs[j], 2)
+            if ((get(p, gs[j], 6) & G_TLS) == 0 || !has_text(p, &tused, tn) || global_named(p, tn) != gs[j]) {
+                continue
+            }
+            var tm: u64 = mark(p)
+            put_str(p, "ptr<")
+            put_ref(p, get(p, gs[j], 3))
+            put_byte(p, '>')
+            var tk: u64 = since(p, tm)
+            var tinit: u64 = node(p, N_ADDROF, 0, tn, TLS_ADDR, 0, 0, 0)   // tls (fs:0 + @tpoff, tpidr_el0)
+            thead = append(p, thead, node(p, N_VARDECL, tfirst, tn, tk, tinit, 0, 0))
+        }
+        if (thead != NIL) {
+            set(p, last_of(p, thead), 7, body)
+            body = thead
+            set(p, f, 5, body)
+        }
+        if (any == 0) {
+            return
+        }
     }
     var used: Vec<u64>
     vec_init(u64, &used)
@@ -29304,6 +29415,20 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         put_str(p, scc[2..scc.len])
         a_emit4(c, "csel", a_reg(c, rsel), a_reg(c, sx & 0xFFFF), a_reg(c, sy & 0xFFFF), a_lab(c, since(p, sm)))
         return a_val(rsel, dest)
+    }
+    if (get(p, e, 0) == N_ADDROF && get(p, e, 3) == TLS_ADDR) {   // tpidr_el0 + son déplacement
+        var rt: u64 = a_dest(c, dest)
+        a_emit2(c, "mrs", a_reg(c, rt), a_lab(c, word_ref(p, "tpidr_el0")))
+        var hm: u64 = mark(p)
+        put_str(p, ":tprel_hi12:")
+        put_ref(p, get(p, e, 2))
+        put_str(p, ", lsl #12")
+        a_emit3(c, "add", a_reg(c, rt), a_reg(c, rt), a_lab(c, since(p, hm)))
+        var lm2: u64 = mark(p)
+        put_str(p, ":tprel_lo12_nc:")
+        put_ref(p, get(p, e, 2))
+        a_emit3(c, "add", a_reg(c, rt), a_reg(c, rt), a_lab(c, since(p, lm2)))
+        return a_val(rt, dest)
     }
     if (get(p, e, 0) == N_ADDROF) {            // adrp pour sa page, add de :lo12:nom
         var ra: u64 = a_dest(c, dest)
