@@ -19490,7 +19490,14 @@ fn lower_tail(c: ptr<C>, st: u64, call: u64) -> u64 {
         unsupported("return tail : l'appel ne finit pas par call")
     }
     var lab: u64 = get(p, last, 4)
-    set(p, lab, 6, 1 + m[0].nparams[g])        // tail=1, args : ses nparams registres
+    var fmask: u64 = 0                         // bit 32 + k : le k-ième argument est un flottant (zmm)
+    for (var k: u64 = 0; k < m[0].nparams[g]; k += 1) {
+        var ap: u64 = arg_place(p, m, g, k)
+        if (ap != NONE && ap >= XR) {
+            fmask = fmask | (1 << (32 + k))
+        }
+    }
+    set(p, lab, 6, (1 + m[0].nparams[g]) | fmask)   // tail=1, args : ses nparams registres
     set(p, last, 2, word_ref(p, "jmp"))
     var mk: u64 = mark(p)
     put_str(p, "jmp ")
@@ -19655,8 +19662,8 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
     } else if (c[0].floats == 1 && kd == N_ASSIGN && (f_hidden(c, get(p, k, 5)) || f_mentions(c, get(p, k, 4)))) {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
-    } else if (c[0].floats == 1 && kd == N_RETURN && is_kind(p, get(p, k, 4), N_FNCALL) && f_args(c, get(p, k, 4))) {
-        unsupported("un flottant donné à un return tail (les registres xmm d'argument : pas encore)")
+    } else if (c[0].floats == 1 && kd == N_RETURN && is_kind(p, get(p, k, 4), N_FNCALL) && f_args(c, get(p, k, 4)) && il_mode(p, get(p, k, 4)) != 3) {
+        unsupported("un flottant donné à return f(x) (pas encore)")
     }
     if (fl == 3) {
         got = lower_vec(c, k)
@@ -22072,15 +22079,25 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
     }
     if (kd == I_INSTR && is_tail(p, n)) {       // tail=1 args=["rdi" "rsi"]
         write_str(w, " tail=1")
-        var na: u64 = get(p, get(p, n, 4), 6) - 1
+        var tf: u64 = get(p, get(p, n, 4), 6)
+        var na: u64 = (tf & 0xFFFFFFFF) - 1
         if (na > 0) {
             write_str(w, " args=[")
+            var ti: u64 = 0
+            var tff: u64 = 0
             for (var k: u64 = 0; k < na; k += 1) {
                 if (k > 0) {
                     write_byte(w, ' ')
                 }
                 write_byte(w, '"')
-                write_str(w, reg_name(abi_reg(k), 64))
+                if (((tf >> (32 + k)) & 1) == 1) {   // un flottant : zmm0, zmm1... (calls.ARG_REGS)
+                    write_str(w, "zmm")
+                    write_u64(w, tff)
+                    tff += 1
+                } else {
+                    write_str(w, reg_name(abi_reg(ti), 64))
+                    ti += 1
+                }
                 write_byte(w, '"')
             }
             write_byte(w, ']')
