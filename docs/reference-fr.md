@@ -8672,8 +8672,9 @@ x86-64 : des registres xmm, `a * b + c` fusionné (`vfmadd231sd`), les littérau
 (`.LCk`), les comparaisons par `vucomisd` (avec `jp` pour `==` et `!=`) ; une fonction à
 flottants qui appelle, un flottant en mémoire et aarch64 sont encore refusés. Une `slice<T>` devient
 ses deux parties, `a_ptr` et `a_len` (`slices.rewrite`) : `a.len`, `a[i]`, `a.ptr`, `a[lo..hi]`,
-`slice(p, n)`, une chaîne, un résultat slice rendu en paire ; `slice<T, n>`, `bounds(check)`, les
-itérateurs et les structs qui tiennent une slice sont encore refusés.
+`slice(p, n)`, une chaîne, un résultat slice rendu en paire, un champ slice (`{ ptr, len }` en
+mémoire) ; une struct par valeur dans une autre a ses champs aplatis (`p[0].src.len`) ;
+`slice<T, n>`, `bounds(check)` et les itérateurs sont encore refusés.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

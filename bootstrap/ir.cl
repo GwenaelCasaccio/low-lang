@@ -3224,6 +3224,7 @@ struct SL {
     nre: u64
     f: u64
     held: u64               // __s<ligne>_<k> (held_slices)
+    fields: u64             // __s<k> : les slices écrites dans un champ (write)
     bad: u64                // une forme pas encore portée : la fonction empoisonnée
 }
 
@@ -3487,6 +3488,99 @@ fn sl_range(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, out_len: ptr<u64>) -> u64 
     return sl_n(p, N_REF, 0, 0, 0, sl_n(p, N_INDEX, 0, ptrn, NONE, lo, 0, 0), 0, 0)
 }
 
+// le type du champ step de la struct kind (les structs du module, avant _laid_out), NONE sinon
+fn sl_struct_field(p: ptr<P>, l: ptr<L>, kind: u64, step: u64) -> u64 {
+    if (kind == NONE) {
+        return NONE
+    }
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        var st: u64 = vget(&l[0].sts, j)
+        if (same_text(p, get(p, st, 2), kind) && get(p, st, 5) == NIL) {
+            var fl: u64 = get(p, st, 4)
+            while (fl != NIL) {
+                if (same_text(p, get(p, fl, 2), step)) {
+                    return get(p, fl, 3)
+                }
+                fl = get(p, fl, 7)
+            }
+            return NONE
+        }
+    }
+    return NONE
+}
+
+// les pas a.b.c de text (à partir de from) suivis depuis kind
+fn sl_steps(p: ptr<P>, l: ptr<L>, kind: u64, text: u64, from: u64) -> u64 {
+    var t: slice<u8> = text_of(p, text)
+    var k: u64 = kind
+    var a: u64 = from
+    while (a < t.len) {
+        var b: u64 = a
+        while (b < t.len && t[b] != '.') {
+            b += 1
+        }
+        k = sl_struct_field(p, l, k, word_ref(p, t[a..b]))
+        a = b + 1
+    }
+    return k
+}
+
+// field : T d'un champ slice<T> nommé par v.name, p[i].name ; NONE sinon
+fn sl_field(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var name: u64 = get(p, e, 2)
+        if (sl_index(s, p, name) != NONE) {
+            return NONE
+        }
+        var t: slice<u8> = text_of(p, name)
+        var dot: u64 = NONE
+        for (var j: u64 = 0; j < t.len && dot == NONE; j += 1) {
+            if (t[j] == '.') {
+                dot = j
+            }
+        }
+        if (dot == NONE) {
+            return NONE
+        }
+        var bk: u64 = sl_kind(s, p, word_ref(p, t[0..dot]))
+        return sl_elem(p, sl_steps(p, l, bk, name, dot + 1))
+    }
+    if (kd == N_INDEX && get(p, e, 3) != NONE) {
+        var base: u64 = get(p, e, 2)
+        var k: u64 = sl_kind(s, p, base)
+        var j: u64 = sl_index(s, p, base)
+        if (j != NONE) {
+            k = s[0].elems[j]
+        } else if (k != NONE && ptr_elem(p, k) != NONE) {
+            k = ptr_elem(p, k)
+        } else if (k != NONE && arr_elem(p, k) != NONE) {
+            k = arr_elem(p, k)
+        } else if (k == NONE && sl_global(p, l, base) != NONE) {
+            k = get(p, sl_global(p, l, base), 3)
+        } else {
+            return NONE
+        }
+        return sl_elem(p, sl_steps(p, l, k, get(p, e, 3), 0))
+    }
+    return NONE
+}
+
+// word : place.ptr, place.len
+fn sl_word(p: ptr<P>, place: u64, which: slice<u8>) -> u64 {
+    var n: u64 = sl_copy1(p, place)
+    var fd: u64 = 2
+    if (get(p, place, 0) == N_INDEX) {
+        fd = 3
+    }
+    var m: u64 = mark(p)
+    put_ref(p, get(p, place, fd))
+    put_byte(p, '.')
+    put_str(p, which)
+    set(p, n, fd, since(p, m))
+    return n
+}
+
 // value : (pointeur, longueur) d'une valeur slice ; NIL (et bad) si ce n'en est pas une
 fn sl_value(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, out_len: ptr<u64>) -> u64 {
     var kd: u64 = get(p, e, 0)
@@ -3497,6 +3591,10 @@ fn sl_value(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, out_len: ptr<u64>) -> u64 
             out_len[0] = sl_name(p, sl_named(p, get(p, e, 2), "_len"))
         }
         return sl_name(p, sl_named(p, get(p, e, 2), "_ptr"))
+    }
+    if ((kd == N_NAME || kd == N_INDEX) && sl_field(s, p, l, e) != NONE) {
+        out_len[0] = sl_word(p, e, "len")
+        return sl_word(p, e, "ptr")
     }
     if (kd == N_RANGE) {
         return sl_range(s, p, l, e, out_len)
@@ -3631,6 +3729,20 @@ fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
     if (kd == N_RANGE) {
         s[0].bad = 1
         return e
+    }
+    if ((kd == N_NAME || kd == N_INDEX) && sl_field(s, p, l, e) != NONE) {
+        s[0].bad = 1                           // un champ slice nu : v.s.ptr, v.s.len (une erreur)
+        return e
+    }
+    if (kd == N_CHAINED && sl_field(s, p, l, get(p, e, 4)) != NONE) {
+        var chn: u64 = sl_copy1(p, e)
+        set(p, chn, 4, sl_expr(s, p, l, sl_word(p, get(p, e, 4), "ptr")))
+        set(p, chn, 5, sl_expr(s, p, l, get(p, e, 5)))
+        return chn
+    }
+    if (kd == N_INDEX && sl_field(s, p, l, sl_name(p, get(p, e, 2))) != NONE) {   // v.text[i]
+        var inner: u64 = sl_expr(s, p, l, sl_name(p, sl_named(p, get(p, e, 2), ".ptr")))
+        return sl_n(p, N_CHAINED, 0, get(p, e, 3), 0, inner, sl_expr(s, p, l, get(p, e, 4)), 0)
     }
     if (kd == N_NAME) {
         var name: u64 = get(p, e, 2)
@@ -3826,6 +3938,41 @@ fn sl_assign(p: ptr<P>, line: u64, name: u64, value: u64) -> u64 {
     return a
 }
 
+// write : p[i].name = une slice, ses deux mots lus avant que le premier soit écrit
+fn sl_write(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
+    var line: u64 = get(p, st, 1)
+    var place: u64 = get(p, st, 4)
+    var op: slice<u8> = text_of(p, get(p, st, 2))
+    if (op.len != 0 && !word_is(op, "copy")) {
+        s[0].bad = 1                           // une tranche se remplace entière (une erreur)
+        return st
+    }
+    s[0].fields += 1
+    var m: u64 = mark(p)
+    put_str(p, "__s")
+    put_number(p, s[0].fields)
+    var held: u64 = since(p, m)
+    var pn: u64 = sl_named(p, held, "_ptr")
+    var ln: u64 = sl_named(p, held, "_len")
+    var pk: u64 = sl_ptr_kind(p, sl_field(s, p, l, place))
+    var value: u64 = get(p, st, 5)
+    var out: u64 = NIL
+    if (sl_returns(p, l, value)) {
+        out = append(p, sl_decl(p, line, pn, pk, NIL), sl_decl(p, line, ln, word_ref(p, "u64"), NIL))
+        var names: u64 = append(p, sl_name(p, pn), sl_name(p, ln))
+        var tuple: u64 = sl_n(p, N_VALUES, 0, 0, 0, names, 0, 0)
+        out = append(p, out, sl_n(p, N_ASSIGN, line, word_ref(p, ""), 0, tuple, sl_expr(s, p, l, value), 0))
+    } else {
+        var vl: u64 = NIL
+        var vp: u64 = sl_value(s, p, l, value, &vl)
+        out = append(p, sl_decl(p, line, pn, pk, sl_expr(s, p, l, sl_copy1(p, vp))), sl_decl(p, line, ln, word_ref(p, "u64"), sl_expr(s, p, l, sl_copy1(p, vl))))
+    }
+    var w0: u64 = sl_expr(s, p, l, sl_word(p, place, "ptr"))
+    var w1: u64 = sl_expr(s, p, l, sl_word(p, place, "len"))
+    out = append(p, out, sl_n(p, N_ASSIGN, line, word_ref(p, ""), 0, w0, sl_name(p, pn), 0))
+    return append(p, out, sl_n(p, N_ASSIGN, line, word_ref(p, ""), 0, w1, sl_name(p, ln), 0))
+}
+
 fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     var held: u64 = sl_held(s, p, l, st)
     if (held != NIL) {
@@ -3893,6 +4040,10 @@ fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
         var ap: u64 = sl_value(s, p, l, value, &al)
         var first: u64 = sl_assign(p, line, sl_named(p, an, "_ptr"), sl_expr(s, p, l, sl_copy1(p, ap)))
         return append(p, first, sl_assign(p, line, sl_named(p, an, "_len"), sl_expr(s, p, l, sl_copy1(p, al))))
+    }
+    var wp: u64 = get(p, st, 4)
+    if (kd == N_ASSIGN && (is_kind(p, wp, N_NAME) || is_kind(p, wp, N_INDEX)) && sl_field(s, p, l, wp) != NONE) {
+        return sl_write(s, p, l, st)
     }
     if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_NAME)) {
         var tb: u64 = NONE
@@ -4004,6 +4155,7 @@ fn sl_function(p: ptr<P>, l: ptr<L>, f: u64) {
     s.nre = 0
     s.f = f
     s.held = 0
+    s.fields = 0
     s.bad = 0
     var q: u64 = get(p, f, 4)
     while (q != NIL) {
@@ -4194,8 +4346,8 @@ fn slices_all(p: ptr<P>, l: ptr<L>) {
         var st: u64 = vget(&l[0].sts, j)
         var fl: u64 = get(p, st, 4)
         while (fl != NIL) {
-            if (sl_elem(p, get(p, fl, 3)) != NONE) {
-                unsupported("une struct qui tient une slice (slices._laid_out : pas encore)")
+            if (sl_elem(p, get(p, fl, 3)) != NONE && get(p, st, 5) == NIL) {
+                uses = 1                       // _laid_out : field_of la tient comme { ptr, len }
             }
             fl = get(p, fl, 7)
         }
@@ -8325,20 +8477,101 @@ fn field_of(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
     var align: u64 = 1
     var f: u64 = get(p, st, 4)
     while (f != NIL) {
-        var sz: u64 = field_size(p, get(p, f, 3))
-        o = (o + sz - 1) & (0 - sz)            // les tailles sont des puissances de 2
+        var fk: u64 = get(p, f, 3)
+        var inner: u64 = struct_named(p, fk)
+        var sz: u64 = 0
+        var fa: u64 = 0
+        var pair: u64 = sl_elem(p, fk)        // slice<T> : la struct slice__T { ptr: ptr<T>, len: u64 } (slices._laid_out)
+        if (pair != NONE) {
+            sz = 16
+            fa = 8
+        } else if (inner != NONE && inner != st) {    // une struct par valeur : ses champs aplatis (val.len)
+            if (get(p, inner, 3) == 1) {
+                unsupported("une union par valeur dans une struct (exprs.register_structs : pas encore)")
+            }
+            sz = struct_size(p, inner)
+            fa = struct_align(p, inner)
+        } else {
+            sz = field_size(p, fk)
+            fa = sz
+        }
+        o = (o + fa - 1) & (0 - fa)            // les alignements sont des puissances de 2
         if (name != NONE && same_text(p, get(p, f, 2), name)) {
             off[0] = o
-            return get(p, f, 3)
+            return fk
+        }
+        if (name != NONE && pair != NONE) {
+            var prest: u64 = dotted_rest(p, name, get(p, f, 2))
+            if (prest != NONE) {
+                var pw: slice<u8> = text_of(p, prest)
+                if (word_is(pw, "ptr")) {
+                    off[0] = o
+                    return sl_ptr_kind(p, pair)
+                }
+                if (word_is(pw, "len")) {
+                    off[0] = o + 8
+                    return word_ref(p, "u64")
+                }
+                return NONE
+            }
+        }
+        if (name != NONE && inner != NONE && inner != st) {
+            var rest: u64 = dotted_rest(p, name, get(p, f, 2))
+            if (rest != NONE) {
+                var io: u64 = 0
+                var got: u64 = field_of(p, inner, rest, &io)
+                if (got == NONE) {
+                    return NONE
+                }
+                off[0] = o + io
+                return got
+            }
         }
         o += sz
-        if (sz > align) {
-            align = sz
+        if (fa > align) {
+            align = fa
         }
         f = get(p, f, 7)
     }
     off[0] = (o + align - 1) & (0 - align)
     return NONE
+}
+
+// name = prefix.reste : le reste ; NONE sinon
+fn dotted_rest(p: ptr<P>, name: u64, prefix: u64) -> u64 {
+    var nt: slice<u8> = text_of(p, name)
+    var pt: slice<u8> = text_of(p, prefix)
+    if (nt.len <= pt.len + 1 || nt[pt.len] != '.') {
+        return NONE
+    }
+    for (var j: u64 = 0; j < pt.len; j += 1) {
+        if (nt[j] != pt[j]) {
+            return NONE
+        }
+    }
+    return word_ref(p, nt[pt.len + 1..nt.len])
+}
+
+// l'alignement d'une struct (STRUCT_ALIGN) : le plus grand de ses champs
+fn struct_align(p: ptr<P>, st: u64) -> u64 {
+    var align: u64 = 1
+    var f: u64 = get(p, st, 4)
+    while (f != NIL) {
+        var inner: u64 = struct_named(p, get(p, f, 3))
+        var fa: u64 = 0
+        if (sl_elem(p, get(p, f, 3)) != NONE) {
+            fa = 8
+        } else if (inner != NONE && inner != st && get(p, inner, 3) != 1) {
+            fa = struct_align(p, inner)
+        } else {
+            fa = field_size(p, get(p, f, 3))
+        }
+        if (fa > align) {
+            align = fa
+        }
+        f = get(p, f, 7)
+    }
+    return align
 }
 
 fn struct_size(p: ptr<P>, st: u64) -> u64 {

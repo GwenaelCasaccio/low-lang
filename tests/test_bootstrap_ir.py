@@ -196,7 +196,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     x86/floats.cl: f32 and f64 scalars in xmm registers (no call in such a function yet), a * b + c
     fused (vfmadd231), literals in .rodata (.LCk), comparisons by vucomisd (jp for == and !=);
     slices.cl: slice<T> split in its pointer and its length (slices.rewrite): a.len, a[i], a.ptr,
-    a[lo..hi], slice(p, n), a string, a slice result as the pair, a slice call given to another."""
+    a[lo..hi], slice(p, n), a string, a slice result as the pair, a slice call given to another;
+    struct_slices.cl: a slice field laid out as { ptr, len } (slices._laid_out), a struct held by
+    value in another, its fields flattened (p[0].src.len, exprs.register_structs)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
