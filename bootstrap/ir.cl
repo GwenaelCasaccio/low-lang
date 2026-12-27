@@ -18335,9 +18335,6 @@ fn lower_tail(c: ptr<C>, st: u64, call: u64) -> u64 {
     if (g == NONE || g >= m[0].n) {
         unsupported("return tail d'une fonction hors du module")
     }
-    if (g == c[0].me) {
-        unsupported("return tail de la fonction elle-même (une boucle)")
-    }
     if (g == m[0].sysg) {
         unsupported("return tail d'un syscall")
     }
@@ -28068,6 +28065,279 @@ fn il_own(p: ptr<P>, m: ptr<M>, st: ptr<IS>, j: u64) -> u64 {
     return body
 }
 
+// --- tailcall.py : return tail f(a) vers f elle-même, hors des boucles : le corps dans une boucle ------
+
+// e lit-il le nom t ? les N_NAME seuls (tailcall._nodes : Index.base est un texte) ; 2 : un nœud inconnu
+fn tc_reads(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME && same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+        if (kd == N_REF || kd == N_ADDROF) {
+            return 2                           // &x : refusé (la mémoire d'un tour resservirait)
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            return 2
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            var r: u64 = 0
+            if (((rr >> fd) & 1) != 0) {
+                r = tc_reads(p, get(p, k, fd), t, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                r = tc_reads(p, get(p, k, fd), t, 1)
+            }
+            if (r != 0) {
+                return r
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// st : return tail f(...) vers f elle-même (sans via) ?
+fn tc_self(p: ptr<P>, f: u64, st: u64) -> bool {
+    if (get(p, st, 0) != N_RETURN || get(p, st, 4) == NIL || get(p, st, 4) == NONE) {
+        return 0
+    }
+    var v: u64 = get(p, st, 4)
+    if (!tail_call(p, v)) {
+        return 0
+    }
+    return same_text(p, get(p, v, 2), get(p, f, 2))
+}
+
+// un return tail vers f hors des boucles, dans ces instructions, les if et les match (tailcall._outer)
+fn tc_outer(p: ptr<P>, f: u64, stmts: u64) -> bool {
+    var k: u64 = stmts
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (tc_self(p, f, k)) {
+            return 1
+        }
+        if (kd == N_IF) {
+            if (tc_outer(p, f, get(p, k, 5)) || tc_outer(p, f, get(p, k, 6))) {
+                return 1
+            }
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (tc_outer(p, f, get(p, am, 5))) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// les paramètres leurs nouvelles valeurs, comme d'un coup (tailcall._assign) : un paramètre dès
+// qu'aucune valeur encore à calculer ne le lit ; un cycle passe la première par une variable
+fn tc_assign(p: ptr<P>, f: u64, call: u64, line: u64, counter: ptr<u64>) -> u64 {
+    var pn: [u64; 16]
+    var pk: [u64; 16]
+    var av: [u64; 16]
+    var pend: [u64; 16]
+    var n: u64 = 0
+    var prm: u64 = get(p, f, 4)
+    var a: u64 = get(p, call, 4)
+    while (prm != NIL && a != NIL) {
+        if (n == 16) {
+            unsupported("return tail : plus de 16 paramètres")
+        }
+        pn[n] = get(p, prm, 2)
+        pk[n] = get(p, prm, 3)
+        av[n] = a
+        pend[n] = 1
+        if (get(p, a, 0) == N_NAME && same_text(p, get(p, a, 2), pn[n])) {
+            pend[n] = 0                        // a == Name(p.name) : rien à faire
+        }
+        n += 1
+        prm = get(p, prm, 7)
+        a = get(p, a, 7)
+    }
+    if (prm != NIL || a != NIL) {
+        unsupported("return tail : un autre nombre d'arguments (une erreur pour tailcall)")
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        set(p, av[j], 7, NIL)
+    }
+    var out: u64 = NIL
+    var deferred: u64 = NIL
+    var left: u64 = 0
+    for (var j: u64 = 0; j < n; j += 1) {
+        left += pend[j]
+    }
+    while (left > 0) {
+        var free: u64 = NONE
+        for (var j: u64 = 0; j < n && free == NONE; j += 1) {
+            if (pend[j] == 1) {
+                var read: u64 = 0
+                for (var q: u64 = 0; q < n; q += 1) {
+                    if (pend[q] == 1 && q != j) {
+                        var r: u64 = tc_reads(p, av[q], pn[j], 0)
+                        if (r == 2) {
+                            unsupported("return tail : un argument d'une forme pas encore lue (tailcall._nodes)")
+                        }
+                        read = read | r
+                    }
+                }
+                if (read == 0) {
+                    free = j
+                }
+            }
+        }
+        if (free != NONE) {
+            var tg: u64 = node(p, N_NAME, 0, pn[free], 0, 0, 0, 0)
+            out = append(p, out, node(p, N_ASSIGN, line, word_ref(p, ""), 0, tg, av[free], 0))
+            pend[free] = 0
+        } else {
+            var first: u64 = 0
+            while (pend[first] == 0) {
+                first += 1
+            }
+            counter[0] += 1
+            var tm: u64 = mark(p)
+            put_ref(p, get(p, f, 2))
+            put_str(p, ".tail.")
+            put_number(p, counter[0])
+            put_byte(p, '.')
+            put_ref(p, pn[first])
+            var tmp: u64 = since(p, tm)
+            out = append(p, out, node(p, N_VARDECL, line, tmp, pk[first], av[first], 0, 0))
+            var tg2: u64 = node(p, N_NAME, 0, pn[first], 0, 0, 0, 0)
+            var src: u64 = node(p, N_NAME, 0, tmp, 0, 0, 0, 0)
+            deferred = append(p, deferred, node(p, N_ASSIGN, line, word_ref(p, ""), 0, tg2, src, 0))
+            pend[first] = 0
+        }
+        left -= 1
+    }
+    if (deferred != NIL) {
+        out = append(p, out, deferred)
+    }
+    return out
+}
+
+// tailcall._block : chaque return tail vers f, ses affectations puis continue ; dans les if, les match
+fn tc_block(p: ptr<P>, f: u64, stmts: u64, counter: ptr<u64>) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = stmts
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (tc_self(p, f, k)) {
+            var ln: u64 = get(p, k, 1)
+            var sets: u64 = tc_assign(p, f, get(p, k, 4), ln, counter)
+            if (sets != NIL) {
+                out = append(p, out, sets)
+            }
+            out = append(p, out, node(p, N_CONTINUE, ln, 0, 0, 0, 0, 0))
+        } else {
+            if (kd == N_IF) {
+                set(p, k, 5, tc_block(p, f, get(p, k, 5), counter))
+                set(p, k, 6, tc_block(p, f, get(p, k, 6), counter))
+            } else if (kd == N_MATCH) {
+                var am: u64 = get(p, k, 5)
+                while (am != NIL) {
+                    set(p, am, 5, tc_block(p, f, get(p, am, 5), counter))
+                    am = get(p, am, 7)
+                }
+            }
+            out = append(p, out, k)
+        }
+        k = next
+    }
+    return out
+}
+
+// FN_METRICS : les contrats de la fonction, pas de sa boucle
+fn tc_fn_metric(p: ptr<P>, e: u64) -> bool {
+    if (get(p, e, 2) == NONE) {
+        return 0
+    }
+    var mt: slice<u8> = text_of(p, get(p, e, 2))
+    return word_is(mt, "in_register") || word_is(mt, "vs_c") || word_is(mt, "scaling") || word_is(mt, "leaks") || word_is(mt, "use_after_free")
+}
+
+// tailcall.tail_calls : après inline.py (copies_all), avant les appels abaissés
+fn tails_all(p: ptr<P>, m: ptr<M>, count: u64) {
+    for (var j: u64 = 0; j < count; j += 1) {
+        var f: u64 = m[0].fnode[j]
+        var body: u64 = get(p, f, 5)
+        if (!tc_outer(p, f, body)) {
+            continue
+        }
+        var prm: u64 = get(p, f, 4)
+        while (prm != NIL) {
+            var ks: slice<u8> = text_of(p, get(p, prm, 3))
+            if (x86_reg(ks) != NONE || a64_reg_name(ks)) {
+                unsupported("return tail : un paramètre en registre (une erreur pour tailcall)")
+            }
+            prm = get(p, prm, 7)
+        }
+        var counter: u64 = 0
+        var nb: u64 = tc_block(p, f, body, &counter)
+        var last: u64 = NIL
+        var k: u64 = nb
+        var before: u64 = NIL
+        while (k != NIL) {
+            before = last
+            last = k
+            k = get(p, k, 7)
+        }
+        if (last != NIL && get(p, last, 0) == N_CONTINUE) {
+            if (before == NIL) {
+                nb = NIL
+            } else {
+                set(p, before, 7, NIL)
+            }
+        } else if (get(p, f, 3) == NONE) {
+            nb = append(p, nb, node(p, N_RETURN, get(p, f, 1), 0, 0, NIL, 0, 0))
+        }
+        var cond: u64 = node(p, N_COND, 0, word_ref(p, "=="), 0, imm(p, 1), imm(p, 1), 0)
+        var loop: u64 = node(p, N_LOOP, get(p, f, 1), 0, 0, cond, nb, 0)
+        set(p, f, 5, loop)
+        var attrs: u64 = get(p, f, 6)          // les @expect avant fn : ceux de la boucle, sauf FN_METRICS
+        if (attrs == NIL || attrs == 0) {
+            continue
+        }
+        var kept: u64 = NIL
+        var mine: u64 = NIL
+        var e: u64 = loop_expects(p, attrs)
+        while (e != NIL) {
+            var en: u64 = get(p, e, 7)
+            set(p, e, 7, NIL)
+            if (tc_fn_metric(p, e)) {
+                kept = append(p, kept, e)
+            } else {
+                mine = append(p, mine, e)
+            }
+            e = en
+        }
+        var pr: u64 = p[0].expects
+        while (pr != NIL) {
+            if (get(p, pr, 2) == attrs) {
+                set(p, pr, 3, kept)
+            }
+            pr = get(p, pr, 7)
+        }
+        if (mine != NIL) {
+            var pair: u64 = node(p, N_PAIR, 0, loop, mine, 0, 0, 0)
+            set(p, pair, 7, p[0].expects)
+            p[0].expects = pair
+        }
+    }
+}
+
 fn copies_all(p: ptr<P>, m: ptr<M>) {
     var asked: u64 = 0
     for (var j: u64 = 0; j < m[0].n; j += 1) {
@@ -31718,9 +31988,6 @@ fn a_tail_checked(c: ptr<C>, st: u64, call: u64) {
     if (g == NONE || g >= m[0].n || g == m[0].sysg) {
         unsupported("return tail d'une fonction hors du module")
     }
-    if (g == c[0].me) {
-        unsupported("return tail de la fonction elle-même (une boucle)")
-    }
     if (c[0].nrets > 0) {
         if (get(p, m[0].fnode[g], 3) == NONE || !same_text(p, get(p, m[0].fnode[g], 3), get(p, c[0].f, 3))) {
             unsupported("return tail d'une fonction qui ne rend pas les mêmes valeurs")
@@ -31793,8 +32060,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     var p: ptr<P> = c[0].p
     var f: u64 = c[0].f
     var body: u64 = get(p, f, 5)
-    var a_last: u64 = last_of(p, body)
-    if ((!ends(p, body) || endless(p, a_last)) && c[0].has_ret == 1) {
+    if (!ends(p, body) && c[0].has_ret == 1) {    // while (1 == 1) en dernier : fin aussi (tailcall.py)
         unsupported("une fonction qui rend un u64 sans return à la fin")
     }
     a_attempt(c, 2)                            // aarch64.lower_module : spare 2, puis 0
@@ -36645,6 +36911,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         prepare(&p, m, j, fns[j])
     }
     copies_all(&p, m)                          // inline.py : après le hoisting, avant views.fold
+    tails_all(&p, m, fns.len)                  // tailcall.tail_calls : return tail f vers elle-même, une boucle
     var nlow: u64 = fns.len                    // les closures (au bout) : recopiées, rien à elles
     while (nlow > 0 && (il_flags(&p, fns[nlow - 1]) & F_CLOSURE) != 0) {
         nlow -= 1
