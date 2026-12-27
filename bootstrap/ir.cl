@@ -11443,17 +11443,9 @@ fn x_return_values(c: ptr<C>, values: u64) {
     c[0].origin = since(p, mk)
     c[0].temps = c[0].temps & (busy ^ 0xFFFFFFFFFFFFFFFF)
     for (var k: u64 = 0; k < c[0].nrets; k += 1) {   // xmm0 se montre lui-même, pas comme une variable
-        if (fks[k] != 0) {
+        if (fks[k] != 0) {                     // sauf celui d'une variable que return lit (fn.returned)
             var fo: u64 = c[0].owner[dests[k]]
-            var mine: u64 = 0
-            var jt: u64 = items
-            while (jt != NIL) {
-                if (is_kind(p, jt, N_NAME) && fo != NONE && fo != SELF && vindex(c, get(p, jt, 2)) == fo) {
-                    mine = 1
-                }
-                jt = get(p, jt, 7)
-            }
-            if (mine == 0) {
+            if (fo == NONE || fo == SELF || !vs_has(&c[0].retv[0], fo)) {
                 c[0].owner[dests[k]] = SELF
             }
         }
@@ -12091,15 +12083,64 @@ fn allocate(c: ptr<C>, free_params: u64) {
     place_memory(c)
 }
 
+// allocate : raw, les variables qu'une instruction écrite nomme (ses registres, ses adresses)
+fn raw_vars(c: ptr<C>, head: u64, s: ptr<u64>) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_INSTR) {
+            var o: u64 = get(p, k, 4)
+            while (o != NIL) {
+                if (get(p, o, 0) == N_NAME) {
+                    vs_put(s, vindex(c, get(p, o, 2)))
+                } else if (get(p, o, 0) == N_MEM) {
+                    var tm: u64 = get(p, o, 4)
+                    while (tm != NIL) {
+                        if (get(p, tm, 2) != NONE) {
+                            vs_put(s, vindex(c, get(p, tm, 2)))
+                        }
+                        tm = get(p, tm, 7)
+                    }
+                }
+                o = get(p, o, 7)
+            }
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            raw_vars(c, get(p, k, 5), s)
+            raw_vars(c, get(p, k, 6), s)
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// a passe avant b : nommée par une instruction écrite d'abord (raw), puis la plus utilisée
+fn raw_before(c: ptr<C>, raw: ptr<u64>, a: u64, b: u64) -> bool {
+    var ra: u64 = 0
+    if (vs_has(raw, a)) {
+        ra = 1
+    }
+    var rb: u64 = 0
+    if (vs_has(raw, b)) {
+        rb = 1
+    }
+    if (ra != rb) {
+        return ra == 1
+    }
+    return c[0].weight[a] > c[0].weight[b]
+}
+
 fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>, pool: ptr<u64>) {
-    if (c[0].mixed == 1) {                     // allocate : raw passe d'abord ; pas encore
-        unsupported("trop de variables dans une fonction à instructions écrites")
+    var raw: [u64; 6]                          // allocate : raw passe d'abord (une fonction à instructions écrites)
+    vs_zero(&raw[0])
+    if (c[0].mixed == 1) {
+        raw_vars(c, get(c[0].p, c[0].f, 5), &raw[0])
     }
     // les plus utilisées d'abord (une lecture dans une boucle pèse plus ; à usage égal, la première déclarée)
     for (var i: u64 = 1; i < n; i += 1) {
         var x: u64 = order[i]
         var j: u64 = i
-        while (j > 0 && c[0].weight[order[j - 1]] < c[0].weight[x]) {
+        while (j > 0 && raw_before(c, &raw[0], x, order[j - 1])) {
             order[j] = order[j - 1]
             j -= 1
         }
@@ -12113,7 +12154,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
     var eligible: [u64; 384]
     var ne: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
-        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8 * c[0].wscale)) {
+        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8 * c[0].wscale || vs_has(&raw[0], order[i]))) {
             eligible[ne] = order[i]
             ne += 1
         }
@@ -14553,7 +14594,7 @@ fn scaled_index(c: ptr<C>, v: u64, sc: u64, idx: ptr<u64>, scale: ptr<u64>) {
     }
     if (done == 0) {
         raw2(c, "mov", reg_op(p, r, 64), reg_op(p, src, 64))
-        raw2(c, "imul", reg_op(p, r, 64), imm_op(p, sc, 0))
+        raw2(c, "imul", reg_op(p, r, 64), imm_op(p, sc, sc >> 63))
         idx[0] = TEMPREG | r
         scale[0] = 1
     }
@@ -14659,7 +14700,7 @@ fn summed_index(c: ptr<C>, vs: ptr<u64>, cs: ptr<u64>, m: u64, stride: u64, idx:
     }
     var sc: u64 = unit * stride
     if (sc != 1 && sc != 2 && sc != 4 && sc != 8) {
-        raw2(c, "imul", reg_op(p, tr, 64), imm_op(p, sc, 0))
+        raw2(c, "imul", reg_op(p, tr, 64), imm_op(p, sc, sc >> 63))   // 0 - q : imul r8, -8
         sc = 1
     }
     idx[0] = TEMPREG | tr
@@ -24367,6 +24408,12 @@ fn raw_name(c: ptr<C>, name: u64) -> u64 {
     if (v != NONE && c[0].valias[v] != 0) {
         return c[0].valias[v] & 0xFFFFFF
     }
+    if (v != NONE && c[0].mixed == 1 && c[0].vflt[v] != 0) {   // un flottant : son xmm
+        if (c[0].vreg[v] == NONE || c[0].vreg[v] < XR) {
+            unsupported("une variable flottante d'une instruction écrite en mémoire (une erreur pour sema)")
+        }
+        return (128 << 8) | c[0].vreg[v]
+    }
     if (v != NONE && c[0].mixed == 1) {        // sema.resolve_reg : le registre que l'allocateur lui donne
         if (c[0].vreg[v] >= 16) {
             unsupported("une variable d'une instruction écrite en mémoire (une erreur pour sema)")
@@ -24547,7 +24594,17 @@ fn x_instr(c: ptr<C>, st: u64) -> u64 {
             unsupported("un décalage par autre chose que cl ou une constante")
         }
     }
-    return node(p, I_INSTR, get(p, st, 1), get(p, st, 2), instr_text(p, st), ops, NONE, P_NONE)
+    var ir: u64 = node(p, I_INSTR, get(p, st, 1), get(p, st, 2), instr_text(p, st), ops, NONE, P_NONE)
+    var y: u64 = get(p, st, 4)                 // sema._signed_vmovd : vmovd y, x, y un i32 étendu à 64 bits
+    if (vmovd && is_kind(p, y, N_NAME) && vindex(c, get(p, y, 2)) != NONE) {
+        var yv: u64 = vindex(c, get(p, y, 2))
+        if (c[0].vflt[yv] == 0 && x_signed(p, c[0].vkind[yv]) && c[0].vreg[yv] < 16) {
+            var r64: u64 = reg_op(p, c[0].vreg[yv], 64)
+            set(p, r64, 7, reg_op(p, c[0].vreg[yv], 32))
+            set(p, ir, 7, node(p, I_INSTR, get(p, st, 1), word_ref(p, "movsxd"), instr_text(p, st), r64, NONE, P_NONE))
+        }
+    }
+    return ir
 }
 
 // l'IR d'une fonction écrite (sema.lower_function sans allocation) : ses instructions telles
@@ -25262,8 +25319,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (plain > c[0].tails) {
         c[0].aligned = 1
     }
-    if (c[0].floats == 1 && (c[0].mixed == 1 || has_goto(p, body))) {
-        unsupported("des flottants avec des instructions écrites ou un goto")
+    if (c[0].floats == 1 && has_goto(p, body)) {
+        unsupported("des flottants avec un goto")
     }
     var nc: u64 = 0                            // ceux qu'aucun appel n'écrit d'abord (allocate : caller)
     for (var pass: u64 = 0; pass < 2; pass += 1) {
@@ -33035,13 +33092,25 @@ fn a_statement(c: ptr<C>, st: u64) {
     }
 }
 
+// un opérande de fmov : s / d d'un registre vecteur, w / x d'un registre général
+fn a_fmov_op(c: ptr<C>, r: u64, v: u64, narrow: u64) -> u64 {
+    if (c[0].vflt[v] != 0) {
+        if (narrow == 1) {
+            return reg_op(c[0].p, r, 33)
+        }
+        return reg_op(c[0].p, r, 65)
+    }
+    return a_view(c[0].p, r, narrow)
+}
+
 // aarch64.raw_spilled : rbit / clz / rev sur des variables entières ; celles du cadre chargées avant
 // dans un temporaire (pas le premier opérande, seulement écrit), le premier rangé après
 fn a_raw_spilled(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var mn: slice<u8> = text_of(p, get(p, st, 2))
-    if (!(word_is(mn, "rbit") || word_is(mn, "clz") || word_is(mn, "rev"))) {
-        unsupported("aarch64 : une instruction écrite autre que rbit, clz, rev (pas encore)")
+    var fm: bool = word_is(mn, "fmov")         // fmov x <- d, ou retour (les 64 bits bas d'un vecteur)
+    if (!(word_is(mn, "rbit") || word_is(mn, "clz") || word_is(mn, "rev") || fm)) {
+        unsupported("aarch64 : une instruction écrite autre que rbit, clz, rev, fmov (pas encore)")
     }
     var o0: u64 = get(p, st, 4)
     if (o0 == NIL || get(p, o0, 7) == NIL || get(p, get(p, o0, 7), 7) != NIL) {
@@ -33061,6 +33130,12 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     }
     var r0: u64 = c[0].vreg[v0]
     var r1: u64 = c[0].vreg[v1]
+    if ((c[0].vflt[v0] != 0 && r0 == NONE) || (c[0].vflt[v1] != 0 && r1 == NONE)) {
+        unsupported("aarch64 : un flottant du cadre dans une instruction écrite (une erreur pour aarch64.raw)")
+    }
+    if (!fm && (c[0].vflt[v0] != 0 || c[0].vflt[v1] != 0)) {
+        unsupported("aarch64 : rbit, clz, rev sur un flottant (une erreur pour l'assembleur)")
+    }
     var t0: u64 = NONE                         // waiting : le temporaire de chaque variable du cadre
     var t1: u64 = NONE
     if (r0 == NONE) {
@@ -33077,7 +33152,21 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
         r1 = t1
         a_value(c, o1, c[0].vkind[v1], t1)
     }
-    a_emit2(c, mn, a_reg(c, r0), a_reg(c, r1))
+    if (fm) {                                  // 32 bits si l'un est un f32 ou un entier de 32 bits : s, w
+        var narrow: u64 = 0
+        if (c[0].vflt[v0] == 32 || c[0].vflt[v1] == 32) {
+            narrow = 1
+        }
+        if ((c[0].vflt[v0] == 0 && a_bits(c, c[0].vkind[v0]) == 32) || (c[0].vflt[v1] == 0 && a_bits(c, c[0].vkind[v1]) == 32)) {
+            narrow = 1
+        }
+        a_emit2(c, "fmov", a_fmov_op(c, r0, v0, narrow), a_fmov_op(c, r1, v1, narrow))
+        if (narrow == 1 && c[0].vflt[v0] == 0 && a_signed(c, c[0].vkind[v0])) {
+            a_normalize(c, r0, c[0].vkind[v0])   // sinon l'écriture sur 32 bits a vidé le haut
+        }
+    } else {
+        a_emit2(c, mn, a_reg(c, r0), a_reg(c, r1))
+    }
     if (t0 != NONE) {
         a_emit2(c, "str", a_reg(c, t0), a_mem(c, A_FP, a_slot(c, c[0].slot[v0]), 0))
         a_release(c, t0 | A_T)
