@@ -6221,6 +6221,9 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
         }
         return
     }
+    if (FD_NOT == 1) {
+        return                                 // pas un candidat pour Python (ni fold ni aliases) : une variable gardée
+    }
     if (vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
         if (a64 == 0 || vw_offset(p, init) || vw_indexed(p, init)) {   // aarch64 : views.aliases fond celles sans décalage
             return                             // (u64(p) + c, c != 0 : un décalage, pas un alias)
@@ -6422,6 +6425,7 @@ fn fd_scale_ok(c: u64) -> bool {
 // la déclaration k : une vue (views._candidates et _view) ? v : racine, élément, indice ou NONE,
 // échelle, déplacement (complément à deux)
 fn fd_view(p: ptr<P>, f: u64, body: u64, k: u64, v: ptr<u64>) -> bool {
+    FD_NOT = 0
     var kind: u64 = get(p, k, 3)
     var init: u64 = get(p, k, 4)
     if (init == NIL || !scalar_ptr(p, kind)) {
@@ -6494,18 +6498,20 @@ fn fd_view(p: ptr<P>, f: u64, body: u64, k: u64, v: ptr<u64>) -> bool {
             scale = coefs[j]
         }
     }
+    FD_NOT = 1                                 // l'affine connue : les règles qui suivent sont celles de Python
     if (count > 1) {
-        return 0
+        return 0                               // deux indices (views._view)
     }
     if (count == 1 && (!fd_word(p, vw_kind_of(p, f, body, index)) || !fd_scale_ok(scale))) {
-        return 0
+        return 0                               // un indice ni u64 ni i64, une échelle hors de 1, 2, 4, 8
     }
     if (!vw_fixed_top(p, f, body, root)) {
-        return 0
+        return 0                               // views._candidates : {root, index} <= fixed & top
     }
     if (index != NONE && !vw_fixed_top(p, f, body, index)) {
         return 0
     }
+    FD_NOT = 0
     v[0] = root
     v[1] = ptr_elem(p, kind)
     v[2] = index
@@ -22374,6 +22380,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
     return out
 }
 
+global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
 global SF_LINE: u64 = 0
 
