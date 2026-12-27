@@ -29439,15 +29439,13 @@ fn prepare_extern(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     }
 }
 
-// un appel à un extern variadique (printf : al, le nombre de registres vecteurs) ou noreturn (abort)
+// un appel à un extern variadique (printf : al, le nombre de registres vecteurs sur x86-64 ; un appel
+// ordinaire sur aarch64, AAPCS64 de Linux) ou noreturn (abort)
 fn extern_call_checked(p: ptr<P>, m: ptr<M>, g: u64) {
     if (g == NONE || g < m[0].n) {
         return
     }
     var f: u64 = m[0].fnode[g]
-    if ((get(p, get(p, f, 6), 5) & F_VARIADIC) != 0 && m[0].a64 == 1) {
-        unsupported("un appel d'un extern variadique (aarch64)")
-    }
     if (get(p, f, 3) != NONE) {
         var rt: slice<u8> = text_of(p, get(p, f, 3))
         if (word_is(rt, "noreturn")) {
