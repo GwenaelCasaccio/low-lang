@@ -8688,6 +8688,10 @@ durées de vie) ; la comparaison d'un élément de tableau local s'écrit comme 
 tableau à part (`cmp qword [rsp + 16 + 8], 0`).
 Un champ tableau d'une struct (`regs: [u64; 8]`) est un seul accès, `c[0].regs[k]` en
 `[c + k*8 + 8]` (`arrayfields.rewrite`), `c[0].regs` son adresse ; jusqu'à 2048 fonctions.
+`h = mulhi(a, b)` donne `mov rax, a ; mul b ; mov h, rdx` (x86-64, puis `l = a * b` devient
+`mov l, rax`, `products.py`) ou `umulh` (aarch64). Les poids de `fields.promote` sont des f64
+calculés comme Python (au plus proche pair, sommes de Neumaier, l'ordre d'un `set` de CPython) :
+`bootstrap/ir.cl` les tient en bits dans des u64, sans instruction flottante.
 `bootstrap/lex.cl`, `bootstrap/lexer.cl`, `bootstrap/parse.cl` et `bootstrap/parser.cl` donnent
 l'IR de Python sur x86-64 et sur aarch64.
 

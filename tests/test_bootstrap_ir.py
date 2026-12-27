@@ -565,3 +565,47 @@ def test_views_are_pythons(tmp_path: Path, x86_ir: list[str], target: str) -> No
         got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (k, got.stderr)
         assert got.stderr.decode() + got.stdout.decode() == _want(path, "--target", target), k
+
+
+@needs_cc
+def test_the_soft_floats_are_ieee_doubles(tmp_path: Path) -> None:
+    """fields.promote weighs fields with Python floats (8.0 per loop, @branch(taken) as m / 10^k, 0.01
+    when @cold, Neumaier sums): ir.cl computes them on u64 bit patterns, rounded to nearest even. Its
+    module, pasted into a bench, must give Python's bits for +, -, *, /, f64(u64) and <, subnormals,
+    ties and overflows (refused) included."""
+    import struct  # noqa: PLC0415
+
+    ir_source = (ROOT / "bootstrap" / "ir.cl").read_text()
+    start = ir_source.index("// --- un f64 logiciel")
+    module = ir_source[start : ir_source.index("// sum() de Python", start)]
+    module = re.sub(r"fn sf_overflow\(\) -> u64 \{.*?\n\}\n", "", module, flags=re.S)
+    bench = (ROOT / "tests" / "data" / "bootstrap" / "softfloat_bench.cl").read_text()
+    path = tmp_path / "bench.cl"
+    path.write_text(bench.replace("// MODULE\n", module))
+    exe = tmp_path / "bench"
+    res = CliRunner().invoke(app, ["build", str(path), "-o", str(exe)])
+    assert res.exit_code == 0, res.output
+    out = subprocess.run([str(exe)], capture_output=True, check=True, timeout=60).stdout.decode()
+
+    def value(h: str) -> float:
+        return struct.unpack("<d", struct.pack("<Q", int(h, 16)))[0]
+
+    def bits(x: float) -> int:
+        return struct.unpack("<Q", struct.pack("<d", x))[0]
+
+    lines = out.splitlines()
+    assert len(lines) == 100000
+    for line in lines:
+        op, a, b, r, lt = line.split()
+        x, y = value(a), value(b)
+        want: float | None
+        try:
+            want = [x + y, x - y, x * y, x / y if y else None, float(int(b, 16))][int(op)]
+        except (ZeroDivisionError, OverflowError):
+            want = None
+        if want is None or want != want or abs(want) == float("inf"):
+            assert int(r, 16) == 0x7FF8DEAD00000000, line
+            continue
+        assert int(r, 16) == bits(want), line
+        if op != "4":
+            assert lt == ("1" if x < y else "0"), line

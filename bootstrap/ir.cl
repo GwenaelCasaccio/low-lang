@@ -24608,7 +24608,7 @@ struct FS {
     nv: u64
     vname: [u64; 64]        // les structs tenues (_structs), dans l'ordre de walk
     vst: [u64; 64]          // leur struct (N_STRUCT)
-    weight: Vec<f64>        // par nœud : son poids (8.0 par boucle, taken par branche, comme Python)
+    weight: Vec<u64>        // par nœud : son poids, un f64 logiciel (8.0 par boucle, taken par branche)
     inloop: Vec<u64>
     lends: Vec<u64>         // les structs dont l'adresse va à l'appel (bits)
     declares: Vec<u64>      // la struct déclarée (son rang), NONE
@@ -24914,8 +24914,8 @@ fn fs_scan(p: ptr<P>, fs: ptr<FS>, e: u64, n: u64) {
 }
 
 // _Flow.node : un nœud de plus (parts : une instruction, une condition, NIL), joint à ses prédécesseurs
-fn fs_node(p: ptr<P>, fs: ptr<FS>, parts: u64, preds: u64, weight: f64) -> u64 {
-    vec_push_or_exit(f64, &fs[0].weight, &p[0].heap, weight)
+fn fs_node(p: ptr<P>, fs: ptr<FS>, parts: u64, preds: u64, weight: u64) -> u64 {
+    vec_push_or_exit(u64, &fs[0].weight, &p[0].heap, weight)
     var il: u64 = 0
     if (fs[0].depth > 0) {
         il = 1
@@ -24945,7 +24945,7 @@ fn fs_node(p: ptr<P>, fs: ptr<FS>, parts: u64, preds: u64, weight: f64) -> u64 {
 }
 
 // float(t) d'un taken écrit (repr) : m / 10^k, m < 2^53 et k <= 22, exact (le chemin rapide de Clinger)
-fn fs_taken(p: ptr<P>, t: u64) -> f64 {
+fn fs_taken(p: ptr<P>, t: u64) -> u64 {
     var ts: slice<u8> = text_of(p, t)
     var m: u64 = 0
     var digits: u64 = 0
@@ -24998,39 +24998,41 @@ fn fs_taken(p: ptr<P>, t: u64) -> f64 {
     if (k < -22 || k > 22) {
         unsupported("fields.promote : un @branch(taken) hors du chemin exact")
     }
-    var pw: f64 = 1.0
+    var pw: u64 = SF_ONE
     var a: i64 = k
     if (a < 0) {
         a = 0 - a
     }
     for (var j: i64 = 0; j < a; j += 1) {
-        pw = pw * 10.0
+        pw = sf_mul(pw, SF_TEN)
     }
     if (k < 0) {
-        return f64(m) / pw
+        return sf_div(sf_from_u64(m), pw)
     }
-    return f64(m) * pw
+    return sf_mul(sf_from_u64(m), pw)
 }
 
 // _Flow.block : les instructions dans l'ordre de l'exécution ; ses sorties (N_PAIR)
-fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: f64) -> u64 {
+fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: u64) -> u64 {
     var preds: u64 = preds0
     var st: u64 = stmts
     while (st != NIL) {
         var kd: u64 = get(p, st, 0)
         if (kd == N_IF) {
             var prof: u64 = get(p, st, 2)
-            var taken: f64 = 0.5
+            var taken: u64 = SF_HALF
             if (prof != NIL && prof != 0 && get(p, prof, 2) != NONE) {
                 taken = fs_taken(p, get(p, prof, 2))
             }
-            var tw: f64 = taken
+            var tw: u64 = taken
             if (get(p, st, 3) == 1) {
-                tw = 0.01                      // @cold
+                tw = SF_COLD                   // @cold : 0.01
             }
             var at: u64 = fs_node(p, fs, get(p, st, 4), preds, weight)
-            var a: u64 = fs_block(p, fs, get(p, st, 5), fs_list(p, at, NIL), weight * tw)
-            var b: u64 = fs_block(p, fs, get(p, st, 6), fs_list(p, at, NIL), weight * (1.0 - taken))
+            var wa: u64 = sf_mul(weight, tw)
+            var a: u64 = fs_block(p, fs, get(p, st, 5), fs_list(p, at, NIL), wa)
+            var wb: u64 = sf_mul(weight, sf_sub(SF_ONE, taken))
+            var b: u64 = fs_block(p, fs, get(p, st, 6), fs_list(p, at, NIL), wb)
             preds = fs_join_lists(p, a, b)
         } else if (kd == N_LOOP) {
             fs[0].depth += 1
@@ -25041,7 +25043,7 @@ fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: f64) -> u64
             fs[0].jc[fs[0].nj] = NIL
             fs[0].nj += 1
             var head: u64 = fs_node(p, fs, NIL, preds, weight)
-            var w8: f64 = weight * 8.0
+            var w8: u64 = sf_mul(weight, SF_EIGHT)
             var out: u64 = fs_block(p, fs, get(p, st, 5), fs_list(p, head, NIL), w8)
             fs[0].nj -= 1
             var breaks: u64 = fs[0].jb[fs[0].nj]
@@ -25066,7 +25068,8 @@ fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: f64) -> u64
             }
             var arm2: u64 = get(p, st, 5)
             while (arm2 != NIL) {
-                var ao: u64 = fs_block(p, fs, get(p, arm2, 5), fs_list(p, mat, NIL), weight / f64(narms))
+                var warm: u64 = sf_div(weight, sf_from_u64(narms))
+                var ao: u64 = fs_block(p, fs, get(p, arm2, 5), fs_list(p, mat, NIL), warm)
                 preds = fs_join_lists(p, ao, preds)
                 arm2 = get(p, arm2, 7)
             }
@@ -25239,41 +25242,285 @@ fn fs_copies(p: ptr<P>, fs: ptr<FS>, key: u64, stores: ptr<Vec<u64>>, loads: ptr
     return 1
 }
 
+// --- un f64 logiciel (IEEE 754 binaire64, au plus proche pair) : les poids de fields.promote ------
+// Les valeurs sont leurs bits dans un u64 ; infini et NaN refusés (sf_overflow). L'exposant d'un
+// m * 2^e se tient décalé de SF_BIAS (un u64 sans signe).
+
+const SF_BIAS = 65536
+const SF_ABS = 0x7FFFFFFFFFFFFFFF
+const SF_FRAC = 0xFFFFFFFFFFFFF            // 52 bits
+const SF_HALF = 0x3FE0000000000000         // 0.5
+const SF_ONE = 0x3FF0000000000000          // 1.0
+const SF_EIGHT = 0x4020000000000000        // 8.0
+const SF_TEN = 0x4024000000000000          // 10.0
+const SF_COLD = 0x3F847AE147AE147B         // 0.01
+
+fn sf_overflow() -> u64 {
+    unsupported("fields.promote : un poids infini ou une division par zéro")
+    return 0
+}
+
+// x >> d, les bits perdus notés dans le dernier (shiftRightJam)
+fn sf_jam(x: u64, d: u64) -> u64 {
+    if (d == 0) {
+        return x
+    }
+    if (d >= 64) {
+        if (x != 0) {
+            return 1
+        }
+        return 0
+    }
+    var lost: u64 = x << (64 - d)
+    var out: u64 = x >> d
+    if (lost != 0) {
+        out = out | 1
+    }
+    return out
+}
+
+// le f64 le plus proche de m * 2^(eb - SF_BIAS) (et un peu plus si sticky) ; m != 0
+fn sf_round(sign: u64, m0: u64, eb0: u64, sticky: u64) -> u64 {
+    var m: u64 = m0
+    var eb: u64 = eb0
+    while ((m >> 63) == 0) {
+        m = m << 1
+        eb -= 1
+    }
+    var f: u64 = eb + 1086                     // le champ d'exposant, décalé de SF_BIAS
+    if (f >= SF_BIAS + 1) {
+        var field: u64 = f - SF_BIAS
+        var mant: u64 = m >> 11
+        var rem: u64 = m & 0x7FF
+        var up: u64 = 0
+        if (rem > 0x400) {
+            up = 1
+        } else if (rem == 0x400 && (sticky != 0 || (mant & 1) != 0)) {
+            up = 1
+        }
+        mant += up
+        if (mant == (1 << 53)) {
+            mant = mant >> 1
+            field += 1
+        }
+        if (field >= 2047) {
+            return sf_overflow()
+        }
+        return (sign << 63) | (field << 52) | (mant & SF_FRAC)
+    }
+    var drop: u64 = 12 + (SF_BIAS - f)         // un sous-normal : les bits sous 2^-1074 tombent
+    if (drop >= 65) {
+        return sign << 63
+    }
+    var mant2: u64 = 0
+    var rem2: u64 = m
+    var half: u64 = 1 << 63
+    if (drop < 64) {
+        mant2 = m >> drop
+        rem2 = m & ((1 << drop) - 1)
+        half = 1 << (drop - 1)
+    }
+    var up2: u64 = 0
+    if (rem2 > half) {
+        up2 = 1
+    } else if (rem2 == half && (sticky != 0 || (mant2 & 1) != 0)) {
+        up2 = 1
+    }
+    return (sign << 63) | (mant2 + up2)
+}
+
+// a = m * 2^(e - SF_BIAS) : m dans mp, e rendu ; refusé pour un infini, un NaN
+fn sf_parts(a: u64, mp: ptr<u64>) -> u64 {
+    var field: u64 = (a >> 52) & 0x7FF
+    if (field == 2047) {
+        return sf_overflow()
+    }
+    if (field == 0) {
+        mp[0] = a & SF_FRAC
+        return SF_BIAS - 1074
+    }
+    mp[0] = (a & SF_FRAC) | (1 << 52)
+    return SF_BIAS + field - 1075
+}
+
+fn sf_add(a: u64, b: u64) -> u64 {
+    if ((a & SF_ABS) == 0 && (b & SF_ABS) == 0) {
+        return a & b                           // -0 + -0 = -0, sinon +0
+    }
+    if ((a & SF_ABS) == 0) {
+        var bm: u64 = 0
+        sf_parts(b, &bm)
+        return b
+    }
+    if ((b & SF_ABS) == 0) {
+        var am: u64 = 0
+        sf_parts(a, &am)
+        return a
+    }
+    var x: u64 = a                             // x le plus grand en valeur absolue
+    var y: u64 = b
+    if ((a & SF_ABS) < (b & SF_ABS)) {
+        x = b
+        y = a
+    }
+    var mx: u64 = 0
+    var my: u64 = 0
+    var ex: u64 = sf_parts(x, &mx)
+    var ey: u64 = sf_parts(y, &my)
+    var big: u64 = mx << 10
+    var small: u64 = sf_jam(my << 10, ex - ey)
+    var sx: u64 = x >> 63
+    var m: u64 = 0
+    if (sx == (y >> 63)) {
+        m = big + small
+    } else {
+        m = big - small
+    }
+    if (m == 0) {
+        return 0
+    }
+    return sf_round(sx, m, ex - 10, 0)
+}
+
+fn sf_neg(a: u64) -> u64 {
+    return a ^ (1 << 63)
+}
+
+fn sf_sub(a: u64, b: u64) -> u64 {
+    return sf_add(a, sf_neg(b))
+}
+
+fn sf_abs(a: u64) -> u64 {
+    return a & SF_ABS
+}
+
+fn sf_mul(a: u64, b: u64) -> u64 {
+    var sign: u64 = (a ^ b) >> 63
+    var ma: u64 = 0
+    var mb: u64 = 0
+    var ea: u64 = sf_parts(a, &ma)
+    var eb: u64 = sf_parts(b, &mb)
+    if (ma == 0 || mb == 0) {
+        return sign << 63
+    }
+    var hi: u64 = mulhi(ma, mb)
+    var lo: u64 = ma * mb
+    if (hi == 0) {
+        return sf_round(sign, lo, ea + eb - SF_BIAS, 0)
+    }
+    var s: u64 = 0
+    while ((hi >> (63 - s)) == 0) {
+        s += 1
+    }
+    var m: u64 = hi
+    var sticky: u64 = 0
+    if (s == 0) {
+        if (lo != 0) {
+            sticky = 1
+        }
+    } else {
+        m = (hi << s) | (lo >> (64 - s))
+        if ((lo << s) != 0) {
+            sticky = 1
+        }
+    }
+    return sf_round(sign, m, ea + eb - SF_BIAS + 64 - s, sticky)
+}
+
+fn sf_div(a: u64, b: u64) -> u64 {
+    var sign: u64 = (a ^ b) >> 63
+    var ma: u64 = 0
+    var mb: u64 = 0
+    var ea: u64 = sf_parts(a, &ma)
+    var eb: u64 = sf_parts(b, &mb)
+    if (mb == 0) {
+        return sf_overflow()                   // par zéro : une erreur pour Python
+    }
+    if (ma == 0) {
+        return sign << 63
+    }
+    while ((ma >> 52) == 0) {                  // sous-normaux : normalisés d'abord
+        ma = ma << 1
+        ea -= 1
+    }
+    while ((mb >> 52) == 0) {
+        mb = mb << 1
+        eb -= 1
+    }
+    var e: u64 = ea - eb + SF_BIAS
+    if (ma < mb) {
+        ma = ma << 1
+        e -= 1
+    }
+    var q: u64 = 0
+    var r: u64 = ma
+    for (var i: u64 = 0; i < 64; i += 1) {
+        q = q << 1
+        if (r >= mb) {
+            r -= mb
+            q = q | 1
+        }
+        r = r << 1
+    }
+    var sticky: u64 = 0
+    if (r != 0) {
+        sticky = 1
+    }
+    return sf_round(sign, q, e - 63, sticky)
+}
+
+fn sf_from_u64(n: u64) -> u64 {
+    if (n == 0) {
+        return 0
+    }
+    return sf_round(0, n, SF_BIAS, 0)
+}
+
+// a < b (des f64 finis ; -0 == +0)
+fn sf_lt(a: u64, b: u64) -> bool {
+    if ((a & SF_ABS) == 0 && (b & SF_ABS) == 0) {
+        return 0
+    }
+    var sa: u64 = a >> 63
+    var sb: u64 = b >> 63
+    if (sa != sb) {
+        return sa == 1
+    }
+    if (sa == 0) {
+        return a < b
+    }
+    return a > b
+}
+
+fn sf_is_zero(a: u64) -> bool {
+    return (a & SF_ABS) == 0
+}
+
 // sum() de Python (3.12+) sur des flottants : le premier terme tel quel (0 + x), puis Neumaier ;
 // sc[0] la somme, sc[1] la compensation
-fn ns_add(sc: ptr<f64>, started: ptr<u64>, x: f64) {
+fn ns_add(sc: ptr<u64>, started: ptr<u64>, x: u64) {
     if (started[0] == 0) {
-        sc[0] = 0.0 + x
-        sc[1] = 0.0
+        sc[0] = sf_add(0, x)                   // 0 + x : -0.0 devient 0.0
+        sc[1] = 0
         started[0] = 1
         return
     }
-    var f: f64 = sc[0]
-    var t: f64 = f + x
-    var af: f64 = f
-    if (af < 0.0) {
-        af = 0.0 - af
-    }
-    var mx: f64 = x
-    if (mx < 0.0) {
-        mx = 0.0 - mx
-    }
-    if (af >= mx) {
-        sc[1] = sc[1] + ((f - t) + x)
+    var f: u64 = sc[0]
+    var t: u64 = sf_add(f, x)
+    if (!sf_lt(sf_abs(f), sf_abs(x))) {
+        sc[1] = sf_add(sc[1], sf_add(sf_sub(f, t), x))
     } else {
-        sc[1] = sc[1] + ((x - t) + f)
+        sc[1] = sf_add(sc[1], sf_add(sf_sub(x, t), f))
     }
     sc[0] = t
 }
 
-fn ns_total(sc: ptr<f64>, started: u64) -> f64 {
+fn ns_total(sc: ptr<u64>, started: u64) -> u64 {
     if (started == 0) {
-        return 0.0
+        return 0
     }
-    var c: f64 = sc[1]
-    var d: f64 = c - c                         // 0 si c est fini (isfinite)
-    if (c != 0.0 && d == 0.0) {
-        return sc[0] + c
+    if (!sf_is_zero(sc[1])) {                  // c fini toujours ici (un infini est refusé)
+        return sf_add(sc[0], sc[1])
     }
     return sc[0]
 }
@@ -25382,11 +25629,11 @@ fn pyset_order(ks: ptr<u64>, n: u64, out: ptr<u64>) -> u64 {
 }
 
 // _Flow.gain : ce que pèsent ses lectures et écritures, moins les copies autour des appels
-fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> f64 {
+fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> u64 {
     var n: u64 = fs[0].weight.len
-    var ws: slice<f64> = vec_slice(f64, &fs[0].weight)
+    var ws: slice<u64> = vec_slice(u64, &fs[0].weight)
     var any: u64 = 0
-    var usc: [f64; 2]                          // sum(n.weight * c for n, c in uses)
+    var usc: [u64; 2]                          // sum(n.weight * c for n, c in uses)
     var ustarted: u64 = 0
     for (var k: u64 = 0; k < n; k += 1) {
         var c: u64 = fs_has(fs, &fs[0].ukeys, vget(&fs[0].u0, k), vget(&fs[0].u1, k), key)
@@ -25394,16 +25641,17 @@ fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> f64 {
         if (c > 0 && vget(&fs[0].inloop, k) == 1) {
             any = 1
         }
-        ns_add(&usc[0], &ustarted, ws[k] * f64(c))
+        var wc: u64 = sf_mul(ws[k], sf_from_u64(c))
+        ns_add(&usc[0], &ustarted, wc)
     }
-    var sum: f64 = ns_total(&usc[0], ustarted)
+    var sum: u64 = ns_total(&usc[0], ustarted)
     if (any == 0) {
-        return 0.0
+        return 0
     }
     var st: Vec<u64>
     var ld: Vec<u64>
     if (!fs_copies(p, fs, key, &st, &ld)) {
-        return 0.0
+        return 0
     }
     // lends = {k ...} (croissants), stores et loads : des sets lus dans l'ordre de lends ;
     // sum(weight for k in [*stores, *loads]) dans l'ordre de leurs tables
@@ -25439,7 +25687,7 @@ fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> f64 {
     var nso: u64 = pyset_order(&sk[0], ns2, &so[0])
     var dor: [u64; 256]
     var ndo: u64 = pyset_order(&dk[0], nd, &dor[0])
-    var csc: [f64; 2]
+    var csc: [u64; 2]
     var cstarted: u64 = 0
     for (var j: u64 = 0; j < nso; j += 1) {
         ns_add(&csc[0], &cstarted, ws[so[j]])
@@ -25447,7 +25695,8 @@ fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> f64 {
     for (var j: u64 = 0; j < ndo; j += 1) {
         ns_add(&csc[0], &cstarted, ws[dor[j]])
     }
-    return sum - ns_total(&csc[0], cstarted)
+    var copies: u64 = ns_total(&csc[0], cstarted)
+    return sf_sub(sum, copies)
 }
 
 // --- _lent : (fonction, paramètre) des pointeurs que la fonction ne garde pas
@@ -26129,7 +26378,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
         taken = fs_list(p, get(p, pr, 2), taken)
         pr = get(p, pr, 7)
     }
-    vec_init(f64, &fs[0].weight)
+    vec_init(u64, &fs[0].weight)
     vec_init(u64, &fs[0].inloop)
     vec_init(u64, &fs[0].lends)
     vec_init(u64, &fs[0].declares)
@@ -26145,17 +26394,17 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
     fs[0].depth = 0
     fs[0].call = NIL
     fs[0].nj = 0
-    fs_block(p, fs, get(p, f, 5), NIL, 1.0)
+    fs_block(p, fs, get(p, f, 5), NIL, SF_ONE)
     fs_adjacency(p, fs)
     fs[0].nchosen = 0
     for (var vi: u64 = 0; vi < fs[0].nv; vi += 1) {
         if ((fs[0].refused & (1 << vi)) != 0) {
             continue
         }
-        var gains: [f64; 64]
+        var gains: [u64; 64]                   // des f64 logiciels
         var fis: [u64; 64]
         for (var z: u64 = 0; z < 64; z += 1) {
-            gains[z] = 0.0
+            gains[z] = 0
             fis[z] = 0
         }
         var np: u64 = 0
@@ -26163,9 +26412,9 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
         var fi: u64 = 0
         while (fld != NIL && np < 64) {
             if (fs_promotable(p, get(p, fld, 3))) {
-                var g: f64 = fs_gain(p, fs, vi * 64 + fi)
+                var g: u64 = fs_gain(p, fs, vi * 64 + fi)
                 var at: u64 = np               // trié par gain décroissant, stable (sorted, -gain)
-                while (at > 0 && gains[at - 1] < g) {
+                while (at > 0 && sf_lt(gains[at - 1], g)) {
                     gains[at] = gains[at - 1]
                     fis[at] = fis[at - 1]
                     at -= 1
@@ -26184,7 +26433,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
             put_byte(p, '.')
             put_ref(p, get(p, fnode, 2))
             var nw: u64 = since(p, mk)
-            if (gains[j] > 0.0 && !fs_in_names(p, taken, nw) && fs[0].nchosen < 8) {
+            if (sf_lt(0, gains[j]) && !fs_in_names(p, taken, nw) && fs[0].nchosen < 8) {
                 fs[0].ckey[fs[0].nchosen] = vi * 64 + fis[j]
                 fs[0].cname[fs[0].nchosen] = nw
                 fs[0].nchosen += 1
