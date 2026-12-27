@@ -3192,6 +3192,1040 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
 // why : 1 une instruction pas encore parcourue, 2 max/min d'une générique, 3 un appel d'une autre
 // forme (une interface, un nombre, une fonction comptime, une slice pour ptr<T>, u64), 4 une instance
 // dont le corps a ce qu'on ne copie pas encore
+// --- slices.rewrite : chaque slice<T> en ses deux parties, s_ptr: ptr<T> et s_len: u64, avant les
+// autres passes (après defer). a.len, a.ptr, a[i] ; a[lo..hi], slice(p, n), "texte" ; un résultat
+// slice, la paire (-> (ptr<T>, u64)) ; une slice locale jamais réaffectée de longueur constante n'a
+// pas de variable de longueur. Premier pas : une forme pas encore portée (slice<T, n>, une struct
+// qui tient une slice, un itérateur, @data sur une slice, une erreur de Python) empoisonne la
+// fonction (refusée si elle est atteinte). Les obligations des raffinements ne sont pas faites.
+
+// un nœud neuf, son lien posé (node() ne le pose pas)
+fn sl_n(p: ptr<P>, kd: u64, line: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    var n: u64 = node(p, kd, line, a, b, c, d, e)
+    set(p, n, 7, NIL)
+    return n
+}
+
+fn sl_imm(p: ptr<P>, v: u64, neg: u64) -> u64 {
+    var n: u64 = imm_node(p, v, neg)
+    set(p, n, 7, NIL)
+    return n
+}
+
+struct SL {
+    names: [u64; 64]        // les slices de la fonction (paramètres, variables)
+    elems: [u64; 64]        // leur type d'élément
+    consts: [u64; 64]       // leur longueur constante (un N_IMM), ou NIL
+    n: u64
+    kn: [u64; 256]          // tous les noms déclarés, et leur type
+    kk: [u64; 256]
+    nk: u64
+    re: [u64; 64]           // les noms affectés (x = ...)
+    nre: u64
+    f: u64
+    held: u64               // __s<ligne>_<k> (held_slices)
+    bad: u64                // une forme pas encore portée : la fonction empoisonnée
+}
+
+// slice<T> -> T (le texte d'un mot), NONE sinon
+fn sl_elem(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE || kind == NIL) {
+        return NONE
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (kt.len < 8 || !(kt[0] == 's' && kt[1] == 'l' && kt[2] == 'i' && kt[3] == 'c' && kt[4] == 'e' && kt[5] == '<') || kt[kt.len - 1] != '>') {
+        return NONE
+    }
+    return word_ref(p, kt[6..kt.len - 1])
+}
+
+fn sl_named(p: ptr<P>, name: u64, suffix: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, name)
+    put_str(p, suffix)
+    return since(p, m)
+}
+
+fn sl_ptr_kind(p: ptr<P>, e: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "ptr<")
+    put_ref(p, e)
+    put_byte(p, '>')
+    return since(p, m)
+}
+
+fn sl_index(s: ptr<SL>, p: ptr<P>, name: u64) -> u64 {
+    for (var j: u64 = 0; j < s[0].n; j += 1) {
+        if (same_text(p, s[0].names[j], name)) {
+            return j
+        }
+    }
+    return NONE
+}
+
+fn sl_kind(s: ptr<SL>, p: ptr<P>, name: u64) -> u64 {
+    var found: u64 = NONE
+    for (var j: u64 = 0; j < s[0].nk; j += 1) {
+        if (same_text(p, s[0].kn[j], name)) {
+            found = s[0].kk[j]
+        }
+    }
+    return found
+}
+
+fn sl_add_kind(s: ptr<SL>, name: u64, kind: u64) {
+    if (s[0].nk == 256) {
+        s[0].bad = 1
+        return
+    }
+    s[0].kn[s[0].nk] = name
+    s[0].kk[s[0].nk] = kind
+    s[0].nk += 1
+}
+
+fn sl_add_slice(s: ptr<SL>, name: u64, e: u64) {
+    if (s[0].n == 64) {
+        s[0].bad = 1
+        return
+    }
+    s[0].names[s[0].n] = name
+    s[0].elems[s[0].n] = e
+    s[0].consts[s[0].n] = NIL
+    s[0].n += 1
+}
+
+// la signature d'une fonction ou d'un extern du module (module.signatures), ou NIL
+fn sl_sig(p: ptr<P>, l: ptr<L>, name: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].fns, j), 2), name)) {
+            return vget(&l[0].fns, j)
+        }
+    }
+    for (var j: u64 = 0; j < l[0].exs.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].exs, j), 2), name)) {
+            return vget(&l[0].exs, j)
+        }
+    }
+    return NIL
+}
+
+fn sl_takes(p: ptr<P>, f: u64) -> bool {
+    var q: u64 = get(p, f, 4)
+    while (q != NIL) {
+        if (sl_elem(p, get(p, q, 3)) != NONE) {
+            return 1
+        }
+        q = get(p, q, 7)
+    }
+    return 0
+}
+
+// a.len -> (a, 1), a.ptr -> (a, 2) quand a est une slice ; 0 sinon (split, part)
+fn sl_part(s: ptr<SL>, p: ptr<P>, name: u64, base: ptr<u64>) -> u64 {
+    var t: slice<u8> = text_of(p, name)
+    var dot: u64 = NONE
+    for (var j: u64 = 0; j < t.len; j += 1) {
+        if (t[j] == '.') {
+            dot = j
+        }
+    }
+    if (dot == NONE) {
+        return 0
+    }
+    var part: slice<u8> = t[dot + 1..t.len]
+    var which: u64 = 0
+    if (word_is(part, "len")) {
+        which = 1
+    } else if (word_is(part, "ptr")) {
+        which = 2
+    }
+    if (which == 0) {
+        return 0
+    }
+    var b: u64 = word_ref(p, t[0..dot])
+    if (sl_index(s, p, b) == NONE) {
+        return 0
+    }
+    base[0] = b
+    return which
+}
+
+fn sl_returns(p: ptr<P>, l: ptr<L>, e: u64) -> bool {
+    if (e == NIL || e == NONE || get(p, e, 0) != N_FNCALL) {
+        return 0
+    }
+    var fname: slice<u8> = text_of(p, get(p, e, 2))
+    if (word_is(fname, "slice")) {
+        return 0
+    }
+    var g: u64 = sl_sig(p, l, get(p, e, 2))
+    return g != NIL && sl_elem(p, get(p, g, 3)) != NONE
+}
+
+fn sl_name(p: ptr<P>, text: u64) -> u64 {
+    return sl_n(p, N_NAME, 0, text, 0, 0, 0, 0)
+}
+
+// [T; N] : N (un N_IMM, ou le N_NAME d'une constante), NIL sinon
+fn sl_array_count(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE || kind == NIL) {
+        return NIL
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (kt.len < 5 || kt[0] != '[' || kt[kt.len - 1] != ']') {
+        return NIL
+    }
+    var semi: u64 = NONE
+    for (var j: u64 = 0; j < kt.len; j += 1) {
+        if (kt[j] == ';') {
+            semi = j
+        }
+    }
+    if (semi == NONE) {
+        return NIL
+    }
+    for (var j: u64 = 1; j < semi; j += 1) {
+        var wc: u8 = kt[j]
+        if (!((wc >= 'a' && wc <= 'z') || (wc >= 'A' && wc <= 'Z') || (wc >= '0' && wc <= '9') || wc == '_')) {
+            return NIL
+        }
+    }
+    var a: u64 = semi + 1
+    while (a < kt.len && kt[a] == ' ') {
+        a += 1
+    }
+    var num: slice<u8> = kt[a..kt.len - 1]
+    var digits: u64 = 1
+    var v: u64 = 0
+    for (var j: u64 = 0; j < num.len; j += 1) {
+        if (num[j] < '0' || num[j] > '9') {
+            digits = 0
+        } else {
+            v = v * 10 + u64(num[j] - '0')
+        }
+    }
+    if (num.len == 0) {
+        return NIL
+    }
+    if (digits == 1) {
+        return sl_imm(p, v, 0)
+    }
+    return sl_name(p, word_ref(p, num))
+}
+
+// un tableau global du module (arrays : count ou size), NONE sinon
+fn sl_global(p: ptr<P>, l: ptr<L>, name: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].gls.len; j += 1) {
+        var g: u64 = vget(&l[0].gls, j)
+        if (same_text(p, get(p, g, 2), name) && (get(p, g, 4) != NONE || expects_of(p, g) != NIL)) {
+            return g
+        }
+    }
+    return NONE
+}
+
+// sa longueur : le nombre écrit, ou le nom de sa const
+fn sl_global_count(p: ptr<P>, g: u64) -> u64 {
+    var size: u64 = expects_of(p, g)
+    if (size != NIL) {
+        return sl_name(p, get(p, size, 2))
+    }
+    return sl_imm(p, get(p, g, 4), 0)
+}
+
+// range : (pointeur, longueur) de base[lo..hi]
+fn sl_range(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, out_len: ptr<u64>) -> u64 {
+    var base: u64 = get(p, e, 2)
+    var lo: u64 = get(p, e, 4)
+    var hi: u64 = get(p, e, 5)
+    var ptrn: u64 = base
+    var endv: u64 = NIL
+    var array: u64 = 0
+    var j: u64 = sl_index(s, p, base)
+    var bk: u64 = sl_kind(s, p, base)
+    var bt: slice<u8> = ""
+    if (bk != NONE) {
+        bt = text_of(p, bk)
+    }
+    if (j != NONE) {
+        ptrn = sl_named(p, base, "_ptr")
+        endv = s[0].consts[j]
+        if (endv == NIL) {
+            endv = sl_name(p, sl_named(p, base, "_len"))
+        }
+    } else if (bk != NONE && bt.len > 4 && bt[0] == 'p' && bt[1] == 't' && bt[2] == 'r' && bt[3] == '<') {
+        endv = NIL
+    } else if (bk != NONE && sl_array_count(p, bk) != NIL) {
+        endv = sl_array_count(p, bk)
+        array = 1
+    } else if (bk == NONE && sl_global(p, l, base) != NONE) {
+        endv = sl_global_count(p, sl_global(p, l, base))
+        array = 1
+    } else {
+        s[0].bad = 1                           // r.data[..], une base inconnue : pas encore, ou une erreur
+        return NIL
+    }
+    if (hi == NIL) {
+        if (endv == NIL) {
+            s[0].bad = 1                       // la fin est nécessaire sur un pointeur (une erreur)
+            return NIL
+        }
+        hi = endv
+    }
+    if (lo == NIL || (is_kind(p, lo, N_IMM) && get(p, lo, 2) == 0 && get(p, lo, 3) == 0)) {
+        out_len[0] = hi
+        if (array == 1) {                      // un tableau : son premier élément
+            return sl_n(p, N_REF, 0, 0, 0, sl_n(p, N_INDEX, 0, base, NONE, sl_imm(p, 0, 0), 0, 0), 0, 0)
+        }
+        return sl_name(p, ptrn)
+    }
+    if (is_kind(p, hi, N_IMM) && is_kind(p, lo, N_IMM) && get(p, hi, 3) == 0 && get(p, lo, 3) == 0) {
+        out_len[0] = sl_imm(p, get(p, hi, 2) - get(p, lo, 2), 0)
+    } else {
+        out_len[0] = sl_n(p, N_BINOP, 0, word_ref(p, "-"), 0, hi, lo, 0)
+    }
+    return sl_n(p, N_REF, 0, 0, 0, sl_n(p, N_INDEX, 0, ptrn, NONE, lo, 0, 0), 0, 0)
+}
+
+// value : (pointeur, longueur) d'une valeur slice ; NIL (et bad) si ce n'en est pas une
+fn sl_value(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, out_len: ptr<u64>) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME && sl_index(s, p, get(p, e, 2)) != NONE) {
+        var j: u64 = sl_index(s, p, get(p, e, 2))
+        out_len[0] = s[0].consts[j]
+        if (out_len[0] == NIL) {
+            out_len[0] = sl_name(p, sl_named(p, get(p, e, 2), "_len"))
+        }
+        return sl_name(p, sl_named(p, get(p, e, 2), "_ptr"))
+    }
+    if (kd == N_RANGE) {
+        return sl_range(s, p, l, e, out_len)
+    }
+    if (kd == N_FNCALL) {
+        var fname: slice<u8> = text_of(p, get(p, e, 2))
+        var args: u64 = get(p, e, 4)
+        if (word_is(fname, "slice") && args != NIL && get(p, args, 7) != NIL && get(p, get(p, args, 7), 7) == NIL) {
+            out_len[0] = get(p, args, 7)
+            return args
+        }
+    }
+    if (kd == N_STR) {
+        var st: slice<u8> = text_of(p, get(p, e, 2))
+        out_len[0] = sl_imm(p, st.len, 0)
+        return e
+    }
+    s[0].bad = 1                               // n'est pas une tranche : une erreur de Python
+    out_len[0] = sl_imm(p, 0, 0)
+    return e
+}
+
+// une copie d'un nœud seul (sans son lien)
+fn sl_copy1(p: ptr<P>, e: u64) -> u64 {
+    var n: u64 = sl_n(p, get(p, e, 0), get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
+    set(p, n, 7, NIL)
+    return n
+}
+
+fn sl_expr_list(s: ptr<SL>, p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var x: u64 = sl_expr(s, p, l, k)
+        if (x == k) {                          // rendu tel quel : son lien vers la suite de l'ancienne liste
+            x = sl_copy1(p, k)
+        }
+        out = append(p, out, x)
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// expr : les expressions de e récrites (un appel qui prend des slices : chacune en ses deux parties)
+fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return e
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_FNCALL) {
+        var callee: u64 = sl_sig(p, l, get(p, e, 2))
+        var fname: slice<u8> = text_of(p, get(p, e, 2))
+        if (callee != NIL && sl_takes(p, callee)) {
+            var np: u64 = 0
+            var pairs: u64 = 0
+            var q: u64 = get(p, callee, 4)
+            while (q != NIL) {
+                np += 1
+                if (sl_elem(p, get(p, q, 3)) != NONE) {
+                    pairs += 1
+                    if (extra_of(p, q) != NIL) {
+                        s[0].bad = 1           // slice<T, n> : pas encore
+                    }
+                }
+                q = get(p, q, 7)
+            }
+            var na: u64 = 0
+            var a: u64 = get(p, e, 4)
+            while (a != NIL) {
+                na += 1
+                a = get(p, a, 7)
+            }
+            var call: u64 = sl_copy1(p, e)
+            if (pairs > 0 && na == np + pairs) {   // chaque slice déjà en (pointeur, longueur)
+                set(p, call, 4, sl_expr_list(s, p, l, get(p, e, 4)))
+                return call
+            }
+            var out: u64 = NIL
+            var pr: u64 = get(p, callee, 4)
+            a = get(p, e, 4)
+            while (a != NIL) {
+                var nxt: u64 = get(p, a, 7)
+                if (pr != NIL && sl_elem(p, get(p, pr, 3)) != NONE) {
+                    if (sl_returns(p, l, a)) {
+                        s[0].bad = 1           // range d'abord la tranche dans une variable (une erreur)
+                    }
+                    var ln: u64 = NIL
+                    var pv: u64 = sl_value(s, p, l, a, &ln)
+                    out = append(p, out, sl_expr(s, p, l, sl_copy1(p, pv)))
+                    out = append(p, out, sl_expr(s, p, l, sl_copy1(p, ln)))
+                } else {
+                    var x: u64 = sl_expr(s, p, l, a)
+                    if (x == a) {
+                        x = sl_copy1(p, a)
+                    }
+                    out = append(p, out, x)
+                }
+                if (pr != NIL) {
+                    pr = get(p, pr, 7)
+                }
+                a = nxt
+            }
+            set(p, call, 4, out)
+            return call
+        }
+        if (callee != NIL && get(p, e, 4) != NIL) {    // une instance générique, une slice pour une paire : pas encore
+            var nps: u64 = 0
+            var q2: u64 = get(p, callee, 4)
+            while (q2 != NIL) {
+                nps += 1
+                q2 = get(p, q2, 7)
+            }
+            var nas: u64 = 0
+            var a2: u64 = get(p, e, 4)
+            while (a2 != NIL) {
+                var ak: u64 = get(p, a2, 0)
+                if (ak == N_RANGE || ak == N_STR || (ak == N_NAME && sl_index(s, p, get(p, a2, 2)) != NONE)) {
+                    nas += 1000
+                }
+                nas += 1
+                a2 = get(p, a2, 7)
+            }
+            if (nas >= 1000 && nas % 1000 < nps) {
+                s[0].bad = 1
+            }
+        }
+        if (word_is(fname, "slice") && callee == NIL) {
+            s[0].bad = 1                       // une tranche seulement dans var, =, return, un argument
+            return e
+        }
+    }
+    if (kd == N_RANGE) {
+        s[0].bad = 1
+        return e
+    }
+    if (kd == N_NAME) {
+        var name: u64 = get(p, e, 2)
+        if (sl_index(s, p, name) != NONE) {
+            s[0].bad = 1                       // une tranche nue : a.ptr, a.len ou a[i] (une erreur)
+            return e
+        }
+        var base: u64 = NONE
+        var which: u64 = sl_part(s, p, name, &base)
+        if (which == 1) {
+            var j: u64 = sl_index(s, p, base)
+            if (s[0].consts[j] != NIL) {
+                return sl_copy1(p, s[0].consts[j])
+            }
+            return sl_n(p, N_NAME, get(p, e, 1), sl_named(p, base, "_len"), 0, 0, 0, 0)
+        }
+        if (which == 2) {
+            return sl_n(p, N_NAME, get(p, e, 1), sl_named(p, base, "_ptr"), 0, 0, 0, 0)
+        }
+        return e
+    }
+    if (kd == N_INDEX) {
+        var ib: u64 = get(p, e, 2)
+        var bb: u64 = NONE
+        var w: u64 = sl_part(s, p, ib, &bb)
+        if (sl_index(s, p, ib) != NONE || w == 2) {
+            var root: u64 = ib
+            if (w == 2) {
+                root = bb
+            }
+            var ni: u64 = sl_copy1(p, e)
+            set(p, ni, 2, sl_named(p, root, "_ptr"))
+            set(p, ni, 4, sl_expr(s, p, l, get(p, e, 4)))
+            return ni
+        }
+    }
+    if (kd == N_MTERM && get(p, e, 2) != NONE) {
+        var mb: u64 = NONE
+        var mw: u64 = sl_part(s, p, get(p, e, 2), &mb)
+        if (mw == 1) {
+            s[0].bad = 1
+            return e
+        }
+        if (mw == 2) {
+            var nm: u64 = sl_copy1(p, e)
+            set(p, nm, 2, sl_named(p, mb, "_ptr"))
+            return nm
+        }
+        return e
+    }
+    var rr: u64 = walk_roles(kd)
+    if (rr == NONE) {
+        s[0].bad = 1
+        return e
+    }
+    if (rr == 0) {
+        return e
+    }
+    var n: u64 = sl_copy1(p, e)
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            set(p, n, fd, sl_expr(s, p, l, get(p, e, fd)))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            set(p, n, fd, sl_expr_list(s, p, l, get(p, e, fd)))
+        }
+    }
+    return n
+}
+
+// les champs d'une instruction qui sont des blocs
+fn sl_is_block(kd: u64, fd: u64) -> bool {
+    if (kd == N_IF) {
+        return fd == 5 || fd == 6
+    }
+    if (kd == N_WHILE || kd == N_LOOP || kd == N_GENFOR) {
+        return fd == 5
+    }
+    if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
+        return fd == 6
+    }
+    if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+        return fd == 4
+    }
+    return 0
+}
+
+fn sl_block(s: ptr<SL>, p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        var x: u64 = sl_statement(s, p, l, k)
+        if (x == k) {
+            x = sl_copy1(p, k)
+        }
+        out = append(p, out, x)
+        k = nxt
+    }
+    return out
+}
+
+// held_slices : un appel qui prend, pour un paramètre slice<T>, la slice qu'un autre appel rend :
+// cet appel d'abord, dans var __s<ligne>_<k>: slice<T> ; NIL s'il n'y en a pas
+fn sl_held(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
+    var kd: u64 = get(p, st, 0)
+    var fd: u64 = 0
+    if (kd == N_CALLSTMT || kd == N_VARDECL || kd == N_RETURN) {
+        fd = 4
+    } else if (kd == N_ASSIGN) {
+        fd = 5
+    }
+    if (fd == 0) {
+        return NIL
+    }
+    var call: u64 = get(p, st, fd)
+    if (call == NIL || get(p, call, 0) != N_FNCALL) {
+        return NIL
+    }
+    var callee: u64 = sl_sig(p, l, get(p, call, 2))
+    if (callee == NIL || !sl_takes(p, callee)) {
+        return NIL
+    }
+    var np: u64 = 0
+    var q: u64 = get(p, callee, 4)
+    while (q != NIL) {
+        np += 1
+        q = get(p, q, 7)
+    }
+    var na: u64 = 0
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        na += 1
+        a = get(p, a, 7)
+    }
+    if (na != np) {
+        return NIL
+    }
+    var decls: u64 = NIL
+    var args: u64 = NIL
+    var pr: u64 = get(p, callee, 4)
+    a = get(p, call, 4)
+    while (a != NIL) {
+        var nxt: u64 = get(p, a, 7)
+        if (sl_elem(p, get(p, pr, 3)) != NONE && sl_returns(p, l, a)) {
+            var line: u64 = get(p, st, 1)
+            var m: u64 = mark(p)
+            put_str(p, "__s")
+            put_number(p, line)
+            put_byte(p, '_')
+            put_number(p, s[0].held)
+            var name: u64 = since(p, m)
+            s[0].held += 1
+            var ret: u64 = get(p, sl_sig(p, l, get(p, a, 2)), 3)
+            sl_add_kind(s, name, ret)
+            sl_add_slice(s, name, sl_elem(p, ret))
+            var d: u64 = sl_n(p, N_VARDECL, line, name, ret, sl_copy1(p, a), 0, 0)
+            set(p, d, 7, NIL)
+            decls = append(p, decls, d)
+            args = append(p, args, sl_name(p, name))
+        } else {
+            args = append(p, args, sl_copy1(p, a))
+        }
+        pr = get(p, pr, 7)
+        a = nxt
+    }
+    if (decls == NIL) {
+        return NIL
+    }
+    var nc: u64 = sl_copy1(p, call)
+    set(p, nc, 4, args)
+    var ns: u64 = sl_copy1(p, st)
+    set(p, ns, fd, nc)
+    return append(p, decls, ns)
+}
+
+fn sl_receive(s: ptr<SL>, p: ptr<P>, l: ptr<L>, name: u64, call: u64, line: u64) -> u64 {
+    var names: u64 = append(p, sl_name(p, sl_named(p, name, "_ptr")), sl_name(p, sl_named(p, name, "_len")))
+    var tuple: u64 = sl_n(p, N_VALUES, 0, 0, 0, names, 0, 0)
+    var a: u64 = sl_n(p, N_ASSIGN, line, word_ref(p, ""), 0, tuple, sl_expr(s, p, l, call), 0)
+    set(p, a, 7, NIL)
+    return a
+}
+
+fn sl_decl(p: ptr<P>, line: u64, name: u64, kind: u64, init: u64) -> u64 {
+    var d: u64 = sl_n(p, N_VARDECL, line, name, kind, init, 0, 0)
+    set(p, d, 7, NIL)
+    return d
+}
+
+fn sl_assign(p: ptr<P>, line: u64, name: u64, value: u64) -> u64 {
+    var a: u64 = sl_n(p, N_ASSIGN, line, word_ref(p, ""), 0, sl_name(p, name), value, 0)
+    set(p, a, 7, NIL)
+    return a
+}
+
+fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
+    var held: u64 = sl_held(s, p, l, st)
+    if (held != NIL) {
+        var hout: u64 = NIL
+        var h: u64 = held
+        while (h != NIL) {
+            var hn: u64 = get(p, h, 7)
+            set(p, h, 7, NIL)
+            hout = append(p, hout, sl_statement(s, p, l, h))
+            h = hn
+        }
+        return hout
+    }
+    var kd: u64 = get(p, st, 0)
+    var line: u64 = get(p, st, 1)
+    if (kd == N_MODE || kd == N_FOREACH && get(p, st, 3) != NIL) {
+        var mt: slice<u8> = ""
+        if (kd == N_MODE) {
+            mt = text_of(p, get(p, st, 2))
+        }
+        if (kd == N_FOREACH || word_is(mt, "BoundsMode")) {
+            s[0].bad = 1                       // bounds(...), un itérateur : pas encore
+        }
+    }
+    if (kd == N_RED && get(p, get(p, st, 6), 5) != NIL) {
+        s[0].bad = 1
+    }
+    if (kd == N_VARDECL && sl_elem(p, get(p, st, 3)) != NONE) {
+        var name: u64 = get(p, st, 2)
+        var e: u64 = sl_elem(p, get(p, st, 3))
+        var pn: u64 = sl_named(p, name, "_ptr")
+        var ln: u64 = sl_named(p, name, "_len")
+        var pk: u64 = sl_ptr_kind(p, e)
+        var init: u64 = get(p, st, 4)
+        var j: u64 = sl_index(s, p, name)
+        if (j != NONE && s[0].consts[j] != NIL) {
+            var cl: u64 = NIL
+            var cp: u64 = sl_value(s, p, l, init, &cl)
+            return sl_decl(p, line, pn, pk, sl_expr(s, p, l, sl_copy1(p, cp)))
+        }
+        if (init == NIL) {
+            return append(p, sl_decl(p, line, pn, pk, NIL), sl_decl(p, line, ln, word_ref(p, "u64"), NIL))
+        }
+        if (sl_returns(p, l, init)) {
+            var two: u64 = append(p, sl_decl(p, line, pn, pk, NIL), sl_decl(p, line, ln, word_ref(p, "u64"), NIL))
+            return append(p, two, sl_receive(s, p, l, name, init, line))
+        }
+        var vl: u64 = NIL
+        var vp: u64 = sl_value(s, p, l, init, &vl)
+        var dp: u64 = sl_decl(p, line, pn, pk, sl_expr(s, p, l, sl_copy1(p, vp)))
+        return append(p, dp, sl_decl(p, line, ln, word_ref(p, "u64"), sl_expr(s, p, l, sl_copy1(p, vl))))
+    }
+    if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_NAME) && sl_index(s, p, get(p, get(p, st, 4), 2)) != NONE) {
+        var an: u64 = get(p, get(p, st, 4), 2)
+        var aop: slice<u8> = text_of(p, get(p, st, 2))
+        if (aop.len != 0) {
+            s[0].bad = 1                       // une tranche se remplace entière (une erreur)
+            return st
+        }
+        var value: u64 = get(p, st, 5)
+        if (sl_returns(p, l, value)) {
+            return sl_receive(s, p, l, an, value, line)
+        }
+        var al: u64 = NIL
+        var ap: u64 = sl_value(s, p, l, value, &al)
+        var first: u64 = sl_assign(p, line, sl_named(p, an, "_ptr"), sl_expr(s, p, l, sl_copy1(p, ap)))
+        return append(p, first, sl_assign(p, line, sl_named(p, an, "_len"), sl_expr(s, p, l, sl_copy1(p, al))))
+    }
+    if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_NAME)) {
+        var tb: u64 = NONE
+        if (sl_part(s, p, get(p, get(p, st, 4), 2), &tb) == 1) {
+            s[0].bad = 1                       // la longueur d'une tranche se lit seulement (une erreur)
+            return st
+        }
+    }
+    if (kd == N_RETURN && sl_elem(p, get(p, s[0].f, 3)) != NONE) {
+        var rv: u64 = get(p, st, 4)
+        if (rv == NIL) {
+            s[0].bad = 1
+            return st
+        }
+        var rs: u64 = sl_copy1(p, st)
+        if (sl_returns(p, l, rv)) {
+            set(p, rs, 4, sl_expr(s, p, l, rv))
+            return rs
+        }
+        var rl: u64 = NIL
+        var rp: u64 = sl_value(s, p, l, rv, &rl)
+        var items: u64 = append(p, sl_expr(s, p, l, sl_copy1(p, rp)), sl_expr(s, p, l, sl_copy1(p, rl)))
+        set(p, rs, 4, sl_n(p, N_VALUES, 0, 0, 0, items, 0, 0))
+        return rs
+    }
+    if (kd == N_FOR) {                         // for (line = f(a); ...; line = f(a)) : le pas reçu
+        var init0: u64 = get(p, st, 2)
+        if (init0 != NIL && is_kind(p, init0, N_VARDECL) && sl_elem(p, get(p, init0, 3)) != NONE) {
+            s[0].bad = 1
+        }
+        var step: u64 = get(p, st, 5)
+        if (step != NIL && is_kind(p, step, N_ASSIGN) && sl_returns(p, l, get(p, step, 5))) {
+            s[0].bad = 1
+        }
+    }
+    // nested : les blocs de l'instruction, puis ses expressions
+    var rr: u64 = walk_roles(kd)
+    if (rr == NONE) {
+        s[0].bad = 1
+        return st
+    }
+    var n: u64 = sl_copy1(p, st)
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> (fd + 8)) & 1) != 0 && sl_is_block(kd, fd)) {
+            set(p, n, fd, sl_block(s, p, l, get(p, st, fd)))
+        } else if (kd == N_MATCH && fd == 5) {
+            var arms: u64 = NIL
+            var am: u64 = get(p, st, 5)
+            while (am != NIL) {
+                var na: u64 = sl_copy1(p, am)
+                set(p, na, 5, sl_block(s, p, l, get(p, am, 5)))
+                arms = append(p, arms, na)
+                am = get(p, am, 7)
+            }
+            set(p, n, 5, arms)
+        } else if (((rr >> fd) & 1) != 0) {
+            set(p, n, fd, sl_expr(s, p, l, get(p, st, fd)))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            set(p, n, fd, sl_expr_list(s, p, l, get(p, st, fd)))
+        }
+    }
+    return n
+}
+
+// les noms déclarés et affectés de la fonction (kinds, reassigned), dans tout le corps
+fn sl_collect(s: ptr<SL>, p: ptr<P>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            sl_add_kind(s, get(p, k, 2), get(p, k, 3))
+            if (extra_of(p, k) != NIL) {
+                s[0].bad = 1                   // var k: { k < n } : pas encore
+            }
+        }
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME)) {
+            if (s[0].nre < 64) {
+                s[0].re[s[0].nre] = get(p, get(p, k, 4), 2)
+                s[0].nre += 1
+            } else {
+                s[0].bad = 1
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                sl_collect(s, p, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                sl_collect(s, p, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_MATCH) {
+            sl_collect(s, p, get(p, k, 5), 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn sl_function(p: ptr<P>, l: ptr<L>, f: u64) {
+    var s: SL
+    s.n = 0
+    s.nk = 0
+    s.nre = 0
+    s.f = f
+    s.held = 0
+    s.bad = 0
+    var q: u64 = get(p, f, 4)
+    while (q != NIL) {
+        sl_add_kind(&s, get(p, q, 2), get(p, q, 3))
+        if (sl_elem(p, get(p, q, 3)) != NONE && extra_of(p, q) != NIL) {
+            s.bad = 1                          // slice<T, n> : pas encore
+        }
+        q = get(p, q, 7)
+    }
+    sl_collect(&s, p, get(p, f, 5), 1)
+    for (var j: u64 = 0; j < s.nk; j += 1) {
+        var e: u64 = sl_elem(p, s.kk[j])
+        if (e != NONE && sl_index(&s, p, s.kn[j]) == NONE) {
+            sl_add_slice(&s, s.kn[j], e)
+        }
+    }
+    var attrs: u64 = get(p, f, 6)
+    if (s.n > 0 && attrs != NIL && (get(p, attrs, 2) != NIL || get(p, attrs, 3) != NIL)) {
+        s.bad = 1                              // @data sur une fonction à slices : pas encore
+    }
+    for (var j: u64 = 0; j < s.n; j += 1) {    // s_ptr, s_len : réservés
+        var pn: u64 = sl_named(p, s.names[j], "_ptr")
+        var ln: u64 = sl_named(p, s.names[j], "_len")
+        if (sl_kind(&s, p, pn) != NONE || sl_kind(&s, p, ln) != NONE) {
+            s.bad = 1
+        }
+    }
+    sl_constants(&s, p, l, get(p, f, 5), 1)
+    var body: u64 = sl_block(&s, p, l, get(p, f, 5))
+    if (s.bad == 1) {
+        gen_poison(p, l, f, 9)
+        return
+    }
+    set(p, f, 5, body)
+}
+
+// une slice locale jamais réaffectée, de longueur constante : pas de variable de longueur
+fn sl_constants(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && get(p, k, 4) != NIL && sl_index(s, p, get(p, k, 2)) != NONE && !sl_returns(p, l, get(p, k, 4))) {
+            var again: u64 = 0
+            for (var j: u64 = 0; j < s[0].nre; j += 1) {
+                if (same_text(p, s[0].re[j], get(p, k, 2))) {
+                    again = 1
+                }
+            }
+            if (again == 0) {
+                var cl: u64 = NIL
+                sl_value(s, p, l, get(p, k, 4), &cl)
+                if (cl != NIL && is_kind(p, cl, N_IMM)) {
+                    s[0].consts[sl_index(s, p, get(p, k, 2))] = cl
+                }
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                sl_constants(s, p, l, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                sl_constants(s, p, l, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_MATCH) {
+            sl_constants(s, p, l, get(p, k, 5), 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// _params, _ret : la signature, chaque slice en ses deux parties
+fn sl_signature(p: ptr<P>, f: u64) {
+    var out: u64 = NIL
+    var q: u64 = get(p, f, 4)
+    var changed: u64 = 0
+    while (q != NIL) {
+        var nxt: u64 = get(p, q, 7)
+        var e: u64 = sl_elem(p, get(p, q, 3))
+        if (e == NONE) {
+            set(p, q, 7, NIL)
+            out = append(p, out, q)
+        } else {
+            changed = 1
+            var pp: u64 = sl_copy1(p, q)
+            set(p, pp, 2, sl_named(p, get(p, q, 2), "_ptr"))
+            set(p, pp, 3, sl_ptr_kind(p, e))
+            out = append(p, out, pp)
+            var lp: u64 = sl_n(p, N_PARAM, get(p, q, 1), sl_named(p, get(p, q, 2), "_len"), word_ref(p, "u64"), 0, 0, NIL)
+            set(p, lp, 7, NIL)
+            out = append(p, out, lp)
+        }
+        q = nxt
+    }
+    set(p, f, 4, out)
+    var re: u64 = sl_elem(p, get(p, f, 3))
+    if (re != NONE) {
+        var m: u64 = mark(p)
+        put_str(p, "(ptr<")
+        put_ref(p, re)
+        put_str(p, ">, u64)")
+        set(p, f, 3, since(p, m))
+    }
+}
+
+fn sl_uses(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_RANGE) {
+            return 1
+        }
+        if (kd == N_VARDECL && (sl_elem(p, get(p, k, 3)) != NONE || extra_of(p, k) != NIL)) {
+            return 1
+        }
+        if (kd == N_FOREACH && get(p, k, 3) != NIL) {
+            return 1
+        }
+        if (kd == N_RED && get(p, get(p, k, 6), 5) != NIL) {
+            return 1
+        }
+        if (kd == N_MODE) {
+            var mt: slice<u8> = text_of(p, get(p, k, 2))
+            if (word_is(mt, "BoundsMode")) {
+                return 1
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && sl_uses(p, get(p, k, fd), 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && sl_uses(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (kd == N_MATCH && sl_uses(p, get(p, k, 5), 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn sl_signed_uses(p: ptr<P>, f: u64) -> bool {
+    if (sl_elem(p, get(p, f, 3)) != NONE) {
+        return 1
+    }
+    var attrs: u64 = get(p, f, 6)
+    if (attrs != NIL && extra_of(p, get(p, attrs, 6)) != NIL) {
+        return 1                               // -> r: { ... }
+    }
+    var q: u64 = get(p, f, 4)
+    while (q != NIL) {
+        if (sl_elem(p, get(p, q, 3)) != NONE || get(p, q, 6) != NIL) {
+            return 1
+        }
+        q = get(p, q, 7)
+    }
+    return 0
+}
+
+fn slices_all(p: ptr<P>, l: ptr<L>) {
+    var uses: u64 = 0
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (sl_signed_uses(p, f) || sl_uses(p, get(p, f, 5), 1)) {
+            uses = 1
+        }
+    }
+    for (var j: u64 = 0; j < l[0].exs.len; j += 1) {
+        if (sl_signed_uses(p, vget(&l[0].exs, j))) {
+            uses = 1
+        }
+    }
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        var st: u64 = vget(&l[0].sts, j)
+        var fl: u64 = get(p, st, 4)
+        while (fl != NIL) {
+            if (sl_elem(p, get(p, fl, 3)) != NONE) {
+                unsupported("une struct qui tient une slice (slices._laid_out : pas encore)")
+            }
+            fl = get(p, fl, 7)
+        }
+    }
+    if (uses == 0) {
+        return
+    }
+    var done: Vec<u64>
+    vec_init(u64, &done)
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var seen: u64 = 0
+        for (var i: u64 = 0; i < done.len; i += 1) {
+            if (vget(&done, i) == f) {
+                seen = 1
+            }
+        }
+        if (seen == 0) {
+            vec_push_or_exit(u64, &done, &p[0].heap, f)
+            sl_function(p, l, f)
+        }
+    }
+    for (var i: u64 = 0; i < done.len; i += 1) {
+        sl_signature(p, vget(&done, i))
+    }
+    for (var j: u64 = 0; j < l[0].exs.len; j += 1) {
+        sl_signature(p, vget(&l[0].exs, j))
+    }
+}
+
 fn gen_poison(p: ptr<P>, l: ptr<L>, f: u64, why: u64) {
     vec_push_or_exit(u64, &l[0].gpoison, &p[0].heap, f)
     vec_push_or_exit(u64, &l[0].gpwhy, &p[0].heap, why)
@@ -5112,6 +6146,12 @@ fn fd_view(p: ptr<P>, f: u64, body: u64, k: u64, v: ptr<u64>) -> bool {
     }
     if (get(p, init, 0) == N_CONVERT && same_text(p, get(p, init, 2), kind)) {
         init = get(p, init, 4)
+    }
+    if (get(p, init, 0) == N_REF && get(p, get(p, init, 4), 0) == N_INDEX) {
+        var gb: slice<u8> = text_of(p, get(p, get(p, init, 4), 2))
+        if (gb.len > 0 && gb[0] == '&') {      // Python replie la vue d'abord, puis globals_at : l'ordre inverse ici
+            unsupported("views.fold : une vue d'un tableau global (views.globals_at la replierait après)")
+        }
     }
     var names: [u64; 8]
     var coefs: [u64; 8]
@@ -12419,8 +13459,14 @@ fn focus(c: ptr<C>, e: u64) {
         focus(c, get(p, e, 5))
         return
     }
-    if (kd == N_NOT || kd == N_CONVERT) {
+    if (kd == N_NOT || kd == N_CONVERT || kd == N_BUILTIN) {
         focus(c, get(p, e, 4))
+    }
+    if (kd == N_REF) {                         // exprs._names : Ref(arg) ; &t d'un tableau local, &x en mémoire : sans registre
+        var rt: u64 = get(p, e, 4)
+        if (get(p, rt, 0) != N_NAME || vindex(c, get(p, rt, 2)) != NONE) {
+            focus(c, rt)
+        }
     }
     if (kd == N_INDEX && (is_gview(p, e) || arr_index(c, get(p, e, 2)) != NONE)) {
         focus(c, get(p, e, 4))
@@ -32665,6 +33711,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
+    slices_all(&p, &ld)                        // slices.rewrite : chaque slice<T> en (s_ptr, s_len)
     strings_all(&p, &ld, km)                   // comptime._literals : les .LstrN
     instantiate_all(&p, &ld, km)
     pointers_all(&p, &ld)                      // pointers.check : après generics.instantiate, avant unsafes.mark
@@ -32695,7 +33742,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     unsupported("structvars : une forme pas encore portée (un résultat struct en argument, une union en mémoire, une instruction écrite)")
                 } else if (why == 7) {
                     unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
-                } else if (why == 3) {
+                } else if (why == 9) {
+                    unsupported("slices : une forme pas encore portée (slice<T, n>, bounds, un itérateur, une slice pour une paire, une erreur)")
+                }
+                if (why == 3) {
                     unsupported("generics : un appel de générique d'une autre forme (interface, nombre, fonction comptime, slice)")
                 }
                 unsupported("generics : une instance dont le corps a une instruction pas encore copiée, T.f(...)")
