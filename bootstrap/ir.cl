@@ -654,6 +654,10 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     var flag: u64 = 0
     var fb: u64 = float_bits(p, kind)
     var vb: u64 = vec_bits(p, kind)
+    var pe: u64 = ptr_elem(p, kind)
+    if (pe != NONE && float_bits(p, pe) != 0 && c[0].m[0].a64 == 0) {
+        c[0].floats = 1                        // ptr<f32> : ses éléments passent par xmm
+    }
     if (word_is(kt, "u8") && is_flag_name(p, name)) {
         flag = 1
     } else if (fb != 0 && c[0].m[0].a64 == 0) {
@@ -761,7 +765,10 @@ fn add_global_var(c: ptr<C>, g: u64) {
     c[0].vparam[v] = 0
     c[0].vflag[v] = 0
     c[0].vkind[v] = get(p, g, 3)
-    c[0].vflt[v] = 0
+    c[0].vflt[v] = float_bits(p, get(p, g, 3))  // un f32, un f64 : lu sur place ([rip + nom], adrp)
+    if (c[0].vflt[v] != 0 && c[0].m[0].a64 == 0) {
+        c[0].floats = 1
+    }
     c[0].valias[v] = 0
     c[0].seg[v] = NIL
     c[0].declared[v] = NONE
@@ -1004,8 +1011,8 @@ fn check_global(p: ptr<P>, g: u64) {
     var vals: u64 = values_count(p, get(p, g, 5))
     if (n == NONE) {
         var kt: slice<u8> = text_of(p, get(p, g, 3))
-        if ((get(p, g, 6) & 1) == 0 && !(word_is(kt, "u64") || word_is(kt, "i64"))) {
-            unsupported("une globale modifiable qui n'est pas un u64 ou un i64")
+        if ((get(p, g, 6) & 1) == 0 && !(word_is(kt, "u64") || word_is(kt, "i64") || word_is(kt, "f64") || word_is(kt, "f32"))) {
+            unsupported("une globale modifiable qui n'est pas un u64, un i64, un f32 ou un f64")
         }
         if (vals > 1) {
             unsupported("une globale hors du premier jalon")
@@ -10177,7 +10184,7 @@ fn visit(c: ptr<C>, head: u64) {
                 c[0].tails += 1
             }
         }
-        if (div_of(p, k) != NIL && !(c[0].floats == 1 && f_target(c, k))) {   // une division flottante : vdivsd
+        if (div_of(p, k) != NIL && !(c[0].floats == 1 && f_target(c, k) && !glob_int_div(c, k))) {   // une division flottante : vdivsd
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)
         } else if (cas_of(p, k)) {             // lock cmpxchg : rax seul (taken_at), le bit 62
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at | (1 << 62))
@@ -13498,6 +13505,48 @@ fn cmp_simple(c: ptr<C>, e: u64) {
     if (is_kind(p, lhs, N_IMM) && is_kind(p, rhs, N_IMM)) {
         unsupported("une comparaison de deux constantes")
     }
+}
+
+// G = a / b vers une globale (exprs.int_divisions) : son type n'est pas connu de la fonction seule,
+// les côtés disent si la division est flottante (un littéral flottant, une variable ou un élément
+// f32 / f64 ; f64(x) n'en est pas un) ; sinon rax et rdx y sont pris comme pour une division entière
+fn glob_int_div(c: ptr<C>, k: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (get(p, k, 0) != N_ASSIGN || !is_kind(p, get(p, k, 4), N_NAME)) {
+        return 0
+    }
+    var gv: u64 = vindex(c, get(p, get(p, k, 4), 2))
+    if (gv == NONE || c[0].vglob[gv] == NONE) {
+        return 0
+    }
+    var sides: [u64; 2]
+    var ns: u64 = 1
+    sides[0] = get(p, k, 5)
+    var aop: slice<u8> = text_of(p, get(p, k, 2))
+    if (aop.len == 0 && is_kind(p, sides[0], N_BINOP)) {
+        sides[1] = get(p, sides[0], 5)
+        sides[0] = get(p, sides[0], 4)
+        ns = 2
+    }
+    for (var j: u64 = 0; j < ns; j += 1) {
+        var x: u64 = sides[j]
+        if (is_kind(p, x, N_FLOAT)) {
+            return 0
+        }
+        if (is_kind(p, x, N_NAME)) {
+            var xv: u64 = vindex(c, get(p, x, 2))
+            if (xv != NONE && c[0].vglob[xv] == NONE && c[0].vflt[xv] != 0 && c[0].vflt[xv] < 128) {
+                return 0
+            }
+        }
+        if (is_kind(p, x, N_INDEX)) {
+            var xt: u64 = f_type(c, x)
+            if (xt != 0 && xt != NONE) {
+                return 0
+            }
+        }
+    }
+    return 1
 }
 
 // b = x < y avec deux variables flottantes du même type (exprs.Lowerer.setcc : float_setcc)
@@ -17396,6 +17445,16 @@ fn lower_freturn(c: ptr<C>, st: u64) -> u64 {
 // qword [rsp + 16], dword [rsp - 16] : la case d'un flottant en mémoire, comme str(s.Mem)
 fn f_slot_text(c: ptr<C>, v: u64) {
     var p: ptr<P> = c[0].p
+    if (c[0].vglob[v] != NONE) {               // qword [nom] : une globale
+        if (c[0].vflt[v] == 32) {
+            put_str(p, "dword [")
+        } else {
+            put_str(p, "qword [")
+        }
+        put_ref(p, c[0].vname[v])
+        put_byte(p, ']')
+        return
+    }
     if (c[0].vflt[v] == 32) {
         put_str(p, "dword [rsp")
     } else {
@@ -17640,7 +17699,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
         }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 0 && c[0].vflt[v] != 0) {
+        if (c[0].vparam[v] == 0 && c[0].vflt[v] != 0 && c[0].vglob[v] == NONE) {   // une globale : sur place
             if (c[0].vaddr[v] == 1) {
                 unsupported("&x d'un flottant")
             }
@@ -19010,6 +19069,13 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         ga[0].dt[ga[0].nd] = tmp
         ga[0].dd[ga[0].nd] = ga[0].pd[first]
         ga[0].dk[ga[0].nd] = float_bits(p, param_kind(p, m, get(p, call, 2), first))
+        if (ga[0].dk[ga[0].nd] == 0 && pfl[first] == 1) {   // printf(fmt, x) : un argument variadique, son type
+            var vt: u64 = f_type(c, pa[first])
+            if (vt == 0 || vt == NONE) {
+                vt = 64
+            }
+            ga[0].dk[ga[0].nd] = vt
+        }
         ga[0].nd += 1
     }
     if (c[0].short == 0 && kernel == 1) {
@@ -30071,11 +30137,17 @@ fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
     var view: u64 = fb + 1
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, e, 2))
-        if (v == NONE || c[0].vglob[v] != NONE) {
-            unsupported("aarch64 : une globale flottante (pas encore)")
+        if (v == NONE) {
+            unsupported("aarch64 : un nom flottant inconnu")
         }
         if (c[0].vflt[v] != fb) {
             unsupported("aarch64 : types incompatibles (une erreur pour check)")
+        }
+        if (c[0].vglob[v] != NONE) {           // global_value : adrp x17, ldr d16, [x17, :lo12:nom]
+            var gr: u64 = a_fdest(c, dest)
+            a_emit2(c, "adrp", a_reg(c, A_X17), a_lab(c, c[0].vname[v]))
+            a_emit2(c, "ldr", reg_op(p, gr, view), a_mem(c, A_X17, c[0].vname[v], A_SYM))
+            return a_val(gr, dest)
         }
         var home: u64 = c[0].vreg[v]
         if (home != NONE) {
@@ -32331,12 +32403,13 @@ fn a_store(c: ptr<C>, v: u64, e: u64) {
     if (c[0].vglob[v] != NONE) {               // une globale : la valeur, puis adrp x17 et str à :lo12:
         var g: u64 = a_value(c, e, t, NONE)
         a_emit2(c, "adrp", a_reg(c, A_X17), a_lab(c, c[0].vname[v]))
-        a_emit2(c, "str", a_reg(c, g & 0xFFFF), a_mem(c, A_X17, c[0].vname[v], A_SYM))
+        var gs: u64 = a_reg(c, g & 0xFFFF)
+        if (c[0].vflt[v] != 0) {
+            gs = reg_op(c[0].p, g & 0xFFFF, c[0].vflt[v] + 1)
+        }
+        a_emit2(c, "str", gs, a_mem(c, A_X17, c[0].vname[v], A_SYM))
         a_release(c, g)
         return
-    }
-    if (c[0].vflt[v] != 0 && c[0].vglob[v] != NONE) {
-        unsupported("aarch64 : une globale flottante (pas encore)")
     }
     if (c[0].vflt[v] != 0 && c[0].vreg[v] == NONE) {   // dans un temporaire, puis str d16, [x29, #k]
         var fr: u64 = a_ftemp(c)
