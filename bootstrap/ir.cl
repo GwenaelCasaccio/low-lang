@@ -242,12 +242,13 @@ struct Arms {
 
 struct A {
     np: u64
-    pd: [u64; 7]            // le registre de chaque argument
-    pr: [u64; 7]            // les registres qu'il lit
-    done: [u64; 7]          // 1 : chargé ou différé
-    dt: [u64; 7]            // différés : le temporaire
-    dd: [u64; 7]            // ... et le registre où il va
-                            // 7 : syscall, le numéro et six arguments
+    pd: [u64; 16]           // le registre de chaque argument
+    pr: [u64; 16]           // les registres qu'il lit
+    done: [u64; 16]         // 1 : chargé ou différé
+    dt: [u64; 16]           // différés : le temporaire
+    dd: [u64; 16]           // ... et le registre où il va
+    dk: [u64; 16]           // ... et, un flottant, ses bits (32, 64)
+                            // 7 : syscall, le numéro et six arguments ; 14 : six entiers, huit flottants
     nd: u64
     loaded: u64             // les registres déjà chargés (bits)
 }
@@ -419,6 +420,9 @@ fn written(c: ptr<C>, g: u64) -> u64 {
     if (g < m[0].n && m[0].rank[g] < m[0].rank[c[0].me]) {
         return m[0].writes[g]
     }
+    if (m[0].a64 == 0) {
+        return POOL_BITS | (0xFFFF << XR)      // zmm0-zmm15 aussi
+    }
     return POOL_BITS
 }
 
@@ -441,13 +445,54 @@ fn call_writes(c: ptr<C>, g: u64) -> u64 {
         return SYS_WRITES
     }
     var out: u64 = written(c, g) | 1
+    if (c[0].m[0].a64 == 0) {
+        out = out | (1 << XR)                  // RETURN_REGS : rax et zmm0
+    }
     if (g < c[0].m[0].n && ret_count(c[0].p, get(c[0].p, c[0].m[0].fnode[g], 3)) == 2) {
         out = out | (1 << R_DX)                // results_of : rax, rdx
     }
-    for (var k: u64 = 0; k < c[0].m[0].nparams[g] && k < 6; k += 1) {
-        out = out | (1 << abi_reg(k))
+    for (var k: u64 = 0; k < c[0].m[0].nparams[g]; k += 1) {
+        var r: u64 = arg_place(c[0].p, c[0].m, g, k)
+        if (r != NONE) {
+            out = out | (1 << r)
+        }
     }
     return out
+}
+
+// exprs.arg_locations : le registre du paramètre k de g, les entiers et les flottants comptés à
+// part (rdi, rsi... ; xmm0, xmm1...) ; NONE : un entier au-delà du 6e, sur la pile
+fn arg_place(p: ptr<P>, m: ptr<M>, g: u64, k: u64) -> u64 {
+    var prm: u64 = get(p, m[0].fnode[g], 4)
+    var ni: u64 = 0
+    var nf: u64 = 0
+    var j: u64 = 0
+    while (prm != NIL) {
+        var fl: u64 = float_bits(p, get(p, prm, 3))
+        if (j == k && fl != 0) {
+            if (nf >= 8) {
+                unsupported("plus de huit arguments flottants")
+            }
+            return XR + nf
+        }
+        if (j == k) {
+            if (ni >= 6) {
+                return NONE
+            }
+            return abi_reg(ni)
+        }
+        if (fl != 0) {
+            nf += 1
+        } else {
+            ni += 1
+        }
+        j += 1
+        prm = get(p, prm, 7)
+    }
+    if (k < 6) {
+        return abi_reg(k)
+    }
+    return NONE
 }
 
 fn unsupported(what: slice<u8>) {
@@ -12281,8 +12326,10 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: ptr<u64>, regs: p
         }
         var hint: u64 = NONE
         if (c[0].vecpass == 1) {
-            if (vs_has(&rets[0], v)) {
-                hint = XR                      // le flottant rendu : xmm0
+            if (vs_has(&c[0].hdx[0], v)) {
+                hint = XR + 1
+            } else if (vs_has(&hints[0], v)) {
+                hint = XR                      // le flottant rendu, ou reçu d'un appel : xmm0
             }
         } else if (vs_has(&c[0].hdx[0], v)) {  // _return_hints : la 2e place de a, b = f(x), de return (a, b)
             hint = R_DX
@@ -16958,6 +17005,25 @@ fn lower_fassign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
     return c[0].out
 }
 
+// return f(x) d'une fonction -> f64 : l'appel, son résultat reste dans xmm0, ret
+fn lower_fcall_return(c: ptr<C>, st: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var value: u64 = get(p, st, 4)
+    var gi: u64 = fn_index(c[0].m, p, get(p, value, 2))
+    if (gi == NONE || float_bits(p, get(p, c[0].m[0].fnode[gi], 3)) != c[0].fret) {
+        unsupported("return f(...) : f ne rend pas le type de la fonction")
+    }
+    var out: u64 = lower_call(c, st, value, NONE)
+    if (out == NIL) {
+        return NIL
+    }
+    c[0].out = out
+    c[0].line = get(p, st, 1)
+    c[0].origin = stmt_text(p, st)
+    emit(c, "ret", NIL)
+    return c[0].out
+}
+
 // return e d'une fonction -> f64 : e dans xmm0, puis ret (exprs.lower_return)
 fn lower_freturn(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
@@ -17165,6 +17231,9 @@ fn f_allocate(c: ptr<C>) {
             }
             c[0].vreg[v] = XR + nf
             nf += 1
+            if ((crossed(c, v) & (1 << c[0].vreg[v])) != 0) {
+                unsupported("un paramètre flottant vivant à travers un appel qui écrit son registre (entry_moves)")
+            }
             vs_put(&holders[0], v)
             pregs = pregs | (1 << c[0].vreg[v])
         }
@@ -18360,7 +18429,9 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     }
     var gs: A
     var ga: ptr<A> = &gs
-    var pa: [u64; 7]                           // les arguments : l'expression
+    var pa: [u64; 16]                          // les arguments : l'expression
+    var pfl: [u64; 16]                         // 1 : un flottant, dans un registre xmm
+    var nfl: u64 = 0
     var sa: [u64; 8]                           // au-delà du 6e : sur la pile, [rsp + 8*(k - 6)]
     var ns: u64 = 0
     var np: u64 = 0
@@ -18374,7 +18445,14 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (kernel == 0 && np + ns == m[0].nparams[g]) {
             unsupported("un appel avec trop d'arguments")
         }
-        if (kernel == 0 && np == 6) {
+        var place: u64 = NONE                  // exprs.arg_locations : entiers et flottants à part
+        if (kernel == 0) {
+            place = arg_place(p, m, g, np + ns)
+        }
+        if (kernel == 0 && place == NONE) {
+            if (nfl > 0) {
+                unsupported("un argument de pile avec des arguments flottants")
+            }
             if (g >= m[0].n || tail_call(p, call) || ns == 8) {
                 unsupported("un argument de pile vers une fonction C, par un return tail, ou plus de 14")
             }
@@ -18385,7 +18463,16 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
             continue
         }
         pa[np] = a
-        ga[0].pd[np] = abi_reg(np)
+        ga[0].pd[np] = place
+        if (place >= XR && place < XR + 16) {
+            pfl[np] = 1
+            nfl += 1
+            if (ns > 0) {
+                unsupported("un argument de pile avec des arguments flottants")
+            }
+        } else {
+            pfl[np] = 0
+        }
         if (kernel == 1) {
             ga[0].pd[np] = sys_reg(np)
             sys_arg_checked(c, np, a)
@@ -18476,7 +18563,12 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         }
         targets = targets & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
         c[0].temps = c[0].temps | targets      // le temporaire : pas un registre encore à charger
-        var tmp: u64 = temp(c)
+        var tmp: u64 = NONE
+        if (pfl[first] == 1) {
+            tmp = ftemp(c)
+        } else {
+            tmp = temp(c)
+        }
         c[0].temps = c[0].temps & (targets ^ 0xFFFFFFFFFFFFFFFF)
         if (c[0].short == 1) {
             break
@@ -18487,6 +18579,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         }
         ga[0].dt[ga[0].nd] = tmp
         ga[0].dd[ga[0].nd] = ga[0].pd[first]
+        ga[0].dk[ga[0].nd] = float_bits(p, param_kind(p, m, get(p, call, 2), first))
         ga[0].nd += 1
     }
     if (c[0].short == 0 && kernel == 1) {
@@ -18521,6 +18614,19 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         return c[0].out
     }
     var rt: u64 = get(p, m[0].fnode[g], 3)    // la variable qui reçoit : pas plus large que le résultat (check)
+    if (float_bits(p, rt) != 0 || c[0].vflt[tv] != 0) {   // un flottant : depuis xmm0
+        if (float_bits(p, rt) != c[0].vflt[tv] || c[0].valias[tv] != 0) {
+            unsupported("un résultat flottant dans une variable d'un autre type")
+        }
+        if (c[0].vreg[tv] == NONE) {
+            unsupported("un résultat flottant en mémoire")
+        }
+        c[0].fkind = c[0].vflt[tv]
+        if (c[0].vreg[tv] != XR) {
+            f_mov(c, c[0].vreg[tv], XR)
+        }
+        return c[0].out
+    }
     if (int_bits(p, c[0].vkind[tv]) > int_bits(p, rt)) {
         unsupported("une valeur plus large que sa destination, sans conversion")
     }
@@ -18595,6 +18701,15 @@ fn arg_typed(c: ptr<C>, fname: u64, k: u64, a: u64, d: u64) {
             kind = c[0].vkind[vindex(c, get(p, a, 2))]
         }
     }
+    var fb: u64 = float_bits(p, kind)
+    if (fb != 0) {                             // un flottant : gen_vec dans xmm d
+        c[0].fkind = fb
+        if (!f_ok(c, a, fb)) {
+            unsupported("un argument flottant d'une autre forme (types mêlés, appel, constante entière)")
+        }
+        gen_f(c, f_indexed(c, a), d)
+        return
+    }
     c[0].xty = kind
     x_check(c, a, kind)
     gen_typed(c, unspill(c, x_indexed(c, a)), d)
@@ -18609,11 +18724,17 @@ fn flush_args(c: ptr<C>, g: ptr<A>) {
         if (pending_reads(g, NONE, d)) {
             g[0].dt[kept] = tmp
             g[0].dd[kept] = d
+            g[0].dk[kept] = g[0].dk[i]
             kept += 1
             continue
         }
         overwritten(c, d)
-        emit2(c, "mov", reg_op(p, d, 64), reg_op(p, tmp, 64))
+        if (g[0].dk[i] != 0) {
+            c[0].fkind = g[0].dk[i]
+            f_mov(c, d, tmp)
+        } else {
+            emit2(c, "mov", reg_op(p, d, 64), reg_op(p, tmp, 64))
+        }
         release(c, tmp)
         c[0].temps = c[0].temps | (1 << d)
         g[0].loaded = g[0].loaded | (1 << d)
@@ -18812,7 +18933,11 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         c[0].lent = c[0].lent | lend
     }
     var fl: u64 = 0                            // une instruction flottante (x86-64)
-    if (c[0].floats == 1 && v_stmt(c, k)) {
+    if (c[0].floats == 1 && (kd == N_VARDECL || kd == N_ASSIGN) && call_of(p, k) != NIL) {
+        fl = 0                                 // x = f(...) : un appel, son résultat depuis xmm0
+    } else if (c[0].floats == 1 && kd == N_RETURN && c[0].fret != 0 && is_kind(p, get(p, k, 4), N_FNCALL) && il_mode(p, get(p, k, 4)) != 3) {
+        fl = 4                                 // return f(x) : le résultat est déjà dans xmm0
+    } else if (c[0].floats == 1 && v_stmt(c, k)) {
         fl = 3
     } else if (c[0].floats == 1 && f_target(c, k)) {
         fl = 1
@@ -18822,8 +18947,6 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
     } else if (c[0].floats == 1 && kd == N_ASSIGN && (f_mentions(c, get(p, k, 5)) || f_mentions(c, get(p, k, 4)))) {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
-    } else if (c[0].floats == 1 && kd == N_CALLSTMT) {
-        unsupported("un appel dans une fonction à flottants")
     } else if (c[0].floats == 1 && kd == N_RETURN && is_kind(p, get(p, k, 4), N_FNCALL) && f_args(c, get(p, k, 4))) {
         unsupported("un flottant donné à un return tail (les registres xmm d'argument : pas encore)")
     }
@@ -18840,6 +18963,13 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         focus(c, get(p, k, 4))
         focus(c, get(p, k, 5))
         got = lower_fassign(c, k, get(p, k, 4), get(p, k, 2), get(p, k, 5))
+    } else if (fl == 4) {
+        focus_once(c, get(p, k, 4))
+        var fo4: u64 = c[0].owner[XR]          // xmm0 se montre lui-même, pas comme une variable morte
+        if (fo4 == NONE || fo4 == SELF || !vs_has(&c[0].retv[0], fo4)) {
+            c[0].owner[XR] = SELF
+        }
+        got = lower_fcall_return(c, k)
     } else if (fl == 2) {
         focus_once(c, get(p, k, 4))
         var fo: u64 = c[0].owner[XR]           // xmm0 se montre lui-même, pas comme une variable morte
@@ -24399,9 +24529,6 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     if (plain > c[0].tails) {
         c[0].aligned = 1
-    }
-    if (c[0].floats == 1 && (c[0].calling == 1 || ccl.len > 0)) {   // des return tail seuls : rien ne traverse
-        unsupported("un appel dans une fonction à flottants (les registres xmm à travers l'appel : pas encore)")
     }
     if (c[0].floats == 1 && (c[0].mixed == 1 || has_goto(p, body))) {
         unsupported("des flottants avec des instructions écrites ou un goto")
