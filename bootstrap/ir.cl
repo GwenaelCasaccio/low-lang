@@ -361,7 +361,7 @@ struct C {
     lesz: [u64; 32]          // les octets d'un élément (ELEM_SIZE : une struct, sa taille)
     lkind: [u64; 32]         // [T; N] tel qu'écrit
     lat: [u64; 32]           // x86 : [rsp + lat] ; aarch64 : [x29 + lat]
-    moves: [u64; 6]         // ces paramètres, dans l'ordre de leurs copies (entry_moves)
+    moves: [u64; 16]        // ces paramètres, dans l'ordre de leurs copies (entry_moves) : entiers et flottants
     nmoves: u64
     debug: u64              // ir FICHIER -v : chaque allocation, sur stderr
     kept: u64               // allocate : les registres gardés libres partout (bits)
@@ -16718,6 +16718,10 @@ fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
     }
     if (kd == N_CONVERT) {
         var a: u64 = get(p, e, 4)
+        var aft: u64 = f_type(c, a)
+        if (float_bits(p, get(p, e, 2)) == t && aft != 0 && aft != NONE) {
+            return f_ok(c, a, aft)             // f64(x) d'un f32 : vcvtss2sd (convert_float)
+        }
         if (float_bits(p, get(p, e, 2)) != t || !is_kind(p, a, N_NAME)) {
             return 0
         }
@@ -16798,6 +16802,17 @@ fn f_indexed(c: ptr<C>, e: u64) -> u64 {
     }
     if (kd == N_FLOAT) {
         f_const(c, e)
+        return e
+    }
+    if (kd == N_CONVERT && float_bits(p, get(p, e, 2)) != 0) {
+        var cft: u64 = f_type(c, get(p, e, 4))
+        if (cft != 0 && cft != NONE) {         // f64(p[i]) : l'élément f32, lu comme tel
+            var outk: u64 = c[0].fkind
+            c[0].fkind = cft
+            var inner: u64 = f_indexed(c, get(p, e, 4))
+            c[0].fkind = outk
+            return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), f_kind_word(p, cft), inner, 0, 0)
+        }
         return e
     }
     if (kd == N_NAME) {                        // en mémoire : sa case (sema._Fn.unspill)
@@ -16938,6 +16953,19 @@ fn gen_f(c: ptr<C>, e: u64, t: u64) {
     } else if (kd == I_MEM || kd == N_FLOAT || kd == I_SLOT) {
         var mm: slice<u8> = f_mov_mem(c)
         emit2(c, mm, reg_op(p, t, 128), f_operand(c, e))
+    } else if (kd == N_CONVERT && float_bits(p, get(p, e, 3)) != 0) {
+        var to: u64 = c[0].fkind                // convert_float : gen_vec dans t, puis vcvtss2sd / vcvtsd2ss
+        var from: u64 = float_bits(p, get(p, e, 3))   // la source, notée par f_indexed
+        c[0].fkind = from
+        gen_f(c, get(p, e, 4), t)
+        c[0].fkind = to
+        if (from != to) {
+            var cvn: slice<u8> = "vcvtsd2ss"
+            if (to == 64) {
+                cvn = "vcvtss2sd"
+            }
+            emit3(c, cvn, reg_op(p, t, 128), reg_op(p, t, 128), reg_op(p, t, 128))
+        }
     } else if (kd == N_CONVERT) {               // convert_float : vxorps (casse la dépendance), vcvtsi2sd
         var a: u64 = reg_of(c, get(p, e, 4))
         emit3(c, "vxorps", reg_op(p, t, 128), reg_op(p, t, 128), reg_op(p, t, 128))
@@ -23413,9 +23441,9 @@ fn has_narrow_param(c: ptr<C>) -> bool {
 
 fn with_entry_moves(c: ptr<C>, body: u64) -> u64 {
     var p: ptr<P> = c[0].p
-    var dst: [u64; 6]                          // la destination : un registre, ou NONE (la mémoire)
-    var src: [u64; 6]
-    var who: [u64; 6]
+    var dst: [u64; 16]                         // la destination : un registre, ou NONE (la mémoire)
+    var src: [u64; 16]
+    var who: [u64; 16]
     var n: u64 = c[0].nmoves
     for (var i: u64 = 0; i < n; i += 1) {
         var v: u64 = c[0].moves[i]
