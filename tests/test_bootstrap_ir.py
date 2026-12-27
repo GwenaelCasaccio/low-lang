@@ -405,14 +405,16 @@ def test_the_bootstrap_sources_are_pythons(x86_ir: list[str], name: str, target:
     assert got.stderr.decode() + got.stdout.decode() == _want(source, "--target", target), source.name
 
 
-def test_a_spawn_in_a_test_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
-    """A test is not lowered, but threads.rewrite makes a function of each function it spawns
-    (__spawn_f): refused until spawns are written, never left out of the output."""
+def test_a_parallel_for_in_a_test_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
+    """A test is not lowered, but parallel.rewrite makes a function of each parallel for in it
+    (__parN): refused until written, never left out of the output (a spawn in a test is written:
+    tests/data/bootstrap/ir/std/spawn_tests.cl)."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     path = tmp_path / "t.cl"
     path.write_text(
-        "import std.thread\n\nfn work(p: ptr<u64>) {\n    p[0] = 1\n}\n\n"
-        'test "t" {\n    var x: u64 = 0\n    scope {\n        spawn(stack = 16384) work(&x)\n    }\n}\n'
+        "import std.thread\n\n"
+        'test "t" {\n    var a: [u64; 8]\n'
+        "    parallel(threads = 2) for (var i: u64 = 0; i < 8; i += 1) {\n        a[i] = i\n    }\n}\n"
     )
     got = subprocess.run([*x86_ir, str(path), "--lib", str(lib)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3, got.stdout[:200]
