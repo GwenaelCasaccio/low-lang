@@ -13139,8 +13139,8 @@ fn cmp_simple(c: ptr<C>, e: u64) {
                 unsupported("une comparaison qui n'est pas entre entiers (float_setcc : pas encore)")
             }
         } else if (is_kind(p, o, N_IMM)) {
-            if (!fits32(p, o)) {
-                unsupported("une comparaison à une constante hors d'un imm32 (conditions.compared : rangée d'abord)")
+            if (!fits32(p, o) && !(get(p, o, 3) == 0 && get(p, o, 2) >= 0xFFFFFFFF80000000)) {   // HIGH : cmp les prend
+                refuse_in(c, "une comparaison à une constante hors d'un imm32 (conditions.compared : rangée d'abord)", NONE)
             }
         } else if (is_kind(p, o, N_INDEX)) {
             var et: slice<u8> = text_of(p, index_elem(c, o))
