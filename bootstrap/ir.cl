@@ -16753,8 +16753,14 @@ fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
         if (float_bits(p, get(p, e, 2)) == t && aft != 0 && aft != NONE) {
             return f_ok(c, a, aft)             // f64(x) d'un f32 : vcvtss2sd (convert_float)
         }
-        if (float_bits(p, get(p, e, 2)) != t || !is_kind(p, a, N_NAME)) {
+        if (float_bits(p, get(p, e, 2)) != t) {
             return 0
+        }
+        if (is_kind(p, a, I_SLOT)) {           // un entier en mémoire
+            return c[0].vflt[get(p, a, 2)] == 0
+        }
+        if (!is_kind(p, a, N_NAME)) {          // f64(p[i]), f64(a + b) : un calcul entier (gen_typed)
+            return aft == 0 && !f_mentions(c, a)
         }
         var av: u64 = vindex(c, get(p, a, 2))
         return av != NONE && c[0].vflt[av] == 0 && c[0].valias[av] == 0 && int_bits(p, c[0].vkind[av]) != 0 && ptr_elem(p, c[0].vkind[av]) == NONE
@@ -16844,7 +16850,12 @@ fn f_indexed(c: ptr<C>, e: u64) -> u64 {
             c[0].fkind = outk
             return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), f_kind_word(p, cft), inner, 0, 0)
         }
-        return e
+        var cat: u64 = x_source(c, get(p, e, 4))   // f64(p[i]), f64(a + b) : l'entier sous son type
+        var cxt: u64 = c[0].xty
+        c[0].xty = cat
+        var cin: u64 = unspill(c, x_indexed(c, get(p, e, 4)))
+        c[0].xty = cxt
+        return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), cat, cin, 0, 0)
     }
     if (kd == N_NAME) {                        // en mémoire : sa case (sema._Fn.unspill)
         var sv: u64 = vindex(c, get(p, e, 2))
@@ -16998,13 +17009,31 @@ fn gen_f(c: ptr<C>, e: u64, t: u64) {
             emit3(c, cvn, reg_op(p, t, 128), reg_op(p, t, 128), reg_op(p, t, 128))
         }
     } else if (kd == N_CONVERT) {               // convert_float : vxorps (casse la dépendance), vcvtsi2sd
-        var a: u64 = reg_of(c, get(p, e, 4))
+        var ia: u64 = get(p, e, 4)
+        var a: u64 = NONE
+        var g: u64 = NONE
+        if (is_kind(p, ia, N_NAME)) {
+            a = reg_of(c, ia)
+        } else {                               // un calcul, p[i], une case : dans un temporaire entier
+            g = temp(c)
+            var gxt: u64 = c[0].xty
+            c[0].xty = get(p, e, 3)
+            if (get(p, e, 3) == 0) {
+                c[0].xty = x_source(c, ia)
+            }
+            gen_typed(c, ia, g)
+            c[0].xty = gxt
+            a = g
+        }
         emit3(c, "vxorps", reg_op(p, t, 128), reg_op(p, t, 128), reg_op(p, t, 128))
         var cv: slice<u8> = "vcvtsi2sd"
         if (c[0].fkind == 32) {
             cv = "vcvtsi2ss"
         }
         emit3(c, cv, reg_op(p, t, 128), reg_op(p, t, 128), reg_op(p, a, 64))
+        if (g != NONE) {
+            release(c, g)
+        }
     } else {
         unsupported("un calcul flottant d'une autre forme")
     }
