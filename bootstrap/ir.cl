@@ -194,6 +194,9 @@ struct MX {
     alias: ptr<u64>         // aarch64 : views.aliases de la fonction (N_PAIR a nom, b racine, c suivant), NIL
     sraw: ptr<u64>          // 1 : écrite en instructions (prepare s'arrête là)
     finst: ptr<u64>         // instance="sum(T = u32)" (generics), ou NONE
+    posv: Vec<u64>          // C.pos et C.loop_end de toutes les fonctions : un seul tampon, pas un
+    endv: Vec<u64>          // par fonction de la taille de tous les nœuds ; NONE hors de ptouch
+    ptouch: Vec<u64>        // les nœuds écrits par la fonction en cours : remis à NONE à la suivante
 }
 
 struct M {
@@ -9117,6 +9120,9 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
     if (kd == N_REF && is_kind(p, get(p, e, 4), N_INDEX)) {   // &a[idx[i]] : Ref(calls(target))
         return node(p, N_REF, get(p, e, 1), get(p, e, 2), get(p, e, 3), hoist_index(p, h, get(p, e, 4), line, pre), 0, 0)
     }
+    if (kd == N_REF && is_kind(p, get(p, e, 4), N_CHAINED)) {   // &c[0].p[0].heap : le maillon chargé d'abord
+        return node(p, N_REF, get(p, e, 1), get(p, e, 2), get(p, e, 3), hoist_chain(p, h, get(p, e, 4), line, pre), 0, 0)
+    }
     if (kd == N_INDEX) {
         return hoist_index(p, h, e, line, pre)
     }
@@ -9799,7 +9805,10 @@ fn reads(c: ptr<C>, e: u64, out: ptr<u64>) {
     if (kd == N_ATOMIC) {                      // s.misplaced_atomic : l'erreur de Python
         unsupported("une opération atomique ailleurs que seule sur sa ligne")
     }
-    unsupported("une expression hors du premier jalon")
+    var km: u64 = mark(p)                      // le genre du nœud, pour le message
+    put_number(p, kd)
+    var kt: u64 = since(p, km)
+    refuse_in(c, "une expression hors du premier jalon (lue, nœud)", kt)
 }
 
 // ce que lisent les arguments d'une opération atomique (exprs._names)
@@ -9810,6 +9819,41 @@ fn atomic_reads(c: ptr<C>, e: u64, out: ptr<u64>) {
         reads(c, a, out)
         a = get(p, a, 7)
     }
+}
+
+// C.pos / C.loop_end d'une nouvelle fonction : les tampons partagés (MX), assez longs pour tous
+// les nœuds, ceux de la fonction d'avant remis à NONE (pos_reset)
+fn pos_reset(c: ptr<C>) {
+    var p: ptr<P> = c[0].p
+    var x: ptr<MX> = c[0].m[0].x
+    var tv: slice<u64> = vec_slice(u64, &x[0].ptouch)
+    var pv: slice<u64> = vec_slice(u64, &x[0].posv)
+    var ev: slice<u64> = vec_slice(u64, &x[0].endv)
+    for (var j: u64 = 0; j < tv.len; j += 1) {
+        pv[tv[j]] = NONE
+        ev[tv[j]] = NONE
+    }
+    x[0].ptouch.len = 0
+    var count_nodes: u64 = p[0].nodes.len / NW
+    while (x[0].posv.len < count_nodes) {
+        vec_push_or_exit(u64, &x[0].posv, &p[0].heap, NONE)
+        vec_push_or_exit(u64, &x[0].endv, &p[0].heap, NONE)
+    }
+    @copy
+    c[0].pos = x[0].posv
+    @copy
+    c[0].loop_end = x[0].endv
+}
+
+// pos[k] = at, noté pour pos_reset
+fn pos_put(c: ptr<C>, k: u64, at: u64) {
+    vput(&c[0].pos, k, at)
+    vec_push_or_exit(u64, &c[0].m[0].x[0].ptouch, &c[0].p[0].heap, k)
+}
+
+fn end_put(c: ptr<C>, k: u64, at: u64) {
+    vput(&c[0].loop_end, k, at)
+    vec_push_or_exit(u64, &c[0].m[0].x[0].ptouch, &c[0].p[0].heap, k)
 }
 
 fn grow(c: ptr<C>, at: u64) {
@@ -9853,7 +9897,7 @@ fn visit(c: ptr<C>, head: u64) {
     var k: u64 = head
     while (k != NIL) {
         var at: u64 = c[0].npos
-        vput(&c[0].pos, k, at)
+        pos_put(c, k, at)
         grow(c, at)
         var kd: u64 = get(p, k, 0)
         var call: u64 = call_of(p, k)
@@ -9964,7 +10008,7 @@ fn visit(c: ptr<C>, head: u64) {
             visit(c, get(p, k, 6))
             var test: u64 = c[0].npos
             touch_reads(c, test, get(p, k, 4))
-            vput(&c[0].loop_end, k, test)
+            end_put(c, k, test)
         } else if (kd == N_IF) {
             touch_reads(c, at, get(p, k, 4))
             c[0].npos += 1
@@ -10221,16 +10265,15 @@ fn liveness(c: ptr<C>) {
         vec_push_or_exit(u64, &node_at, &p[0].heap, 0)
     }
     vput(&node_at, 0, 1)
-    var nodes: slice<u64> = vec_slice(u64, &c[0].pos)
-    for (var j: u64 = 0; j < nodes.len; j += 1) {
-        if (nodes[j] != NONE) {
-            vput(&node_at, nodes[j], 1)
+    var touched: slice<u64> = vec_slice(u64, &c[0].m[0].x[0].ptouch)   // les nœuds de la fonction
+    for (var j: u64 = 0; j < touched.len; j += 1) {
+        var tp: u64 = vget(&c[0].pos, touched[j])
+        if (tp != NONE) {
+            vput(&node_at, tp, 1)
         }
-    }
-    var ends: slice<u64> = vec_slice(u64, &c[0].loop_end)
-    for (var j: u64 = 0; j < ends.len; j += 1) {
-        if (ends[j] != NONE) {
-            vput(&node_at, ends[j], 1)
+        var te: u64 = vget(&c[0].loop_end, touched[j])
+        if (te != NONE) {
+            vput(&node_at, te, 1)
         }
     }
     var after: [u64; 6]
@@ -12385,7 +12428,7 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ')')
         return
     }
-    unsupported("une expression hors du premier jalon")
+    unsupported("une expression hors du premier jalon (put_expr)")
 }
 
 // str(stmt) : x = v, x += v, return v
@@ -13958,7 +14001,7 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
         emit2(c, "lea", reg_op(p, t, 64), mem_op(p, 4, NONE, 1, c[0].slot[xv], 0))
         return
     }
-    unsupported("une expression hors du premier jalon")
+    unsupported("une expression hors du premier jalon (gen_int)")
 }
 
 fn int_apply(c: ptr<C>, op: u64, t: u64, rhs: u64) {
@@ -22594,7 +22637,7 @@ fn raw_visit(c: ptr<C>, head: u64) {
     var k: u64 = head
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
-        vput(&c[0].pos, k, c[0].npos)
+        pos_put(c, k, c[0].npos)
         if (kd == N_LOOP || kd == N_IF) {
             c[0].npos += 1
             raw_visit(c, get(p, k, 5))
@@ -23420,11 +23463,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             unsupported("une fonction écrite qui rend un type")
         }
         c[0].raw = 1
-        vec_init(u64, &c[0].pos)
-        var nodes_n: u64 = p[0].nodes.len / NW
-        for (var j: u64 = 0; j < nodes_n; j += 1) {
-            vec_push_or_exit(u64, &c[0].pos, &p[0].heap, NONE)
-        }
+        pos_reset(c)
         c[0].npos = 1
         raw_visit(c, body)
         var rir: u64 = raw_attempt(c, body)
@@ -23452,13 +23491,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].atail = 0
     vec_init(u64, &c[0].divs)
     vec_init(u64, &c[0].turns)
-    vec_init(u64, &c[0].pos)
-    vec_init(u64, &c[0].loop_end)
-    var count_nodes: u64 = p[0].nodes.len / NW
-    for (var j: u64 = 0; j < count_nodes; j += 1) {
-        vec_push_or_exit(u64, &c[0].pos, &p[0].heap, NONE)
-        vec_push_or_exit(u64, &c[0].loop_end, &p[0].heap, NONE)
-    }
+    pos_reset(c)
     vec_init(u64, &c[0].use)
     vec_init(u64, &c[0].defs)
     vec_init(u64, &c[0].succ)
@@ -23532,9 +23565,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].nolive = 0
     if (has_goto(p, body)) {                   // live_ranges : None (un goto), plus de positions
         c[0].nolive = 1
-        var pn: slice<u64> = vec_slice(u64, &c[0].pos)
-        for (var j: u64 = 0; j < pn.len; j += 1) {
-            pn[j] = NONE
+        var pt: slice<u64> = vec_slice(u64, &c[0].m[0].x[0].ptouch)
+        for (var j: u64 = 0; j < pt.len; j += 1) {
+            vput(&c[0].pos, pt[j], NONE)
         }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -35773,6 +35806,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     mx.alias = &ftab[12 * FMAX]
     mx.sraw = &ftab[13 * FMAX]
     mx.finst = &ftab[14 * FMAX]
+    vec_init(u64, &mx.posv)
+    vec_init(u64, &mx.endv)
+    vec_init(u64, &mx.ptouch)
     for (var j: u64 = 0; j < FMAX; j += 1) {
         mx.finst[j] = NONE
     }
