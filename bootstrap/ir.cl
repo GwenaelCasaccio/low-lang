@@ -15190,8 +15190,8 @@ fn branch_checked(c: ptr<C>, st: u64, cond: u64) {
         unsupported("un @branch avec des contrats")
     }
     var prof: u64 = get(p, st, 2)
-    if (prof != NIL && (get(p, prof, 4) != 0 || get(p, cond, 0) != N_COND)) {
-        unsupported("un @branch(check) ou sur une condition composée")
+    if (prof != NIL && get(p, cond, 0) != N_COND) {
+        unsupported("un @branch sur une condition composée")
     }
 }
 
@@ -15200,10 +15200,13 @@ fn cold_calls_in(p: ptr<P>, e: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_FNCALL || kd == N_INSTR || kd == N_SPAWN || kd == N_ATOMIC) {
+        if (kd == N_FNCALL || kd == N_SPAWN || kd == N_ATOMIC || (kd == N_INSTR && op_is(p, k, "call"))) {
             return 1
         }
         var rr: u64 = child_roles(kd)
+        if (kd == N_INSTR) {
+            rr = 0                             // ud2, une instruction écrite : pas un appel (exprs.cold_calls)
+        }
         if (rr == NONE) {
             return 1
         }
@@ -20798,6 +20801,9 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
                     write_byte(w, ' ')
                 }
                 quoted_ref(p, w, get(p, prof, 3))
+            }
+            if (get(p, prof, 4) != 0) {
+                write_str(w, " bounds=1")     // @branch(check) : BranchProfile(0.0, bounds=True)
             }
             write_byte(w, ')')
         }
@@ -30647,6 +30653,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_goto(c, st)
     } else if (kd == N_CALLSTMT) {
         a_call(c, get(p, st, 4))
+    } else if (kd == N_INSTR && op_is(p, st, "ud2") && get(p, st, 4) == NIL) {
+        a_emit(c, "brk", a_imm(c, 1))         // le piège d'une vérification (SIGTRAP)
     } else if (kd == N_INSTR && c[0].mixed == 1) {
         a_raw_spilled(c, st)
     } else if (kd == N_MODE) {
