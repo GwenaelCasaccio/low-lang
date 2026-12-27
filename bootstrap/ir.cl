@@ -392,6 +392,10 @@ struct C {
     nak: u64
     asaved: [u64; 10]       // les callee-saved pris (x19...), dans l'ordre
     nasaved: u64
+    asavedf: [u64; 8]       // les flottants callee-saved pris (v8...), sauvés en d8...
+    nasavedf: u64
+    afp: [u64; 16]          // les temporaires flottants libres (v16...), le premier pris d'abord
+    nafp: u64
     aslots: u64             // les cases du cadre
     acount: u64             // le compteur des étiquettes (_Fn.count)
     aframe: u64             // la taille du cadre (0 : aucun)
@@ -654,6 +658,8 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
         flag = 1
     } else if (fb != 0 && c[0].m[0].a64 == 0) {
         c[0].floats = 1                        // un f32, un f64 : un registre xmm
+    } else if (fb != 0) {
+        fb = fb                                // aarch64 : un f32, un f64 dans un registre v (s, d)
     } else if (c[0].m[0].a64 == 1 && param == 0 && a64_is_vec(p, kind)) {
         fb = 128                               // u8x16, i32x4 : un registre v entier (lu, écrit seulement)
     } else if (vb != 0 && c[0].m[0].a64 == 0 && param == 0) {
@@ -16744,6 +16750,9 @@ fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
     }
     if (kd == N_FLOAT) {
         var rt: slice<u8> = text_of(p, get(p, e, 2))
+        if (!float_text_short(rt)) {
+            return 0
+        }
         var digits: u64 = 0                    // f32 : un littéral trop grand est une erreur (too_big_for_f32)
         for (var j: u64 = 0; j < rt.len; j += 1) {
             if (rt[j] == 'e' || rt[j] == 'n' || rt[j] == 'i') {
@@ -21395,10 +21404,9 @@ fn quoted_ref(p: ptr<P>, w: ptr<Writer>, r: u64) {
 
 // "rax", "ymm3" : un registre x86 (16 + k : xmm, ymm ou zmm k)
 fn quoted_reg(w: ptr<Writer>, r: u64, bits: u64) {
-    if (r >= AQ && r < AQ + 32) {              // aarch64 : q<k>
-        write_str(w, "\"q")
-        write_u64(w, r - AQ)
-        write_byte(w, '"')
+    if (r >= AQ && r < AQ + 32) {              // aarch64 : q<k> (d<k>, s<k> : 65, 33 bits)
+        var qn: slice<u8> = a64_reg(r, bits)
+        quoted_str(w, qn)
         return
     }
     if (r >= 16 && r < 48) {
@@ -24821,6 +24829,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         if (float_bits(p, ret) != 0 && m[0].a64 == 0) {
             c[0].fret = float_bits(p, ret)     // -> f64 : xmm0
             c[0].floats = 1
+        } else if (float_bits(p, ret) != 0) {
+            c[0].fret = float_bits(p, ret)     // aarch64 : -> f64 dans d0
         } else if (int_bits(p, ret) == 0) {
             unsupported("une fonction qui ne rend pas un entier")
         }
@@ -29531,6 +29541,13 @@ const AQ = 128          // aarch64 : q<k> (un vecteur entier dans v<k>) est le r
 fn a64_reg(r: u64, bits: u64) -> slice<u8> {
     if (r >= AQ && r < AQ + 32) {
         var qs: slice<u8> = "q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10q11q12q13q14q15q16q17q18q19q20q21q22q23q24q25q26q27q28q29q30q31"
+        if (bits == 65) {                      // un f64 : d<k> ; un f32 : s<k> ; le registre : v<k>
+            qs = "d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10d11d12d13d14d15d16d17d18d19d20d21d22d23d24d25d26d27d28d29d30d31"
+        } else if (bits == 33) {
+            qs = "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10s11s12s13s14s15s16s17s18s19s20s21s22s23s24s25s26s27s28s29s30s31"
+        } else if (bits == 1) {
+            qs = "v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10v11v12v13v14v15v16v17v18v19v20v21v22v23v24v25v26v27v28v29v30v31"
+        }
         var kq: u64 = (r - AQ) * 3
         if (qs[kq + 2] == ' ') {
             return qs[kq..kq + 2]
@@ -29731,6 +29748,16 @@ fn a_temp(c: ptr<C>) -> u64 {
 }
 
 fn a_release(c: ptr<C>, v: u64) {
+    if ((v & A_T) != 0 && (v & 0xFFFF) >= AQ) {   // un registre v : en tête des libres flottants
+        var kf: u64 = c[0].nafp
+        while (kf > 0) {
+            c[0].afp[kf] = c[0].afp[kf - 1]
+            kf -= 1
+        }
+        c[0].afp[0] = v & 0xFFFF
+        c[0].nafp += 1
+        return
+    }
     if ((v & A_T) == 0 || c[0].nafree == 8) {
         return
     }
@@ -29758,7 +29785,7 @@ fn a_val(r: u64, dest: u64) -> u64 {
 }
 
 fn a_slot(c: ptr<C>, k: u64) -> u64 {
-    return 16 + 8 * c[0].nasaved + 8 * k
+    return 16 + 8 * (c[0].nasaved + c[0].nasavedf) + 8 * k
 }
 
 // --- les constantes ----------------------------------------------------------------------------
@@ -29870,6 +29897,503 @@ fn a_small(p: ptr<P>, op: u64, rhs: u64) -> bool {
     return (word_is(o, "+") || word_is(o, "-")) && get(p, rhs, 3) == 0 && get(p, rhs, 2) < 4096
 }
 
+// --- les flottants scalaires (aarch64.float_value) -----------------------------------------------
+
+// e lit un flottant : une variable, un p[i] flottant, un littéral
+// un flottant quelque part dans e (calcul, conversion)
+fn a_float_expr(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || e == NONE) {
+        return 0
+    }
+    if (a_floaty(c, e)) {
+        return 1
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_CONVERT) {
+        return float_bits(p, get(p, e, 2)) != 0 || a_float_expr(c, get(p, e, 4))
+    }
+    if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
+        return a_float_expr(c, get(p, e, 4)) || a_float_expr(c, get(p, e, 5))
+    }
+    if (kd == N_NOT) {
+        return a_float_expr(c, get(p, e, 4))
+    }
+    return 0
+}
+
+fn a_floaty(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_FLOAT) {
+        return 1
+    }
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, e, 2))
+        return v != NONE && c[0].vflt[v] != 0 && c[0].vflt[v] < 128
+    }
+    if (kd == N_INDEX) {
+        var t: u64 = a_type(c, e)
+        return t != NONE && float_bits(p, t) != 0
+    }
+    return 0
+}
+
+fn a_ftemp(c: ptr<C>) -> u64 {
+    if (c[0].nafp == 0) {
+        unsupported("plus de registre libre pour un résultat intermédiaire")
+    }
+    var r: u64 = c[0].afp[0]
+    for (var k: u64 = 1; k < c[0].nafp; k += 1) {
+        c[0].afp[k - 1] = c[0].afp[k]
+    }
+    c[0].nafp -= 1
+    return r
+}
+
+fn a_fdest(c: ptr<C>, dest: u64) -> u64 {
+    if (dest != NONE) {
+        return dest
+    }
+    return a_ftemp(c)
+}
+
+// float_constant : ses bits dans x16 (movz, movk), puis fmov ; 0.0 : fmov d16, xzr
+fn a_fconstant(c: ptr<C>, bits: u64, fb: u64, dest: u64) {
+    var p: ptr<P> = c[0].p
+    if (bits == 0) {
+        if (fb == 64) {
+            a_emit2(c, "fmov", reg_op(p, dest, 65), a_reg(c, A_ZR))
+        } else {
+            a_emit2(c, "fmov", reg_op(p, dest, 33), reg_op(p, A_ZR, 32))
+        }
+        return
+    }
+    if (fb == 64) {
+        a_constant(c, bits, AR + 16)
+        a_emit2(c, "fmov", reg_op(p, dest, 65), a_reg(c, AR + 16))
+    } else {
+        a_constant(c, f32_bits_of(bits), AR + 16)
+        a_emit2(c, "fmov", reg_op(p, dest, 33), reg_op(p, AR + 16, 32))
+    }
+}
+
+fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    var view: u64 = fb + 1
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, e, 2))
+        if (v == NONE || c[0].vglob[v] != NONE) {
+            unsupported("aarch64 : une globale flottante (pas encore)")
+        }
+        if (c[0].vflt[v] != fb) {
+            unsupported("aarch64 : types incompatibles (une erreur pour check)")
+        }
+        var home: u64 = c[0].vreg[v]
+        if (home != NONE) {
+            if (dest != NONE && dest != home) {
+                a_emit2(c, "fmov", reg_op(p, dest, view), reg_op(p, home, view))
+                return dest
+            }
+            return home
+        }
+        var r: u64 = a_fdest(c, dest)
+        a_emit2(c, "ldr", reg_op(p, r, view), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+        return a_val(r, dest)
+    }
+    if (kd == N_FLOAT || (kd == N_IMM && get(p, e, 3) == 0)) {
+        var r2: u64 = a_fdest(c, dest)
+        var bits: u64 = 0
+        if (kd == N_FLOAT) {
+            var ft: slice<u8> = text_of(p, get(p, e, 2))
+            if (!float_text_short(ft)) {
+                unsupported("un littéral flottant de plus de 15 chiffres (son repr le plus court : pas encore)")
+            }
+            bits = f64_bits_of(ft)
+        } else {
+            bits = f64_of(get(p, e, 2), 0, 0)
+        }
+        a_fconstant(c, bits, fb, r2)
+        return a_val(r2, dest)
+    }
+    if (kd == N_BINOP) {
+        var o: slice<u8> = text_of(p, get(p, e, 2))
+        var mn: slice<u8> = "fadd"
+        if (word_is(o, "-")) {
+            mn = "fsub"
+        } else if (word_is(o, "*")) {
+            mn = "fmul"
+        } else if (word_is(o, "/")) {
+            mn = "fdiv"
+        } else if (!word_is(o, "+")) {
+            unsupported("aarch64 : une opération flottante d'une autre forme (pas encore)")
+        }
+        var lhs: u64 = get(p, e, 4)
+        var rhs: u64 = get(p, e, 5)
+        var a: u64 = NONE
+        var b: u64 = NONE
+        if (a_need(c, rhs) > a_need(c, lhs)) {
+            b = a_fvalue(c, rhs, fb, NONE)
+            a = a_fvalue(c, lhs, fb, NONE)
+        } else {
+            a = a_fvalue(c, lhs, fb, NONE)
+            b = a_fvalue(c, rhs, fb, NONE)
+        }
+        a_release(c, a)
+        a_release(c, b)
+        var out: u64 = a_fdest(c, dest)
+        a_emit3(c, mn, reg_op(p, out, view), reg_op(p, a & 0xFFFF, view), reg_op(p, b & 0xFFFF, view))
+        return a_val(out, dest)
+    }
+    if (kd == N_INDEX) {
+        var et: u64 = a_type(c, e)
+        if (et == NONE || float_bits(p, et) != fb) {
+            unsupported("aarch64 : types incompatibles (une erreur pour check)")
+        }
+        var r3: u64 = a_fdest(c, dest)
+        a_load(c, e, r3)
+        return a_val(r3, dest)
+    }
+    unsupported("aarch64 : un calcul flottant d'une autre forme (conversion, appel : pas encore)")
+    return NONE
+}
+
+// le texte d'un littéral est le repr de Python s'il a au plus 15 chiffres significatifs (deux décimaux
+// distincts de 15 chiffres donnent deux f64 distincts) ; au-delà (0.10000000000000001 : repr 0.1),
+// le repr le plus court n'est pas calculé : refusé
+fn float_text_short(s: slice<u8>) -> bool {
+    var n: u64 = 0                             // du premier au dernier chiffre non nul
+    var last: u64 = 0
+    var seen: u64 = 0
+    for (var k: u64 = 0; k < s.len; k += 1) {
+        if (s[k] == 'e' || s[k] == 'E') {
+            break
+        }
+        if (s[k] >= '1' && s[k] <= '9') {
+            seen = 1
+        }
+        if (seen == 1 && s[k] >= '0' && s[k] <= '9') {
+            n += 1
+            if (s[k] != '0') {
+                last = n
+            }
+        }
+    }
+    return last <= 15
+}
+
+// --- les bits d'un littéral flottant (float(texte), struct.pack) ---------------------------------
+//
+// le texte (le repr de Python) vaut D × 10^E, D sur 64 bits ; le f64 le plus proche (à égalité, le
+// pair), calculé sur de grands entiers : des chiffres de 32 bits, le poids faible d'abord. Un
+// sous-normal, l'infini : refusés.
+
+fn big_mul(a: ptr<u64>, n: u64, m: u64) -> u64 {
+    var carry: u64 = 0
+    for (var k: u64 = 0; k < n; k += 1) {
+        var x: u64 = a[k] * m + carry
+        a[k] = x & 0xFFFFFFFF
+        carry = x >> 32
+    }
+    if (carry != 0) {
+        if (n == 48) {
+            unsupported("un littéral flottant hors de portée (aarch64)")
+        }
+        a[n] = carry
+        return n + 1
+    }
+    return n
+}
+
+fn big_bits(a: ptr<u64>, n: u64) -> u64 {
+    if (n == 0) {
+        return 0
+    }
+    var top: u64 = a[n - 1]
+    var b: u64 = 0
+    while (top != 0) {
+        b += 1
+        top = top >> 1
+    }
+    return 32 * (n - 1) + b
+}
+
+fn big_bit(a: ptr<u64>, n: u64, k: u64) -> u64 {
+    if (k / 32 >= n) {
+        return 0
+    }
+    return (a[k / 32] >> (k % 32)) & 1
+}
+
+// a <<= s, du haut vers le bas (chaque chiffre lit ceux d'en dessous, pas encore écrits)
+fn big_shl(a: ptr<u64>, n: u64, s: u64) -> u64 {
+    if (n == 0) {
+        return 0
+    }
+    var limbs: u64 = s / 32
+    var bits: u64 = s % 32
+    var m: u64 = n + limbs + 1
+    if (m > 48) {
+        unsupported("un littéral flottant hors de portée (aarch64)")
+    }
+    var k: u64 = m
+    while (k > 0) {
+        k -= 1
+        var v: u64 = 0
+        if (k >= limbs && k - limbs < n) {
+            v = (a[k - limbs] << bits) & 0xFFFFFFFF
+        }
+        if (bits != 0 && k >= limbs + 1 && k - limbs - 1 < n) {
+            v = v | (a[k - limbs - 1] >> (32 - bits))
+        }
+        a[k] = v
+    }
+    while (m > 0 && a[m - 1] == 0) {
+        m -= 1
+    }
+    return m
+}
+
+// a < b : 0 ; a == b : 1 ; a > b : 2 (sans chiffre nul en tête)
+fn big_cmp(a: ptr<u64>, an: u64, b: ptr<u64>, bn: u64) -> u64 {
+    if (an != bn) {
+        if (an < bn) {
+            return 0
+        }
+        return 2
+    }
+    var k: u64 = an
+    while (k > 0) {
+        k -= 1
+        if (a[k] != b[k]) {
+            if (a[k] < b[k]) {
+                return 0
+            }
+            return 2
+        }
+    }
+    return 1
+}
+
+// a -= b (a >= b)
+fn big_sub(a: ptr<u64>, an: u64, b: ptr<u64>, bn: u64) -> u64 {
+    var borrow: u64 = 0
+    for (var k: u64 = 0; k < an; k += 1) {
+        var y: u64 = borrow
+        if (k < bn) {
+            y += b[k]
+        }
+        if (a[k] >= y) {
+            a[k] = a[k] - y
+            borrow = 0
+        } else {
+            a[k] = a[k] + 0x100000000 - y
+            borrow = 1
+        }
+    }
+    while (an > 0 && a[an - 1] == 0) {
+        an -= 1
+    }
+    return an
+}
+
+fn bit_length(x: u64) -> u64 {
+    var b: u64 = 0
+    while (x != 0) {
+        b += 1
+        x = x >> 1
+    }
+    return b
+}
+
+// les bits du f64 le plus proche de d × 10^e10 (e10 : un i64 dans un u64), signe neg
+fn f64_of(d: u64, e10: u64, neg: u64) -> u64 {
+    if (d == 0) {
+        return neg << 63
+    }
+    var x: [u64; 48]
+    var b: [u64; 48]
+    var t: [u64; 48]
+    x[0] = d & 0xFFFFFFFF
+    x[1] = d >> 32
+    var xn: u64 = 2
+    if (x[1] == 0) {
+        xn = 1
+    }
+    var q: u64 = 0
+    var sticky: u64 = 0
+    var e2: i64 = 0
+    var e: i64 = i64(e10)
+    if (e >= 0) {
+        if (e > 400) {
+            unsupported("un littéral flottant trop grand (aarch64)")
+        }
+        for (var j: i64 = 0; j < e; j += 1) {
+            xn = big_mul(&x[0], xn, 10)
+        }
+        var len: u64 = big_bits(&x[0], xn)
+        if (len > 56) {
+            for (var k: u64 = 0; k < 56; k += 1) {
+                q = (q << 1) | big_bit(&x[0], xn, len - 1 - k)
+            }
+            for (var k2: u64 = 0; k2 + 56 < len; k2 += 1) {
+                sticky = sticky | big_bit(&x[0], xn, k2)
+            }
+            e2 = i64(len - 56)
+        } else {
+            q = x[0]
+            if (xn == 2) {
+                q = q | (x[1] << 32)
+            }
+        }
+    } else {
+        var kk: i64 = 0 - e
+        if (kk > 400) {
+            unsupported("un littéral flottant trop petit (aarch64)")
+        }
+        b[0] = 1
+        var bn: u64 = 1
+        for (var j2: i64 = 0; j2 < kk; j2 += 1) {
+            bn = big_mul(&b[0], bn, 10)
+        }
+        var nb: u64 = big_bits(&x[0], xn)
+        var bb: u64 = big_bits(&b[0], bn)
+        var s: u64 = 0
+        if (bb + 56 > nb) {
+            s = bb + 56 - nb
+        }
+        xn = big_shl(&x[0], xn, s)
+        var bit: u64 = 58
+        while (bit > 0) {
+            bit -= 1
+            for (var j3: u64 = 0; j3 < bn; j3 += 1) {
+                t[j3] = b[j3]
+            }
+            var tn: u64 = big_shl(&t[0], bn, bit)
+            if (big_cmp(&x[0], xn, &t[0], tn) != 0) {
+                xn = big_sub(&x[0], xn, &t[0], tn)
+                q = q | (1 << bit)
+            }
+        }
+        if (xn != 0) {
+            sticky = 1
+        }
+        e2 = 0 - i64(s)
+    }
+    var m: u64 = bit_length(q)
+    if (m > 53) {
+        var drop: u64 = m - 53
+        var rem: u64 = q & ((1 << drop) - 1)
+        var half: u64 = 1 << (drop - 1)
+        q = q >> drop
+        e2 += i64(drop)
+        if (rem > half || (rem == half && (sticky != 0 || (q & 1) == 1))) {
+            q += 1
+        }
+        if (q == (1 << 53)) {
+            q = q >> 1
+            e2 += 1
+        }
+    } else if (m < 53) {
+        q = q << (53 - m)
+        e2 -= i64(53 - m)
+    }
+    var be: i64 = e2 + 52 + 1023
+    if (be >= 2047) {
+        unsupported("un littéral flottant trop grand (aarch64)")
+    }
+    if (be <= 0) {
+        unsupported("un littéral flottant sous-normal (aarch64 : pas encore)")
+    }
+    return (neg << 63) | (u64(be) << 52) | (q & ((1 << 52) - 1))
+}
+
+// le repr d'un flottant (1.5, 2e+16, 1e-05, -0.5) : ses bits de f64
+fn f64_bits_of(s: slice<u8>) -> u64 {
+    var neg: u64 = 0
+    var k: u64 = 0
+    if (s.len > 0 && s[0] == '-') {
+        neg = 1
+        k = 1
+    }
+    var d: u64 = 0
+    var nd: u64 = 0
+    var e: i64 = 0
+    var point: u64 = 0
+    while (k < s.len && s[k] != 'e' && s[k] != 'E') {
+        var cc: u8 = s[k]
+        if (cc == '.') {
+            point = 1
+        } else if (cc >= '0' && cc <= '9') {
+            if (d != 0 || cc != '0') {
+                nd += 1
+            }
+            if (nd > 19) {
+                unsupported("un littéral flottant de plus de 19 chiffres (aarch64)")
+            }
+            d = d * 10 + u64(cc) - 48
+            if (point == 1) {
+                e -= 1
+            }
+        } else if (cc != '_') {
+            unsupported("un littéral flottant d'une autre forme (inf, nan)")
+        }
+        k += 1
+    }
+    if (k < s.len) {
+        k += 1
+        var eneg: u64 = 0
+        if (k < s.len && (s[k] == '-' || s[k] == '+')) {
+            if (s[k] == '-') {
+                eneg = 1
+            }
+            k += 1
+        }
+        var x: i64 = 0
+        while (k < s.len) {
+            if (s[k] < '0' || s[k] > '9' || x > 10000) {
+                unsupported("un littéral flottant d'une autre forme")
+            }
+            x = x * 10 + i64(s[k]) - 48
+            k += 1
+        }
+        if (eneg == 1) {
+            x = 0 - x
+        }
+        e += x
+    }
+    return f64_of(d, u64(e), neg)
+}
+
+// struct.pack("<f", x) : le f32 le plus proche du f64 (à égalité, le pair)
+fn f32_bits_of(b: u64) -> u64 {
+    var neg: u64 = b >> 63
+    var be: u64 = (b >> 52) & 0x7FF
+    if (be == 0) {
+        return neg << 31
+    }
+    var mant: u64 = (b & ((1 << 52) - 1)) | (1 << 52)
+    var e32: i64 = i64(be) - 1023 + 127
+    var q: u64 = mant >> 29
+    var rem: u64 = mant & ((1 << 29) - 1)
+    var half: u64 = 1 << 28
+    if (rem > half || (rem == half && (q & 1) == 1)) {
+        q += 1
+    }
+    if (q == (1 << 24)) {
+        q = q >> 1
+        e32 += 1
+    }
+    if (e32 >= 255) {
+        unsupported("un littéral trop grand pour un f32")
+    }
+    if (e32 <= 0) {
+        unsupported("un littéral f32 sous-normal (aarch64 : pas encore)")
+    }
+    return (neg << 31) | (u64(e32) << 23) | (q & 0x7FFFFF)
+}
+
 // les temporaires qu'il faut pour calculer e (Sethi-Ullman) : le côté le plus gourmand d'abord
 fn a_need(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
@@ -29926,6 +30450,12 @@ fn a_u64_name(c: ptr<C>, e: u64) -> u64 {
 
 fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    if (t0 != NONE && float_bits(p, t0) != 0) {
+        return a_fvalue(c, e, float_bits(p, t0), dest)
+    }
+    if (a_floaty(c, e)) {
+        unsupported("aarch64 : un flottant dans un calcul entier (une erreur pour check)")
+    }
     if (a_vec_name(c, e) != NONE) {
         refuse_in(c, "un vecteur dans un calcul (aarch64 : lu et écrit seulement)", get(p, e, 2))
     }
@@ -30121,6 +30651,26 @@ fn a_call(c: ptr<C>, call: u64) {
         extern_call_checked(p, c[0].m, g)
     }
     var args: u64 = get(p, call, 4)
+    var cf: u64 = fn_node(p, c[0].m, get(p, call, 2))
+    var fa: u64 = args
+    while (fa != NIL) {
+        if (a_float_expr(c, fa)) {
+            unsupported("aarch64 : un argument flottant (v0-v7 : pas encore)")
+        }
+        fa = get(p, fa, 7)
+    }
+    if (cf != NIL) {
+        var cprm: u64 = get(p, cf, 4)
+        while (cprm != NIL) {
+            if (float_bits(p, get(p, cprm, 3)) != 0) {
+                unsupported("aarch64 : un appel d'une fonction à paramètre flottant (pas encore)")
+            }
+            cprm = get(p, cprm, 7)
+        }
+        if (get(p, cf, 3) != NONE && float_bits(p, get(p, cf, 3)) != 0) {
+            unsupported("aarch64 : un appel d'une fonction qui rend un flottant (pas encore)")
+        }
+    }
     var pend_dest: [u64; 8]
     var pend_val: [u64; 8]
     var np: u64 = 0
@@ -30568,6 +31118,9 @@ fn a_compare(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
+    if (a_floaty(c, lhs) || a_floaty(c, rhs) || a_float_expr(c, lhs) || a_float_expr(c, rhs)) {
+        unsupported("aarch64 : une comparaison flottante (fcmp : pas encore)")
+    }
     var left: u64 = a_type(c, lhs)
     var right: u64 = a_type(c, rhs)
     var t: u64 = left
@@ -30767,7 +31320,11 @@ fn a_type(c: ptr<C>, e: u64) -> u64 {
         return get(p, e, 2)
     }
     if (kd == N_INDEX) {
-        return index_elem(c, e)
+        var fx: u64 = c[0].fidx                // un élément flottant : son type (les calculs entiers le refusent)
+        c[0].fidx = 1
+        var et: u64 = index_elem(c, e)
+        c[0].fidx = fx
+        return et
     }
     if (kd == N_FNCALL) {
         var f: u64 = fn_node(p, c[0].m, get(p, e, 2))
@@ -30860,6 +31417,9 @@ fn a_normalize(c: ptr<C>, r: u64, t: u64) {
 
 // une variable étroite écrite d'une valeur d'un autre type : étendue à nouveau (narrowed)
 fn a_narrowed(c: ptr<C>, r: u64, t: u64, e: u64) {
+    if (float_bits(c[0].p, t) != 0) {
+        return
+    }
     var src: u64 = a_type(c, e)
     if (a_bits(c, t) < 64 && src != NONE && !a_same_kind(c, src, t)) {
         a_normalize(c, r, t)
@@ -30872,6 +31432,9 @@ fn a_carry(c: ptr<C>, op: u64) -> bool {
 }
 
 fn a_convert(c: ptr<C>, to: u64, arg: u64, dest: u64) -> u64 {
+    if (float_bits(c[0].p, to) != 0 || a_float_expr(c, arg)) {
+        unsupported("aarch64 : une conversion d'un flottant ou vers un flottant (pas encore)")
+    }
     if (int_bits(c[0].p, to) == 0) {
         unsupported("une conversion hors des entiers")
     }
@@ -31267,6 +31830,9 @@ fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>, acc: u64) -> u64 {
     var offset: u64 = 0                        // le déplacement du champ
     var kind: u64 = index_place(c, idx, &size, &offset)
     var access: u64 = int_bits(p, kind) >> 3   // les octets lus ou écrits là (acc : imposés, 0 sinon)
+    if (float_bits(p, kind) != 0) {
+        access = float_bits(p, kind) >> 3      // un f64 : 8, un f32 : 4 (ELEM_SIZE)
+    }
     if (acc != 0) {
         access = acc
     }
@@ -31383,12 +31949,19 @@ fn a_reach(c: ptr<C>, reg: u64, offset: u64, access: u64, held: ptr<u64>) -> u64
 // p[i] dans dest, étendu à 64 bits par la lecture elle-même (aarch64.load)
 fn a_load(c: ptr<C>, idx: u64, dest: u64) {
     var p: ptr<P> = c[0].p
+    c[0].fidx = 1                              // un élément flottant : ldr d16, [x0, x8, lsl #3]
     var t: u64 = index_elem(c, idx)
+    if (float_bits(p, t) == 0) {
+        c[0].fidx = 0
+    }
     var held: [u64; 4]
     var at: u64 = a_address(c, idx, &held[0], 0)
+    c[0].fidx = 0
     var size: u64 = int_bits(p, t) / 8
     var sgn: bool = a_signed(c, t)
-    if (size == 8) {
+    if (float_bits(p, t) != 0) {
+        a_emit2(c, "ldr", reg_op(p, dest, float_bits(p, t) + 1), at)
+    } else if (size == 8) {
         a_emit2(c, "ldr", a_reg(c, dest), at)
     } else if (size == 4 && !sgn) {
         a_emit2(c, "ldr", reg_op(p, dest, 32), at)   // u32 : une lecture de 32 bits vide le haut
@@ -31421,7 +31994,7 @@ fn a_vec_name(c: ptr<C>, e: u64) -> u64 {
         return NONE
     }
     var v: u64 = vindex(c, get(c[0].p, e, 2))
-    if (v == NONE || c[0].vflt[v] == 0) {
+    if (v == NONE || c[0].vflt[v] < 128) {
         return NONE
     }
     return v
@@ -31468,12 +32041,20 @@ fn a_vec_store(c: ptr<C>, idx: u64, v: u64) {
 // p[i] = e : la valeur, puis l'adresse, str / strb / strh (aarch64.store_index)
 fn a_store_index(c: ptr<C>, idx: u64, e: u64) {
     var p: ptr<P> = c[0].p
+    c[0].fidx = 1
     var t: u64 = index_elem(c, idx)
+    c[0].fidx = 0
     var v: u64 = a_value(c, e, t, NONE)
     var held: [u64; 4]
+    if (float_bits(p, t) != 0) {
+        c[0].fidx = 1
+    }
     var at: u64 = a_address(c, idx, &held[0], 0)
+    c[0].fidx = 0
     var size: u64 = int_bits(p, t) / 8
-    if (size == 8) {
+    if (float_bits(p, t) != 0) {               // str d16, [x1, x8, lsl #3]
+        a_emit2(c, "str", reg_op(p, v & 0xFFFF, float_bits(p, t) + 1), at)
+    } else if (size == 8) {
         a_emit2(c, "str", a_reg(c, v & 0xFFFF), at)
     } else {
         var mn: slice<u8> = "str"
@@ -31498,6 +32079,16 @@ fn a_store(c: ptr<C>, v: u64, e: u64) {
         a_emit2(c, "adrp", a_reg(c, A_X17), a_lab(c, c[0].vname[v]))
         a_emit2(c, "str", a_reg(c, g & 0xFFFF), a_mem(c, A_X17, c[0].vname[v], A_SYM))
         a_release(c, g)
+        return
+    }
+    if (c[0].vflt[v] != 0 && c[0].vglob[v] != NONE) {
+        unsupported("aarch64 : une globale flottante (pas encore)")
+    }
+    if (c[0].vflt[v] != 0 && c[0].vreg[v] == NONE) {   // dans un temporaire, puis str d16, [x29, #k]
+        var fr: u64 = a_ftemp(c)
+        a_value(c, e, t, fr)
+        a_emit2(c, "str", reg_op(c[0].p, fr, c[0].vflt[v] + 1), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+        a_release(c, fr | A_T)
         return
     }
     var home: u64 = c[0].vreg[v]
@@ -31800,7 +32391,7 @@ fn a_statement(c: ptr<C>, st: u64) {
         if (get(p, st, 4) != NIL) {
             unsupported("un tableau local avec une valeur")
         }
-    } else if (kd == N_VARDECL && c[0].vflt[vindex(c, get(p, st, 2))] != 0) {
+    } else if (kd == N_VARDECL && c[0].vflt[vindex(c, get(p, st, 2))] >= 128) {
         if (get(p, st, 4) != NIL) {
             a_vec_load(c, vindex(c, get(p, st, 2)), get(p, st, 4))
         }
@@ -31870,8 +32461,12 @@ fn a_statement(c: ptr<C>, st: u64) {
             if (rt == NONE) {
                 rt = a_u64(c)
             }
-            a_value(c, get(p, st, 4), rt, AR)
-            a_narrowed(c, AR, rt, get(p, st, 4))
+            if (float_bits(p, rt) != 0) {      // un flottant : dans d0
+                a_value(c, get(p, st, 4), rt, AQ)
+            } else {
+                a_value(c, get(p, st, 4), rt, AR)
+                a_narrowed(c, AR, rt, get(p, st, 4))
+            }
         }
         if (c[0].aframe == 0) {                // pas d'épilogue à partager : ret sur place
             a_emit(c, "ret", NIL)
@@ -32002,6 +32597,14 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     if (t1 != NONE) {
         a_release(c, t1 | A_T)
     }
+}
+
+// les résultats dans x0, x1 : aucun quand la fonction rend un flottant (d0)
+fn a_int_res(c: ptr<C>) -> u64 {
+    if (c[0].fret != 0) {
+        return 0
+    }
+    return a_nres(c)
 }
 
 // les registres des résultats : x0 (-> u64), x0 et x1 (-> (a, b))
@@ -32560,9 +33163,9 @@ fn a_fallback(c: ptr<C>, spare: u64) {
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         home[v] = NONE
         c[0].vreg[v] = NONE
-        if (leaf == 1 && c[0].vparam[v] == 1 && np < 8) {
+        if (leaf == 1 && c[0].vparam[v] == 1 && c[0].vflt[v] == 0 && np < 8) {
             taken = taken | (1 << np)
-            if (np >= a_nres(c) && c[0].vaddr[v] == 0) {
+            if (np >= a_int_res(c) && c[0].vaddr[v] == 0) {
                 home[v] = AR + np
                 nhome += 1
             }
@@ -32572,7 +33175,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
     var spare_left: u64 = 0
     if (leaf == 1) {
         for (var r: u64 = 0; r < 9; r += 1) {  // arg_gpr puis x8, sans ceux des paramètres ni du résultat
-            if ((taken & (1 << r)) == 0 && r >= a_nres(c)) {
+            if ((taken & (1 << r)) == 0 && r >= a_int_res(c)) {
                 pool[npool] = AR + r
                 npool += 1
             }
@@ -32584,10 +33187,17 @@ fn a_fallback(c: ptr<C>, spare: u64) {
         gprs = 10 + nhome + npool + spare
     }
     var count: u64 = 0
+    var nflt: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vglob[v] == NONE && c[0].vaddr[v] == 0) {
+        if (c[0].vglob[v] == NONE && c[0].vaddr[v] == 0 && c[0].vflt[v] == 0) {
             count += 1
         }
+        if (c[0].vglob[v] == NONE && c[0].vaddr[v] == 0 && c[0].vflt[v] != 0) {
+            nflt += 1
+        }
+    }
+    if (nflt > 8) {
+        unsupported("aarch64 : plus de 8 flottants sans durées de vie (_register_choice : pas encore)")
     }
     var allowed: [u64; 6]
     for (var w: u64 = 0; w < VW; w += 1) {
@@ -32597,7 +33207,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
         var ranked: [u64; 384]
         var nr: u64 = 0
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
-            if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1) {
+            if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1 || c[0].vflt[v] != 0) {
                 continue
             }
             var i: u64 = nr
@@ -32615,8 +33225,20 @@ fn a_fallback(c: ptr<C>, spare: u64) {
     }
     var saved_next: u64 = 19
     var temps_next: u64 = 15
+    var fsaved_next: u64 = 8
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1 || !vs_has(&allowed[0], v)) {
+        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1) {
+            continue
+        }
+        if (c[0].vflt[v] >= 128) {
+            unsupported("aarch64 : un vecteur sans durées de vie (pas encore)")
+        }
+        if (c[0].vflt[v] != 0) {               // FP_SAVED dans l'ordre des déclarations
+            c[0].vreg[v] = AQ + fsaved_next
+            fsaved_next += 1
+            continue
+        }
+        if (!vs_has(&allowed[0], v)) {
             continue
         }
         if (leaf == 1) {
@@ -32653,24 +33275,30 @@ fn a_color_vectors(c: ptr<C>) {
         ch[n] = AQ + k
         n += 1
     }
-    if (calls.len == 0 && ccalls.len == 0) {
+    var given: u64 = c[0].fret            // un argument ou un résultat flottant : v0-v7 servent
+    for (var g: u64 = 0; g < c[0].nv; g += 1) {
+        if (c[0].vparam[g] == 1 && c[0].vflt[g] != 0) {
+            given = 1
+        }
+    }
+    if (calls.len == 0 && ccalls.len == 0 && given == 0) {
         for (var k: u64 = 8; k > 0; k -= 1) {
             ch[n] = AQ + k - 1
             n += 1
         }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vflt[v] == 0) {
+        if (c[0].vflt[v] < 128) {
             continue
         }
         var busy: u64 = 0
         for (var o: u64 = 0; o < c[0].nv; o += 1) {
-            if (o != v && c[0].vflt[o] != 0 && c[0].vreg[o] != NONE && a_meet(c, o, v)) {
+            if (o != v && c[0].vflt[o] >= 128 && c[0].vreg[o] != NONE && a_meet(c, o, v)) {
                 busy = busy | (1 << (c[0].vreg[o] - AQ))
             }
         }
         var hint: u64 = NONE
-        if (c[0].acopy[v] != NONE && c[0].vflt[c[0].acopy[v]] != 0) {
+        if (c[0].acopy[v] != NONE && c[0].vflt[c[0].acopy[v]] >= 128) {
             hint = c[0].vreg[c[0].acopy[v]]
         }
         var chosen: u64 = NONE
@@ -32692,6 +33320,50 @@ fn a_color_vectors(c: ptr<C>) {
     }
 }
 
+// un flottant scalaire (homes.assign, choices) : vivant à travers un appel, v8 à v15 (leur moitié
+// basse survit) ; sinon v31 à v20 (FP_TEMPS sans les quatre gardés), puis v8 à v15 ; 0 : aucun
+fn a_color_float(c: ptr<C>, v: u64) -> bool {
+    var ch: [u64; 20]
+    var n: u64 = 0
+    if (!a_across(c, v)) {
+        for (var k: u64 = 31; k >= 20; k -= 1) {
+            ch[n] = AQ + k
+            n += 1
+        }
+    }
+    for (var k: u64 = 8; k < 16; k += 1) {
+        ch[n] = AQ + k
+        n += 1
+    }
+    var busy: u64 = 0
+    for (var o: u64 = 0; o < c[0].nv; o += 1) {
+        if (o != v && c[0].vflt[o] != 0 && c[0].vreg[o] != NONE && a_meet(c, o, v)) {
+            busy = busy | (1 << (c[0].vreg[o] - AQ))
+        }
+    }
+    var hint: u64 = NONE
+    if (c[0].acopy[v] != NONE && c[0].vflt[c[0].acopy[v]] != 0) {
+        hint = c[0].vreg[c[0].acopy[v]]
+    }
+    var chosen: u64 = NONE
+    for (var k: u64 = 0; k < n; k += 1) {
+        if ((busy & (1 << (ch[k] - AQ))) == 0) {
+            if (chosen == NONE) {
+                chosen = ch[k]
+            }
+            if (ch[k] == hint) {
+                chosen = hint
+                break
+            }
+        }
+    }
+    if (chosen == NONE) {
+        return 0
+    }
+    c[0].vreg[v] = chosen
+    return 1
+}
+
 fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         c[0].vreg[v] = NONE
@@ -32701,7 +33373,13 @@ fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
     var ch: [u64; 64]
     for (var i: u64 = 0; i < names.len; i += 1) {
         var v: u64 = names[i]
-        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1 || c[0].vflt[v] != 0) {   // une globale, &x : en mémoire ; un vecteur : fait
+        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1 || c[0].vflt[v] >= 128) {   // une globale, &x : en mémoire ; un vecteur : fait
+            continue
+        }
+        if (c[0].vflt[v] != 0) {               // un f32, un f64 : v31...v20, puis v8...v15
+            if (!a_color_float(c, v)) {
+                failed += 1
+            }
             continue
         }
         var busy: u64 = 0
@@ -32749,9 +33427,16 @@ fn a_assign(c: ptr<C>, spare: u64) {
     // une feuille : les paramètres restent où ils arrivent, sauf dans x0 qui rend le résultat
     var taken: u64 = 0                         // les registres d'arrivée (bits sur k)
     var np: u64 = 0
+    var nfp: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         c[0].aarr[v] = NONE
-        if (c[0].vparam[v] == 1) {
+        if (c[0].vparam[v] == 1 && c[0].vflt[v] != 0) {
+            if (nfp == 8) {
+                unsupported("plus de 8 paramètres flottants (la pile)")
+            }
+            c[0].aarr[v] = AQ + nfp            // v0, v1... : comptés à part (AAPCS64)
+            nfp += 1
+        } else if (c[0].vparam[v] == 1) {
             if (np == 8) {
                 unsupported("plus de 8 paramètres entiers (la pile)")
             }
@@ -32760,7 +33445,7 @@ fn a_assign(c: ptr<C>, spare: u64) {
             np += 1
         }
     }
-    var results: u64 = (1 << a_nres(c)) - 1   // x0, x1 : les résultats
+    var results: u64 = (1 << a_int_res(c)) - 1   // x0, x1 : les résultats (un flottant : d0)
     c[0].naints = 0
     if (c[0].calling == 1) {                   // x8, x7..x2 : x0 et x1, les résultats arrivent là
         c[0].aints[0] = AR + 8
@@ -32786,7 +33471,7 @@ fn a_assign(c: ptr<C>, spare: u64) {
             }
         }
         for (var v: u64 = 0; v < c[0].nv; v += 1) { // arg_homes
-            if (c[0].aarr[v] != NONE && (results & (1 << (c[0].aarr[v] - AR))) == 0 && c[0].vaddr[v] == 0) {
+            if (c[0].aarr[v] != NONE && c[0].aarr[v] < AQ && (results & (1 << (c[0].aarr[v] - AR))) == 0 && c[0].vaddr[v] == 0) {
                 c[0].aints[c[0].naints] = c[0].aarr[v]
                 c[0].naints += 1
             }
@@ -32839,6 +33524,20 @@ fn a_assign(c: ptr<C>, spare: u64) {
         if (!a_taken(c, AR + r)) {
             c[0].afree[c[0].nafree] = AR + r
             c[0].nafree += 1
+        }
+    }
+    c[0].nasavedf = 0                          // saved_fp : v8...v15 pris, sauvés en d8...
+    for (var r: u64 = 8; r < 16; r += 1) {
+        if (a_taken(c, AQ + r)) {
+            c[0].asavedf[c[0].nasavedf] = AQ + r
+            c[0].nasavedf += 1
+        }
+    }
+    c[0].nafp = 0                              // free_fp : v16...v31 sans ceux des variables
+    for (var r: u64 = 16; r < 32; r += 1) {
+        if (!a_taken(c, AQ + r)) {
+            c[0].afp[c[0].nafp] = AQ + r
+            c[0].nafp += 1
         }
     }
     c[0].nak = 0
@@ -32905,6 +33604,15 @@ fn a_attempt(c: ptr<C>, spare: u64) {
             continue
         }
         var src: u64 = c[0].aarr[v]
+        if (c[0].vflt[v] != 0) {               // v0 -> son registre (fmov d31, d0), ou sa case
+            var fv: u64 = c[0].vflt[v] + 1
+            if (c[0].vreg[v] != NONE) {
+                a_emit2(c, "fmov", reg_op(p, c[0].vreg[v], fv), reg_op(p, src, fv))
+            } else {
+                a_emit2(c, "str", reg_op(p, src, fv), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+            }
+            continue
+        }
         if (c[0].vreg[v] != NONE) {
             if (c[0].vreg[v] != src) {
                 a_emit2(c, "mov", a_reg(c, c[0].vreg[v]), a_reg(c, src))
@@ -33012,6 +33720,15 @@ fn a_saves(c: ptr<C>, pair: slice<u8>, one: slice<u8>) {
             a_emit2(c, one, a_reg(c, c[0].asaved[k]), at)
         }
     }
+    var fbase: u64 = 16 + 8 * c[0].nasaved     // puis d8, d9... (saved_fp)
+    for (var k: u64 = 0; k < c[0].nasavedf; k += 2) {
+        var fat: u64 = a_mem(c, A_SP, fbase + 8 * k, 0)
+        if (k + 1 < c[0].nasavedf) {
+            a_emit3(c, pair, reg_op(c[0].p, c[0].asavedf[k], 65), reg_op(c[0].p, c[0].asavedf[k + 1], 65), fat)
+        } else {
+            a_emit2(c, one, reg_op(c[0].p, c[0].asavedf[k], 65), fat)
+        }
+    }
 }
 
 fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
@@ -33055,7 +33772,11 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
         if (home == NONE) {
             home = c[0].aarr[v]
         }
-        var rn: slice<u8> = a64_reg(home, 64)
+        var hb: u64 = 64
+        if (home >= AQ) {
+            hb = 1                             // un flottant : v31, v0 (le registre entier)
+        }
+        var rn: slice<u8> = a64_reg(home, hb)
         quoted_str(w, rn)
         write_byte(w, ']')
     }
