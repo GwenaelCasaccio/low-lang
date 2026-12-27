@@ -18543,16 +18543,43 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     var a: u64 = get(p, call, 4)
     var all_reads: [u64; 6]
     vs_zero(&all_reads[0])
+    var vari: u64 = 0                          // un extern variadique (printf) : al, le nombre de xmm
+    if (kernel == 0 && (get(p, get(p, m[0].fnode[g], 6), 5) & F_VARIADIC) != 0) {
+        vari = 1
+    }
+    var vint: u64 = 0                          // les entiers et les flottants déjà placés
+    var vflt: u64 = 0
     while (a != NIL) {
         if (kernel == 1 && np == 7) {
             unsupported("syscall : le numéro et au plus 6 arguments")
         }
-        if (kernel == 0 && np + ns == m[0].nparams[g]) {
+        if (kernel == 0 && vari == 0 && np + ns == m[0].nparams[g]) {
             unsupported("un appel avec trop d'arguments")
         }
         var place: u64 = NONE                  // exprs.arg_locations : entiers et flottants à part
-        if (kernel == 0) {
+        if (kernel == 0 && vari == 0) {
             place = arg_place(p, m, g, np + ns)
+        } else if (vari == 1) {                // _variadic_params : après ..., le type de l'argument lui-même
+            var isf: u64 = 0
+            if (np + ns < m[0].nparams[g]) {
+                if (float_bits(p, param_kind(p, m, get(p, call, 2), np + ns)) != 0) {
+                    isf = 1
+                }
+            } else {
+                isf = variadic_float(c, a)
+            }
+            if (isf == 1) {
+                if (vflt == 8) {
+                    unsupported("printf : plus de huit flottants")
+                }
+                place = XR + vflt
+                vflt += 1
+            } else if (vint < 6) {
+                place = abi_reg(vint)
+                vint += 1
+            } else {
+                unsupported("trop d'arguments variadiques (au-delà des registres : une erreur pour exprs)")
+            }
         }
         if (kernel == 0 && place == NONE) {
             if (nfl > 0) {
@@ -18587,7 +18614,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         np += 1
         a = get(p, a, 7)
     }
-    if (np + ns != m[0].nparams[g] && (kernel == 0 || np == 0)) {
+    if (np + ns != m[0].nparams[g] && (kernel == 0 || np == 0) && !(vari == 1 && np + ns > m[0].nparams[g])) {
         unsupported("un appel avec trop peu d'arguments")
     }
     if (tv != NONE && g < m[0].n && ret_count(p, get(p, m[0].fnode[g], 3)) > 1) {
@@ -18698,6 +18725,11 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, smn, smn, rd, sorigin, P_NONE))
     } else if (c[0].short == 0) {
         flush_args(c, ga)
+        if (vari == 1 && nfl > 0) {            // System V : al = le nombre de registres vecteurs d'un appel variadique
+            emit2(c, "mov", reg_op(p, R_AX, 32), imm_op(p, nfl, 0))
+        } else if (vari == 1) {
+            emit2(c, "xor", reg_op(p, R_AX, 32), reg_op(p, R_AX, 32))
+        }
         var cmn: u64 = word_ref(p, "call")
         var mk: u64 = mark(p)
         put_str(p, "call ")
@@ -18740,6 +18772,29 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         emit2(c, "mov", reg_op(p, c[0].vreg[tv], 64), reg_op(p, R_AX, 64))
     }
     return c[0].out
+}
+
+// un argument après le ... d'un extern : une constante (i64), une variable entière ou f64 (1) ;
+// f32 : une erreur pour exprs (un flottant variadique est un double) ; le reste : pas encore
+fn variadic_float(c: ptr<C>, a: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (get(p, a, 0) == N_IMM) {
+        return 0
+    }
+    if (get(p, a, 0) != N_NAME || vindex(c, get(p, a, 2)) == NONE) {
+        unsupported("un argument variadique qui n'est ni une constante ni une variable")
+    }
+    var v: u64 = vindex(c, get(p, a, 2))
+    if (c[0].vflt[v] == 32) {
+        unsupported("un f32 passé par ... (une erreur pour exprs : f64(x))")
+    }
+    if (c[0].vflt[v] == 64) {
+        return 1
+    }
+    if (int_bits(p, c[0].vkind[v]) == 0 && ptr_elem(p, c[0].vkind[v]) == NONE) {
+        unsupported("un argument variadique qui n'est ni un entier ni un flottant")
+    }
+    return 0
 }
 
 // un argument variadique de syscall : une constante (un i64) ou une variable entière, en registre ou non
@@ -18798,7 +18853,8 @@ fn stack_arg(c: ptr<C>, fname: u64, k: u64, a: u64) {
 fn arg_typed(c: ptr<C>, fname: u64, k: u64, a: u64, d: u64) {
     var p: ptr<P> = c[0].p
     var kind: u64 = param_kind(p, c[0].m, fname, k)
-    if (k > 0 && fn_index(c[0].m, p, fname) == c[0].m[0].sysg) {   // exprs._variadic_params
+    var ag: u64 = fn_index(c[0].m, p, fname)
+    if (k > 0 && (ag == c[0].m[0].sysg || k >= c[0].m[0].nparams[ag])) {   // exprs._variadic_params
         if (get(p, a, 0) == N_IMM) {
             kind = c[0].m[0].i64_kind
         } else {
@@ -29086,8 +29142,8 @@ fn extern_call_checked(p: ptr<P>, m: ptr<M>, g: u64) {
         return
     }
     var f: u64 = m[0].fnode[g]
-    if ((get(p, get(p, f, 6), 5) & F_VARIADIC) != 0) {
-        unsupported("un appel d'un extern variadique")
+    if ((get(p, get(p, f, 6), 5) & F_VARIADIC) != 0 && m[0].a64 == 1) {
+        unsupported("un appel d'un extern variadique (aarch64)")
     }
     if (get(p, f, 3) != NONE) {
         var rt: slice<u8> = text_of(p, get(p, f, 3))
