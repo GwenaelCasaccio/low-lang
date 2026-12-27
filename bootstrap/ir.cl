@@ -8226,7 +8226,12 @@ fn is_div(p: ptr<P>, e: u64) -> bool {
         return 0
     }
     var op: slice<u8> = text_of(p, get(p, e, 2))
-    return word_is(op, "/") || word_is(op, "%")
+    return word_is(op, "/") || word_is(op, "%") || word_is(op, "mulhi")   // syntax.DIVLIKE
+}
+
+fn is_mulhi(p: ptr<P>, op: u64) -> bool {
+    var t: slice<u8> = text_of(p, op)
+    return word_is(t, "mulhi")
 }
 
 // un appel ou une division : calculé avant, dans une instruction (_needs_statement)
@@ -8261,7 +8266,7 @@ fn shifted(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
     }
     var a: u64 = shifted(p, h, get(p, e, 4))
     var b: u64 = shifted(p, h, get(p, e, 5))
-    if (is_div(p, e) && get(p, b, 0) == N_IMM && get(p, b, 3) == 0 && get(p, b, 2) != 0 && (get(p, b, 2) & (get(p, b, 2) - 1)) == 0 && unsigned_kind(p, kind_of(p, h, get(p, e, 4)))) {
+    if (is_div(p, e) && !is_mulhi(p, get(p, e, 2)) && get(p, b, 0) == N_IMM && get(p, b, 3) == 0 && get(p, b, 2) != 0 && (get(p, b, 2) & (get(p, b, 2) - 1)) == 0 && unsigned_kind(p, kind_of(p, h, get(p, e, 4)))) {
         var v: u64 = get(p, b, 2)
         var sop: slice<u8> = text_of(p, get(p, e, 2))
         if (word_is(sop, "/")) {
@@ -12234,10 +12239,23 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ')')
         return
     }
+    if (kd == N_BINOP && is_mulhi(p, get(p, e, 2))) {   // str(s.BinOp) : une fonction, mulhi(a, b)
+        put_str(p, "mulhi(")
+        put_expr(p, get(p, e, 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, e, 5))
+        put_byte(p, ')')
+        return
+    }
     if (kd == N_BINOP) {
         var op: slice<u8> = text_of(p, get(p, e, 2))
         if (!plain_op(op) && !is_cmp_text(op)) {
-            unsupported("une opération écrite en fonction (min, max, fma...)")
+            var om: u64 = mark(p)
+            put_str(p, "une opération écrite en fonction (")
+            put_ref(p, get(p, e, 2))
+            put_byte(p, ')')
+            var ot: slice<u8> = text_of(p, since(p, om))
+            unsupported(ot)
         }
         put_side(p, get(p, e, 4), op, 0)
         put_byte(p, ' ')
@@ -17227,6 +17245,10 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     if (word_is(dop_text, "/")) {
         quotient = 1
     }
+    var high: u64 = 0                          // h = mulhi(a, b) : rdx:rax = rax * b, la moitié haute
+    if (word_is(dop_text, "mulhi")) {
+        high = 1
+    }
     if (!(is_kind(p, a, N_NAME) || is_kind(p, a, N_IMM) || is_kind(p, a, N_INDEX)) || !(is_kind(p, b, N_NAME) || is_kind(p, b, N_IMM) || is_kind(p, b, N_INDEX))) {
         unsupported("une division sur autre chose que des variables, des constantes et des p[i]")
     }
@@ -17240,7 +17262,10 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     x_check(c, a, ty)
     x_check(c, b, ty)
     var sgn: bool = x_signed(p, ty)
-    if (is_kind(p, b, N_IMM)) {
+    if (high == 1 && (sgn || int_bits(p, ty) != 64)) {
+        unsupported("mulhi hors de deux u64 (une erreur pour sema)")
+    }
+    if (is_kind(p, b, N_IMM) && high == 0) {
         var d: u64 = get(p, b, 2)
         if (d == 0) {
             unsupported("une division par zéro")
@@ -17273,7 +17298,7 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
         unsupported("un diviseur dans rax ou rdx")
     }
     var norm: u64 = 0
-    if (is_kind(p, ub, N_IMM) && get(p, ub, 3) == 0 && !sgn) {
+    if (is_kind(p, ub, N_IMM) && get(p, ub, 3) == 0 && !sgn && high == 0) {
         result = divide_by_constant(c, quotient, ua, get(p, ub, 2), &tmp)
     } else if (is_kind(p, ub, N_IMM) && sgn && (get(p, ub, 3) != 0 || (get(p, ub, 2) >> 63) == 0)) {
         result = divide_signed_by_constant(c, quotient, ua, get(p, ub, 2), get(p, ub, 3), &tmp, &tmp2, &norm)
@@ -17299,25 +17324,31 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
         } else {
             dop = operand(c, ub)               // en mémoire : div qword [rsp + ...]
         }
-        if (sgn && c[0].w32 == 1) {
-            emit(c, "cdq", NIL)
-        } else if (sgn) {
-            emit(c, "cqo", NIL)
+        if (high == 1) {                       // rdx:rax = rax * d, non signé : la moitié haute
+            emit(c, "mul", dop)
+            c[0].w32 = 0
+            result = R_DX
         } else {
-            raw2(c, "xor", reg_op(p, R_DX, 32), reg_op(p, R_DX, 32))
-        }
-        if (sgn) {
-            emit(c, "idiv", dop)
-        } else {
-            emit(c, "div", dop)
-        }
-        c[0].w32 = 0
-        result = R_DX
-        if (quotient == 1) {
-            result = R_AX
-        }
-        if (sgn && int_bits(p, ty) < 64) {
-            norm = 1
+            if (sgn && c[0].w32 == 1) {
+                emit(c, "cdq", NIL)
+            } else if (sgn) {
+                emit(c, "cqo", NIL)
+            } else {
+                raw2(c, "xor", reg_op(p, R_DX, 32), reg_op(p, R_DX, 32))
+            }
+            if (sgn) {
+                emit(c, "idiv", dop)
+            } else {
+                emit(c, "div", dop)
+            }
+            c[0].w32 = 0
+            result = R_DX
+            if (quotient == 1) {
+                result = R_AX
+            }
+            if (sgn && int_bits(p, ty) < 64) {
+                norm = 1
+            }
         }
     }
     c[0].w32 = 0
@@ -18308,6 +18339,234 @@ fn operand_text(p: ptr<P>, source: u64, second: u64) -> u64 {
         return text_ref(start + a, comma - a)
     }
     return text_ref(start + comma + 2, s.len - comma - 2)
+}
+
+// --- h = mulhi(a, b) ; l = a * b : un seul mul (products.one_multiplication) -------------------
+
+const PM_NONE = 0xFFFFFFFFFFFFFFFF            // _writes : None (inconnu de Python : la paire oubliée)
+const PM_UNSURE = 0xFFFFFFFFFFFFFFFE          // une mnémonique que ce port ne connaît pas (isa.semantics)
+
+// les opérandes visibles (sans reads=[...])
+fn pm_nops(p: ptr<P>, n: u64) -> u64 {
+    var c: u64 = 0
+    var o: u64 = get(p, n, 4)
+    while (o != NIL) {
+        if (get(p, o, 0) != O_READS) {
+            c += 1
+        }
+        o = get(p, o, 7)
+    }
+    return c
+}
+
+fn pm_has_reads(p: ptr<P>, n: u64) -> bool {
+    var o: u64 = get(p, n, 4)
+    while (o != NIL) {
+        if (get(p, o, 0) == O_READS) {
+            return 1
+        }
+        o = get(p, o, 7)
+    }
+    return 0
+}
+
+fn pm_prefix(mn: slice<u8>, w: slice<u8>) -> bool {
+    return mn.len > w.len && word_is(mn[0..w.len], w)
+}
+
+// isa.semantics : écrit son premier opérande (dest_written), sans lire les drapeaux
+fn pm_dest_writer(mn: slice<u8>) -> bool {
+    if (word_is(mn, "mov") || word_is(mn, "lea") || word_is(mn, "add") || word_is(mn, "sub") || word_is(mn, "and") || word_is(mn, "or") || word_is(mn, "xor")) {
+        return 1
+    }
+    if (word_is(mn, "shl") || word_is(mn, "shr") || word_is(mn, "sar") || word_is(mn, "imul") || word_is(mn, "movzx") || word_is(mn, "movsx") || word_is(mn, "movsxd")) {
+        return 1
+    }
+    if (word_is(mn, "neg") || word_is(mn, "not") || word_is(mn, "inc") || word_is(mn, "dec") || word_is(mn, "rorx") || word_is(mn, "andn") || word_is(mn, "bswap")) {
+        return 1
+    }
+    return word_is(mn, "lzcnt") || word_is(mn, "tzcnt") || word_is(mn, "popcnt") || word_is(mn, "shlx") || word_is(mn, "shrx") || word_is(mn, "sarx")
+}
+
+// écrit son premier opérande et lit les drapeaux
+fn pm_flag_reader(mn: slice<u8>) -> bool {
+    return pm_prefix(mn, "set") || pm_prefix(mn, "cmov") || word_is(mn, "adc") || word_is(mn, "sbb")
+}
+
+// _reads_flags(n) : 0 non, 1 oui, 2 ce port ne sait pas
+fn pm_reads_flags(p: ptr<P>, n: u64) -> u64 {
+    if (n == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, n, 0)
+    if (kd == I_BR0 || kd == I_BR1) {
+        return 1
+    }
+    if (kd != I_INSTR) {
+        return 0
+    }
+    var mn: slice<u8> = text_of(p, get(p, n, 2))
+    if (pm_flag_reader(mn)) {
+        return 1
+    }
+    if (pm_dest_writer(mn) || word_is(mn, "cmp") || word_is(mn, "test") || word_is(mn, "bt") || word_is(mn, "mul") || word_is(mn, "div") || word_is(mn, "idiv")) {
+        return 0
+    }
+    if (word_is(mn, "cqo") || word_is(mn, "cdq") || word_is(mn, "ret") || word_is(mn, "jmp") || word_is(mn, "call") || word_is(mn, "push") || word_is(mn, "pop")) {
+        return 0
+    }
+    return 2
+}
+
+// _writes(n) : les registres (numéros) écrits, en bits ; PM_NONE ou PM_UNSURE
+fn pm_writes(p: ptr<P>, n: u64) -> u64 {
+    if (get(p, n, 0) != I_INSTR) {
+        return PM_NONE                         // un saut : CONTROL
+    }
+    var mn: slice<u8> = text_of(p, get(p, n, 2))
+    if (word_is(mn, "ret") || word_is(mn, "jmp") || word_is(mn, "call") || word_is(mn, "push") || word_is(mn, "pop")) {
+        return PM_NONE
+    }
+    if (pm_has_reads(p, n)) {
+        return PM_NONE
+    }
+    if (word_is(mn, "cmp") || word_is(mn, "test") || word_is(mn, "bt")) {
+        return 0
+    }
+    if (word_is(mn, "mul") || word_is(mn, "div") || word_is(mn, "idiv")) {
+        return (1 << R_AX) | (1 << R_DX)
+    }
+    if (word_is(mn, "cqo") || word_is(mn, "cdq")) {
+        return 1 << R_DX
+    }
+    if (pm_dest_writer(mn) || pm_flag_reader(mn)) {
+        var d: u64 = get(p, n, 4)
+        if (d != NIL && get(p, d, 0) == O_REG && get(p, d, 2) < 64) {
+            return 1 << get(p, d, 2)
+        }
+        return 0
+    }
+    return PM_UNSURE
+}
+
+// {x, y} == {fa, fb} (des ensembles)
+fn pm_pair(x: u64, y: u64, fa: u64, fb: u64) -> bool {
+    if (x == NONE || y == NONE) {
+        return 0
+    }
+    return (x == fa && y == fb) || (x == fb && y == fa)
+}
+
+// _copy : imul d, s -> mov d, rax
+fn pm_copy(p: ptr<P>, n: u64) {
+    var dn: u64 = operand_text(p, get(p, n, 3), 0)
+    var m: u64 = mark(p)
+    put_str(p, "mov ")
+    put_ref(p, dn)
+    put_str(p, ", rax")
+    var src: u64 = since(p, m)
+    var d: u64 = get(p, n, 4)
+    var nd: u64 = node(p, get(p, d, 0), get(p, d, 1), get(p, d, 2), get(p, d, 3), get(p, d, 4), get(p, d, 5), get(p, d, 6))
+    set(p, nd, 7, reg_op(p, R_AX, 64))
+    set(p, n, 2, word_ref(p, "mov"))
+    set(p, n, 3, src)
+    set(p, n, 4, nd)
+}
+
+fn one_multiplication(p: ptr<P>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var last: u64 = NIL
+    var fa: u64 = NONE                         // rax tient la moitié basse du produit de fa et fb
+    var fb: u64 = NONE
+    var unsure: u64 = 0                        // une instruction inconnue depuis : la paire peut-être oubliée
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        var keep: u64 = 1
+        if (kd == I_LOOP) {
+            set(p, k, 4, one_multiplication(p, get(p, k, 4)))
+            fa = NONE
+        } else if (kd != I_INSTR && kd != I_BR0 && kd != I_BR1) {
+            fa = NONE
+        } else {
+            var mn: slice<u8> = text_of(p, get(p, k, 2))
+            if (fa != NONE && get(p, k, 5) != NONE && pm_nops(p, k) == 2) {
+                var o1: u64 = get(p, k, 4)
+                var dest: u64 = reg64_of(p, o1)
+                var src: u64 = reg64_of(p, get(p, o1, 7))
+                if (word_is(mn, "imul") && pm_pair(dest, src, fa, fb)) {
+                    var rf: u64 = pm_reads_flags(p, nxt)
+                    if (rf == 2 || unsure == 1) {
+                        unsupported("products.one_multiplication : une instruction que ce port ne connaît pas")
+                    }
+                    if (rf == 0) {
+                        pm_copy(p, k)
+                        if (dest == fa || dest == fb) {
+                            fa = NONE
+                        }
+                        keep = 2
+                    }
+                }
+                if (keep == 1 && word_is(mn, "mov") && nxt != NIL && get(p, nxt, 0) == I_INSTR && mnemonic_is(p, nxt, "imul") && get(p, nxt, 5) != NONE && pm_nops(p, nxt) == 2 && dest != NONE) {
+                    var n1: u64 = get(p, nxt, 4)
+                    if (reg64_of(p, n1) == dest && dest != fa && dest != fb && pm_pair(src, reg64_of(p, get(p, n1, 7)), fa, fb)) {
+                        var rf2: u64 = pm_reads_flags(p, get(p, nxt, 7))
+                        if (rf2 == 2 || unsure == 1) {
+                            unsupported("products.one_multiplication : une instruction que ce port ne connaît pas")
+                        }
+                        if (rf2 == 0) {        // mov d, a ; imul d, b : rien, ou mov d, rax
+                            var after: u64 = get(p, nxt, 7)
+                            if (dest != R_AX) {
+                                pm_copy(p, nxt)
+                                set(p, nxt, 7, NIL)
+                                if (last == NIL) {
+                                    out = nxt
+                                } else {
+                                    set(p, last, 7, nxt)
+                                }
+                                last = nxt
+                            }
+                            k = after
+                            continue
+                        }
+                    }
+                }
+            }
+            if (keep == 1 && kd == I_INSTR && word_is(mn, "mul")) {
+                var loaded: u64 = NONE
+                if (last != NIL && get(p, last, 0) == I_INSTR && mnemonic_is(p, last, "mov") && reg64_of(p, get(p, last, 4)) == R_AX) {
+                    loaded = reg64_of(p, get(p, get(p, last, 4), 7))
+                }
+                var other: u64 = reg64_of(p, get(p, k, 4))
+                fa = NONE
+                unsure = 0
+                if (loaded != NONE && other != NONE && loaded != R_AX && loaded != R_DX && other != R_AX && other != R_DX) {
+                    fa = loaded
+                    fb = other
+                }
+            } else if (keep == 1 && fa != NONE) {
+                var w: u64 = pm_writes(p, k)
+                if (w == PM_UNSURE) {
+                    unsure = 1
+                } else if (w == PM_NONE || (w & ((1 << fa) | (1 << fb) | (1 << R_AX))) != 0) {
+                    fa = NONE
+                }
+            }
+        }
+        if (fa == NONE) {
+            unsure = 0
+        }
+        set(p, k, 7, NIL)
+        if (last == NIL) {
+            out = k
+        } else {
+            set(p, last, 7, k)
+        }
+        last = k
+        k = nxt
+    }
+    return out
 }
 
 fn fold_copies(p: ptr<P>, head: u64) -> u64 {
@@ -23302,6 +23561,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (c[0].nsl > 0) {
         unsupported("plus de registre libre pour un résultat intermédiaire")
     }
+    ir = one_multiplication(p, ir)             // products.one_multiplication, avant folds.fold_copies
     ir = fold_copies(p, ir)
     ir = bool_flags(c, ir, 0)
     if (c[0].frame != 0) {
@@ -27779,7 +28039,7 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     }
     if (kd == N_BINOP) {
         var o: slice<u8> = text_of(p, get(p, e, 2))
-        if (!plain_op(o)) {
+        if (!plain_op(o) && !word_is(o, "mulhi")) {   // mulhi : umulh
             unsupported("une opération hors du premier jalon")
         }
         var out: u64 = a_binop(c, get(p, e, 2), get(p, e, 4), get(p, e, 5), t, dest)
@@ -28178,6 +28438,12 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
     } else if (word_is(o, "%")) {              // a - (a / b) * b
         a_emit3(c, div, a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
         a_emit4(c, "msub", a_reg(c, out5), a_reg(c, A_X16), a_reg(c, rb), a_reg(c, ra))
+    } else if (word_is(o, "mulhi")) {
+        var hmn: slice<u8> = "umulh"
+        if (sgn) {
+            hmn = "smulh"
+        }
+        a_emit3(c, hmn, a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
     } else {
         var mn2: slice<u8> = a_mnemonic(c, op)
         a_emit3(c, mn2, a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
