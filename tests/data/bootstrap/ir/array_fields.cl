@@ -1,0 +1,62 @@
+// struct R { data: [u64; 4] } : r[0].data[i] un seul accès (arrayfields), des tableaux de structs, r.data en adresse
+struct C {
+    n: u64
+    regs: [u64; 8]
+    small: [u8; 4]
+    last: u64
+}
+
+fn get_reg(c: ptr<C>, k: u64) -> u64 {
+    return c[0].regs[k] + c[0].last
+}
+
+fn set_reg(c: ptr<C>, k: u64, v: u64) {
+    c[0].regs[k] = v
+    c[0].small[k & 3] = 7
+    c[0].n += 1
+}
+
+fn local() -> u64 {
+    var x: C
+    x.regs[2] = 5
+    x.last = 1
+    return get_reg(&x, 2)
+}
+
+struct Pt {
+    x: u32
+    y: u32
+}
+
+struct Poly {
+    n: u64
+    pts: [Pt; 4]
+    tags: [u16; 4]
+}
+
+fn sum_x(q: ptr<Poly>) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < q[0].n; i += 1) {
+        s += u64(q[0].pts[i].x)
+    }
+    return s + u64(q[0].tags[2])
+}
+
+fn first(q: ptr<Poly>) -> ptr<u16> {
+    return q[0].tags
+}
+
+fn clear(q: ptr<Poly>, k: u64) {
+    q[0].pts[k].y = 0
+    q[0].tags[1] = 9
+}
+
+fn on_stack() -> u64 {
+    var g: Poly
+    g.n = 1
+    g.pts[0].x = 4
+    g.tags[2] = 1
+    var t: ptr<u16> = g.tags
+    t[0] = 2
+    return sum_x(&g)
+}

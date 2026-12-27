@@ -994,16 +994,7 @@ fn size_align(p: ptr<P>, kind: u64, want_align: bool) -> u64 {
         if (!want_align) {
             return struct_size(p, st)
         }
-        var align: u64 = 1
-        var fl: u64 = get(p, st, 4)
-        while (fl != NIL) {
-            var sz: u64 = field_size(p, get(p, fl, 3))
-            if (sz > align) {
-                align = sz
-            }
-            fl = get(p, fl, 7)
-        }
-        return align
+        return struct_align(p, st)
     }
     var b: u64 = int_bits(p, kind)
     if (b != 0) {
@@ -8583,13 +8574,22 @@ fn union_field(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
 fn field_size(p: ptr<P>, kind: u64) -> u64 {
     var b: u64 = int_bits(p, kind)
     if (b == 0) {
-        unsupported("un champ de struct hors des entiers et des pointeurs")
+        var fm: u64 = mark(p)
+        put_str(p, "un champ de struct hors des entiers et des pointeurs (")
+        put_ref(p, kind)
+        put_byte(p, ')')
+        var ft: slice<u8> = text_of(p, since(p, fm))
+        unsupported(ft)
     }
     return b >> 3
 }
 
 // le type du champ name de st, son déplacement dans off ; name NONE : NONE, et la taille de st
 fn field_of(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
+    if (af_inside_at(p, name) != NONE) {       // data[], data[].x : un élément d'un champ tableau
+        var istr: u64 = 0
+        return af_inside(p, st, name, &istr, off)
+    }
     if (get(p, st, 3) == 1) {
         return union_field(p, st, name, off)
     }
@@ -8611,6 +8611,9 @@ fn field_of(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
             }
             sz = struct_size(p, inner)
             fa = struct_align(p, inner)
+        } else if (af_field(p, fk)) {          // [T; n] tenu par valeur (arrayfields) : comme en C
+            fa = af_elem_align(p, arr_elem(p, fk))
+            sz = af_elem_size(p, arr_elem(p, fk)) * arr_count(p, fk)
         } else {
             sz = field_size(p, fk)
             fa = sz
@@ -8683,6 +8686,8 @@ fn struct_align(p: ptr<P>, st: u64) -> u64 {
             fa = 8
         } else if (inner != NONE && inner != st && get(p, inner, 3) != 1) {
             fa = struct_align(p, inner)
+        } else if (af_field(p, get(p, f, 3))) {
+            fa = af_elem_align(p, arr_elem(p, get(p, f, 3)))
         } else {
             fa = field_size(p, get(p, f, 3))
         }
@@ -8715,6 +8720,127 @@ fn field_kind(p: ptr<P>, pkind: u64, name: u64) -> u64 {
 }
 
 // T de [T; n], NONE pour un autre type
+// [T; n] : n ; 0 si ce n'est pas un tableau dont la taille est un nombre
+fn arr_count(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE || kind == NIL) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, kind)
+    if (t.len < 4 || t[0] != '[' || t[t.len - 1] != ']') {
+        return 0
+    }
+    var semi: u64 = NONE
+    for (var j: u64 = 1; j < t.len && semi == NONE; j += 1) {
+        if (t[j] == ';') {
+            semi = j
+        }
+    }
+    if (semi == NONE) {
+        return 0
+    }
+    var n: u64 = 0
+    var digits: u64 = 0
+    for (var j: u64 = semi + 1; j + 1 < t.len; j += 1) {
+        if (t[j] >= '0' && t[j] <= '9') {
+            n = n * 10 + u64(t[j] - '0')
+            digits += 1
+        } else if (t[j] != ' ') {
+            return 0
+        }
+    }
+    if (digits == 0) {
+        return 0
+    }
+    return n
+}
+
+// les octets d'un élément d'un champ [T; n] (ELEM_SIZE : une struct, sa taille ; 8 sinon connu)
+fn af_elem_size(p: ptr<P>, elem: u64) -> u64 {
+    var st: u64 = struct_named(p, elem)
+    if (st != NONE) {
+        return struct_size(p, st)
+    }
+    var b: u64 = int_bits(p, elem)
+    if (b == 0) {
+        b = float_bits(p, elem)
+    }
+    if (b == 0) {
+        unsupported("un champ tableau d'éléments ni entiers ni structs")
+    }
+    return b >> 3
+}
+
+fn af_elem_align(p: ptr<P>, elem: u64) -> u64 {
+    var st: u64 = struct_named(p, elem)
+    if (st != NONE) {
+        return struct_align(p, st)
+    }
+    return af_elem_size(p, elem)
+}
+
+// un champ [T; n] tenu par valeur (exprs._array_layout)
+fn af_field(p: ptr<P>, kind: u64) -> bool {
+    return arr_elem(p, kind) != NONE && arr_count(p, kind) != 0
+}
+
+// "data[]" / "data[].x" : la position du "[]", NONE sans
+fn af_inside_at(p: ptr<P>, name: u64) -> u64 {
+    if (name == NONE || name == NIL) {
+        return NONE
+    }
+    var s: slice<u8> = text_of(p, name)
+    for (var j: u64 = 0; j + 1 < s.len; j += 1) {
+        if (s[j] == '[' && s[j + 1] == ']') {
+            return j
+        }
+    }
+    return NONE
+}
+
+// exprs.array_field : data[] -> le type d'un élément, son pas, le déplacement du premier ; data[].x
+fn af_inside(p: ptr<P>, st: u64, name: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
+    var at: u64 = af_inside_at(p, name)
+    var ts: slice<u8> = text_of(p, name)
+    var sbuf: [u8; 128]                        // copié d'abord : put_* agrandit le texte d'où vient ts
+    if (ts.len > 128) {
+        unsupported("un champ de plus de 128 octets")
+    }
+    for (var j: u64 = 0; j < ts.len; j += 1) {
+        sbuf[j] = ts[j]
+    }
+    var s: slice<u8> = sbuf[0..ts.len]
+    var pm: u64 = mark(p)
+    put_str(p, s[0..at])
+    var path: u64 = since(p, pm)
+    var o: u64 = 0
+    var held: u64 = field_of(p, st, path, &o)
+    if (held == NONE || !af_field(p, held)) {
+        return NONE
+    }
+    var elem: u64 = arr_elem(p, held)
+    stride[0] = af_elem_size(p, elem)
+    if (at + 2 == s.len) {
+        off[0] = o
+        return elem
+    }
+    if (s[at + 2] != '.') {
+        return NONE
+    }
+    var ist: u64 = struct_named(p, elem)
+    if (ist == NONE) {
+        return NONE
+    }
+    var rm: u64 = mark(p)
+    put_str(p, s[at + 3..s.len])
+    var io: u64 = 0
+    var inner: u64 = field_of(p, ist, since(p, rm), &io)
+    if (inner == NONE) {
+        return NONE
+    }
+    off[0] = o + io
+    return inner
+}
+
 fn arr_elem(p: ptr<P>, kind: u64) -> u64 {
     if (kind == NONE || kind == NIL) {
         return NONE
@@ -12123,6 +12249,30 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ']')
         return
     }
+    if (kd == N_INDEX && af_inside_at(p, get(p, e, 3)) != NONE) {   // c[0].regs[k] (arrayfields)
+        var ft: slice<u8> = text_of(p, get(p, e, 3))
+        var fa: u64 = af_inside_at(p, get(p, e, 3))
+        var fbuf: [u8; 128]                    // copié d'abord : put_* agrandit le texte d'où vient ft
+        var fl: u64 = ft.len
+        if (fl > 128) {
+            unsupported("un champ de plus de 128 octets")
+        }
+        for (var j: u64 = 0; j < fl; j += 1) {
+            fbuf[j] = ft[j]
+        }
+        put_ref(p, get(p, e, 2))
+        put_str(p, "[0].")
+        for (var j: u64 = 0; j < fa; j += 1) {
+            put_byte(p, fbuf[j])
+        }
+        put_byte(p, '[')
+        put_expr(p, get(p, e, 4))
+        put_byte(p, ']')
+        for (var j: u64 = fa + 2; j < fl; j += 1) {
+            put_byte(p, fbuf[j])
+        }
+        return
+    }
     if (kd == N_INDEX) {
         put_ref(p, get(p, e, 2))
         put_byte(p, '[')
@@ -13142,7 +13292,17 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
             unsupported("un champ d'autre chose qu'une struct")
         }
         var lf: u64 = field_of(p, lst, get(p, e, 3), off)
-        if (lf != NONE && c[0].whole == 1 && struct_named(p, lf) != NONE) {
+        if (lf != NONE && af_inside_at(p, get(p, e, 3)) != NONE) {
+            var las: u64 = 0                   // x[0].regs[i] : le pas d'un élément du champ tableau
+            var lao: u64 = 0
+            af_inside(p, lst, get(p, e, 3), &las, &lao)
+            stride[0] = las
+            if (c[0].whole == 0 && int_bits(p, lf) == 0 && float_bits(p, lf) == 0) {
+                unsupported("un élément de champ tableau qui n'est pas un scalaire")
+            }
+            return lf
+        }
+        if (lf != NONE && c[0].whole == 1 && (struct_named(p, lf) != NONE || af_field(p, lf))) {
             stride[0] = c[0].lesz[ba]          // &s[0].f d'une struct par valeur : son adresse seule
             return lf
         }
@@ -13176,7 +13336,13 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
             refuse_in(c, "un champ inconnu ou dans une struct intérieure", get(p, e, 3))
         }
         stride[0] = struct_size(p, st)
-        if (c[0].whole == 1 && struct_named(p, elem) != NONE) {
+        if (af_inside_at(p, get(p, e, 3)) != NONE) {
+            var ias: u64 = 0                   // c[0].regs[i] : le pas d'un élément du champ tableau
+            var iao: u64 = 0
+            af_inside(p, st, get(p, e, 3), &ias, &iao)
+            stride[0] = ias
+        }
+        if (c[0].whole == 1 && (struct_named(p, elem) != NONE || af_field(p, elem))) {
             return elem                        // &p[i].f d'une struct par valeur : son adresse seule
         }
     } else if (c[0].whole == 1 && struct_named(p, elem) != NONE) {
@@ -34359,6 +34525,286 @@ fn sv_calls(p: ptr<P>, fs: u64, e: u64, chain: u64) -> bool {
     return 0
 }
 
+// --- arrayfields.rewrite : r[0].data[i] un seul accès, l'élément i de r dont le champ est data[] ---
+
+fn af_kind(p: ptr<P>, kinds: u64, name: u64) -> u64 {
+    var e: u64 = kinds
+    while (e != NIL) {
+        if (same_text(p, get(p, e, 2), name)) {
+            return get(p, e, 3)
+        }
+        e = get(p, e, 4)
+    }
+    return NONE
+}
+
+// les déclarations du corps (arrayfields._Fn._declared), en tête de kinds
+fn af_collect(p: ptr<P>, e: u64, chain: u64, kinds: ptr<u64>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            kinds[0] = node(p, N_PAIR, 0, get(p, k, 2), get(p, k, 3), kinds[0], 0, 0)
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                af_collect(p, get(p, k, fd), 0, kinds)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                af_collect(p, get(p, k, fd), 1, kinds)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// la struct de base[i] : un pointeur typé, un tableau, une globale tableau ; NONE sinon (pointee)
+fn af_pointee(p: ptr<P>, l: ptr<L>, kinds: u64, base: u64) -> u64 {
+    var kind: u64 = af_kind(p, kinds, base)
+    if (kind == NONE) {
+        for (var j: u64 = 0; j < l[0].gls.len; j += 1) {
+            var g: u64 = vget(&l[0].gls, j)
+            if (get(p, g, 0) == N_GLOBAL && get(p, g, 4) != NONE && same_text(p, get(p, g, 2), base)) {
+                return get(p, g, 3)
+            }
+        }
+        return NONE
+    }
+    if (kt_starts(p, kind, "ptr<")) {
+        return ptr_elem(p, kind)
+    }
+    return arr_elem(p, kind)
+}
+
+// le champ tableau path de la struct nommée kind : son type [T; n], NONE sinon (array)
+fn af_array(p: ptr<P>, kind: u64, path: u64) -> u64 {
+    if (kind == NONE || path == NONE || path == NIL) {
+        return NONE
+    }
+    var st: u64 = struct_named(p, kind)
+    if (st == NONE || af_inside_at(p, path) != NONE) {
+        return NONE
+    }
+    var o: u64 = 0
+    var fk: u64 = field_of(p, st, path, &o)
+    if (fk != NONE && af_field(p, fk)) {
+        return fk
+    }
+    return NONE
+}
+
+// r.data, r une struct tenue par valeur : r (et data dans path), NONE sinon (local)
+fn af_local(p: ptr<P>, kinds: u64, name: u64, path: ptr<u64>) -> u64 {
+    var rest: u64 = NONE
+    var head: u64 = sv_split(p, name, &rest)
+    if (head == NONE || af_array(p, af_kind(p, kinds, head), rest) == NONE) {
+        return NONE
+    }
+    path[0] = rest
+    return head
+}
+
+// le type d'un champ (field_at), data[] compris ; NONE sinon
+fn af_field_at(p: ptr<P>, kind: u64, field: u64) -> u64 {
+    if (kind == NONE || field == NONE || field == NIL) {
+        return NONE
+    }
+    var st: u64 = struct_named(p, kind)
+    if (st == NONE) {
+        return NONE
+    }
+    var o: u64 = 0
+    return field_of(p, st, field, &o)
+}
+
+struct AF {
+    l: ptr<L>
+    kinds: u64
+    line: u64
+    bad: u64
+}
+
+// l'élément index de base[0].path : base[index], champ path[] (.field)
+fn af_element(p: ptr<P>, a: ptr<AF>, base: u64, struct_kind: u64, path: u64, index: u64, field: u64) -> u64 {
+    var held: u64 = af_array(p, struct_kind, path)
+    var count: u64 = arr_count(p, held)
+    if (is_kind(p, index, N_IMM) && (get(p, index, 3) != 0 || get(p, index, 2) >= count)) {
+        unsupported("un indice constant hors des éléments d'un champ tableau")
+    }
+    var m: u64 = mark(p)
+    put_ref(p, path)
+    put_str(p, "[]")
+    if (field != NONE && field != NIL) {
+        put_byte(p, '.')
+        put_ref(p, field)
+    }
+    return node(p, N_INDEX, a[0].line, base, since(p, m), af_expr(p, a, index, 0), 0, 0)
+}
+
+// r.items[i].values, un tableau dans un élément : son adresse (whole)
+fn af_whole(p: ptr<P>, a: ptr<AF>, e: u64, address: u64) -> u64 {
+    var base: u64 = get(p, e, 2)
+    var kind: u64 = af_field_at(p, af_kind(p, a[0].kinds, base), get(p, e, 3))
+    if (kind == NONE) {
+        kind = af_field_at(p, af_pointee(p, a[0].l, a[0].kinds, base), get(p, e, 3))
+    }
+    if (kind != NONE && af_field(p, kind) && address == 0) {
+        return node(p, N_REF, a[0].line, 0, 0, e, 0, 0)
+    }
+    return e
+}
+
+fn af_list(p: ptr<P>, a: ptr<AF>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var last: u64 = NIL
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var nxt: u64 = get(p, k, 7)
+        var n: u64 = af_expr(p, a, k, 0)
+        set(p, n, 7, nxt)
+        if (last == NIL) {
+            out = n
+        } else {
+            set(p, last, 7, n)
+        }
+        last = n
+        k = nxt
+    }
+    if (head == NONE) {
+        return NONE
+    }
+    return out
+}
+
+fn af_expr(p: ptr<P>, a: ptr<AF>, e: u64, address: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return e
+    }
+    var kd: u64 = get(p, e, 0)
+    if (get(p, e, 1) != 0 && kd != N_NAME && kd != N_IMM) {
+        a[0].line = get(p, e, 1)
+    }
+    if (kd == N_REF) {
+        var inner: u64 = af_expr(p, a, get(p, e, 4), 1)
+        if (is_kind(p, inner, N_REF)) {
+            return inner
+        }
+        set(p, e, 4, inner)
+        return e
+    }
+    var path: u64 = NONE
+    if (kd == N_NAME) {
+        var r: u64 = af_local(p, a[0].kinds, get(p, e, 2), &path)
+        if (r != NONE) {                       // r.data : l'adresse de son premier élément
+            var at0: u64 = node(p, N_INDEX, a[0].line, r, path, imm_node(p, 0, 0), 0, 0)
+            return node(p, N_REF, a[0].line, 0, 0, at0, 0, 0)
+        }
+        return e
+    }
+    if (kd == N_INDEX) {
+        var r2: u64 = af_local(p, a[0].kinds, get(p, e, 2), &path)
+        if (r2 != NONE) {                      // r.data[i] : r[i], champ data[]
+            var el: u64 = af_element(p, a, r2, af_kind(p, a[0].kinds, r2), path, get(p, e, 4), get(p, e, 3))
+            return af_whole(p, a, el, address)
+        }
+        if (get(p, e, 3) != NONE && af_array(p, af_pointee(p, a[0].l, a[0].kinds, get(p, e, 2)), get(p, e, 3)) != NONE) {
+            set(p, e, 4, af_expr(p, a, get(p, e, 4), 0))   // p[i].data : l'adresse du tableau
+            return node(p, N_REF, a[0].line, 0, 0, e, 0, 0)
+        }
+        set(p, e, 4, af_expr(p, a, get(p, e, 4), 0))
+        return e
+    }
+    if (kd == N_CHAINED) {
+        var ci: u64 = get(p, e, 4)
+        if (is_kind(p, ci, N_INDEX) && imm_is(p, get(p, ci, 4), 0) && get(p, ci, 3) != NONE) {
+            var sk: u64 = af_pointee(p, a[0].l, a[0].kinds, get(p, ci, 2))
+            if (af_array(p, sk, get(p, ci, 3)) != NONE) {   // p[0].data[i] (Chained) : p[i], champ data[]
+                var el2: u64 = af_element(p, a, get(p, ci, 2), sk, get(p, ci, 3), get(p, e, 5), get(p, e, 2))
+                return af_whole(p, a, el2, address)
+            }
+        }
+        set(p, e, 4, af_expr(p, a, ci, 0))
+        set(p, e, 5, af_expr(p, a, get(p, e, 5), 0))
+        return e
+    }
+    if (kd == N_ASSIGN) {                      // r.data = ... : refusé (écris ses éléments un par un)
+        var tg: u64 = get(p, e, 4)
+        if (is_kind(p, tg, N_NAME) && af_local(p, a[0].kinds, get(p, tg, 2), &path) != NONE) {
+            unsupported("un champ tableau affecté entier (arrayfields)")
+        }
+        if (is_kind(p, tg, N_INDEX) && get(p, tg, 3) != NONE && af_array(p, af_pointee(p, a[0].l, a[0].kinds, get(p, tg, 2)), get(p, tg, 3)) != NONE) {
+            unsupported("un champ tableau affecté entier (arrayfields)")
+        }
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        a[0].bad = 1                           // refusée si atteinte (poison why=10)
+        return e
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            set(p, e, fd, af_expr(p, a, get(p, e, fd), 0))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            set(p, e, fd, af_list(p, a, get(p, e, fd)))
+        }
+    }
+    return e
+}
+
+// une struct a un champ [T; n] : sinon rien à faire (arrayfields.rewrite)
+fn af_any(p: ptr<P>, l: ptr<L>) -> bool {
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        var fl: u64 = get(p, vget(&l[0].sts, j), 4)
+        while (fl != NIL) {
+            var fk: u64 = get(p, fl, 3)
+            if (arr_elem(p, fk) != NONE) {
+                return 1
+            }
+            fl = get(p, fl, 7)
+        }
+    }
+    return 0
+}
+
+fn arrayfields_all(p: ptr<P>, l: ptr<L>) {
+    if (!af_any(p, l)) {
+        return
+    }
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0                     // la même fonction deux fois dans l.fns : récrite une fois
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(&l[0].fns, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1) {
+            continue
+        }
+        var a: AF
+        a.l = l
+        a.kinds = NIL
+        a.line = get(p, f, 1)
+        a.bad = 0
+        var pr: u64 = get(p, f, 4)
+        while (pr != NIL) {
+            a.kinds = node(p, N_PAIR, 0, get(p, pr, 2), get(p, pr, 3), a.kinds, 0, 0)
+            pr = get(p, pr, 7)
+        }
+        af_collect(p, get(p, f, 5), 1, &a.kinds)
+        set(p, f, 5, af_list(p, &a, get(p, f, 5)))
+        if (a.bad == 1) {
+            gen_poison(p, l, f, 10)
+        }
+    }
+}
+
 fn structvars_all(p: ptr<P>, l: ptr<L>) {
     if (l[0].sts.len == 0) {
         return
@@ -34818,6 +35264,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
     regunions_all(&p, &ld)                     // regunions.rewrite : Option, Result en registres
+    arrayfields_all(&p, &ld)                   // arrayfields.rewrite : r[0].data[i] un seul accès
     structvars_all(&p, &ld)                    // structvars.by_value : var it: Item -> [Item; 1]
     same_as_all(&p, &ld)                       // sema.check_same_as
     p.path = slice(name, len)
@@ -34842,6 +35289,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     unsupported("structvars : une forme pas encore portée (un résultat struct en argument, une union en mémoire, une instruction écrite)")
                 } else if (why == 7) {
                     unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
+                } else if (why == 10) {
+                    unsupported("arrayfields : une forme pas encore parcourue (sum, parallel, for ... in)")
                 } else if (why == 9) {
                     unsupported("slices : une forme pas encore portée (slice<T, n>, bounds, un itérateur, une slice pour une paire, une erreur)")
                 }
