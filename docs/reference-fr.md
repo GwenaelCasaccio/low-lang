@@ -8667,7 +8667,10 @@ struct en argument d'un autre appel, une union en mémoire : la fonction est ref
 `@cold if` saute quand la condition est vraie vers son bloc, placé après le code de la fonction
 (`cold=[...]`). Sur x86-64, un appel dans un bloc froid ne compte pas pour les registres : les
 variables vivantes qu'il écrirait sont gardées dans le cadre autour de lui (`exprs._cold_saves`) ;
-sur aarch64, c'est un appel comme un autre.
+sur aarch64, c'est un appel comme un autre. Les flottants scalaires (`f32`, `f64`) passent sur
+x86-64 : des registres xmm, `a * b + c` fusionné (`vfmadd231sd`), les littéraux en `.rodata`
+(`.LCk`), les comparaisons par `vucomisd` (avec `jp` pour `==` et `!=`) ; une fonction à
+flottants qui appelle, un flottant en mémoire et aarch64 sont encore refusés.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

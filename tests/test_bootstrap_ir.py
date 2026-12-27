@@ -192,7 +192,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     @same_as(ref) checked like sema.check_same_as, @align_loops(32) dumped as loop_align=32 (x86-64);
     cold.cl: @cold if, a jump when true to its block after the function's code (cold=[...]), its uses
     weighing 64 times less; cold_calls.cl: calls in a cold block, the variables they would overwrite
-    kept in the frame around them on x86-64 (exprs._cold_saves), plain calls on aarch64 (homes.py)."""
+    kept in the frame around them on x86-64 (exprs._cold_saves), plain calls on aarch64 (homes.py);
+    x86/floats.cl: f32 and f64 scalars in xmm registers (no call in such a function yet), a * b + c
+    fused (vfmadd231), literals in .rodata (.LCk), comparisons by vucomisd (jp for == and !=)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
