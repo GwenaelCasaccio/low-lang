@@ -21651,16 +21651,15 @@ fn sf_inside(p: ptr<P>, f: u64, ln: u64) -> bool {
 
 // un appel qui pourrait être brut (unsafes._Raw) : slice(p, n), une fonction @unsafe, une
 // fonction dont un paramètre ptr porte un contrat (p: ptr<T> { p.len >= n }) ; les autres non
-fn sf_call(p: ptr<P>, m: ptr<M>, k: u64) -> bool {
+fn sf_call(p: ptr<P>, l: ptr<L>, k: u64) -> bool {
     var name: slice<u8> = text_of(p, get(p, k, 2))
     if (word_is(name, "slice")) {
         return 1
     }
-    var g: u64 = fn_index(m, p, get(p, k, 2))
-    if (g == NONE) {
+    var gf: u64 = sf_fn_named(p, l, get(p, k, 2))
+    if (gf == NONE) {
         return 0                               // un builtin (atomic_load, syscall...) : jamais @unsafe
     }
-    var gf: u64 = m[0].fnode[g]
     var ga: u64 = get(p, gf, 6)
     if (ga != NIL && ga != NONE && (get(p, ga, 5) & F_UNSAFE) != 0) {
         return 1
@@ -21944,8 +21943,84 @@ fn sf_contracted(p: ptr<P>, f: u64, prm: u64) -> bool {
     return !sf_written(p, get(p, f, 5), pt, 1) && !sf_names_written(p, f, n)
 }
 
+// init = g(...), g dont le résultat dit sa taille (-> r: ptr<T> { r.len == n }, slices.sized) et
+// rend kind ; la taille faite des arguments, purs et jamais écrits (unsafes._origins, _given)
+fn sf_sized(p: ptr<P>, l: ptr<L>, f: u64, init: u64, kind: u64) -> bool {
+    if (!is_kind(p, init, N_FNCALL)) {
+        return 0
+    }
+    var g: u64 = sf_fn_named(p, l, get(p, init, 2))
+    if (g == NONE || get(p, g, 3) == NONE || !same_text(p, get(p, g, 3), kind) || !kt_starts(p, kind, "ptr<")) {
+        return 0
+    }
+    var at: u64 = get(p, g, 6)
+    if (at == NIL || at == NONE) {
+        return 0
+    }
+    var rw: u64 = extra_of(p, get(p, at, 6))
+    if (rw == NIL) {
+        return 0
+    }
+    var c: u64 = get(p, rw, 3)
+    if (c == NIL || get(p, c, 7) != NIL || !is_kind(p, c, N_COND) || !op_is(p, c, "==") || !is_kind(p, get(p, c, 4), N_NAME)) {
+        return 0
+    }
+    var lm: u64 = mark(p)
+    put_ref(p, get(p, rw, 2))
+    put_str(p, ".len")
+    var rlen: u64 = since(p, lm)
+    if (!same_text(p, get(p, get(p, c, 4), 2), rlen) || count(p, get(p, g, 4)) != count(p, get(p, init, 4))) {
+        return 0
+    }
+    return sf_given(p, f, g, init, get(p, c, 5))
+}
+
+// le type écrit du champ name de la struct générique de sk (Map<u64, u64> : Map), pas encore
+// instanciée (instantiate_all vient après) ; NONE sinon. Son préfixe (ptr<, slice<) ne dépend pas de K, V
+fn sf_template_field(p: ptr<P>, l: ptr<L>, sk: u64, name: u64) -> u64 {
+    if (sk == NONE) {
+        return NONE
+    }
+    var s: slice<u8> = text_of(p, sk)
+    var g: u64 = generic_head(p, l, s, 0)
+    if (g == NONE) {
+        return NONE
+    }
+    var fd: u64 = get(p, g, 4)
+    while (fd != NIL) {
+        if (same_text(p, get(p, fd, 2), name)) {
+            return get(p, fd, 3)
+        }
+        fd = get(p, fd, 7)
+    }
+    return NONE
+}
+
+// unsafes._given : chaque nom de e un paramètre de g, son argument pur et ses noms jamais écrits
+fn sf_given(p: ptr<P>, f: u64, g: u64, call: u64, e: u64) -> bool {
+    if (is_kind(p, e, N_IMM)) {
+        return 1
+    }
+    if (is_kind(p, e, N_BINOP)) {
+        return sf_given(p, f, g, call, get(p, e, 4)) && sf_given(p, f, g, call, get(p, e, 5))
+    }
+    if (!is_kind(p, e, N_NAME)) {
+        return 0
+    }
+    var prm: u64 = get(p, g, 4)
+    var a: u64 = get(p, call, 4)
+    while (prm != NIL && a != NIL) {
+        if (same_text(p, get(p, prm, 2), get(p, e, 2))) {
+            return sf_pure(p, a) && !sf_names_written(p, f, a)
+        }
+        prm = get(p, prm, 7)
+        a = get(p, a, 7)
+    }
+    return 0
+}
+
 // p vient d'une slice (unsafes.root) : a.ptr, ou var p: ptr<T> = &a[k] jamais écrite
-fn sf_root(p: ptr<P>, f: u64, base: u64) -> bool {
+fn sf_root(p: ptr<P>, l: ptr<L>, f: u64, base: u64) -> bool {
     var a: u64 = sf_ptr_of(p, base)
     if (a != NONE) {
         return sf_slice_elem(p, f, a) != NONE
@@ -21962,6 +22037,9 @@ fn sf_root(p: ptr<P>, f: u64, base: u64) -> bool {
     var bt: slice<u8> = text_of(p, base)
     if (sf_written(p, get(p, f, 5), bt, 1)) {
         return 0
+    }
+    if (sf_sized(p, l, f, get(p, last, 4), get(p, last, 3))) {
+        return 1                               // var p: ptr<T> = alloc_or_exit(T, h, n) : p vient de p.block
     }
     var elem: u64 = sf_origin(p, f, get(p, last, 4))
     if (elem == NONE) {
@@ -21990,7 +22068,7 @@ fn sf_not_ptr(p: ptr<P>, f: u64, t: u64) -> bool {
 }
 
 // e déjà une adresse (unsafes._Raw.address) : &x, une chaîne, une variable ptr, slice, tableau, ?ptr
-fn sf_address(p: ptr<P>, f: u64, e: u64) -> bool {
+fn sf_address(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> bool {
     if (is_kind(p, e, N_REF) || is_kind(p, e, N_STR)) {
         return 1
     }
@@ -22002,7 +22080,8 @@ fn sf_address(p: ptr<P>, f: u64, e: u64) -> bool {
         }
         var st: u64 = struct_named(p, ptr_elem(p, bk))
         if (st == NONE) {
-            return 0
+            kind = sf_template_field(p, l, ptr_elem(p, bk), get(p, e, 3))
+            return kt_starts(p, kind, "ptr<") || kt_starts(p, kind, "slice<") || kt_starts(p, kind, "[") || kt_starts(p, kind, "?ptr")
         }
         var off: u64 = 0
         kind = field_of(p, st, get(p, e, 3), &off)
@@ -22090,7 +22169,7 @@ fn sf_widened(p: ptr<P>, f: u64, kind: u64, arg: u64) -> bool {
 
 // slice(q, n) sûrement pas brut : q vient d'une slice, ou q n'est pas un ptr<T> pour pointers._Checker
 // (s[0].v.data : un champ à points, inconnu) ; seulement slice(), pas une fonction @unsafe
-fn sf_plain_slice(p: ptr<P>, f: u64, k: u64) -> bool {
+fn sf_plain_slice(p: ptr<P>, l: ptr<L>, f: u64, k: u64) -> bool {
     var name: slice<u8> = text_of(p, get(p, k, 2))
     var q: u64 = get(p, k, 4)
     if (!word_is(name, "slice") || q == NIL || get(p, q, 7) == NIL || get(p, get(p, q, 7), 7) != NIL) {
@@ -22099,10 +22178,10 @@ fn sf_plain_slice(p: ptr<P>, f: u64, k: u64) -> bool {
     if (sf_origin(p, f, q) != NONE) {
         return 1
     }
-    if (is_kind(p, q, N_NAME) && sf_root(p, f, get(p, q, 2)) && sf_ptr_of(p, get(p, q, 2)) == NONE) {
+    if (is_kind(p, q, N_NAME) && sf_root(p, l, f, get(p, q, 2)) && sf_ptr_of(p, get(p, q, 2)) == NONE) {
         return 1                               // un nom des origins
     }
-    if (is_kind(p, q, N_REF) && is_kind(p, get(p, q, 4), N_INDEX) && sf_ptr_of(p, get(p, get(p, q, 4), 2)) == NONE && sf_root(p, f, get(p, get(p, q, 4), 2))) {
+    if (is_kind(p, q, N_REF) && is_kind(p, get(p, q, 4), N_INDEX) && sf_ptr_of(p, get(p, get(p, q, 4), 2)) == NONE && sf_root(p, l, f, get(p, get(p, q, 4), 2))) {
         return 1                               // &p[k], p des origins
     }
     if (is_kind(p, q, N_INDEX) && get(p, q, 3) != NONE) {
@@ -22117,7 +22196,7 @@ fn sf_plain_slice(p: ptr<P>, f: u64, k: u64) -> bool {
 }
 
 // une opération qui pourrait être brute (unsafes._Raw), hors de unsafe
-fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
+fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var at: u64 = ln
@@ -22132,7 +22211,7 @@ fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         if (kd == N_INDEX && (imm_is(p, get(p, k, 4), 0) || is_view(p, k) || !sf_ptr_name(p, f, get(p, k, 2)))) {
             raw = 0                            // p[0], a[i] d'un tableau : jamais brut (unsafes._zero, pointer)
         }
-        if ((kd == N_INDEX || kd == N_RANGE) && sf_root(p, f, get(p, k, 2))) {
+        if ((kd == N_INDEX || kd == N_RANGE) && sf_root(p, l, f, get(p, k, 2))) {
             raw = 0                            // p = &a[k], a.ptr : p[i] est a[k + i] (unsafes.root)
         }
         if (kd == N_RANGE && sf_not_ptr(p, f, get(p, k, 2))) {
@@ -22141,19 +22220,27 @@ fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         if (kd == N_CHAINED && imm_is(p, get(p, k, 5), 0)) {
             raw = 0
         }
+        if (kd == N_CHAINED && raw == 1) {     // r[0].calm[k] : un champ tableau n'est pas un pointeur (pointer(inner))
+            var ik: u64 = pk_kind(p, l, f, get(p, k, 4))
+            if (!kt_starts(p, ik, "ptr<")) {
+                raw = 0
+            }
+        }
         if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
             raw = 1
-            if (imm_is(p, get(p, k, 4), 0) || (sf_address(p, f, get(p, k, 4)) && !sf_widened(p, f, get(p, k, 2), get(p, k, 4)))) {
+            if (imm_is(p, get(p, k, 4), 0) || (sf_address(p, l, f, get(p, k, 4)) && !sf_widened(p, f, get(p, k, 2), get(p, k, 4)))) {
                 raw = 0                        // ptr<T>(0), ptr<u8>(q) d'une adresse : pas une adresse neuve
             }
         }
-        if (kd == N_FNCALL && sf_call(p, m, k)) {
+        if (kd == N_FNCALL && sf_call(p, l, k)) {
             raw = 1
-            if (sf_plain_slice(p, f, k)) {
+            if (sf_plain_slice(p, l, f, k)) {
                 raw = 0                        // slice(&a[k], n), slice(s[0].v.data, n) : longueur connue, ou pas un ptr<T>
             }
         }
         if (raw == 1 && !sf_inside(p, f, at)) {
+            SF_BAD = k
+            SF_LINE = at
             return 1
         }
         var rr: u64 = child_roles(kd)
@@ -22162,19 +22249,19 @@ fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
-                if (sf_raw(p, m, f, get(p, k, fd), at, 0)) {
+                if (sf_raw(p, l, f, get(p, k, fd), at, 0)) {
                     return 1
                 }
             } else if (((rr >> (fd + 8)) & 1) != 0) {
-                if (sf_raw(p, m, f, get(p, k, fd), at, 1)) {
+                if (sf_raw(p, l, f, get(p, k, fd), at, 1)) {
                     return 1
                 }
             }
         }
-        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, m, f, get(p, k, 6), at, 1)) {
+        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, l, f, get(p, k, 6), at, 1)) {
             return 1
         }
-        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, m, f, get(p, k, 4), at, 1)) {
+        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, l, f, get(p, k, 4), at, 1)) {
             return 1
         }
         if (chain == 0) {
@@ -22239,7 +22326,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
                 rr = 1 << 4
             } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
                 rr = 1 << 12
-            } else {
+            } else if (kd != N_MODE && kd != N_LABEL) {
                 out = out | 2                  // un nœud inconnu : prudent
             }
         }
@@ -22261,15 +22348,44 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
     return out
 }
 
-fn safety_check(p: ptr<P>, m: ptr<M>, f: u64) {
+global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
+global SF_LINE: u64 = 0
+
+// unsafes.mark : sur chaque fonction après generics.instantiate, avant slices.rewrite (s.ptr encore écrit)
+fn safety_all(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var fa: u64 = get(p, f, 6)
+        if (!generic_fn(p, f) && !(fa != NIL && fa != NONE && (get(p, fa, 5) & F_GEN) != 0)) {
+            safety_check(p, l, f)              // une gen fn : fondue dans sa boucle (generators.fuse) avant sema
+        }
+    }
+}
+
+// la fonction (pas une générique) nommée r, parmi toutes celles du module ; NONE sinon
+fn sf_fn_named(p: ptr<P>, l: ptr<L>, r: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (same_text(p, get(p, f, 2), r) && !generic_fn(p, f)) {
+            return f
+        }
+    }
+    return NONE
+}
+
+fn safety_check(p: ptr<P>, l: ptr<L>, f: u64) {
     var a: u64 = get(p, f, 6)
     if ((get(p, a, 5) & F_SAFE_PTR) == 0 || (get(p, a, 5) & F_UNSAFE) != 0 || get(p, get(p, a, 6), 4) != NONE) {
         return                                 // pas sous @safety, ou admise (@unsafe, @trusted)
     }
-    if (sf_raw(p, m, f, get(p, f, 5), get(p, f, 1), 1)) {
+    if (sf_raw(p, l, f, get(p, f, 5), get(p, f, 1), 1)) {
         var sm: u64 = mark(p)
         put_str(p, "@safety(ptr) : une opération sur pointeur hors de unsafe, son avertissement (unsafes.py) : pas encore (")
         put_ref(p, get(p, f, 2))
+        put_str(p, ", l. ")
+        put_number(p, SF_LINE)
+        put_byte(p, ' ')
+        put_expr(p, SF_BAD)
         put_byte(p, ')')
         var st: slice<u8> = text_of(p, since(p, sm))
         unsupported(st)
@@ -24185,7 +24301,6 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     kinds_collect(p, &hs, body)
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
-    safety_check(p, m, f)                       // unsafes.warnings : avant views.fold (sema, puis l'abaissement)
     set(p, f, 5, body)
     m[0].x[0].sraw[j] = 0                       // la suite après inline.py (prepare_views)
 }
@@ -35802,6 +35917,9 @@ fn af_expr(p: ptr<P>, a: ptr<AF>, e: u64, address: u64) -> u64 {
         }
     }
     var rr: u64 = child_roles(kd)
+    if (rr == NONE && (kd == N_MODE || kd == N_LABEL || kd == N_GOTO)) {
+        return e                               // @overflow(check), un label : rien dedans
+    }
     if (rr == NONE) {
         a[0].bad = 1                           // refusée si atteinte (poison why=10)
         return e
@@ -36314,6 +36432,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
+    safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
     slices_all(&p, &ld)                        // slices.rewrite : chaque slice<T> en (s_ptr, s_len)
