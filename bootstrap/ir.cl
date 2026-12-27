@@ -588,7 +588,7 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
         unsupported("une variable qui porte le nom d'une globale")   // un tableau : son pointeur, ou caché
     }
     if (c[0].nv == MAXV) {
-        unsupported("plus de 64 variables")
+        refuse_in(c, "plus de 64 variables", NONE)
     }
     c[0].vname[c[0].nv] = name
     c[0].vreg[c[0].nv] = NONE
@@ -626,7 +626,7 @@ fn add_alias(c: ptr<C>, name: u64, rc: u64, param: u64) {
         }
     }
     if (c[0].nv == MAXV) {
-        unsupported("plus de 64 variables")
+        refuse_in(c, "plus de 64 variables", NONE)
     }
     c[0].vname[c[0].nv] = name
     c[0].vreg[c[0].nv] = rc & 0xFF
@@ -656,7 +656,7 @@ fn add_global_var(c: ptr<C>, g: u64) {
         return
     }
     if (c[0].nv == MAXV) {
-        unsupported("plus de 64 variables")
+        refuse_in(c, "plus de 64 variables", NONE)
     }
     var v: u64 = c[0].nv
     c[0].vname[v] = get(p, g, 2)
@@ -11543,7 +11543,7 @@ fn place_memory(c: ptr<C>) {
             continue
         }
         if (c[0].vreg[v] == NONE && c[0].vparam[v] == 1 && (c[0].abi[v] & STK_ARG) != 0) {
-            refuse_in(c, "un paramètre de pile laissé en mémoire (où l'appelant l'a mis)", c[0].vname[v])
+            continue                           // en mémoire : là où l'appelant l'a mis (entry_offset, plus bas)
         }
         if (c[0].vreg[v] == NONE) {
             c[0].slot[v] = end                 // dans l'ordre des déclarations
@@ -11589,7 +11589,17 @@ fn place_memory(c: ptr<C>) {
             c[0].lat[a] = 0 - (c[0].lat[a] + (c[0].lesz[a]) * c[0].lcount[a])
         }
     }
+    var pushed_n: u64 = 0
+    for (var k: u64 = 0; k < 6; k += 1) {
+        if ((c[0].saved & (1 << callee_reg(k))) != 0) {
+            pushed_n += 1
+        }
+    }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == NONE && stk_param(c, v)) {   // exprs : spills[name] = entry_offset(name)
+            c[0].slot[v] = (c[0].abi[v] & 0xFFFFFFFF) + 8 * pushed_n + c[0].frame
+            continue
+        }
         if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
             c[0].slot[v] += c[0].outgoing
         }

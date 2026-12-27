@@ -204,7 +204,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     &s[t[i]] with its index loaded first, a view of a global array folded by views.fold and then
     views.globals_at, in that order, &h[0].nodes the address of a struct held by value; stack_args.cl:
     the 7th integer argument and beyond on the stack (x86-64: stored at [rsp + 8k] before the call,
-    loaded after the callee's prologue, stack_args in the IR; aarch64: eight registers); loop_expects.cl:
+    loaded after the callee's prologue or left in the caller's slot, stack_args in the IR; aarch64:
+    eight registers); loop_expects.cl:
     a loop's @expect kept when slices.rewrite or the inliner copy it."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
