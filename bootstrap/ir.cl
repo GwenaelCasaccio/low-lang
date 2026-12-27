@@ -30008,7 +30008,7 @@ fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
         if (kd == N_FLOAT) {
             var ft: slice<u8> = text_of(p, get(p, e, 2))
             if (!float_text_short(ft)) {
-                unsupported("un littéral flottant de plus de 15 chiffres (son repr le plus court : pas encore)")
+                unsupported("un littéral flottant qui n'est peut-être pas le repr le plus court (plus de 15 chiffres)")
             }
             bits = f64_bits_of(ft)
         } else {
@@ -30103,8 +30103,8 @@ fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
 }
 
 // le texte d'un littéral est le repr de Python s'il a au plus 15 chiffres significatifs (deux décimaux
-// distincts de 15 chiffres donnent deux f64 distincts) ; au-delà (0.10000000000000001 : repr 0.1),
-// le repr le plus court n'est pas calculé : refusé
+// distincts de 15 chiffres donnent deux f64 distincts) ; à 16 ou 17, s'il est le plus court et seul
+// de sa longueur (float_shortest) ; au-delà (0.10000000000000001 : repr 0.1) : refusé
 fn float_text_short(s: slice<u8>) -> bool {
     var n: u64 = 0                             // du premier au dernier chiffre non nul
     var last: u64 = 0
@@ -30123,7 +30123,105 @@ fn float_text_short(s: slice<u8>) -> bool {
             }
         }
     }
-    return last <= 15
+    if (last <= 15) {
+        return 1
+    }
+    if (last > 17) {
+        return 0
+    }
+    return float_shortest(s)
+}
+
+// le f64 positif normal `bits` comparé exactement à d × 10^k : 0 plus petit, 1 égal, 2 plus grand
+// (m × 2^q contre d × 10^k, chacun multiplié par ce qui manque à l'autre)
+fn f64_cmp_dec(bits: u64, d: u64, k: i64) -> u64 {
+    var l: [u64; 48]
+    var r: [u64; 48]
+    var m: u64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    var q: i64 = i64((bits >> 52) & 0x7FF) - 1075
+    l[0] = m & 0xFFFFFFFF
+    l[1] = m >> 32
+    var ln: u64 = 2
+    r[0] = d & 0xFFFFFFFF
+    r[1] = d >> 32
+    var rn: u64 = 2
+    if (r[1] == 0) {
+        rn = 1
+    }
+    if (q >= 0) {
+        ln = big_shl(&l[0], ln, u64(q))
+    } else {
+        rn = big_shl(&r[0], rn, u64(0 - q))
+    }
+    if (k >= 0) {
+        for (var j: i64 = 0; j < k; j += 1) {
+            rn = big_mul(&r[0], rn, 10)
+        }
+    } else {
+        for (var j2: i64 = 0; j2 < 0 - k; j2 += 1) {
+            ln = big_mul(&l[0], ln, 10)
+        }
+    }
+    return big_cmp(&l[0], ln, &r[0], rn)
+}
+
+// d × 10^e, 16 ou 17 chiffres : le repr de Python (le plus court qui redonne le f64, à longueur égale
+// le plus proche) si aucun décimal d'un chiffre de moins ne redonne ce f64 (il suffit de d / 10 et
+// d / 10 + 1 : un autre serait plus loin, l'intervalle qui arrondit vers ce f64 est convexe) et si le
+// f64 est strictement à moins d'une demi-unité du dernier chiffre de d (alors d est le plus proche)
+fn float_shortest(s: slice<u8>) -> bool {
+    var d: u64 = 0
+    var e: i64 = 0
+    var point: u64 = 0
+    var k: u64 = 0
+    while (k < s.len && s[k] != 'e' && s[k] != 'E') {
+        if (s[k] == '.') {
+            point = 1
+        } else if (s[k] >= '0' && s[k] <= '9') {
+            d = d * 10 + u64(s[k]) - 48
+            if (point == 1) {
+                e -= 1
+            }
+        }
+        k += 1
+    }
+    if (k < s.len) {
+        k += 1
+        var eneg: u64 = 0
+        if (k < s.len && (s[k] == '-' || s[k] == '+')) {
+            if (s[k] == '-') {
+                eneg = 1
+            }
+            k += 1
+        }
+        var x: i64 = 0
+        while (k < s.len) {
+            if (s[k] < '0' || s[k] > '9' || x > 10000) {
+                return 0
+            }
+            x = x * 10 + i64(s[k]) - 48
+            k += 1
+        }
+        if (eneg == 1) {
+            x = 0 - x
+        }
+        e += x
+    }
+    while (d != 0 && d % 10 == 0) {
+        d = d / 10
+        e += 1
+    }
+    if (e > 290 || e < -300) {                 // près de l'infini ou des sous-normaux : f64_of refuserait un voisin
+        return 0
+    }
+    var bits: u64 = f64_of(d, u64(e), 0)
+    if (f64_of(d / 10, u64(e + 1), 0) == bits || f64_of(d / 10 + 1, u64(e + 1), 0) == bits) {
+        return 0
+    }
+    if (f64_cmp_dec(bits, d * 10 + 5, e - 1) != 0 || f64_cmp_dec(bits, d * 10 - 5, e - 1) != 2) {
+        return 0
+    }
+    return 1
 }
 
 // --- les bits d'un littéral flottant (float(texte), struct.pack) ---------------------------------
