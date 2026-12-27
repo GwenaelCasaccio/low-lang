@@ -8736,8 +8736,11 @@ fn union_field(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
 fn field_size(p: ptr<P>, kind: u64) -> u64 {
     var b: u64 = int_bits(p, kind)
     if (b == 0) {
+        b = float_bits(p, kind)                // f32, f64 : 4, 8 octets
+    }
+    if (b == 0) {
         var fm: u64 = mark(p)
-        put_str(p, "un champ de struct hors des entiers et des pointeurs (")
+        put_str(p, "un champ de struct hors des entiers, des flottants et des pointeurs (")
         put_ref(p, kind)
         put_byte(p, ')')
         var ft: slice<u8> = text_of(p, since(p, fm))
@@ -13655,7 +13658,7 @@ fn convert_int(c: ptr<C>, kt: u64, arg: u64, t: u64) {
     var w: u64 = c[0].w32
     var at: u64 = c[0].cvt_at
     var ft: u64 = f_type(c, arg)
-    if (ft == NONE && is_kind(p, arg, N_FLOAT)) {
+    if (ft == NONE && f_literal(p, arg)) {
         ft = 64                                // i16(1.5) : le littéral f64, lu dans .rodata
     }
     if (at == 0 && ft != 0 && ft != NONE) {
@@ -13711,6 +13714,15 @@ fn f_kind_word(p: ptr<P>, bits: u64) -> u64 {
 }
 
 // une feuille flottante hors d'une conversion vers un entier que convert_int sait faire
+// un calcul fait de littéraux flottants seuls (1.5 * 3.25) : un f64, comme le littéral
+fn f_literal(p: ptr<P>, e: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_FLOAT) {
+        return 1
+    }
+    return kd == N_BINOP && f_literal(p, get(p, e, 4)) && f_literal(p, get(p, e, 5))
+}
+
 fn f_hidden(c: ptr<C>, e: u64) -> bool {
     var p: ptr<P> = c[0].p
     if (e == NIL || e == NONE) {
@@ -13719,7 +13731,7 @@ fn f_hidden(c: ptr<C>, e: u64) -> bool {
     var kd: u64 = get(p, e, 0)
     if (kd == N_CONVERT && int_bits(p, get(p, e, 2)) != 0) {
         var ft: u64 = f_type(c, get(p, e, 4))
-        if (ft == NONE && is_kind(p, get(p, e, 4), N_FLOAT)) {
+        if (ft == NONE && f_literal(p, get(p, e, 4))) {
             ft = 64
         }
         if (ft != 0 && ft != NONE && f_ok(c, get(p, e, 4), ft)) {
@@ -13755,7 +13767,7 @@ fn x_indexed(c: ptr<C>, e: u64) -> u64 {
         var arg: u64 = get(p, e, 4)
         var at: u64 = get(p, e, 3)
         var aft: u64 = f_type(c, arg)
-        if (aft == NONE && is_kind(p, arg, N_FLOAT)) {
+        if (aft == NONE && f_literal(p, arg)) {
             aft = 64                           // un littéral : un f64
         }
         if (aft != 0 && aft != NONE) {         // un flottant : indexé par gen_vec (convert_int)
@@ -13853,6 +13865,9 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
         }
         if (c[0].whole == 1 && (struct_named(p, elem) != NONE || af_field(p, elem))) {
             return elem                        // &p[i].f d'une struct par valeur : son adresse seule
+        }
+        if (c[0].fidx == 1 && float_bits(p, elem) != 0) {
+            return elem                        // p[i].x flottant (une instruction flottante)
         }
     } else if (c[0].whole == 1 && struct_named(p, elem) != NONE) {
         stride[0] = struct_size(p, struct_named(p, elem))
@@ -16630,14 +16645,30 @@ fn f_type(c: ptr<C>, e: u64) -> u64 {
         return c[0].vflt[get(p, e, 2)]
     }
     if (kd == N_INDEX) {
-        if (get(p, e, 3) != NONE || arr_index(c, get(p, e, 2)) != NONE) {
+        if (arr_index(c, get(p, e, 2)) != NONE || is_view(p, e) || is_gview(p, e)) {
             return 0
         }
         var bv: u64 = vindex(c, get(p, e, 2))
         if (bv == NONE || c[0].valias[bv] != 0) {
             return 0
         }
-        return float_bits(p, ptr_elem(p, c[0].vkind[bv]))
+        var fe: u64 = ptr_elem(p, c[0].vkind[bv])
+        if (get(p, e, 3) != NONE) {            // p[i].x d'une ptr<S> : le type du champ
+            var fst: u64 = NONE
+            if (fe != NONE) {
+                fst = struct_named(p, fe)
+            }
+            if (fst == NONE || get(p, fst, 3) == 1 || af_inside_at(p, get(p, e, 3)) != NONE) {
+                return 0
+            }
+            var foff: u64 = 0
+            var fk: u64 = field_of(p, fst, get(p, e, 3), &foff)
+            if (fk == NONE) {
+                return 0
+            }
+            return float_bits(p, fk)
+        }
+        return float_bits(p, fe)
     }
     if (kd == N_CONVERT) {
         return float_bits(p, get(p, e, 2))
