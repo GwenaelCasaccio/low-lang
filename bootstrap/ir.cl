@@ -2185,6 +2185,24 @@ fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
         }
         return
     }
+    if (kd == N_BINOP && op_is(p, e, "select")) {   // select(c != 0, x, y), c un bool : cmp c, 0
+        var st: u64 = get(p, e, 4)
+        if (is_kind(p, st, N_BINOP) && is_cmp(p, st) && (bl_name(p, names, get(p, st, 4)) || bl_name(p, names, get(p, st, 5)))) {
+            var sop: slice<u8> = text_of(p, get(p, st, 2))
+            var sother: u64 = get(p, st, 5)
+            if (bl_name(p, names, sother)) {
+                sother = get(p, st, 4)
+            }
+            if (!(word_is(sop, "==") || word_is(sop, "!=")) || !bl_unit(p, sother)) {
+                unsupported("un bool comparé à autre chose que 0 ou 1")
+            }
+        } else {
+            bl_none(p, l, names, st)
+        }
+        bl_none(p, l, names, get(p, get(p, e, 5), 4))
+        bl_none(p, l, names, get(p, get(p, e, 5), 5))
+        return
+    }
     if (kd == N_BINOP || kd == N_BOOLOP) {
         bl_none(p, l, names, get(p, e, 4))
         bl_none(p, l, names, get(p, e, 5))
@@ -8319,6 +8337,9 @@ fn needs_stmt(p: ptr<P>, h: ptr<H>, e: u64) -> bool {
     if (kd == N_FNCALL || kd == N_CHAINED || (is_div(p, e) && float_bits(p, kind_of(p, h, e)) == 0)) {
         return 1
     }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
+        return 1
+    }
     if (kd == N_BINOP) {
         return needs_stmt(p, h, get(p, e, 4)) || needs_stmt(p, h, get(p, e, 5))
     }
@@ -9102,6 +9123,9 @@ fn kind_of(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
         }
         return ptr_elem(p, kind_of_name(p, h, get(p, e, 2)))
     }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
+        return kind_of(p, h, get(p, e, 5))     // Kinds.of : le test, une comparaison, n'a pas de type
+    }
     if (kd == N_BINOP) {
         var a: u64 = kind_of(p, h, get(p, e, 4))
         var b: u64 = kind_of(p, h, get(p, e, 5))
@@ -9156,6 +9180,89 @@ fn temp_decl(p: ptr<P>, line: u64, name: u64, kind: u64, init: u64) -> u64 {
     return node(p, N_VARDECL, line, name, kind, init, 0, 0)
 }
 
+// select(c, x, y) (conditions._Hoister.select) : sur des variables et des constantes, le reste
+// calculé avant ; entre entiers ou pointeurs seulement (les flottants, les vecteurs : pas encore)
+fn hs_select(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
+    var pk: u64 = get(p, e, 5)
+    var test: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, NONE, pre)
+    var lanes: u64 = NONE
+    for (var k: u64 = 4; k < 6 && lanes == NONE; k += 1) {
+        var xk: u64 = get(p, pk, k)
+        if (!is_kind(p, xk, N_IMM) && !is_kind(p, xk, N_FLOAT)) {
+            lanes = kind_of_field(p, h, xk)
+        }
+    }
+    if (lanes == NONE) {
+        lanes = kind
+    }
+    if (lanes == NONE || (int_bits(p, lanes) == 0 && ptr_elem(p, lanes) == NONE)) {
+        unsupported("select entre autre chose que des entiers ou des pointeurs (vblendv, fcsel : pas encore)")
+    }
+    if (!is_kind(p, test, N_BINOP) || !is_cmp(p, test)) {
+        unsupported("select sur autre chose qu'une comparaison")
+    }
+    for (var k: u64 = 4; k < 6; k += 1) {
+        var sk: u64 = get(p, test, k)
+        if (!is_kind(p, sk, N_IMM) && !is_kind(p, sk, N_FLOAT)) {
+            var known: u64 = kind_of_field(p, h, sk)
+            if (known != NONE && float_bits(p, known) != 0) {
+                unsupported("select sur une comparaison de flottants (pas encore)")
+            }
+        }
+    }
+    if (is_kind(p, get(p, test, 4), N_IMM) && is_kind(p, get(p, test, 5), N_IMM)) {
+        var held0: u64 = hoisted_name(p, h, get(p, test, 4), word_ref(p, "u64"), NONE, line, pre)
+        test = node(p, N_BINOP, get(p, test, 1), get(p, test, 2), get(p, test, 3), held0, get(p, test, 5), get(p, test, 6))
+    }
+    test = bool_compared(p, h, test, word_ref(p, "bool"), line, pre)
+    for (var k: u64 = 4; k < 6; k += 1) {
+        var sk2: u64 = get(p, test, k)
+        var kk: u64 = kind_of_field(p, h, sk2)
+        if (kk != NONE && float_bits(p, kk) != 0) {
+            unsupported("select sur une comparaison de flottants (pas encore)")
+        }
+    }
+    var sides: [u64; 2]
+    for (var k: u64 = 0; k < 2; k += 1) {
+        var x: u64 = get(p, test, 4 + k)
+        var keep: u64 = 0
+        if (is_kind(p, x, N_NAME) || (is_kind(p, x, N_IMM) && fits32(p, x))) {
+            keep = 1
+        }
+        if (keep == 1) {
+            sides[k] = x
+        } else {
+            var xk2: u64 = kind_of_field(p, h, x)
+            if (xk2 == NONE) {
+                xk2 = word_ref(p, "u64")
+            }
+            sides[k] = hoisted_name(p, h, x, xk2, NONE, line, pre)
+        }
+    }
+    test = node(p, N_BINOP, get(p, test, 1), get(p, test, 2), get(p, test, 3), sides[0], sides[1], get(p, test, 6))
+    var held: u64 = kind_of_field(p, h, get(p, pk, 4))
+    if (held == NONE) {
+        held = kind_of_field(p, h, get(p, pk, 5))
+    }
+    if (held == NONE) {
+        held = kind
+    }
+    held = wider(p, held, kind)
+    if (held == NONE) {
+        held = kind
+    }
+    var vals: [u64; 2]
+    vals[0] = hoist_expr(p, h, get(p, pk, 4), line, 0, held, pre)
+    vals[1] = hoist_expr(p, h, get(p, pk, 5), line, 0, held, pre)
+    for (var k: u64 = 0; k < 2; k += 1) {
+        if (!is_kind(p, vals[k], N_NAME) && !is_kind(p, vals[k], N_IMM)) {
+            vals[k] = hoisted_name(p, h, vals[k], held, held, line, pre)
+        }
+    }
+    var pick: u64 = node(p, N_BINOP, get(p, pk, 1), get(p, pk, 2), get(p, pk, 3), vals[0], vals[1], get(p, pk, 6))
+    return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), test, pick, get(p, e, 6))
+}
+
 // e avec chaque appel qui n'en est pas le tout (top) calculé avant dans une variable, ceux de
 // l'intérieur d'abord, de gauche à droite (calls) ; pre reçoit les déclarations. Rend des nœuds
 // neufs : une condition de while sert au if et à la boucle.
@@ -9168,6 +9275,25 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
             return call
         }
         return hoisted_name(p, h, call, word_ref(p, "u64"), NONE, line, pre)
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
+        var pk: u64 = get(p, e, 5)
+        var two: u64 = 0                       // deux constantes : le type où elles sont voulues
+        if ((is_kind(p, get(p, pk, 4), N_IMM) || is_kind(p, get(p, pk, 4), N_FLOAT)) && (is_kind(p, get(p, pk, 5), N_IMM) || is_kind(p, get(p, pk, 5), N_FLOAT))) {
+            two = 1
+        }
+        var skind: u64 = want
+        if (two == 0 || want == NONE) {
+            skind = wider(p, kind_of(p, h, pk), want)
+            if (skind == NONE) {
+                skind = word_ref(p, "u64")
+            }
+        }
+        var chosen: u64 = hs_select(p, h, e, skind, line, pre)
+        if (top == 1) {
+            return chosen
+        }
+        return hoisted_name(p, h, chosen, skind, NONE, line, pre)
     }
     if (kd == N_BINOP) {
         var l: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, want, pre)
@@ -9434,6 +9560,9 @@ fn split(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u
         var b: u64 = div_operand(p, h, get(p, e, 5), kind, line, pre)
         var div: u64 = node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), a, b, get(p, e, 6))
         return hoisted_name(p, h, div, kind, NONE, line, pre)
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
+        return hoisted_name(p, h, hs_select(p, h, e, kind, line, pre), kind, NONE, line, pre)
     }
     if (kd == N_BINOP) {
         var l: u64 = split(p, h, get(p, e, 4), kind, line, pre)
@@ -12301,6 +12430,16 @@ fn put_side(p: ptr<P>, e: u64, outer: slice<u8>, right: u64) {
 
 fn put_expr(p: ptr<P>, e: u64) {
     var kd: u64 = get(p, e, 0)
+    if (kd == N_BINOP && op_is(p, e, "select") && is_kind(p, get(p, e, 5), N_BINOP)) {
+        put_str(p, "select(")                  // str(BinOp) : select(c, x, y)
+        put_expr(p, get(p, e, 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, get(p, e, 5), 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, get(p, e, 5), 5))
+        put_byte(p, ')')
+        return
+    }
     if (kd == N_FLOAT) {                       // repr(float)
         put_ref(p, get(p, e, 2))
         return
@@ -13198,6 +13337,10 @@ fn x_canonical(c: ptr<C>, e: u64, ty: u64) -> bool {
     }
     if (kd == N_BINOP && is_cmp(p, e)) {
         return 1                               // 0 ou 1
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {   // l'une des deux, entière
+        var pk: u64 = get(p, e, 5)
+        return x_canonical(c, get(p, pk, 4), ty) && x_canonical(c, get(p, pk, 5), ty)
     }
     if (kd == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^")) && bl_kind(p, ty)) {
         return 1                               // de deux bool : un bool
@@ -14104,6 +14247,10 @@ fn x_check(c: ptr<C>, e: u64, ty: u64) {
         if (int_bits(p, get(p, e, 2)) > int_bits(p, ty)) {
             unsupported("une valeur plus large que sa destination, sans conversion")
         }
+    } else if (kd == N_BINOP && op_is(p, e, "select")) {   // check_compare_int, puis les deux valeurs
+        x_check_compare(c, get(p, e, 4))
+        x_check(c, get(p, get(p, e, 5), 4), ty)
+        x_check(c, get(p, get(p, e, 5), 5), ty)
     } else if (kd == N_BINOP && is_cmp(p, e)) {
         x_check_compare(c, e)
     } else if (kd == N_BINOP) {
@@ -14124,6 +14271,10 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     var kd: u64 = get(p, e, 0)
     if (kd == N_BINOP && is_cmp(p, e)) {
         x_setcc(c, e, t)
+        return
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
+        int_choose(c, e, t)
         return
     }
     if (kd == N_BINOP) {
@@ -14512,6 +14663,127 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
         return
     }
     int_apply(c, get(p, e, 2), t, rhs)
+}
+
+// le suffixe de cmov/set d'une comparaison qui tient (SETCC), ou qui ne tient pas (KEEP)
+fn cc_of(op: slice<u8>, sgn: u64, fails: u64) -> slice<u8> {
+    if (word_is(op, "==")) {
+        if (fails == 1) {
+            return "ne"
+        }
+        return "e"
+    }
+    if (word_is(op, "!=")) {
+        if (fails == 1) {
+            return "e"
+        }
+        return "ne"
+    }
+    var k: u64 = 0                             // <, <=, >, >= ; la négation : >=, >, <=, <
+    if (word_is(op, "<=")) {
+        k = 1
+    } else if (word_is(op, ">")) {
+        k = 2
+    } else if (word_is(op, ">=")) {
+        k = 3
+    }
+    if (fails == 1) {
+        k = 3 - k
+    }
+    if (sgn == 1) {
+        if (k == 0) {
+            return "l"
+        } else if (k == 1) {
+            return "le"
+        } else if (k == 2) {
+            return "g"
+        }
+        return "ge"
+    }
+    if (k == 0) {
+        return "b"
+    } else if (k == 1) {
+        return "be"
+    } else if (k == 2) {
+        return "a"
+    }
+    return "ae"
+}
+
+// t = select(a op b, x, y) (exprs.int_choose) : cmp a, b ; mov t, y ; cmov<cc> t, x. t déjà x, ou x
+// une constante : la condition contraire et l'autre valeur (cmov ne prend pas d'immédiat)
+fn int_choose(c: ptr<C>, e: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var cond: u64 = get(p, e, 4)
+    var pick: u64 = get(p, e, 5)
+    var lhs: u64 = get(p, cond, 4)
+    var rhs: u64 = get(p, cond, 5)
+    var op: slice<u8> = text_of(p, get(p, cond, 2))
+    if (is_kind(p, lhs, N_IMM)) {
+        lhs = get(p, cond, 5)
+        rhs = get(p, cond, 4)
+        if (word_is(op, "<")) {
+            op = ">"
+        } else if (word_is(op, "<=")) {
+            op = ">="
+        } else if (word_is(op, ">")) {
+            op = "<"
+        } else if (word_is(op, ">=")) {
+            op = "<="
+        }
+    }
+    var a: u64 = operand(c, lhs)
+    var b: u64 = operand(c, rhs)
+    var x: u64 = operand(c, get(p, pick, 4))
+    var y: u64 = operand(c, get(p, pick, 5))
+    var base: u64 = y
+    var src: u64 = x
+    var fails: u64 = 0
+    var x_in: u64 = 0
+    if (is_kind(p, x, O_REG) && get(p, x, 2) == t) {
+        x_in = 1
+    }
+    var y_in: u64 = 0
+    if (is_kind(p, y, O_REG) && get(p, y, 2) == t) {
+        y_in = 1
+    }
+    if (x_in == 1 || (is_kind(p, x, O_IMM) && y_in == 0)) {
+        base = x
+        src = y
+        fails = 1
+    }
+    var cc: slice<u8> = cc_of(op, c[0].xcmps, fails)
+    var t1: u64 = NONE
+    var t2: u64 = NONE
+    if (is_kind(p, a, O_MEM) && is_kind(p, b, O_MEM)) {   // deux variables en mémoire : cmp en prend une
+        t1 = temp(c)
+        raw2(c, "mov", reg_op(p, t1, 64), a)
+        a = reg_op(p, t1, 64)
+    }
+    if (is_kind(p, src, O_IMM)) {
+        t2 = temp(c)
+        raw2(c, "mov", reg_op(p, t2, 64), src)
+        src = reg_op(p, t2, 64)
+    }
+    if (is_kind(p, a, O_MEM) && is_kind(p, b, O_IMM)) {
+        a = copy_node(p, a)
+        set(p, a, 4, 1)                        // qword
+    }
+    raw2(c, "cmp", a, b)
+    if (!is_kind(p, base, O_REG) || get(p, base, 2) != t) {
+        raw2(c, "mov", reg_op(p, t, 64), base)
+    }
+    var mm: u64 = mark(p)
+    put_str(p, "cmov")
+    put_str(p, cc)
+    var mn: slice<u8> = text_of(p, since(p, mm))
+    raw2(c, mn, reg_op(p, t, 64), src)
+    if (t1 != NONE) {
+        release(c, t1)
+    }
+    if (t2 != NONE) {
+        release(c, t2)
+    }
 }
 
 // exprs.int_select : t = min(a, b) / max(a, b) sans branche : mov, cmp, cmov ; une constante
@@ -29016,6 +29288,23 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         a_emit2(c, "cset", reg_op(p, rc, 32), a_lab(c, since(p, cm)))
         return a_val(rc, dest)
     }
+    if (get(p, e, 0) == N_BINOP && op_is(p, e, "select")) {   // les deux valeurs, cmp, csel
+        var spk: u64 = get(p, e, 5)
+        var sx: u64 = a_value(c, get(p, spk, 4), t0, NONE)
+        var sy: u64 = a_value(c, get(p, spk, 5), t0, NONE)
+        var scnd: u64 = get(p, e, 4)
+        cmp_simple(c, scnd)
+        var ssg: u64 = a_compare(c, scnd)
+        a_release(c, sx)
+        a_release(c, sy)
+        var rsel: u64 = a_dest(c, dest)
+        var sop: slice<u8> = text_of(p, get(p, scnd, 2))
+        var scc: slice<u8> = a_cc(sop, ssg, 0)
+        var sm: u64 = mark(p)
+        put_str(p, scc[2..scc.len])
+        a_emit4(c, "csel", a_reg(c, rsel), a_reg(c, sx & 0xFFFF), a_reg(c, sy & 0xFFFF), a_lab(c, since(p, sm)))
+        return a_val(rsel, dest)
+    }
     if (get(p, e, 0) == N_ADDROF) {            // adrp pour sa page, add de :lo12:nom
         var ra: u64 = a_dest(c, dest)
         a_emit2(c, "adrp", a_reg(c, ra), a_lab(c, get(p, e, 2)))
@@ -29820,6 +30109,9 @@ fn a_type(c: ptr<C>, e: u64) -> u64 {
             return NONE
         }
         return get(p, f, 3)
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {   // aarch64.type_of : le type des deux valeurs
+        return a_type(c, get(p, e, 5))
     }
     if (kd == N_BINOP) {
         var a: u64 = a_type(c, get(p, e, 4))
