@@ -339,6 +339,9 @@ struct C {
     regional: [u64; 9]      // ... là où il le faut : le k-ième refusé là où plus de k temporaires
     nregional: u64
     calls: Vec<u64>         // (position, fonction appelée) de chaque appel
+    ccalls: Vec<u64>        // x86-64 : (position, fonction, instruction) des appels d'un bloc @cold (live.cold_calls)
+    colddepth: u64          // visit : la profondeur des blocs @cold autour de l'instruction
+    csaves: u64             // _cold_saves : N_PAIR (instruction, liste N_PAIR (variable, registre, déplacement))
     divs: Vec<u64>          // les positions des divisions (rax et rdx y sont pris) ; d'un cas : bit 62, rax seul
     turns: Vec<u64>         // (position, comptes) des rotations par une variable (rcx y compte)
     calling: u64            // 1 : la fonction appelle (les variables vivantes à un appel le traversent)
@@ -8149,7 +8152,14 @@ fn visit(c: ptr<C>, head: u64) {
         grow(c, at)
         var kd: u64 = get(p, k, 0)
         var call: u64 = call_of(p, k)
-        if (call != NIL) {                     // sema : live.calls, live.callees
+        if (call != NIL && c[0].colddepth > 0 && c[0].m[0].a64 == 0) {   // live.cold_calls (x86-64)
+            vec_push_or_exit(u64, &c[0].ccalls, &p[0].heap, at)
+            vec_push_or_exit(u64, &c[0].ccalls, &p[0].heap, fn_index(c[0].m, p, get(p, call, 2)))
+            vec_push_or_exit(u64, &c[0].ccalls, &p[0].heap, k)
+            if (il_mode(p, call) == 3) {
+                c[0].tails += 1
+            }
+        } else if (call != NIL) {              // sema : live.calls, live.callees
             vec_push_or_exit(u64, &c[0].calls, &p[0].heap, at)
             vec_push_or_exit(u64, &c[0].calls, &p[0].heap, fn_index(c[0].m, p, get(p, call, 2)))
             if (il_mode(p, call) == 3) {
@@ -8241,7 +8251,13 @@ fn visit(c: ptr<C>, head: u64) {
         } else if (kd == N_IF) {
             touch(c, at, reads(c, get(p, k, 4)), 0)
             c[0].npos += 1
+            var isc: u64 = 0
+            if (get(p, k, 3) == 1) {
+                isc = 1
+            }
+            c[0].colddepth += isc
             visit(c, get(p, k, 5))
+            c[0].colddepth -= isc
             visit(c, get(p, k, 6))
         } else if (kd == N_MATCH) {             // comme un if à plusieurs branches
             touch(c, at, reads(c, get(p, k, 4)), 0)
@@ -9948,6 +9964,170 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: u64, poo
     }
 }
 
+// 1 : le nom du registre a avant celui de b (sorted : par le texte, "r10" < "r8" < "rax")
+fn reg_name_less(a: u64, b: u64) -> bool {
+    var x: slice<u8> = reg64(a)
+    var y: slice<u8> = reg64(b)
+    var n: u64 = x.len
+    if (y.len < n) {
+        n = y.len
+    }
+    for (var i: u64 = 0; i < n; i += 1) {
+        if (x[i] != y[i]) {
+            return x[i] < y[i]
+        }
+    }
+    return x.len < y.len
+}
+
+// exprs._cold_saves : pour chaque appel d'un bloc @cold, les variables vivantes avant et après dans
+// un registre qu'il écrit, sauf celle qu'il affecte ; leurs cases après end (8 octets chacune, les
+// mêmes pour tous les appels) ; rend la fin
+fn cold_saves(c: ptr<C>, end0: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var ccl: slice<u64> = vec_slice(u64, &c[0].ccalls)
+    c[0].csaves = NIL
+    if (ccl.len == 0) {
+        return end0
+    }
+    if (c[0].nolive == 1) {
+        unsupported("un appel dans un bloc @cold sans durées de vie (goto, étiquettes)")
+    }
+    var base: u64 = (end0 + 7) / 8 * 8
+    var most: u64 = end0
+    for (var j: u64 = 0; j < ccl.len; j += 3) {
+        var at: u64 = ccl[j]
+        var st: u64 = ccl[j + 2]
+        var writes: u64 = call_writes(c, ccl[j + 1])
+        var assigned: u64 = 0
+        if (get(p, st, 0) == N_VARDECL) {
+            assigned = 1 << vindex(c, get(p, st, 2))
+        } else if (get(p, st, 0) == N_ASSIGN) {
+            assigned = reads(c, get(p, st, 4))
+        }
+        var across: u64 = vget(&c[0].came, at) & vget(&c[0].goes, at)
+        var vs: [u64; 64]
+        var nvs: u64 = 0
+        for (var v: u64 = 0; v < c[0].nv; v += 1) {
+            var r: u64 = c[0].vreg[v]
+            if (r == NONE || r >= NREG || c[0].vglob[v] != NONE) {
+                continue
+            }
+            if ((writes & (1 << r)) != 0 && (across & (1 << v)) != 0 && (assigned & (1 << v)) == 0) {
+                var at2: u64 = nvs                 // trié par le nom du registre
+                while (at2 > 0 && reg_name_less(r, c[0].vreg[vs[at2 - 1]])) {
+                    vs[at2] = vs[at2 - 1]
+                    at2 -= 1
+                }
+                vs[at2] = v
+                nvs += 1
+            }
+        }
+        if (nvs == 0) {
+            continue
+        }
+        var list: u64 = NIL
+        var off: u64 = base
+        for (var i: u64 = 0; i < nvs; i += 1) {
+            list = append(p, list, node(p, N_PAIR, 0, vs[i], c[0].vreg[vs[i]], off, 0, 0))
+            off += 8
+        }
+        if (off > most) {
+            most = off
+        }
+        c[0].csaves = node(p, N_PAIR, 0, st, list, c[0].csaves, 0, 0)
+    }
+    return most
+}
+
+// sema._cold_save : autour d'un appel d'un bloc @cold, ses variables gardées dans le cadre
+fn cold_save_code(c: ptr<C>, st: u64, restore: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var q: u64 = c[0].csaves
+    while (q != NIL && get(p, q, 2) != st) {
+        q = get(p, q, 4)
+    }
+    if (q == NIL) {
+        return NIL
+    }
+    if (c[0].frame == 0) {
+        unsupported("des sauvegardes @cold sans cadre")
+    }
+    var out: u64 = NIL
+    var e: u64 = get(p, q, 3)
+    while (e != NIL) {
+        var v: u64 = get(p, e, 2)
+        var r: u64 = get(p, e, 3)
+        var disp: u64 = get(p, e, 4)
+        var slot: u64 = mem_op(p, R_SP, NONE, 1, disp, 1)    // qword
+        var regop: u64 = reg_op(p, r, 64)
+        var tm: u64 = mark(p)
+        if (restore == 1) {
+            put_str(p, "mov ")
+            put_ref(p, c[0].vname[v])
+            put_str(p, ", [rsp + ")
+            put_number(p, disp)
+            put_byte(p, ']')
+        } else {
+            put_str(p, "mov [rsp + ")
+            put_number(p, disp)
+            put_str(p, "], ")
+            put_ref(p, c[0].vname[v])
+        }
+        var text: u64 = since(p, tm)
+        var rn: slice<u8> = reg64(r)
+        var om: u64 = mark(p)
+        put_str(p, "@cold : ")
+        if (restore == 1) {
+            put_str(p, "rendu à '")
+            put_ref(p, c[0].vname[v])
+            put_str(p, "' après l'appel")
+        } else {
+            put_byte(p, '\'')
+            put_ref(p, c[0].vname[v])
+            put_str(p, "' gardé dans le cadre pendant l'appel")
+        }
+        put_str(p, " (il vit dans ")
+        put_str(p, rn)
+        put_str(p, ", que l'appel écrit)")
+        var origin: u64 = since(p, om)
+        var ops: u64 = NIL
+        if (restore == 1) {
+            set(p, regop, 7, slot)
+            ops = regop
+        } else {
+            set(p, slot, 7, regop)
+            ops = slot
+        }
+        out = append(p, out, node(p, I_INSTR, get(p, st, 1), word_ref(p, "mov"), text, ops, origin, P_NONE))
+        e = get(p, e, 7)
+    }
+    return out
+}
+
+// les registres d'argument et de résultat parmi ceux que l'appel froid sauvegarde (sema : fn.lent)
+fn cold_lend(c: ptr<C>, st: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var q: u64 = c[0].csaves
+    while (q != NIL && get(p, q, 2) != st) {
+        q = get(p, q, 4)
+    }
+    if (q == NIL) {
+        return 0
+    }
+    var abi: u64 = (1 << R_DI) | (1 << R_SI) | (1 << R_DX) | (1 << R_CX) | (1 << 8) | (1 << 9) | (1 << R_AX)
+    var out: u64 = 0
+    var e: u64 = get(p, q, 3)
+    while (e != NIL) {
+        var r: u64 = get(p, e, 3)
+        if ((abi & (1 << r)) != 0) {
+            out = out | (1 << r)
+        }
+        e = get(p, e, 7)
+    }
+    return out & (c[0].lent ^ 0xFFFFFFFFFFFFFFFF)
+}
+
 // les variables sans registre : en mémoire, dans l'ordre des déclarations ; un cadre si besoin
 fn place_memory(c: ptr<C>) {
     var end: u64 = 0
@@ -9973,6 +10153,7 @@ fn place_memory(c: ptr<C>) {
         c[0].lat[a] = end
         end += asz
     }
+    end = cold_saves(c, end)                   // _cold_saves : après les tableaux, partagées par les appels froids
     // au-delà de la red zone, des variables en mémoire et un appel (syscall compris), ou des appels
     // typés : un cadre, rsp aligné sur 16 aux appels (exprs.allocate : frame)
     // (callees(f) : tout appel, return tail compris)
@@ -12811,8 +12992,8 @@ fn last_jumps(p: ptr<P>, head: u64) -> bool {
 // @branch, @cold d'un if : le profil (taken, pattern) d'une comparaison simple, rien d'autre
 fn branch_checked(c: ptr<C>, st: u64, cond: u64) {
     var p: ptr<P> = c[0].p
-    if (get(p, st, 3) == 1 && cold_calls_in(p, get(p, st, 5), 1)) {
-        unsupported("un appel dans un bloc @cold (cold_saves : pas encore)")
+    if (get(p, st, 3) == 1 && c[0].m[0].a64 == 0 && cold_odd(p, get(p, st, 5))) {
+        unsupported("un appel d'une autre forme dans un bloc @cold (une instruction écrite, un spawn, un appel dans une expression)")
     }
     if (loop_expects(p, st) != NIL) {
         unsupported("un @branch avec des contrats")
@@ -12847,6 +13028,57 @@ fn cold_calls_in(p: ptr<P>, e: u64, chain: u64) -> bool {
         }
         if (chain == 0) {
             return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// x86-64 : un appel qui n'est pas celui de son instruction (call_of), une instruction écrite, un
+// spawn, une opération atomique dans un bloc @cold
+fn cold_odd(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        var own: u64 = 0
+        if (call_of(p, k) != NIL) {
+            own = 1
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            if (cold_calls_in(p, get(p, k, 4), 0) || cold_odd(p, get(p, k, 5)) || cold_odd(p, get(p, k, 6))) {
+                return 1
+            }
+        } else if (kd == N_MATCH) {
+            if (cold_calls_in(p, get(p, k, 4), 0)) {
+                return 1
+            }
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (cold_odd(p, get(p, am, 5))) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        } else if (own == 1) {
+            var call: u64 = call_of(p, k)
+            var a: u64 = get(p, call, 4)
+            while (a != NIL) {
+                if (cold_calls_in(p, a, 0)) {
+                    return 1
+                }
+                a = get(p, a, 7)
+            }
+            if (kd == N_ASSIGN && cold_calls_in(p, get(p, k, 4), 0)) {
+                return 1
+            }
+        } else {
+            var nx: u64 = get(p, k, 7)
+            set(p, k, 7, NIL)
+            var bad: bool = cold_calls_in(p, k, 0)
+            set(p, k, 7, nx)
+            if (bad) {
+                return 1
+            }
         }
         k = get(p, k, 7)
     }
@@ -15023,6 +15255,13 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         c[0].returned = reads(c, get(p, k, 4))
     }
     var got: u64 = NIL
+    var csave: u64 = NIL                       // un appel d'un bloc @cold : ses sauvegardes autour
+    var lend: u64 = 0
+    if (c[0].csaves != NIL && c[0].m[0].a64 == 0) {
+        csave = cold_save_code(c, k, 0)
+        lend = cold_lend(c, k)
+        c[0].lent = c[0].lent | lend
+    }
     if (kd == N_INSTR) {
         got = x_instr(c, k)
     } else if (kd == N_VARDECL && c[0].raw == 1) {
@@ -15108,6 +15347,11 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         got = NIL                              // overflow(wrap) { } : le mode par défaut, aucune instruction
     } else {
         got = lower_break(c, k)
+    }
+    if (csave != NIL) {
+        c[0].lent = c[0].lent & (lend ^ 0xFFFFFFFFFFFFFFFF)
+        got = append(p, csave, got)
+        got = append(p, got, cold_save_code(c, k, 1))
     }
     if (kd == N_LOOP) {
         tag(p, got, P_LOOP)
@@ -19828,6 +20072,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].whole = 0
     c[0].coldb = NIL
     c[0].coldn = NIL
+    c[0].csaves = NIL
+    c[0].colddepth = 0
+    vec_init(u64, &c[0].ccalls)
     c[0].warned = 0
     c[0].warned_cs = 0
     c[0].pushed = 0
@@ -19913,6 +20160,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     globals_used(c, body)
     vec_init(u64, &c[0].calls)
+    vec_init(u64, &c[0].ccalls)
+    c[0].colddepth = 0
+    c[0].csaves = NIL
     c[0].tails = 0
     c[0].atail = 0
     vec_init(u64, &c[0].divs)
@@ -19949,7 +20199,16 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         }
         c[0].clobbered = c[0].clobbered | call_writes(c, cl[j + 1])
     }
-    if (cl.len / 2 > c[0].tails) {             // strict : un appel qui n'est pas un return tail
+    var ccl: slice<u64> = vec_slice(u64, &c[0].ccalls)   // les appels froids : strict, clobbered aussi
+    for (var j: u64 = 0; j < ccl.len; j += 3) {
+        if (ccl[j + 1] != c[0].m[0].sysg) {
+            plain += 1
+        } else {
+            c[0].kernel = 1
+        }
+        c[0].clobbered = c[0].clobbered | call_writes(c, ccl[j + 1])
+    }
+    if (cl.len / 2 + ccl.len / 3 > c[0].tails) {   // strict : un appel qui n'est pas un return tail
         c[0].calling = 1
     }
     if (plain > c[0].tails) {

@@ -8665,7 +8665,9 @@ struct en argument d'un autre appel, une union en mémoire : la fonction est ref
 `@same_as(ref)` est vérifié comme `sema.check_same_as` (mêmes types de paramètres, même résultat),
 `@align_loops(N)` donne `loop_align=N` sur x86-64.
 `@cold if` saute quand la condition est vraie vers son bloc, placé après le code de la fonction
-(`cold=[...]`) ; un appel dans un bloc froid (les sauvegardes autour, `cold_saves`) est refusé.
+(`cold=[...]`). Sur x86-64, un appel dans un bloc froid ne compte pas pour les registres : les
+variables vivantes qu'il écrirait sont gardées dans le cadre autour de lui (`exprs._cold_saves`) ;
+sur aarch64, c'est un appel comme un autre.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
