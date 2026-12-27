@@ -443,6 +443,26 @@ fn max_outgoing(c: ptr<C>, g: u64, have: u64) -> u64 {
     return have
 }
 
+// les registres de deux résultats (exprs.result_registers) : 2 rax, rdx ; 3 xmm0, rax ; 4 rax, xmm0 ;
+// 5 xmm0, xmm1 ; 0 sinon
+fn res_code(p: ptr<P>, ret: u64) -> u64 {
+    if (ret == NONE || ret_count(p, ret) != 2) {
+        return 0
+    }
+    var f0: u64 = float_bits(p, ret_kind_at(p, ret, 0))
+    var f1: u64 = float_bits(p, ret_kind_at(p, ret, 1))
+    if (f0 == 0 && f1 == 0) {
+        return 2
+    }
+    if (f0 != 0 && f1 == 0) {
+        return 3
+    }
+    if (f0 == 0) {
+        return 4
+    }
+    return 5
+}
+
 // les registres qu'un appel à g écrit : les siens, rax, ses arguments (sema : call_writes)
 fn call_writes(c: ptr<C>, g: u64) -> u64 {
     if (g == c[0].m[0].sysg) {                 // le noyau garde tout sauf rax, rcx, r11 ; ses registres
@@ -452,8 +472,10 @@ fn call_writes(c: ptr<C>, g: u64) -> u64 {
     if (c[0].m[0].a64 == 0) {
         out = out | (1 << XR)                  // RETURN_REGS : rax et zmm0
     }
-    if (g < c[0].m[0].n && ret_count(c[0].p, get(c[0].p, c[0].m[0].fnode[g], 3)) == 2) {
+    if (g < c[0].m[0].n && res_code(c[0].p, get(c[0].p, c[0].m[0].fnode[g], 3)) == 2) {
         out = out | (1 << R_DX)                // results_of : rax, rdx
+    } else if (g < c[0].m[0].n && res_code(c[0].p, get(c[0].p, c[0].m[0].fnode[g], 3)) == 5) {
+        out = out | (1 << (XR + 1))            // xmm0, xmm1
     }
     for (var k: u64 = 0; k < c[0].m[0].nparams[g]; k += 1) {
         var r: u64 = arg_place(c[0].p, c[0].m, g, k)
@@ -11150,17 +11172,40 @@ fn pair_hints(c: ptr<C>, head: u64) {
 
 // exprs._parallel_moves, vers des registres : dest <- src tous à la fois ; une destination source d'un
 // autre attend ; un échange, xchg. dests[k] : le registre, NONE pour une case (ops[k] : son opérande)
-fn x_parallel(c: ptr<C>, n: u64, dests: ptr<u64>, mops: ptr<u64>, srcs: ptr<u64>) {
+// une copie de x_parallel : mov, ou vmovapd / vmovsd d'un flottant (fk : 32, 64 ; 0 un entier)
+fn x_pmove(c: ptr<C>, d: u64, mop: u64, s: u64, fk: u64) {
+    var p: ptr<P> = c[0].p
+    if (fk == 0) {
+        if (d == NONE) {
+            emit2(c, "mov", mop, reg_op(p, s, 64))
+        } else {
+            emit2(c, "mov", reg_op(p, d, 64), reg_op(p, s, 64))
+        }
+        return
+    }
+    var was: u64 = c[0].fkind
+    c[0].fkind = fk
+    if (d == NONE) {
+        emit2(c, f_mov_mem(c), mop, reg_op(p, s, 128))
+    } else {
+        f_mov(c, d, s)
+    }
+    c[0].fkind = was
+}
+
+fn x_parallel(c: ptr<C>, n: u64, dests: ptr<u64>, mops: ptr<u64>, srcs: ptr<u64>, fks: ptr<u64>) {
     var p: ptr<P> = c[0].p
     var pd: [u64; 4]
     var ps: [u64; 4]
+    var pk: [u64; 4]
     var np: u64 = 0
     for (var k: u64 = 0; k < n; k += 1) {
         if (dests[k] == NONE) {
-            emit2(c, "mov", mops[k], reg_op(p, srcs[k], 64))
+            x_pmove(c, NONE, mops[k], srcs[k], fks[k])
         } else if (dests[k] != srcs[k]) {
             pd[np] = dests[k]
             ps[np] = srcs[k]
+            pk[np] = fks[k]
             np += 1
         }
     }
@@ -11178,19 +11223,28 @@ fn x_parallel(c: ptr<C>, n: u64, dests: ptr<u64>, mops: ptr<u64>, srcs: ptr<u64>
             }
         }
         if (ready != NONE) {
-            emit2(c, "mov", reg_op(p, pd[ready], 64), reg_op(p, ps[ready], 64))
+            x_pmove(c, pd[ready], NIL, ps[ready], pk[ready])
             for (var j: u64 = ready; j + 1 < np; j += 1) {
                 pd[j] = pd[j + 1]
                 ps[j] = ps[j + 1]
+                pk[j] = pk[j + 1]
             }
             np -= 1
         } else {
             var held: u64 = pd[0]              // un échange
             var moved: u64 = ps[0]
-            emit2(c, "xchg", reg_op(p, held, 64), reg_op(p, moved, 64))
+            if (pk[0] == 0) {
+                emit2(c, "xchg", reg_op(p, held, 64), reg_op(p, moved, 64))
+            } else {                           // un flottant : par un temporaire
+                var ft: u64 = ftemp(c)
+                x_pmove(c, ft, NIL, held, pk[0])
+                x_pmove(c, held, NIL, moved, pk[0])
+                moved = ft
+            }
             for (var j: u64 = 0; j + 1 < np; j += 1) {
                 pd[j] = pd[j + 1]
                 ps[j] = ps[j + 1]
+                pk[j] = pk[j + 1]
             }
             np -= 1
             var keep: u64 = 0
@@ -11201,11 +11255,24 @@ fn x_parallel(c: ptr<C>, n: u64, dests: ptr<u64>, mops: ptr<u64>, srcs: ptr<u64>
                 if (pd[j] != ps[j]) {
                     pd[keep] = pd[j]
                     ps[keep] = ps[j]
+                    pk[keep] = pk[j]
                     keep += 1
                 }
             }
             np = keep
         }
+    }
+}
+
+// rax, rdx, xmm0, xmm1 : le nom d'un registre de résultat
+fn x_result_text(p: ptr<P>, r: u64) {
+    if (r == R_AX) {
+        put_str(p, "rax")
+    } else if (r == R_DX) {
+        put_str(p, "rdx")
+    } else {
+        put_str(p, "xmm")
+        put_number(p, r - XR)
     }
 }
 
@@ -11226,7 +11293,10 @@ fn x_receive(c: ptr<C>, st: u64, call: u64, target: u64, got: u64) -> u64 {
     var dests: [u64; 2]
     var mops: [u64; 2]
     var srcs: [u64; 2]
+    var fks: [u64; 2]
     var it: u64 = items
+    var ni: u64 = 0
+    var nf: u64 = 0
     for (var k: u64 = 0; k < nk; k += 1) {
         if (!is_kind(p, it, N_NAME)) {
             unsupported("a, b = f(x) hors des variables (une erreur pour exprs)")
@@ -11236,11 +11306,21 @@ fn x_receive(c: ptr<C>, st: u64, call: u64, target: u64, got: u64) -> u64 {
         if (!same_text(p, c[0].vkind[v], kt)) {
             unsupported("a, b = f(x) : une variable d'un autre type que son résultat (une erreur pour exprs)")
         }
-        srcs[k] = R_AX
-        if (k == 1) {
-            srcs[k] = R_DX
+        fks[k] = float_bits(p, kt)
+        if (fks[k] != 0) {                     // xmm0, xmm1 : comptés à part
+            srcs[k] = XR + nf
+            nf += 1
+        } else {
+            srcs[k] = R_AX
+            if (ni == 1) {
+                srcs[k] = R_DX
+            }
+            ni += 1
         }
-        if (c[0].slot[v] != NONE) {
+        if (fks[k] != 0 && c[0].vreg[v] == NONE) {
+            dests[k] = NONE
+            mops[k] = f_slot_op(c, v)
+        } else if (c[0].slot[v] != NONE && fks[k] == 0) {
             dests[k] = NONE
             mops[k] = slot_op(c, v)
         } else {
@@ -11261,16 +11341,12 @@ fn x_receive(c: ptr<C>, st: u64, call: u64, target: u64, got: u64) -> u64 {
         }
         put_ref(p, get(p, it, 2))
         put_str(p, " <- ")
-        if (k == 0) {
-            put_str(p, "rax")
-        } else {
-            put_str(p, "rdx")
-        }
+        x_result_text(p, srcs[k])
         it = get(p, it, 7)
     }
     put_str(p, "]")
     c[0].origin = since(p, mk)
-    x_parallel(c, nk, &dests[0], &mops[0], &srcs[0])
+    x_parallel(c, nk, &dests[0], &mops[0], &srcs[0], &fks[0])
     return c[0].out
 }
 
@@ -11283,12 +11359,33 @@ fn x_return_values(c: ptr<C>, values: u64) {
     if (count(p, items) != c[0].nrets) {
         unsupported("return (...) d'un autre nombre de valeurs (une erreur pour exprs)")
     }
-    var busy: u64 = ((1 << R_AX) | (1 << R_DX)) & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
-    c[0].temps = c[0].temps | busy             // les temporaires évitent rax, rdx
     var dests: [u64; 2]
     var mops: [u64; 2]
     var srcs: [u64; 2]
     var tmps: [u64; 2]
+    var fks: [u64; 2]
+    var ni: u64 = 0
+    var nf: u64 = 0
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {   // rax, rdx / xmm0, xmm1 : comptés à part
+        fks[k] = float_bits(p, ret_kind_at(p, ret, k))
+        if (fks[k] != 0) {
+            dests[k] = XR + nf
+            nf += 1
+        } else {
+            dests[k] = R_AX
+            if (ni == 1) {
+                dests[k] = R_DX
+            }
+            ni += 1
+        }
+        mops[k] = NIL
+    }
+    var busy: u64 = 0
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+        busy = busy | (1 << dests[k])
+    }
+    busy = busy & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
+    c[0].temps = c[0].temps | busy             // les temporaires évitent les registres des résultats
     var nt: u64 = 0
     var base: u64 = c[0].origin
     c[0].nmem = 0
@@ -11296,6 +11393,25 @@ fn x_return_values(c: ptr<C>, values: u64) {
     for (var k: u64 = 0; k < c[0].nrets; k += 1) {
         if (get(p, it, 0) == N_FNCALL) {
             unsupported("un appel dans return (...) (une erreur pour exprs)")
+        }
+        if (fks[k] != 0) {                     // un flottant : son registre, ou calculé dans un temporaire
+            c[0].fkind = fks[k]
+            if (!f_ok(c, it, fks[k])) {
+                unsupported("return (...) : un flottant d'une autre forme")
+            }
+            var fready: u64 = f_indexed(c, it)
+            if (is_kind(p, fready, N_NAME) && vindex(c, get(p, fready, 2)) != NONE && c[0].vreg[vindex(c, get(p, fready, 2))] != NONE) {
+                srcs[k] = c[0].vreg[vindex(c, get(p, fready, 2))]
+            } else {
+                var ftr: u64 = ftemp(c)
+                tmps[nt] = ftr
+                nt += 1
+                gen_f(c, fready, ftr)
+                srcs[k] = ftr
+            }
+            release_index_temps(c)
+            it = get(p, it, 7)
+            continue
         }
         c[0].xty = ret_kind_at(p, ret, k)
         x_check(c, it, c[0].xty)
@@ -11312,24 +11428,38 @@ fn x_return_values(c: ptr<C>, values: u64) {
             srcs[k] = tr
         }
         release_index_temps(c)
-        dests[k] = R_AX
-        if (k == 1) {
-            dests[k] = R_DX
-        }
-        mops[k] = NIL
         it = get(p, it, 7)
     }
     var mk: u64 = mark(p)
     put_ref(p, base)
-    if (c[0].nrets == 2) {
-        put_str(p, "  [résultats dans rax, rdx]")
-    } else {
-        put_str(p, "  [résultats dans rax]")
+    put_str(p, "  [résultats dans ")
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+        if (k > 0) {
+            put_str(p, ", ")
+        }
+        x_result_text(p, dests[k])
     }
+    put_str(p, "]")
     c[0].origin = since(p, mk)
     c[0].temps = c[0].temps & (busy ^ 0xFFFFFFFFFFFFFFFF)
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {   // xmm0 se montre lui-même, pas comme une variable
+        if (fks[k] != 0) {
+            var fo: u64 = c[0].owner[dests[k]]
+            var mine: u64 = 0
+            var jt: u64 = items
+            while (jt != NIL) {
+                if (is_kind(p, jt, N_NAME) && fo != NONE && fo != SELF && vindex(c, get(p, jt, 2)) == fo) {
+                    mine = 1
+                }
+                jt = get(p, jt, 7)
+            }
+            if (mine == 0) {
+                c[0].owner[dests[k]] = SELF
+            }
+        }
+    }
     if (c[0].short == 0) {
-        x_parallel(c, c[0].nrets, &dests[0], &mops[0], &srcs[0])
+        x_parallel(c, c[0].nrets, &dests[0], &mops[0], &srcs[0], &fks[0])
     }
     for (var j: u64 = 0; j < nt; j += 1) {
         release(c, tmps[j])
@@ -19098,12 +19228,16 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
             emit2(c, "xor", reg_op(p, R_AX, 32), reg_op(p, R_AX, 32))
         }
         var cmn: u64 = word_ref(p, "call")
+        var rcode: u64 = 0                     // avant mark : ret_kind_at écrit des textes
+        if (g < m[0].n) {
+            rcode = res_code(p, get(p, m[0].fnode[g], 3))
+        }
         var mk: u64 = mark(p)
         put_str(p, "call ")
         put_ref(p, get(p, call, 2))
         var lab: u64 = node(p, O_LABEL, 0, get(p, call, 2), 0, 0, 0, 0)
-        if (g < m[0].n && ret_count(p, get(p, m[0].fnode[g], 3)) == 2) {
-            set(p, lab, 5, 2)                  // results=["rax" "rdx"]
+        if (rcode != 0) {
+            set(p, lab, 5, rcode)              // results=["rax" "rdx"], ["xmm0" "rax"]...
         }
         if (g >= m[0].n && g != m[0].cloneg) {   // cl_clone3 : du programme, pas de la libc (x86)
             set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
@@ -19470,6 +19604,8 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         fl = 1
     } else if (c[0].floats == 1 && kd == N_RETURN && c[0].fret != 0) {
         fl = 2
+    } else if (c[0].floats == 1 && kd == N_RETURN && c[0].nrets > 0) {
+        fl = 0                                 // return (x, n) : x_return_values
     } else if (c[0].floats == 1 && (kd == N_VARDECL || kd == N_RETURN) && get(p, k, 4) != NIL && f_bool_cmp(c, get(p, k, 4))) {
         fl = 0                                 // var b: bool = x < y : float_setcc
     } else if (c[0].floats == 1 && kd == N_ASSIGN && f_bool_cmp(c, get(p, k, 5)) && !f_mentions(c, get(p, k, 4))) {
@@ -19565,13 +19701,14 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         got = lower_call(c, k, get(p, k, 4), NONE)
     } else if (kd == N_RETURN) {
         focus_once(c, get(p, k, 4))
-        if (c[0].has_ret == 1 || c[0].nrets > 0) {   // le registre du résultat se montre lui-même
+        var rcode: u64 = res_code(p, get(p, c[0].f, 3))   // 3, 4 : un entier ; 5 : deux flottants
+        if (c[0].has_ret == 1 || (c[0].nrets > 0 && rcode != 5)) {   // le registre du résultat se montre lui-même
             var o: u64 = c[0].owner[R_AX]
             if (o == NONE || o == SELF || !vs_has(&c[0].retv[0], o)) {
                 c[0].owner[R_AX] = SELF
             }
         }
-        if (c[0].nrets > 1) {                  // rax, rdx
+        if (c[0].nrets > 1 && rcode == 2) {    // rax, rdx
             var o2: u64 = c[0].owner[R_DX]
             if (o2 == NONE || o2 == SELF || !vs_has(&c[0].retv[0], o2)) {
                 c[0].owner[R_DX] = SELF
@@ -21369,6 +21506,14 @@ fn reads_reg(p: ptr<P>, n: u64, r: u64) -> bool {
     if (mnemonic_is(p, n, "movsx") || mnemonic_is(p, n, "movsxd")) {
         dest_read = 0
     }
+    var mnt: slice<u8> = text_of(p, get(p, n, 2))
+    var sem: u64 = isa_sem(mnt)                // folds._register_reads : dest_read, ou pas écrite
+    if (sem != NONE) {
+        dest_read = 0
+        if ((sem & 2) != 0 || (sem & 1) == 0) {
+            dest_read = 1
+        }
+    }
     var o: u64 = get(p, n, 4)
     var at: u64 = 0
     while (o != NIL) {
@@ -21619,6 +21764,12 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
         }
         if (get(p, o, 5) == 2) {
             write_str(w, " results=[\"rax\" \"rdx\"]")
+        } else if (get(p, o, 5) == 3) {
+            write_str(w, " results=[\"xmm0\" \"rax\"]")
+        } else if (get(p, o, 5) == 4) {
+            write_str(w, " results=[\"rax\" \"xmm0\"]")
+        } else if (get(p, o, 5) == 5) {
+            write_str(w, " results=[\"xmm0\" \"xmm1\"]")
         }
     } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_FS) {
         write_str(w, "(MemOp nil nil size=\"qword\" segment=\"fs\"")
@@ -24670,6 +24821,8 @@ fn raw_track(c: ptr<C>, head: u64) {
                 c[0].defined = c[0].defined | 1 | (1 << 16)
                 if (first != NIL && get(p, first, 0) == O_LABEL && get(p, first, 5) == 2) {
                     c[0].defined = c[0].defined | (1 << R_DX)   // -> (u64, u64) : rdx aussi
+                } else if (first != NIL && get(p, first, 0) == O_LABEL && get(p, first, 5) == 5) {
+                    c[0].defined = c[0].defined | (1 << 17)     // -> (f64, f64) : xmm1 aussi
                 }
             }
             if (mnemonic_is(p, k, "push") && first != NIL && get(p, first, 0) == O_REG) {
@@ -24978,8 +25131,13 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             unsupported("plus de deux résultats (une erreur pour exprs.result_registers)")
         }
         for (var rk: u64 = 0; rk < c[0].nrets; rk += 1) {
-            if (int_bits(p, ret_kind_at(p, ret, rk)) == 0) {
-                unsupported("un résultat qui n'est pas un entier")
+            var rkt: u64 = ret_kind_at(p, ret, rk)
+            if (float_bits(p, rkt) != 0) {
+                if (m[0].a64 == 0) {
+                    c[0].floats = 1            // -> (f64, u64) : xmm0, rax
+                }
+            } else if (int_bits(p, rkt) == 0) {
+                unsupported("un résultat qui n'est ni un entier ni un flottant")
             }
         }
     } else if (ret != NONE) {
@@ -32934,6 +33092,15 @@ fn a_int_res(c: ptr<C>) -> u64 {
     if (c[0].fret != 0) {
         return 0
     }
+    if (c[0].nrets > 0) {                      // -> (f64, u64) : x0 seul (_result_registers)
+        var ints: u64 = 0
+        for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+            if (float_bits(c[0].p, ret_kind_at(c[0].p, get(c[0].p, c[0].f, 3), k)) == 0) {
+                ints += 1
+            }
+        }
+        return ints
+    }
     return a_nres(c)
 }
 
@@ -32956,10 +33123,18 @@ fn a_return_values(c: ptr<C>, values: u64) {
     if (count(p, it) != c[0].nrets) {
         unsupported("return (...) d'un autre nombre de valeurs")
     }
-    for (var k: u64 = 0; k < c[0].nrets; k += 1) {
+    var ni: u64 = 0
+    var nf: u64 = 0
+    for (var k: u64 = 0; k < c[0].nrets; k += 1) {   // x0, x1... / d0, d1... comptés à part
         var kt: u64 = ret_kind_at(p, ret, k)
-        a_value(c, it, kt, AR + k)
-        a_narrowed(c, AR + k, kt, it)
+        if (float_bits(p, kt) != 0) {
+            a_value(c, it, kt, AQ + nf)
+            nf += 1
+        } else {
+            a_value(c, it, kt, AR + ni)
+            a_narrowed(c, AR + ni, kt, it)
+            ni += 1
+        }
         it = get(p, it, 7)
     }
 }
@@ -32995,14 +33170,40 @@ fn a_receive(c: ptr<C>, target: u64, call: u64) {
     }
     a_call(c, call)
     var held: [u64; 2]
-    for (var k: u64 = 0; k < nk; k += 1) {
-        held[k] = a_temp(c)
-        a_emit2(c, "mov", a_reg(c, held[k]), a_reg(c, AR + k))
+    var ni: u64 = 0
+    var nf: u64 = 0
+    for (var k: u64 = 0; k < nk; k += 1) {     // hors de x0 / d0 d'abord : en ranger un peut les demander
+        var hk: u64 = float_bits(p, ret_kind_at(p, ret, k))
+        if (hk != 0) {
+            held[k] = a_ftemp(c)
+            a_emit2(c, "fmov", reg_op(p, held[k], hk + 1), reg_op(p, AQ + nf, hk + 1))
+            nf += 1
+        } else {
+            held[k] = a_temp(c)
+            a_emit2(c, "mov", a_reg(c, held[k]), a_reg(c, AR + ni))
+            ni += 1
+        }
     }
     it = items
     for (var k: u64 = 0; k < nk; k += 1) {
         var v: u64 = vindex(c, get(p, it, 2))
         var home: u64 = c[0].vreg[v]
+        var fk: u64 = c[0].vflt[v]
+        if (fk != 0) {                         // store : fmov d31, d16, ou str d16 dans sa case
+            if (home != NONE) {
+                if (home != held[k]) {
+                    a_emit2(c, "fmov", reg_op(p, home, fk + 1), reg_op(p, held[k], fk + 1))
+                }
+            } else {
+                var fr: u64 = a_ftemp(c)
+                a_emit2(c, "fmov", reg_op(p, fr, fk + 1), reg_op(p, held[k], fk + 1))
+                a_emit2(c, "str", reg_op(p, fr, fk + 1), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+                a_release(c, fr | A_T)
+            }
+            a_release(c, held[k] | A_T)
+            it = get(p, it, 7)
+            continue
+        }
         if (home != NONE) {
             if (home != held[k]) {
                 a_emit2(c, "mov", a_reg(c, home), a_reg(c, held[k]))
