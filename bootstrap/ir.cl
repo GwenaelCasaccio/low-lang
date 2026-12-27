@@ -11753,14 +11753,6 @@ fn needs_free(c: ptr<C>, v: u64) -> u64 {
 // registre, encore avec les paramètres hors de leurs registres d'arrivée ; la moins coûteuse
 fn allocate_all(c: ptr<C>) {
     allocate(c, 0)
-    if (c[0].floats == 1) {                    // la reprise free_params déplace aussi les flottants : pas encore
-        for (var v: u64 = 0; v < c[0].nv; v += 1) {
-            if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
-                unsupported("des flottants et une variable en mémoire")
-            }
-        }
-        return
-    }
     var most: u64 = 0
     var spilled: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -11949,7 +11941,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     if (color(c, &order[0], n, kept, &holders[0], &pool[0], NPOOL) != 0) {
         place_failed(c, &order[0], n, kept, &holders[0], &pool[0])
     }
-    f_allocate(c)                              // la classe vecteur
+    f_allocate(c, free_params)                 // la classe vecteur
     place_memory(c)
 }
 
@@ -12201,7 +12193,11 @@ fn place_memory(c: ptr<C>) {
         if (c[0].vreg[v] == NONE && c[0].vparam[v] == 1 && (c[0].abi[v] & STK_ARG) != 0) {
             continue                           // en mémoire : là où l'appelant l'a mis (entry_offset, plus bas)
         }
-        if (c[0].vreg[v] == NONE) {
+        if (c[0].vreg[v] == NONE && c[0].vflt[v] != 0) {
+            end = (end + 15) / 16 * 16         // un flottant : t.bits // 8 = 16, alignée sur sa taille
+            c[0].slot[v] = end
+            end += 16
+        } else if (c[0].vreg[v] == NONE) {
             c[0].slot[v] = end                 // dans l'ordre des déclarations
             end += 8
         } else if (!in_pool(c[0].vreg[v])) {
@@ -12259,7 +12255,9 @@ fn place_memory(c: ptr<C>) {
         if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
             c[0].slot[v] += c[0].outgoing
         }
-        if (c[0].slot[v] != NONE && c[0].frame == 0) {
+        if (c[0].slot[v] != NONE && c[0].frame == 0 && c[0].vflt[v] != 0) {
+            c[0].slot[v] = 0 - (c[0].slot[v] + 16)
+        } else if (c[0].slot[v] != NONE && c[0].frame == 0) {
             c[0].slot[v] = 0 - (c[0].slot[v] + 8)   // [rsp - 8], [rsp - 16]...
         }
         if (c[0].vglob[v] != NONE) {
@@ -16715,6 +16713,13 @@ fn f_indexed(c: ptr<C>, e: u64) -> u64 {
         f_const(c, e)
         return e
     }
+    if (kd == N_NAME) {                        // en mémoire : sa case (sema._Fn.unspill)
+        var sv: u64 = vindex(c, get(p, e, 2))
+        if (sv != NONE && c[0].vreg[sv] == NONE && c[0].slot[sv] != NONE && c[0].vflt[sv] != 0) {
+            return node(p, I_SLOT, 0, sv, c[0].slot[sv], 0, 0, 0)
+        }
+        return e
+    }
     if (kd == N_BINOP) {
         var l: u64 = f_indexed(c, get(p, e, 4))
         var r: u64 = f_indexed(c, get(p, e, 5))
@@ -16724,12 +16729,34 @@ fn f_indexed(c: ptr<C>, e: u64) -> u64 {
 }
 
 fn f_is_mem(p: ptr<P>, e: u64) -> bool {
-    return is_kind(p, e, I_MEM) || is_kind(p, e, N_FLOAT)
+    return is_kind(p, e, I_MEM) || is_kind(p, e, N_FLOAT) || is_kind(p, e, I_SLOT)
+}
+
+// une variable flottante tenue dans un registre (pas en mémoire)
+fn f_in_reg(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (!is_kind(p, e, N_NAME)) {
+        return 0
+    }
+    var v: u64 = vindex(c, get(p, e, 2))
+    return v != NONE && c[0].vreg[v] != NONE
+}
+
+// la case d'un flottant en mémoire : qword [rsp + d] (f64), dword (f32)
+fn f_slot_op(c: ptr<C>, v: u64) -> u64 {
+    var o: u64 = slot_op(c, v)
+    if (c[0].vflt[v] == 32) {
+        set(c[0].p, o, 4, 3)
+    }
+    return o
 }
 
 fn f_operand(c: ptr<C>, e: u64) -> u64 {
     if (is_kind(c[0].p, e, N_FLOAT)) {
         return f_const(c, e)
+    }
+    if (is_kind(c[0].p, e, I_SLOT)) {
+        return f_slot_op(c, get(c[0].p, e, 2))
     }
     return operand(c, e)
 }
@@ -16739,6 +16766,9 @@ fn f_reads(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
     if (kd == N_NAME) {
+        if (!f_in_reg(c, e)) {
+            return 0
+        }
         return 1 << reg_of(c, e)
     }
     if (kd == N_BINOP) {
@@ -16818,7 +16848,7 @@ fn gen_f(c: ptr<C>, e: u64, t: u64) {
         if (r != t) {
             f_mov(c, t, r)
         }
-    } else if (kd == I_MEM || kd == N_FLOAT) {
+    } else if (kd == I_MEM || kd == N_FLOAT || kd == I_SLOT) {
         var mm: slice<u8> = f_mov_mem(c)
         emit2(c, mm, reg_op(p, t, 128), f_operand(c, e))
     } else if (kd == N_CONVERT) {               // convert_float : vxorps (casse la dépendance), vcvtsi2sd
@@ -16984,16 +17014,16 @@ fn lower_fassign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
     if (o.len > 0) {
         e = node(p, N_BINOP, 0, op, 0, tg, val, 0)
     }
-    if (is_kind(p, target, N_NAME)) {
+    if (f_in_reg(c, target)) {
         gen_f(c, e, reg_of(c, target))
-    } else {                                   // store : vmovsd [p + i*8], x
+    } else {                                   // store : vmovsd [p + i*8], x ; une variable en mémoire : sa case
         var mm: slice<u8> = f_mov_mem(c)
         if (o.len == 0 && is_kind(p, val, N_NAME)) {
-            emit2(c, mm, operand(c, tg), reg_op(p, reg_of(c, val), 128))
+            emit2(c, mm, f_operand(c, tg), reg_op(p, reg_of(c, val), 128))
         } else {
             var tmp: u64 = ftemp(c)
             gen_f(c, e, tmp)
-            emit2(c, mm, operand(c, tg), reg_op(p, tmp, 128))
+            emit2(c, mm, f_operand(c, tg), reg_op(p, tmp, 128))
             release(c, tmp)
         }
     }
@@ -17071,6 +17101,25 @@ fn lower_freturn(c: ptr<C>, st: u64) -> u64 {
 }
 
 // le texte d'un côté d'une comparaison flottante : son nom, ou le registre qui le tient
+// qword [rsp + 16], dword [rsp - 16] : la case d'un flottant en mémoire, comme str(s.Mem)
+fn f_slot_text(c: ptr<C>, v: u64) {
+    var p: ptr<P> = c[0].p
+    if (c[0].vflt[v] == 32) {
+        put_str(p, "dword [rsp")
+    } else {
+        put_str(p, "qword [rsp")
+    }
+    var d: u64 = c[0].slot[v]
+    if ((d >> 63) == 1) {
+        put_str(p, " - ")
+        put_number(p, 0 - d)
+    } else if (d != 0) {
+        put_str(p, " + ")
+        put_number(p, d)
+    }
+    put_byte(p, ']')
+}
+
 fn f_side_text(c: ptr<C>, side: u64, r: u64) {
     var p: ptr<P> = c[0].p
     if (r != NONE) {
@@ -17142,12 +17191,32 @@ fn f_cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64) -> u64 {
         }
     }
     var out: u64 = c[0].out
+    var la: u64 = NONE                         // sema.compare : le premier côté en mémoire, chargé
+    if (ar == NONE && !f_in_reg(c, a)) {
+        la = ftemp(c)
+        ar = la
+        var lmn: slice<u8> = f_mov_mem(c)
+        var lm: u64 = mark(p)
+        put_str(p, lmn)
+        put_str(p, " xmm")
+        put_number(p, la - XR)
+        put_str(p, ", ")
+        f_slot_text(c, vindex(c, get(p, a, 2)))
+        var ltext: u64 = since(p, lm)
+        var lops: u64 = reg_op(p, la, 128)
+        set(p, lops, 7, f_slot_op(c, vindex(c, get(p, a, 2))))
+        out = append(p, out, node(p, I_INSTR, get(p, e, 1), word_ref(p, lmn), ltext, lops, NONE, P_NONE))
+    }
     var ra: u64 = ar
     if (ra == NONE) {
         ra = reg_of(c, a)
     }
+    var bmem: u64 = 0                          // le second en mémoire : lu sur place
+    if (br == NONE && !f_in_reg(c, b)) {
+        bmem = 1
+    }
     var rb: u64 = br
-    if (rb == NONE) {
+    if (rb == NONE && bmem == 0) {
         rb = reg_of(c, b)
     }
     var m: u64 = mark(p)
@@ -17158,9 +17227,17 @@ fn f_cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64) -> u64 {
     }
     f_side_text(c, a, ar)
     put_str(p, ", ")
-    f_side_text(c, b, br)
+    if (bmem == 1) {
+        f_slot_text(c, vindex(c, get(p, b, 2)))
+    } else {
+        f_side_text(c, b, br)
+    }
     var ops: u64 = reg_op(p, ra, 128)
-    set(p, ops, 7, reg_op(p, rb, 128))
+    if (bmem == 1) {
+        set(p, ops, 7, f_slot_op(c, vindex(c, get(p, b, 2))))
+    } else {
+        set(p, ops, 7, reg_op(p, rb, 128))
+    }
     var mn: slice<u8> = "vucomisd"
     if (t == 32) {
         mn = "vucomiss"
@@ -17174,6 +17251,9 @@ fn f_cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64) -> u64 {
     }
     if (rr != NONE) {
         release(c, rr)
+    }
+    if (la != NONE) {
+        release(c, la)
     }
     c[0].short = was_short
     if (c[0].short == 1) {
@@ -17216,7 +17296,7 @@ fn f_jump(c: ptr<C>, e: u64, jn: slice<u8>, target: u64, when: u64, text: u64) -
 
 // allocate, la classe vecteur : les paramètres flottants dans xmm0-7 (System V), les autres
 // variables colorées sur xmm0-15 ; un de gardé libre s'il en manque ; pas de flottant en mémoire
-fn f_allocate(c: ptr<C>) {
+fn f_allocate(c: ptr<C>, free_params: u64) {
     if (c[0].floats == 0) {
         return
     }
@@ -17229,17 +17309,38 @@ fn f_allocate(c: ptr<C>) {
             if (nf == 8) {
                 unsupported("plus de huit paramètres flottants")
             }
-            c[0].vreg[v] = XR + nf
+            c[0].abi[v] = XR + nf
             nf += 1
-            if ((crossed(c, v) & (1 << c[0].vreg[v])) != 0) {
-                unsupported("un paramètre flottant vivant à travers un appel qui écrit son registre (entry_moves)")
+            var fcr: u64 = crossed(c, v)
+            if (free_params == 1 || ((fcr >> 63) == 1 && (fcr & (1 << c[0].abi[v])) != 0)) {
+                c[0].vmoved[v] = 1             // un appel écrirait son registre : copié à l'entrée, placé comme une variable
+                c[0].vreg[v] = NONE
+                c[0].moves[c[0].nmoves] = v
+                c[0].nmoves += 1
+                continue
             }
+            c[0].vreg[v] = c[0].abi[v]
             vs_put(&holders[0], v)
             pregs = pregs | (1 << c[0].vreg[v])
         }
     }
+    for (var i: u64 = 1; i < c[0].nmoves; i += 1) {   // entry_moves : dans l'ordre des paramètres
+        var mv: u64 = c[0].moves[i]
+        var j: u64 = i
+        while (j > 0 && c[0].moves[j - 1] > mv) {
+            c[0].moves[j] = c[0].moves[j - 1]
+            j -= 1
+        }
+        c[0].moves[j] = mv
+    }
     var order: [u64; 384]
     var n: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {   // auto : les paramètres copiés d'abord
+        if (c[0].vparam[v] == 1 && c[0].vflt[v] != 0 && c[0].vmoved[v] == 1) {
+            order[n] = v
+            n += 1
+        }
+    }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].vparam[v] == 0 && c[0].vflt[v] != 0) {
             if (c[0].vaddr[v] == 1) {
@@ -17261,7 +17362,13 @@ fn f_allocate(c: ptr<C>) {
         }
     }
     var kept: u64 = 0
-    if (n > 16 - nf) {
+    var free: u64 = 0                          // allocate : ni registre de paramètre, ni écrit par un appel
+    for (var k: u64 = 0; k < 16; k += 1) {
+        if ((pregs & (1 << pool[k])) == 0 && !(c[0].calling == 1 && (c[0].clobbered & (1 << pool[k])) != 0)) {
+            free += 1
+        }
+    }
+    if (n > free) {
         var k: u64 = 16
         while (k > 0) {
             k -= 1
@@ -17284,9 +17391,7 @@ fn f_allocate(c: ptr<C>) {
             }
             order[j] = x
         }
-        if (color(c, &order[0], n, kept, &holders[0], &pool[0], 16) != 0) {
-            unsupported("un flottant en mémoire (spill) : pas encore")
-        }
+        color(c, &order[0], n, kept, &holders[0], &pool[0], 16)   // les autres : en mémoire (to_callee : {} pour les vecteurs)
     }
     c[0].vecpass = 0
     c[0].nregional = saved_regional
@@ -18618,11 +18723,10 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (float_bits(p, rt) != c[0].vflt[tv] || c[0].valias[tv] != 0) {
             unsupported("un résultat flottant dans une variable d'un autre type")
         }
-        if (c[0].vreg[tv] == NONE) {
-            unsupported("un résultat flottant en mémoire")
-        }
         c[0].fkind = c[0].vflt[tv]
-        if (c[0].vreg[tv] != XR) {
+        if (c[0].vreg[tv] == NONE) {           // en mémoire : vmovsd qword [rsp + d], xmm0
+            emit2(c, f_mov_mem(c), f_slot_op(c, tv), reg_op(p, XR, 128))
+        } else if (c[0].vreg[tv] != XR) {
             f_mov(c, c[0].vreg[tv], XR)
         }
         return c[0].out
@@ -18954,7 +19058,9 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         got = lower_vec(c, k)
     } else if (fl == 1 && kd == N_VARDECL) {
         var fv: u64 = vindex(c, get(p, k, 2))
-        c[0].owner[c[0].vreg[fv]] = fv         // declare : le flottant prend son registre
+        if (c[0].vreg[fv] != NONE) {
+            c[0].owner[c[0].vreg[fv]] = fv     // declare : le flottant prend son registre
+        }
         if (get(p, k, 4) != NIL) {
             var fname: u64 = node(p, N_NAME, get(p, k, 1), get(p, k, 2), 0, 0, 0, 0)
             got = lower_fassign(c, k, fname, word_ref(p, ""), get(p, k, 4))
@@ -23284,6 +23390,9 @@ fn entry_extend(c: ptr<C>, v: u64, kind: u64, w: u64) -> u64 {
 
 fn entry_move(c: ptr<C>, v: u64, d: u64, s: u64, swap: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    if (s >= XR && s < XR + 16) {
+        return entry_fmove(c, v, d, s)
+    }
     var sn: slice<u8> = reg64(s)
     var mt: u64 = mark(p)
     var ops: u64 = NIL
@@ -23326,6 +23435,43 @@ fn entry_move(c: ptr<C>, v: u64, d: u64, s: u64, swap: u64) -> u64 {
     if (swap == 1) {
         m = "xchg"
     }
+    return node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, m), text, ops, origin, P_NONE)
+}
+
+// un paramètre flottant copié hors de son registre xmm : vmovapd x, xmm0 (vmovaps pour un f32)
+fn entry_fmove(c: ptr<C>, v: u64, d: u64, s: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: slice<u8> = "vmovapd"
+    if (c[0].vflt[v] == 32) {
+        m = "vmovaps"
+    }
+    if (d == NONE && c[0].vflt[v] == 32) {     // en mémoire : vmovss / vmovsd vers sa case
+        m = "vmovss"
+    } else if (d == NONE) {
+        m = "vmovsd"
+    }
+    var sn: slice<u8> = reg64(s)
+    var mt: u64 = mark(p)
+    put_str(p, m)
+    put_byte(p, ' ')
+    put_ref(p, c[0].vname[v])
+    put_str(p, ", ")
+    put_str(p, sn)
+    var text: u64 = since(p, mt)
+    var ops: u64 = NIL
+    if (d == NONE) {
+        ops = f_slot_op(c, v)
+    } else {
+        ops = reg_op(p, d, 128)
+    }
+    set(p, ops, 7, reg_op(p, s, 128))
+    var mo: u64 = mark(p)
+    put_str(p, "'")
+    put_ref(p, c[0].vname[v])
+    put_str(p, "' : copié hors de ")
+    put_str(p, sn)
+    put_str(p, ", écrit plus loin (appel ou div)")
+    var origin: u64 = since(p, mo)
     return node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, m), text, ops, origin, P_NONE)
 }
 
@@ -24666,7 +24812,11 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
                 var rn: slice<u8> = reg64(c[0].vreg[v])
                 quoted_str(w, rn)
             } else {
-                write_str(w, "\"qword [rsp")
+                if (c[0].vflt[v] == 32) {
+                    write_str(w, "\"dword [rsp")
+                } else {
+                    write_str(w, "\"qword [rsp")
+                }
                 var d: u64 = c[0].slot[v]
                 if ((d >> 63) == 1) {
                     write_str(w, " - ")
@@ -24788,7 +24938,11 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
         quoted_ref(p, w, c[0].vname[sv])
         write_byte(w, ' ')
         signed_out(w, c[0].slot[sv])
-        write_str(w, " 8 \"spill\" ")
+        if (c[0].vflt[sv] == 32) {
+            write_str(w, " 4 \"spill\" ")       // la taille de l'élément (ELEM_SIZE), pas celle de la case
+        } else {
+            write_str(w, " 8 \"spill\" ")
+        }
         quoted_ref(p, w, c[0].vkind[sv])
         write_byte(w, ')')
         sk += 1
