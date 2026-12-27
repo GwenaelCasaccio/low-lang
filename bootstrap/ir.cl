@@ -529,12 +529,26 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     }
     var flag: u64 = 0
     var fb: u64 = float_bits(p, kind)
+    var vb: u64 = vec_bits(p, kind)
     if (word_is(kt, "u8") && is_flag_name(p, name)) {
         flag = 1
     } else if (fb != 0 && c[0].m[0].a64 == 0) {
         c[0].floats = 1                        // un f32, un f64 : un registre xmm
+    } else if (vb != 0 && c[0].m[0].a64 == 0 && param == 0) {
+        c[0].floats = 1                        // f32x8, f32x4 : un registre ymm, xmm (lu, écrit seulement)
+        fb = vb
+        if (vb == 256) {
+            c[0].uses_ymm = 1                  // sema._with_vzeroupper
+        }
     } else if (int_bits(p, kind) == 0) {
-        unsupported("une variable qui n'est pas un entier")
+        var um: u64 = mark(p)
+        put_str(p, "une variable qui n'est pas un entier (")
+        put_ref(p, name)
+        put_str(p, ": ")
+        put_ref(p, kind)
+        put_byte(p, ')')
+        var ut: slice<u8> = text_of(p, since(p, um))
+        unsupported(ut)
     }
     if (vindex(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
@@ -15164,6 +15178,111 @@ fn float_bits(p: ptr<P>, kind: u64) -> u64 {
     return 0
 }
 
+// f32x8 : 256, f32x4 : 128 (exprs.TYPES, la classe vecteur) ; 0 pour un autre type. Ce port : lus et
+// écrits en mémoire seulement (vmovups), comme la copie de std.mem
+fn vec_bits(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE || kind == NIL) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (word_is(kt, "f32x8")) {
+        return 256
+    }
+    if (word_is(kt, "f32x4")) {
+        return 128
+    }
+    return 0
+}
+
+// un argument flottant ou vecteur dans l'appel
+fn f_args(c: ptr<C>, call: u64) -> bool {
+    var a: u64 = get(c[0].p, call, 4)
+    while (a != NIL) {
+        if (f_mentions(c, a) || v_var(c, a) != NONE) {
+            return 1
+        }
+        a = get(c[0].p, a, 7)
+    }
+    return 0
+}
+
+// la variable vecteur que nomme e, NONE sinon
+fn v_var(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || !is_kind(p, e, N_NAME)) {
+        return NONE
+    }
+    var v: u64 = vindex(c, get(p, e, 2))
+    if (v == NONE || c[0].vflt[v] < 128) {
+        return NONE
+    }
+    return v
+}
+
+// var v: f32x8 = p[i], v = p[i], p[i] = v : une instruction vecteur de ce port
+fn v_stmt(c: ptr<C>, st: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_VARDECL) {
+        var v: u64 = vindex(c, get(p, st, 2))
+        return v != NONE && c[0].vflt[v] >= 128
+    }
+    if (kd == N_ASSIGN) {
+        return v_var(c, get(p, st, 4)) != NONE || v_var(c, get(p, st, 5)) != NONE
+    }
+    return 0
+}
+
+// exprs.Lowerer.assign d'un vecteur : vmovups v, [mem] ; vmovups [mem], v
+fn lower_vec(c: ptr<C>, st: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, st, 0)
+    c[0].out = NIL
+    c[0].line = get(p, st, 1)
+    c[0].origin = stmt_text(p, st)
+    c[0].nmem = 0
+    c[0].fkind = 32
+    var target: u64 = NONE
+    var value: u64 = NIL
+    if (kd == N_VARDECL) {
+        var dv: u64 = vindex(c, get(p, st, 2))
+        c[0].owner[c[0].vreg[dv]] = dv         // declare : le vecteur prend son registre
+        value = get(p, st, 4)
+        if (value == NIL) {
+            return NIL
+        }
+        target = node(p, N_NAME, get(p, st, 1), get(p, st, 2), 0, 0, 0, 0)
+    } else {
+        var op: slice<u8> = text_of(p, get(p, st, 2))
+        if (op.len != 0) {
+            unsupported("un calcul sur des vecteurs (pas encore)")
+        }
+        target = get(p, st, 4)
+        value = get(p, st, 5)
+        focus(c, target)
+        focus(c, value)
+    }
+    var tv: u64 = v_var(c, target)
+    var sv: u64 = v_var(c, value)
+    if (tv != NONE && is_kind(p, value, N_INDEX)) {
+        var mo: u64 = operand(c, f_indexed(c, value))
+        set(p, mo, 4, 0)
+        emit2(c, "vmovups", reg_op(p, c[0].vreg[tv], c[0].vflt[tv]), mo)
+    } else if (sv != NONE && is_kind(p, target, N_INDEX)) {
+        var md: u64 = operand(c, f_indexed(c, target))
+        set(p, md, 4, 0)
+        emit2(c, "vmovups", md, reg_op(p, c[0].vreg[sv], c[0].vflt[sv]))
+    } else {
+        unsupported("un vecteur d'une autre forme (calcul, copie, constante : pas encore)")
+    }
+    release_index_temps(c)
+    if (c[0].short == 1) {
+        c[0].short = 0
+        return NIL
+    }
+    return c[0].out
+}
+
 // le type flottant de e (32, 64) ; 0 : pas un flottant ; NONE : un littéral (le type de l'autre côté)
 fn f_type(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
@@ -15710,6 +15829,9 @@ fn f_cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64) -> u64 {
     if (tl == NONE) {
         t = tr
     }
+    if ((tl != NONE && tl >= 128) || (tr != NONE && tr >= 128)) {
+        unsupported("une comparaison de vecteurs (pas encore)")
+    }
     if (t == NONE) {
         t = 64
     }
@@ -15855,16 +15977,23 @@ fn f_allocate(c: ptr<C>) {
         }
     }
     var pool: [u64; 16]
-    for (var k: u64 = 0; k < 16; k += 1) {
-        pool[k] = XR + k
+    var np: u64 = 0                            // sorted(_pool, key=c in clobbered) : ce que les appelées écrivent à la fin
+    for (var pass: u64 = 0; pass < 2; pass += 1) {
+        for (var k: u64 = 0; k < 16; k += 1) {
+            var hit: u64 = (c[0].clobbered >> (XR + k)) & 1
+            if (hit == pass) {
+                pool[np] = XR + k
+                np += 1
+            }
+        }
     }
     var kept: u64 = 0
     if (n > 16 - nf) {
         var k: u64 = 16
         while (k > 0) {
             k -= 1
-            if ((pregs & (1 << (XR + k))) == 0) {
-                kept = 1 << (XR + k)
+            if ((pregs & (1 << pool[k])) == 0) {
+                kept = 1 << pool[k]
                 break
             }
         }
@@ -17353,7 +17482,9 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         c[0].lent = c[0].lent | lend
     }
     var fl: u64 = 0                            // une instruction flottante (x86-64)
-    if (c[0].floats == 1 && f_target(c, k)) {
+    if (c[0].floats == 1 && v_stmt(c, k)) {
+        fl = 3
+    } else if (c[0].floats == 1 && f_target(c, k)) {
         fl = 1
     } else if (c[0].floats == 1 && kd == N_RETURN && c[0].fret != 0) {
         fl = 2
@@ -17363,8 +17494,12 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
     } else if (c[0].floats == 1 && kd == N_CALLSTMT) {
         unsupported("un appel dans une fonction à flottants")
+    } else if (c[0].floats == 1 && kd == N_RETURN && is_kind(p, get(p, k, 4), N_FNCALL) && f_args(c, get(p, k, 4))) {
+        unsupported("un flottant donné à un return tail (les registres xmm d'argument : pas encore)")
     }
-    if (fl == 1 && kd == N_VARDECL) {
+    if (fl == 3) {
+        got = lower_vec(c, k)
+    } else if (fl == 1 && kd == N_VARDECL) {
         var fv: u64 = vindex(c, get(p, k, 2))
         c[0].owner[c[0].vreg[fv]] = fv         // declare : le flottant prend son registre
         if (get(p, k, 4) != NIL) {
@@ -19631,6 +19766,27 @@ fn collect(c: ptr<C>, head: u64) {
 // N_FATTR sans rien : ni @data, ni @hot, ni drapeaux, ni N_FATTR2 rempli
 // sans attribut qui change l'IR : @data (les valeurs du simulateur) n'en change rien
 // @unsafe, @trusted, unsafe { } : rien dans l'IR (unsafes.py ne fait que les compter), sans @safety
+// les @expect d'une fonction : seulement vs_c <= x (ir.vs_c, pour against.py : absent du texte de l'IR)
+fn vs_c_only(p: ptr<P>, list: u64) -> bool {
+    var k: u64 = list
+    while (k != NIL) {
+        if (get(p, k, 0) != N_EXPECT || get(p, k, 2) == NONE || get(p, k, 3) == NONE) {
+            return 0
+        }
+        var mt: slice<u8> = text_of(p, get(p, k, 2))
+        var op: slice<u8> = text_of(p, get(p, k, 3))
+        if (!word_is(mt, "vs_c") || !word_is(op, "<=")) {
+            return 0
+        }
+        var e2: u64 = get(p, k, 6)             // uarch, arg, per : aucun
+        if (e2 != NIL && e2 != 0 && (get(p, e2, 2) != NONE || get(p, e2, 3) != NONE || get(p, e2, 4) != NONE)) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 1
+}
+
 fn plain_attrs(p: ptr<P>, a: u64) -> bool {
     var flags: u64 = get(p, a, 5)
     if ((flags & F_INLINE) != 0) {             // @inline : inline.py copie ses appels
@@ -22229,8 +22385,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].fidx = 0
     c[0].fkind = 64
     c[0].vecpass = 0
-    if (!plain_attrs(p, get(p, f, 6)) || loop_expects(p, get(p, f, 6)) != NIL) {
-        unsupported("une fonction avec des attributs")   // un @expect de fonction change l'IR (vs_c, scaling)
+    if (!plain_attrs(p, get(p, f, 6)) || !vs_c_only(p, loop_expects(p, get(p, f, 6)))) {
+        unsupported("une fonction avec des attributs")   // un @expect de fonction peut changer l'IR (in_register, scaling)
     }
     var ret: u64 = get(p, f, 3)
     c[0].has_ret = 0
@@ -22368,7 +22524,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (plain > c[0].tails) {
         c[0].aligned = 1
     }
-    if (c[0].floats == 1 && (cl.len > 0 || ccl.len > 0)) {
+    if (c[0].floats == 1 && (c[0].calling == 1 || ccl.len > 0)) {   // des return tail seuls : rien ne traverse
         unsupported("un appel dans une fonction à flottants (les registres xmm à travers l'appel : pas encore)")
     }
     if (c[0].floats == 1 && (c[0].mixed == 1 || has_goto(p, body))) {

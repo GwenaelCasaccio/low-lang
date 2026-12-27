@@ -8670,7 +8670,9 @@ variables vivantes qu'il écrirait sont gardées dans le cadre autour de lui (`e
 sur aarch64, c'est un appel comme un autre. Les flottants scalaires (`f32`, `f64`) passent sur
 x86-64 : des registres xmm, `a * b + c` fusionné (`vfmadd231sd`), les littéraux en `.rodata`
 (`.LCk`), les comparaisons par `vucomisd` (avec `jp` pour `==` et `!=`) ; une fonction à
-flottants qui appelle, un flottant en mémoire et aarch64 sont encore refusés. Une `slice<T>` devient
+flottants qui appelle (hors `return tail`), un flottant en mémoire et aarch64 sont encore refusés ;
+les vecteurs `f32x8` et `f32x4` sont lus et écrits (`vmovups`, comme la copie de `std.mem`), sans
+calcul. Une `slice<T>` devient
 ses deux parties, `a_ptr` et `a_len` (`slices.rewrite`) : `a.len`, `a[i]`, `a.ptr`, `a[lo..hi]`,
 `slice(p, n)`, une chaîne, un résultat slice rendu en paire, un champ slice (`{ ptr, len }` en
 mémoire) ; une struct par valeur dans une autre a ses champs aplatis (`p[0].src.len`) ;
