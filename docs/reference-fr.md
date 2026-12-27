@@ -8630,6 +8630,22 @@ de `f` et de ce qu'il appelle est lue de l'IR (stacks.check) : trop petite, ou i
 programme est refusé. Sur aarch64, `var d: ptr<T> = p` lue comme une valeur n'a pas de
 déclaration : `d` est `p`, le même registre (views.aliases) ; ses accès gardent le type de `d`
 (`var q: ptr<u8> = ptr<u8>(p)`, `q[3]` : `ldrb`).
+Sur x86-64, deux lectures de la même adresse dans une instruction (`u32@p[0]` et `p[0]`,
+`p: ptr<i32>`) prennent le type de la dernière, comme `Lowerer.narrow` (un dict clé l'opérande mémoire).
+Sur x86-64, une fonction à variables typées peut aussi écrire des instructions (`tzcnt k, x`) :
+chaque variable y est son registre, sa durée de vie suit ce que l'instruction lit et écrit (le
+premier opérande écrit entier n'est pas lu) ; une copie `@inline` d'une telle fonction perd
+les copies de ses paramètres et de son résultat (fields.promote). Sur aarch64, seuls `rbit`,
+`clz` et `rev` sur des variables entières : une variable du cadre est chargée dans un temporaire
+avant, rangée après quand l'instruction l'écrit (aarch64.raw_spilled).
+Une fonction `-> (a, b)` d'entiers rend `return (a, b)` dans rax, rdx (x0, x1), une division
+dans ces valeurs calculée avant ; `a, b = f(x)` reçoit les deux résultats par des copies faites
+toutes à la fois (`xchg` pour un échange ; sur aarch64, par des temporaires).
+Une union d'entiers (`Option<u64>`, `Result<u32, u8>`, `union V { a: u64, b: u32, none }`) vit
+dans deux variables, `r.tag` (u8) et `r.i` (le type des variantes, u64 s'ils diffèrent) : rendue
+comme `(u8, porteur)`, donnée en deux paramètres, `return f(x)` reçu dans un temporaire `try1`.
+`Option<ptr<T>>` (une niche) n'a pas d'étiquette : `o.i` seul, `Option.None` le pointeur nul,
+`o.tag == Option.X` un test du pointeur. Une niche en mémoire, d'un bool ou d'une enum, un flottant, `?`, un `match` ou un élément en mémoire : la fonction est refusée si elle est atteinte.
 Un pointeur qui ne nomme qu'une place d'un autre (`ptr<u32>(u64(p) + 16)`, `&p[i]`, `p`), jamais
 écrit ensuite et lu seulement comme base d'accès, est replié dans ses accès (views.fold) :
 `e[k]` devient `u32@p[octets]`, la déclaration disparaît ; sur aarch64 seulement ce qui y coûte
@@ -8639,6 +8655,47 @@ n'appelle leurs méthodes ; une fonction générique n'est refusée que si elle 
 `fn(...)` est une adresse de 64 bits sans signe. Un appel par une variable `fn` est refusé.
 `&x`, `x` une variable entière, la met dans sa case du cadre (`lea [rsp + k]`, `add x29, #k`) :
 chaque lecture est un chargement, un paramètre y est copié à l'entrée.
+`var s: S` tient une struct par valeur : un tableau `[S; 1]` du cadre, `s.a` lu et écrit en place,
+`&s` son adresse, `@copy s = p[i]` par morceaux. Dans une boucle, ses champs les plus lus passent
+dans des variables (fields.promote), rangés avant un appel qui reçoit `&s`, relus après ; chaque
+lecture pèse comme dans Python (8 par boucle, `taken` ou 1/2 par branche, 1/n par bras de `match`). Une struct donnée par valeur
+passe par son adresse : lue en place, recopiée à l'entrée si la fonction l'écrit ; rendue, elle est
+écrite par `ret_out`, premier paramètre caché (`var m: S = f(a)` devient `f(&m, a)`). Un résultat
+struct en argument d'un autre appel, une union en mémoire : la fonction est refusée si elle est atteinte.
+`@same_as(ref)` est vérifié comme `sema.check_same_as` (mêmes types de paramètres, même résultat),
+`@align_loops(N)` donne `loop_align=N` sur x86-64.
+`@cold if` saute quand la condition est vraie vers son bloc, placé après le code de la fonction
+(`cold=[...]`). Sur x86-64, un appel dans un bloc froid ne compte pas pour les registres : les
+variables vivantes qu'il écrirait sont gardées dans le cadre autour de lui (`exprs._cold_saves`) ;
+sur aarch64, c'est un appel comme un autre. Les flottants scalaires (`f32`, `f64`) passent sur
+x86-64 : des registres xmm, `a * b + c` fusionné (`vfmadd231sd`), les littéraux en `.rodata`
+(`.LCk`), les comparaisons par `vucomisd` (avec `jp` pour `==` et `!=`) ; une fonction à
+flottants qui appelle (hors `return tail`), un flottant en mémoire et aarch64 sont encore refusés ;
+les vecteurs `f32x8` et `f32x4` sont lus et écrits (`vmovups`, comme la copie de `std.mem`), sans
+calcul. Une `slice<T>` devient
+ses deux parties, `a_ptr` et `a_len` (`slices.rewrite`) : `a.len`, `a[i]`, `a.ptr`, `a[lo..hi]`,
+`slice(p, n)`, une chaîne, un résultat slice rendu en paire, un champ slice (`{ ptr, len }` en
+mémoire) ; une struct par valeur dans une autre a ses champs aplatis (`p[0].src.len`) ;
+`slice<T, n>`, `bounds(check)` et les itérateurs sont encore refusés. Sur x86-64, le 7e paramètre
+entier et les suivants passent par la pile (System V) : rangés à `[rsp + 8k]` avant l'appel, au bas
+du cadre (`outgoing`), chargés après le prologue chez l'appelée (`stack_args`) ; sur aarch64, huit
+registres suffisent. Les `@expect` d'une boucle suivent ses copies (inline, instances, slices).
+Sur aarch64, les vecteurs entiers de 128 bits (`u8x16`, `i32x4`) sont lus et écrits (`ldr q` /
+`str q`, de v31 vers le bas comme `homes.assign`), pas encore calculés ; un `add` / `sub` d'une
+constante au-delà de 12 bits est coupé en deux (une frame de plus de 4 Kio).
+Une fonction a jusqu'à 384 variables (des ensembles de six mots de bits, par position pour les
+durées de vie) ; la comparaison d'un élément de tableau local s'écrit comme Python, le déplacement du
+tableau à part (`cmp qword [rsp + 16 + 8], 0`).
+Un champ tableau d'une struct (`regs: [u64; 8]`) est un seul accès, `c[0].regs[k]` en
+`[c + k*8 + 8]` (`arrayfields.rewrite`), `c[0].regs` son adresse ; jusqu'à 2048 fonctions.
+`h = mulhi(a, b)` donne `mov rax, a ; mul b ; mov h, rdx` (x86-64, puis `l = a * b` devient
+`mov l, rax`, `products.py`) ou `umulh` (aarch64). Les poids de `fields.promote` sont des f64
+calculés comme Python (au plus proche pair, sommes de Neumaier, l'ordre d'un `set` de CPython) :
+`bootstrap/ir.cl` les tient en bits dans des u64, sans instruction flottante.
+`bootstrap/lex.cl`, `bootstrap/lexer.cl`, `bootstrap/parse.cl` et `bootstrap/parser.cl` donnent
+l'IR de Python sur x86-64 et sur aarch64, et `bootstrap/ir.cl` aussi sur lui-même : `ir ir.cl`
+écrit octet pour octet ce qu'écrit `cpu-lang ir bootstrap/ir.cl` (environ 22 Mo, 1 480 fonctions),
+sur les deux cibles.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

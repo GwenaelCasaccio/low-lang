@@ -6,9 +6,11 @@ module's functions, pointers p[i], functions written in instructions), on x86-64
 
 from __future__ import annotations
 
+import math
 import random
 import re
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -142,6 +144,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     clets.cl: comptime N = v in a function, a number folded like a const until the end of its block;
     defers.cl: defer bodies copied before each exit of their block, return values kept in defer.rN;
     x86/defers.cl: defer in functions written in instructions, copied before the written ret;
+    x86/mixed.cl: typed variables named by written instructions, each its register, live as the ISA
+    reads and writes it; an @inline copy of such a function without the copies of its parameters
+    and result (fields.promote);
     tail_calls.cl: return tail g(x), jmp g (aarch64: b g) after the epilogue (tail=1, args=[...] on x86-64),
     no frame when the only calls are tail calls (refused to the function itself);
     nullable.cl: ?ptr<T> tested before use (if, while, &&, ||, !, an early return), then a ptr<T>;
@@ -172,8 +177,38 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     local_arrays.cl: var t: [T; N] in the frame; ptr_copies.cl: var p = ptr<T>(a), a copy;
     widened_returns.cl: a returned value goes through indexed twice (u64(i64(r)) is r); aliases.cl:
     on aarch64 var d = p read as a value has no declaration, d is p (views.aliases); alias_types.cl:
-    such an alias reads and writes with its own type, not its root's (ldrb, ldrh); views.cl: a
-    pointer naming a place of another, folded into its accesses (views.fold)."""
+    such an alias reads and writes with its own type, not its root's (ldrb, ldrh); view_signs.cl:
+    on x86-64 two reads of one address in one statement share the type of the last (Lowerer.narrow,
+    a dict keyed by the memory operand); struct_views.cl: a copy of a pointer as a pointer of
+    another type, never written again, shares its register (allocate.same_value); views.cl: a
+    pointer naming a place of another, folded into its accesses (views.fold); inline_tails.cl: an
+    @inline function ending in return tail g(y), copied as plain calls, or kept as tail calls when
+    its copy is the caller's last act (inline._jumps_on); multi_results.cl: -> (a, b), return (a, b)
+    into rax, rdx (x0, x1), a, b = f(x) received by parallel moves; inline_results.cl: @inline of
+    such a function, each return (a, b) one assignment per value (inline._received); struct_locals.cl:
+    var s: S held by value (structvars.by_value), a [S; 1] in the frame, s.a in place, &s, @copy s = p[i]
+    and p[i] = s, s.d[i] a chain; struct_loops.cl: its fields in variables in a loop (fields.promote),
+    stored before a call given &s, reloaded after (struct_branches.cl: weighed through @branch(taken) and
+    match arms, f64 as in Python); struct_calls.cl: structs passed by address, read in
+    place or copied on entry when written, returned through ret_out (structcalls.rewrite); same_as.cl:
+    @same_as(ref) checked like sema.check_same_as, @align_loops(32) dumped as loop_align=32 (x86-64);
+    cold.cl: @cold if, a jump when true to its block after the function's code (cold=[...]), its uses
+    weighing 64 times less; cold_calls.cl: calls in a cold block, the variables they would overwrite
+    kept in the frame around them on x86-64 (exprs._cold_saves), plain calls on aarch64 (homes.py);
+    x86/floats.cl: f32 and f64 scalars in xmm registers (no call in such a function yet), a * b + c
+    fused (vfmadd231), literals in .rodata (.LCk), comparisons by vucomisd (jp for == and !=);
+    x86/vectors.cl: f32x8 and f32x4 loaded and stored (vmovups) like std.mem's copy, vzeroupper before
+    ret, return tail alone in a vector function, its registers out of what the callees write;
+    slices.cl: slice<T> split in its pointer and its length (slices.rewrite): a.len, a[i], a.ptr,
+    a[lo..hi], slice(p, n), a string, a slice result as the pair, a slice call given to another;
+    struct_slices.cl: a slice field laid out as { ptr, len } (slices._laid_out), a struct held by
+    value in another, its fields flattened (p[0].src.len, exprs.register_structs); index_refs.cl:
+    &s[t[i]] with its index loaded first, a view of a global array folded by views.fold and then
+    views.globals_at, in that order, &h[0].nodes the address of a struct held by value; stack_args.cl:
+    the 7th integer argument and beyond on the stack (x86-64: stored at [rsp + 8k] before the call,
+    loaded after the callee's prologue or left in the caller's slot, stack_args in the IR; aarch64:
+    eight registers); loop_expects.cl:
+    a loop's @expect kept when slices.rewrite or the inliner copy it."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -192,12 +227,18 @@ def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
     its register (x0-x7), one whose register a variable still read holds waits in a temporary, bl,
     the result from x0; a variable live across a call in x19-x28, a function that calls always has a
     frame. aarch64/rot.cl: rotations, bit fields, constants, while (1 == 1) with no test first;
+    many_vars.cl: 150 variables (sets of six words, up to 384), a local array element compared in
+    place written like Python ([rsp + 0 + 8], [rsp + 32 + n - 1]), &o.inner of a local struct, a
+    variable named like the function a loop calls (fnptrs: a direct call, not a read);
+    aarch64/vectors.cl: u8x16 and i32x4 loaded and stored (ldr q / str q, homes from v31 down), a
+    frame past 4 KiB (sub sp in two), &s[i] kept as a value (no alias: it has an index);
     types.cl and signed.cl: narrow and signed integers, kept extended to 64 bits (sxtb, uxth, mov w
     after an operation that carries, a parameter, a call's result, a conversion), shifts of a narrow
     integer in w registers, signed divisions by a constant (asr, smulh or a 32-bit magic number), sdiv,
     signed comparisons (b.lt...), rotations by a constant and by a variable (ror); pointers.cl: p[i] by
     [x8, x6, lsl #3] or [x8, #16] (a displacement too large in a register), ldrb / ldrsh / ldrsw
-    extending as they read, strb / strh from the w view, p[i] op= e read then written."""
+    extending as they read, strb / strh from the w view, p[i] op= e read then written; mixed.cl: rbit /
+    clz / rev on typed variables, one in the frame loaded into a temporary first and stored back."""
     for path in A64_FILES:
         got = subprocess.run([*x86_ir, str(path), "--target", "aarch64"], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (path.name, got.stderr)
@@ -305,8 +346,11 @@ def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], ta
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
     runner = x86_ir
-    path = tmp_path / "f64.cl"  # a float (not yet)
-    path.write_text("fn f(a: f64) -> u64 {\n    return 1\n}\n")
+    path = tmp_path / "f64.cl"  # a call in a function with floats (xmm across the call: not yet)
+    path.write_text(
+        "fn g(a: u64) -> u64 {\n    return a\n}\n\n"
+        "fn f(a: f64, b: u64) -> f64 {\n    var c: u64 = g(b)\n    return a\n}\n"
+    )
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr
@@ -335,11 +379,29 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     generic @inline rotl(u64, x, 7); bounds.cl: comptime K: Hash, an interface bound, K.hash(k) calling
     u64__hash, u64.hash(a) written directly, the std's impl methods renamed Type__f (generics._impls) in the
     order of their interface, after the functions and before the instances; copies.cl: std.array's @copy
-    d[n] = x a plain store in vec_push_reserved__u64, __u32 and __ptr<u8>."""
+    d[n] = x a plain store in vec_push_reserved__u64, __u32 and __ptr<u8>; regunions.cl: Option, Result and
+    a union of one's own in registers (regunions.py), r.tag and r.i, returned as (u8, carrier), passed as
+    two parameters, return f(x) received in try1, return tail f(x) kept a jump; niches.cl: Option<ptr<u64>>,
+    a niche (enums._with_niche): o.i alone, None the null pointer, o.tag == U.X a test of the pointer."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
     assert got.returncode == 0, (source.name, got.stderr)
+    assert got.stderr.decode() + got.stdout.decode() == _want(source, "--target", target), source.name
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("name", ["lex", "lexer", "parse", "parser"])
+def test_the_bootstrap_sources_are_pythons(x86_ir: list[str], name: str, target: str) -> None:
+    """bootstrap/lex.cl, lexer.cl, parse.cl and parser.cl themselves: std.mem's vector copies
+    (f32x8 on x86-64, u8x16 on aarch64), more than 64 variables (other_stmt: 265), a local struct's
+    field held by value (&p.imports), a call to text() beside a variable named text (not a read of it)."""
+    lib = ROOT / "src" / "cpu_lang" / "lib"
+    source = ROOT / "bootstrap" / f"{name}.cl"
+    args = [str(source), "--target", target, "--lib", str(lib)]
+    got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=120)
+    assert got.returncode == 0, (source.name, got.stderr[:300])
     assert got.stderr.decode() + got.stdout.decode() == _want(source, "--target", target), source.name
 
 
@@ -508,3 +570,45 @@ def test_views_are_pythons(tmp_path: Path, x86_ir: list[str], target: str) -> No
         got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
         assert got.returncode == 0, (k, got.stderr)
         assert got.stderr.decode() + got.stdout.decode() == _want(path, "--target", target), k
+
+
+@needs_cc
+def test_the_soft_floats_are_ieee_doubles(tmp_path: Path) -> None:
+    """fields.promote weighs fields with Python floats (8.0 per loop, @branch(taken) as m / 10^k, 0.01
+    when @cold, Neumaier sums): ir.cl computes them on u64 bit patterns, rounded to nearest even. Its
+    module, pasted into a bench, must give Python's bits for +, -, *, /, f64(u64) and <, subnormals,
+    ties and overflows (refused) included."""
+    ir_source = (ROOT / "bootstrap" / "ir.cl").read_text()
+    start = ir_source.index("// --- un f64 logiciel")
+    module = ir_source[start : ir_source.index("// sum() de Python", start)]
+    module = re.sub(r"fn sf_overflow\(\) -> u64 \{.*?\n\}\n", "", module, flags=re.S)
+    bench = (ROOT / "tests" / "data" / "bootstrap" / "softfloat_bench.cl").read_text()
+    path = tmp_path / "bench.cl"
+    path.write_text(bench.replace("// MODULE\n", module))
+    exe = tmp_path / "bench"
+    res = CliRunner().invoke(app, ["build", str(path), "-o", str(exe)])
+    assert res.exit_code == 0, res.output
+    out = subprocess.run([str(exe)], capture_output=True, check=True, timeout=60).stdout.decode()
+
+    def value(h: str) -> float:
+        return float(struct.unpack("<d", struct.pack("<Q", int(h, 16)))[0])
+
+    def bits(x: float) -> int:
+        return int(struct.unpack("<Q", struct.pack("<d", x))[0])
+
+    lines = out.splitlines()
+    assert len(lines) == 100000
+    for line in lines:
+        op, a, b, r, lt = line.split()
+        x, y = value(a), value(b)
+        want: float | None
+        try:
+            want = [x + y, x - y, x * y, x / y if y else None, float(int(b, 16))][int(op)]
+        except ZeroDivisionError, OverflowError:
+            want = None
+        if want is None or math.isnan(want) or math.isinf(want):
+            assert int(r, 16) == 0x7FF8DEAD00000000, line
+            continue
+        assert int(r, 16) == bits(want), line
+        if op != "4":
+            assert lt == ("1" if x < y else "0"), line
