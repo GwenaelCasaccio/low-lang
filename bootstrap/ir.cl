@@ -9088,7 +9088,7 @@ fn int_bits(p: ptr<P>, kind: u64) -> u64 {
     if (word_is(k, "u32") || word_is(k, "i32")) {
         return 32
     }
-    if (word_is(k, "u64") || word_is(k, "i64")) {
+    if (word_is(k, "u64") || word_is(k, "i64") || word_is(k, "ptr")) {   // ptr : une adresse sans type (exprs.PTR)
         return 64
     }
     return 0
@@ -10091,6 +10091,10 @@ fn reads(c: ptr<C>, e: u64, out: ptr<u64>) {
             reads(c, a, out)
             a = get(p, a, 7)
         }
+        return
+    }
+    if (kd == N_MEM) {                         // [data + i*8] : ses noms
+        instr_reads(c, e, out)
         return
     }
     if (kd == N_ATOMIC) {                      // s.misplaced_atomic : l'erreur de Python
@@ -12668,6 +12672,10 @@ fn put_side(p: ptr<P>, e: u64, outer: slice<u8>, right: u64) {
 
 fn put_expr(p: ptr<P>, e: u64) {
     var kd: u64 = get(p, e, 0)
+    if (kd == N_MEM) {                         // x = [data + i*8]
+        put_mem_text(p, e)
+        return
+    }
     if (kd == N_BINOP && op_is(p, e, "select") && is_kind(p, get(p, e, 5), N_BINOP)) {
         put_str(p, "select(")                  // str(BinOp) : select(c, x, y)
         put_expr(p, get(p, e, 4))
@@ -14072,6 +14080,9 @@ fn f_hidden(c: ptr<C>, e: u64) -> bool {
 fn x_indexed(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
+    if (kd == N_MEM) {
+        return typed_mem(c, e)
+    }
     if (kd == N_BINOP) {
         var l: u64 = x_indexed(c, get(p, e, 4))
         var r: u64 = x_indexed(c, get(p, e, 5))
@@ -14551,6 +14562,45 @@ fn term_reg(c: ptr<C>, x: u64) -> u64 {
         return x & 0xFFFF
     }
     return c[0].vreg[x]
+}
+
+// x = [data + i*8] dans une fonction typée (sema.resolve_mem) : la base, l'indice, des variables
+// 64 bits en registre ; sans taille (qword), sans symbole
+fn typed_mem(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (get(p, e, 2) != NONE) {
+        unsupported("[...] typé avec une taille (pas encore)")
+    }
+    var base: u64 = NONE
+    var idx: u64 = NONE
+    var scale: u64 = 1
+    var disp: u64 = 0
+    var tm: u64 = get(p, e, 4)
+    while (tm != NIL) {
+        if (get(p, tm, 2) == NONE) {
+            disp = disp + get(p, tm, 4)
+        } else {
+            var v: u64 = vindex(c, get(p, tm, 2))
+            if (v == NONE || c[0].vreg[v] == NONE || c[0].vreg[v] >= 16 || int_bits(p, c[0].vkind[v]) != 64) {
+                unsupported("[...] typé : un terme qui n'est pas une variable 64 bits en registre (pas encore)")
+            }
+            if (get(p, tm, 3) != 1 || base != NONE) {
+                var sc: u64 = get(p, tm, 3)
+                if (idx != NONE || (sc != 1 && sc != 2 && sc != 4 && sc != 8)) {
+                    unsupported("[...] typé : deux indices ou une échelle invalide (une erreur pour sema)")
+                }
+                idx = v
+                scale = sc
+            } else {
+                base = v
+            }
+        }
+        tm = get(p, tm, 7)
+    }
+    if (base == NONE) {
+        unsupported("[...] typé sans base (pas encore)")
+    }
+    return node(p, I_MEM, 0, base, idx, scale, disp, NONE)
 }
 
 // i * scale quand scale n'est pas 1, 2, 4 ou 8 : un lea (k * 1, 2, 4, 8), sinon mov + imul (scaled_index)
@@ -24499,6 +24549,43 @@ fn raw_mem(c: ptr<C>, e: u64) -> u64 {
     return mem_op(p, base, idx, scale, disp, size)
 }
 
+// str(Mem) : [a + i*8 - 16], avec sa taille devant (qword [...])
+fn put_mem_text(p: ptr<P>, o: u64) {
+    if (get(p, o, 2) != NONE) {
+        put_ref(p, get(p, o, 2))
+        put_byte(p, ' ')
+    }
+    put_byte(p, '[')
+    var t: u64 = get(p, o, 4)
+    var parts: u64 = 0
+    while (t != NIL) {
+        if (get(p, t, 2) == NONE) {
+            var d: u64 = get(p, t, 4)
+            if ((d >> 63) == 1) {
+                put_str(p, " - ")
+                put_number(p, 0 - d)
+            } else {
+                if (parts > 0) {
+                    put_str(p, " + ")
+                }
+                put_number(p, d)
+            }
+        } else {
+            if (parts > 0) {
+                put_str(p, " + ")
+            }
+            put_ref(p, get(p, t, 2))
+            if (get(p, t, 3) != 1) {
+                put_byte(p, '*')
+                put_number(p, get(p, t, 3))
+            }
+        }
+        parts += 1
+        t = get(p, t, 7)
+    }
+    put_byte(p, ']')
+}
+
 // str(Instr) : l'instruction telle qu'écrite, ses noms, ses constantes, ses adresses (str(Mem))
 fn instr_text(p: ptr<P>, st: u64) -> u64 {
     var mk: u64 = mark(p)
@@ -24518,39 +24605,7 @@ fn instr_text(p: ptr<P>, st: u64) -> u64 {
         } else if (kd == N_IMM) {
             put_signed(p, get(p, o, 2), get(p, o, 3))
         } else {
-            if (get(p, o, 2) != NONE) {
-                put_ref(p, get(p, o, 2))
-                put_byte(p, ' ')
-            }
-            put_byte(p, '[')
-            var t: u64 = get(p, o, 4)
-            var parts: u64 = 0
-            while (t != NIL) {
-                if (get(p, t, 2) == NONE) {
-                    var d: u64 = get(p, t, 4)
-                    if ((d >> 63) == 1) {
-                        put_str(p, " - ")
-                        put_number(p, 0 - d)
-                    } else {
-                        if (parts > 0) {
-                            put_str(p, " + ")
-                        }
-                        put_number(p, d)
-                    }
-                } else {
-                    if (parts > 0) {
-                        put_str(p, " + ")
-                    }
-                    put_ref(p, get(p, t, 2))
-                    if (get(p, t, 3) != 1) {
-                        put_byte(p, '*')
-                        put_number(p, get(p, t, 3))
-                    }
-                }
-                parts += 1
-                t = get(p, t, 7)
-            }
-            put_byte(p, ']')
+            put_mem_text(p, o)
         }
         o = get(p, o, 7)
     }
