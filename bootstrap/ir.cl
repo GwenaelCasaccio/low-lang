@@ -13654,17 +13654,88 @@ fn convert_int(c: ptr<C>, kt: u64, arg: u64, t: u64) {
     var outer: u64 = c[0].xty
     var w: u64 = c[0].w32
     var at: u64 = c[0].cvt_at
-    if (at == 0) {
+    var ft: u64 = f_type(c, arg)
+    if (ft == NONE && is_kind(p, arg, N_FLOAT)) {
+        ft = 64                                // i16(1.5) : le littéral f64, lu dans .rodata
+    }
+    if (at == 0 && ft != 0 && ft != NONE) {
+        at = f_kind_word(p, ft)
+    } else if (at == 0) {
         at = x_source(c, arg)
     }
     c[0].xty = at
     c[0].w32 = 0
+    if (ft != 0 && ft != NONE) {               // un flottant tronqué vers zéro : vcvttsd2si (comme C)
+        c[0].fkind = ft
+        if (!f_ok(c, arg, ft)) {
+            unsupported("une conversion d'un calcul flottant d'une autre forme")
+        }
+        var x: u64 = NONE
+        var mine: u64 = 0
+        if (f_in_reg(c, arg)) {
+            x = reg_of(c, arg)
+        } else {
+            x = ftemp(c)
+            mine = 1
+            gen_f(c, f_indexed(c, arg), x)
+        }
+        var cv: slice<u8> = "vcvttsd2si"
+        if (ft == 32) {
+            cv = "vcvttss2si"
+        }
+        emit2(c, cv, reg_op(p, t, 64), reg_op(p, x, 128))
+        if (mine == 1) {
+            release(c, x)
+        }
+        if (int_bits(p, kt) < 64) {
+            x_normalize(c, kt, t, 1)
+        }
+        c[0].xty = outer
+        c[0].w32 = w
+        return
+    }
     gen_typed(c, arg, t)
     if (!widens(p, at, kt)) {
         x_normalize(c, kt, t, 1)
     }
     c[0].xty = outer
     c[0].w32 = w
+}
+
+// le texte f64 / f32 d'une largeur de flottant
+fn f_kind_word(p: ptr<P>, bits: u64) -> u64 {
+    if (bits == 32) {
+        return word_ref(p, "f32")
+    }
+    return word_ref(p, "f64")
+}
+
+// une feuille flottante hors d'une conversion vers un entier que convert_int sait faire
+fn f_hidden(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || e == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_CONVERT && int_bits(p, get(p, e, 2)) != 0) {
+        var ft: u64 = f_type(c, get(p, e, 4))
+        if (ft == NONE && is_kind(p, get(p, e, 4), N_FLOAT)) {
+            ft = 64
+        }
+        if (ft != 0 && ft != NONE && f_ok(c, get(p, e, 4), ft)) {
+            return 0
+        }
+    }
+    if (kd == N_BINOP) {
+        return f_hidden(c, get(p, e, 4)) || f_hidden(c, get(p, e, 5))
+    }
+    if (kd == N_CONVERT) {
+        if (float_bits(p, get(p, e, 2)) != 0) {
+            return 1
+        }
+        return f_hidden(c, get(p, e, 4))
+    }
+    return f_mentions(c, e)
 }
 
 // e, une conversion qui élargit une variable remplacée par la variable (exprs.Lowerer.indexed) ;
@@ -13683,6 +13754,16 @@ fn x_indexed(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_CONVERT) {
         var arg: u64 = get(p, e, 4)
         var at: u64 = get(p, e, 3)
+        var aft: u64 = f_type(c, arg)
+        if (aft == NONE && is_kind(p, arg, N_FLOAT)) {
+            aft = 64                           // un littéral : un f64
+        }
+        if (aft != 0 && aft != NONE) {         // un flottant : indexé par gen_vec (convert_int)
+            if (at == 0) {
+                at = f_kind_word(p, aft)
+            }
+            return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), at, unspill(c, arg), 0, 0)
+        }
         if (at == 0) {
             at = x_source(c, arg)
         }
@@ -16545,6 +16626,9 @@ fn f_type(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_FLOAT) {
         return NONE
     }
+    if (kd == I_SLOT) {
+        return c[0].vflt[get(p, e, 2)]
+    }
     if (kd == N_INDEX) {
         if (get(p, e, 3) != NONE || arr_index(c, get(p, e, 2)) != NONE) {
             return 0
@@ -16608,6 +16692,9 @@ fn f_mentions(c: ptr<C>, e: u64) -> bool {
 fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
+    if (kd == I_SLOT) {                        // une variable en mémoire (unspill)
+        return c[0].vflt[get(p, e, 2)] == t
+    }
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, e, 2))
         return v != NONE && c[0].vflt[v] == t && c[0].valias[v] == 0
@@ -19103,9 +19190,9 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         fl = 1
     } else if (c[0].floats == 1 && kd == N_RETURN && c[0].fret != 0) {
         fl = 2
-    } else if (c[0].floats == 1 && (kd == N_VARDECL || kd == N_RETURN) && f_mentions(c, get(p, k, 4))) {
+    } else if (c[0].floats == 1 && (kd == N_VARDECL || kd == N_RETURN) && f_hidden(c, get(p, k, 4))) {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
-    } else if (c[0].floats == 1 && kd == N_ASSIGN && (f_mentions(c, get(p, k, 5)) || f_mentions(c, get(p, k, 4)))) {
+    } else if (c[0].floats == 1 && kd == N_ASSIGN && (f_hidden(c, get(p, k, 5)) || f_mentions(c, get(p, k, 4)))) {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
     } else if (c[0].floats == 1 && kd == N_RETURN && is_kind(p, get(p, k, 4), N_FNCALL) && f_args(c, get(p, k, 4))) {
         unsupported("un flottant donné à un return tail (les registres xmm d'argument : pas encore)")
