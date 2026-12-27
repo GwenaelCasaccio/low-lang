@@ -8526,8 +8526,17 @@ fn niche_mark(p: ptr<P>, st: u64) {
 // une union (exprs._register_union) : le tag en 0, chaque variante au premier déplacement aligné
 // pour toutes ; la taille arrondie au plus grand alignement
 fn union_field(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
-    if ((get(p, st, 6) & NICHE_BIT) != 0) {
-        unsupported("une union sans tag en mémoire (exprs : un pointeur seul, pas encore)")
+    if ((get(p, st, 6) & NICHE_BIT) != 0) {    // pas de tag : le pointeur seul, en 0 (exprs._register_union)
+        var pay: u64 = get(p, get(p, st, 4), 7)
+        if (name == NONE) {
+            off[0] = 8
+            return NONE
+        }
+        if (same_text(p, get(p, pay, 2), name)) {
+            off[0] = 0
+            return get(p, pay, 3)
+        }
+        return NONE
     }
     if ((get(p, st, 6) & NICHE_BAD) != 0) {
         unsupported("une union sans tag (enums._with_niche : la valeur libre d'un bool, d'une enum, d'une slice)")
@@ -8606,7 +8615,7 @@ fn field_of(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
             sz = 16
             fa = 8
         } else if (inner != NONE && inner != st) {    // une struct par valeur : ses champs aplatis (val.len)
-            if (get(p, inner, 3) == 1) {
+            if (get(p, inner, 3) == 1 && (get(p, inner, 6) & NICHE_BIT) == 0) {
                 unsupported("une union par valeur dans une struct (exprs.register_structs : pas encore)")
             }
             sz = struct_size(p, inner)
@@ -8677,6 +8686,9 @@ fn dotted_rest(p: ptr<P>, name: u64, prefix: u64) -> u64 {
 
 // l'alignement d'une struct (STRUCT_ALIGN) : le plus grand de ses champs
 fn struct_align(p: ptr<P>, st: u64) -> u64 {
+    if ((get(p, st, 6) & NICHE_BIT) != 0 && get(p, st, 3) == 1) {
+        return 8                               // Option<ptr<T>> : un pointeur
+    }
     var align: u64 = 1
     var f: u64 = get(p, st, 4)
     while (f != NIL) {
@@ -8684,7 +8696,7 @@ fn struct_align(p: ptr<P>, st: u64) -> u64 {
         var fa: u64 = 0
         if (sl_elem(p, get(p, f, 3)) != NONE) {
             fa = 8
-        } else if (inner != NONE && inner != st && get(p, inner, 3) != 1) {
+        } else if (inner != NONE && inner != st && (get(p, inner, 3) != 1 || (get(p, inner, 6) & NICHE_BIT) != 0)) {
             fa = struct_align(p, inner)
         } else if (af_field(p, get(p, f, 3))) {
             fa = af_elem_align(p, arr_elem(p, get(p, f, 3)))
@@ -9132,14 +9144,37 @@ fn hoist_chain(p: ptr<P>, h: ptr<H>, e: u64, line: u64, pre: ptr<u64>) -> u64 {
         first = hoist_chain(p, h, first, line, pre)
     }
     var inner: u64 = hoist_expr(p, h, first, line, 0, NONE, pre)
+    var place: u64 = inner                     // p[i].data, un tableau : son adresse
     if (is_kind(p, inner, N_REF)) {
-        unsupported("un maillon de chaîne qui est un tableau (son adresse)")
+        place = get(p, inner, 4)
     }
-    var kind: u64 = kind_of_field(p, h, inner)
+    var kind: u64 = kind_of_field(p, h, place)
+    var ael: u64 = NONE
+    if (kind != NONE) {
+        ael = arr_elem(p, kind)                // avant mark : word_ref ne s'emboîte pas dans mark/since
+    }
+    if (ael != NONE) {
+        var km: u64 = mark(p)
+        put_str(p, "ptr<")
+        put_ref(p, ael)
+        put_byte(p, '>')
+        kind = since(p, km)
+        inner = node(p, N_REF, get(p, place, 1), 0, 0, place, 0, 0)
+    } else if (is_kind(p, inner, N_REF)) {
+        unsupported("un maillon de chaîne qui est une adresse, pas un tableau")
+    }
     if (kind == NONE || ptr_elem(p, kind) == NONE) {
         unsupported("un maillon de chaîne qui n'est pas un ptr<T> (une erreur pour sema)")
     }
-    var held: u64 = hoisted_name(p, h, inner, kind, NONE, line, pre)
+    var held: u64 = NONE
+    if (is_kind(p, inner, N_REF)) {            // &p[i].data : un ptr<T> vers son premier élément
+        var hn: u64 = flag_name(p, h, line)
+        kind_add(h, hn, kind)
+        pre[0] = append(p, pre[0], temp_decl(p, line, hn, kind, inner))
+        held = node(p, N_NAME, 0, hn, 0, 0, 0, 0)
+    } else {
+        held = hoisted_name(p, h, inner, kind, NONE, line, pre)
+    }
     var idx: u64 = node(p, N_INDEX, get(p, e, 1), get(p, held, 2), get(p, e, 2), get(p, e, 5), 0, 0)
     return hoist_index(p, h, idx, line, pre)
 }
@@ -34644,7 +34679,9 @@ fn af_element(p: ptr<P>, a: ptr<AF>, base: u64, struct_kind: u64, path: u64, ind
         put_byte(p, '.')
         put_ref(p, field)
     }
-    return node(p, N_INDEX, a[0].line, base, since(p, m), af_expr(p, a, index, 0), 0, 0)
+    var fname: u64 = since(p, m)
+    var ix: u64 = af_expr(p, a, index, 0)
+    return node(p, N_INDEX, a[0].line, base, fname, ix, 0, 0)
 }
 
 // r.items[i].values, un tableau dans un élément : son adresse (whole)

@@ -60,3 +60,55 @@ fn on_stack() -> u64 {
     t[0] = 2
     return sum_x(&g)
 }
+
+// c[0].m[0].x[0].alias[k], x[i].alias[j] : l'adresse du tableau dans un ptr<T> d'abord (conditions.chain)
+struct XA {
+    n: u64
+    alias: [u64; 8]
+}
+
+struct MA {
+    k: u64
+    x: ptr<XA>
+}
+
+struct CA {
+    m: ptr<MA>
+    me: u64
+}
+
+fn chain_get(c: ptr<CA>) -> u64 {
+    return c[0].m[0].x[0].alias[c[0].me]
+}
+
+fn chain_put(c: ptr<CA>, v: u64) {
+    c[0].m[0].x[0].alias[3] = v
+}
+
+fn chain_two(x: ptr<XA>, i: u64, j: u64) -> u64 {
+    return x[i].alias[j]
+}
+
+// une union niche de pointeur tenue par valeur : le pointeur seul, 8 octets (exprs._register_union)
+union Link {
+    to: ptr<u64>
+    none
+}
+
+struct Cell {
+    next: Link
+    k: u32
+    w: u64
+}
+
+fn weight(c: ptr<Cell>, i: u64) -> u64 {
+    return c[i].w + u64(c[i].k)
+}
+
+fn size() -> u64 {
+    return size_of(Cell)
+}
+
+fn target(c: ptr<Cell>, i: u64) -> ptr<u64> {
+    return c[i].next.to
+}
