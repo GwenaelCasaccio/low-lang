@@ -8683,7 +8683,11 @@ registres suffisent. Les `@expect` d'une boucle suivent ses copies (inline, inst
 Sur aarch64, les vecteurs entiers de 128 bits (`u8x16`, `i32x4`) sont lus et écrits (`ldr q` /
 `str q`, de v31 vers le bas comme `homes.assign`), pas encore calculés ; un `add` / `sub` d'une
 constante au-delà de 12 bits est coupé en deux (une frame de plus de 4 Kio).
-`bootstrap/lex.cl` et `bootstrap/lexer.cl` donnent l'IR de Python sur x86-64 et sur aarch64.
+Une fonction a jusqu'à 384 variables (des ensembles de six mots de bits, par position pour les
+durées de vie) ; la comparaison d'un élément de tableau local s'écrit comme Python, le déplacement du
+tableau à part (`cmp qword [rsp + 16 + 8], 0`).
+`bootstrap/lex.cl`, `bootstrap/lexer.cl` et `bootstrap/parser.cl` donnent l'IR de Python sur
+x86-64 et sur aarch64.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

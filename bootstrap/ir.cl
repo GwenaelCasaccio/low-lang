@@ -180,7 +180,8 @@ const NPOOL = 9
 
 // --- l'état d'une fonction ---------------------------------------------------------------------
 
-const MAXV = 64         // variables par fonction (un mot de bits par position)
+const MAXV = 384        // variables par fonction (VW mots de bits par position)
+const VW = 6            // les mots d'un ensemble de variables
 
 // le module : ses fonctions, dans l'ordre où sema les abaisse (les appelées d'abord) et ce
 // qu'un appel à chacune écrit, connu une fois qu'elle est abaissée (sema : writes, written)
@@ -251,18 +252,18 @@ struct C {
     me: u64                 // la fonction abaissée (son indice dans M)
     f: u64                  // la fonction (N_FUNCTION)
     nv: u64                 // ses variables : paramètres puis déclarations, dans l'ordre
-    vname: [u64; 64]        // leur nom (texte)
-    vreg: [u64; 64]         // leur registre, ou NONE
-    vparam: [u64; 64]       // 1 : un paramètre
-    vflag: [u64; 64]        // 1 : un u8, le drapeau d'une condition (conditions.flagged)
-    vflt: [u64; 64]         // 32, 64 : un f32, un f64 (x86-64, dans un registre xmm) ; 0 sinon
+    vname: [u64; 384]        // leur nom (texte)
+    vreg: [u64; 384]         // leur registre, ou NONE
+    vparam: [u64; 384]       // 1 : un paramètre
+    vflag: [u64; 384]        // 1 : un u8, le drapeau d'une condition (conditions.flagged)
+    vflt: [u64; 384]         // 32, 64 : un f32, un f64 (x86-64, dans un registre xmm) ; 0 sinon
     floats: u64             // 1 : la fonction a des flottants
     fret: u64               // 32, 64 : elle rend un f32, un f64 (xmm0)
     fidx: u64               // 1 : index_mem accepte un élément flottant
     fkind: u64              // le type flottant de l'instruction en cours (exprs.Lowerer.type)
     vecpass: u64            // 1 : color place la classe vecteur
-    vkind: [u64; 64]        // leur type (texte)
-    valias: [u64; 64]       // var i: rax, p: rdi : son registre (x86_reg) | 1 << 24, 0 pour une variable typée
+    vkind: [u64; 384]        // leur type (texte)
+    valias: [u64; 384]       // var i: rax, p: rdi : son registre (x86_reg) | 1 << 24, 0 pour une variable typée
     profile: u64            // le @branch du if abaissé (N_PROFILE), NIL sinon : dans le BranchInfo de son saut
     raw: u64                // 1 : une fonction écrite en registres et en instructions (sema, sans allocation)
     defined: u64            // track : les registres qui ont reçu une valeur (bits, 48 : les drapeaux)
@@ -286,13 +287,14 @@ struct C {
     taken: Vec<u64>         // par position : les variables qui y occupent leur registre
     came: Vec<u64>          // ... qui y arrivent vivantes
     goes: Vec<u64>          // ... qui en repartent vivantes
-    seg: [u64; 64]          // par variable : ses morceaux, en liste (N_PAIR a début, b fin)
-    declared: [u64; 64]     // par variable : la position de sa déclaration sans valeur, ou NONE
+    seg: [u64; 384]          // par variable : ses morceaux, en liste (N_PAIR a début, b fin)
+    declared: [u64; 384]     // par variable : la position de sa déclaration sans valeur, ou NONE
     owner: [u64; 32]        // par registre : la variable qui l'occupe (pour le texte), ou NONE
     temps: u64              // registres de temporaires pris (bits)
     lent: u64               // ... dans le registre d'une variable morte ici
     at: u64                 // la position de l'instruction abaissée (NONE : aucune)
-    returned: u64           // à un return : les variables qu'il lit (bits), NONE sinon
+    returned: u64           // 1 à un return (retv : les variables qu'il lit), NONE sinon
+    retv: [u64; 6]
     if_count: u64
     tables: u64             // les tables de sauts des match (des N_NAME dont a est l'I_TABLE)
     thr_match: u64          // @threaded : le match qui finit la boucle (NONE sinon), sa boucle, son numéro, sa profondeur
@@ -307,13 +309,13 @@ struct C {
     reserved: u64           // les registres des variables (bits) : jamais pris pour un temporaire
     has_ret: u64            // -> u64
     nrets: u64              // -> (u64, u64) : 2 (exprs.ret_kinds), 0 sinon
-    hdx: u64                // les variables que _return_hints met dans rdx (la 2e place d'un a, b = f(x))
-    hax: u64                // ... dans rax (la 1re place)
+    hdx: [u64; 6]           // les variables que _return_hints met dans rdx (la 2e place d'un a, b = f(x))
+    hax: [u64; 6]           // ... dans rax (la 1re place)
     depth: u64              // les boucles ouvertes : leur numéro, break et continue utilisés
     lk: [u64; 32]
     lend: [u64; 32]
     lnext: [u64; 32]
-    weight: [u64; 64]       // par variable : son usage, 8 ** (profondeur de boucle) par lecture ou écriture
+    weight: [u64; 384]       // par variable : son usage, 8 ** (profondeur de boucle) par lecture ou écriture
     held: u64               // les registres gardés libres pour les calculs (sema : la reprise)
     hungry_on: u64          // 1 : ceux au-delà du premier, seulement là où il le faut (regional)
     hl: [u64; 64]           // hungry : ligne -> registres qu'elle a manqués
@@ -336,14 +338,14 @@ struct C {
     sct: [u64; 16]
     sl: [u64; 256]          // les lignes qui en ont manqué, à cette tentative
     nsl: u64
-    slot: [u64; 64]         // par variable en mémoire (spill) : son déplacement depuis rsp, NONE sinon
-    vglob: [u64; 64]        // une globale scalaire modifiable (sema._declare_globals) : son N_GLOBAL, NONE sinon
+    slot: [u64; 384]         // par variable en mémoire (spill) : son déplacement depuis rsp, NONE sinon
+    vglob: [u64; 384]        // une globale scalaire modifiable (sema._declare_globals) : son N_GLOBAL, NONE sinon
     saved: u64              // les registres callee-saved pris par des variables (bits)
     frame: u64              // sub rsp, frame (0 : les variables en mémoire sous rsp, la red zone)
     outgoing: u64           // au bas du cadre : les arguments de pile des appels (exprs.allocate : outgoing)
-    abi: [u64; 64]          // par paramètre : son registre d'arrivée (System V)
-    vmoved: [u64; 64]       // 1 : un paramètre copié hors de ce registre à l'entrée, placé comme une variable
-    vaddr: [u64; 64]        // 1 : &x quelque part (exprs.address_taken) : x vit dans sa case
+    abi: [u64; 384]          // par paramètre : son registre d'arrivée (System V)
+    vmoved: [u64; 384]       // 1 : un paramètre copié hors de ce registre à l'entrée, placé comme une variable
+    vaddr: [u64; 384]        // 1 : &x quelque part (exprs.address_taken) : x vit dans sa case
     nla: u64                // les tableaux locaux (var t: [T; N]) : dans le cadre, après les cases
     lname: [u64; 8]
     lelem: [u64; 8]         // T (texte)
@@ -387,8 +389,8 @@ struct C {
     aframe: u64             // la taille du cadre (0 : aucun)
     aend: [u64; 32]         // par boucle ouverte : ses étiquettes done et next
     astep: [u64; 32]
-    acopy: [u64; 64]        // par variable : la source de sa dernière copie, ou NONE (exprs._copies)
-    aarr: [u64; 64]         // par paramètre : son registre d'arrivée (x0...)
+    acopy: [u64; 384]        // par variable : la source de sa dernière copie, ou NONE (exprs._copies)
+    aarr: [u64; 384]         // par paramètre : son registre d'arrivée (x0...)
     aints: [u64; 16]        // homes.Pools.ints, dans l'ordre
     naints: u64
 }
@@ -590,7 +592,7 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
         unsupported("une variable qui porte le nom d'une globale")   // un tableau : son pointeur, ou caché
     }
     if (c[0].nv == MAXV) {
-        refuse_in(c, "plus de 64 variables", NONE)
+        refuse_in(c, "plus de 384 variables", NONE)
     }
     c[0].vname[c[0].nv] = name
     c[0].vreg[c[0].nv] = NONE
@@ -628,7 +630,7 @@ fn add_alias(c: ptr<C>, name: u64, rc: u64, param: u64) {
         }
     }
     if (c[0].nv == MAXV) {
-        refuse_in(c, "plus de 64 variables", NONE)
+        refuse_in(c, "plus de 384 variables", NONE)
     }
     c[0].vname[c[0].nv] = name
     c[0].vreg[c[0].nv] = rc & 0xFF
@@ -658,7 +660,7 @@ fn add_global_var(c: ptr<C>, g: u64) {
         return
     }
     if (c[0].nv == MAXV) {
-        refuse_in(c, "plus de 64 variables", NONE)
+        refuse_in(c, "plus de 384 variables", NONE)
     }
     var v: u64 = c[0].nv
     c[0].vname[v] = get(p, g, 2)
@@ -9459,88 +9461,203 @@ fn flag_set(p: ptr<P>, flag: u64, op: slice<u8>, v: u64, line: u64) -> u64 {
 // --- les durées de vie (exprs.live_ranges, _exact) ----------------------------------------------
 
 // les variables qu'une expression ou une condition lit (bits)
-fn reads(c: ptr<C>, e: u64) -> u64 {
+// --- les ensembles de variables : VW mots, le bit v & 63 du mot v >> 6 ---------------------------
+
+fn vs_zero(s: ptr<u64>) {
+    for (var w: u64 = 0; w < VW; w += 1) {
+        s[w] = 0
+    }
+}
+
+fn vs_has(s: ptr<u64>, v: u64) -> bool {
+    if (v >= MAXV) {                           // NONE : dans aucun ensemble
+        return 0
+    }
+    return ((s[v >> 6] >> (v & 63)) & 1) == 1
+}
+
+fn vs_put(s: ptr<u64>, v: u64) {
+    if (v < MAXV) {
+        s[v >> 6] = s[v >> 6] | (1 << (v & 63))
+    }
+}
+
+fn vs_del(s: ptr<u64>, v: u64) {
+    s[v >> 6] = s[v >> 6] & ((1 << (v & 63)) ^ 0xFFFFFFFFFFFFFFFF)
+}
+
+fn vs_or(d: ptr<u64>, a: ptr<u64>) {
+    for (var w: u64 = 0; w < VW; w += 1) {
+        d[w] = d[w] | a[w]
+    }
+}
+
+fn vs_empty(s: ptr<u64>) -> bool {
+    for (var w: u64 = 0; w < VW; w += 1) {
+        if (s[w] != 0) {
+            return 0
+        }
+    }
+    return 1
+}
+
+fn vs_meets(a: ptr<u64>, b: ptr<u64>) -> bool {
+    for (var w: u64 = 0; w < VW; w += 1) {
+        if ((a[w] & b[w]) != 0) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// s est exactement {v}
+fn vs_only(s: ptr<u64>, v: u64) -> bool {
+    for (var w: u64 = 0; w < VW; w += 1) {
+        var want: u64 = 0
+        if (w == (v >> 6)) {
+            want = 1 << (v & 63)
+        }
+        if (s[w] != want) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// par position : VW mots à partir de at * VW
+fn pv_has(vec: ptr<Vec<u64>>, at: u64, v: u64) -> bool {
+    return ((vget(vec, at * VW + (v >> 6)) >> (v & 63)) & 1) == 1
+}
+
+fn pv_get(vec: ptr<Vec<u64>>, at: u64, out: ptr<u64>) {
+    for (var w: u64 = 0; w < VW; w += 1) {
+        out[w] = vget(vec, at * VW + w)
+    }
+}
+
+fn pv_or(vec: ptr<Vec<u64>>, at: u64, s: ptr<u64>) {
+    for (var w: u64 = 0; w < VW; w += 1) {
+        vput(vec, at * VW + w, vget(vec, at * VW + w) | s[w])
+    }
+}
+
+fn pv_push(vec: ptr<Vec<u64>>, h: ptr<Heap>, s: ptr<u64>) {
+    for (var w: u64 = 0; w < VW; w += 1) {
+        vec_push_or_exit(u64, vec, h, s[w])
+    }
+}
+
+// lu par e : la variable v (exprs._names)
+fn reads_has(c: ptr<C>, e: u64, v: u64) -> bool {
+    var s: [u64; 6]
+    vs_zero(&s[0])
+    reads(c, e, &s[0])
+    return vs_has(&s[0], v)
+}
+
+// les variables que lit e, ajoutées à out
+fn reads(c: ptr<C>, e: u64, out: ptr<u64>) {
     var p: ptr<P> = c[0].p
     if (e == NIL) {
-        return 0
+        return
     }
     var kd: u64 = get(p, e, 0)
     if (kd == N_IMM || kd == N_ADDROF || kd == N_FLOAT) {
-        return 0
+        return
     }
     if (kd == N_NAME && arr_index(c, get(p, e, 2)) != NONE) {
-        return 0                               // un tableau local : son adresse, aucune variable lue
+        return                                 // un tableau local : son adresse, aucune variable lue
     }
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, e, 2))
         if (v == NONE) {
-unsupported("un nom qui n'est pas une variable de la fonction")
+            unsupported("un nom qui n'est pas une variable de la fonction")
         }
-        return 1 << v
+        vs_put(out, v)
+        return
     }
     if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
-        return reads(c, get(p, e, 4)) | reads(c, get(p, e, 5))
+        reads(c, get(p, e, 4), out)
+        reads(c, get(p, e, 5), out)
+        return
     }
     if (kd == N_NOT || kd == N_CONVERT || kd == N_REF) {
-        return reads(c, get(p, e, 4))
+        reads(c, get(p, e, 4), out)
+        return
     }
     if (is_gview(p, e)) {                      // T@&G[k] : aucune variable pour base
-        return reads(c, get(p, e, 4))
+        reads(c, get(p, e, 4), out)
+        return
     }
     if (kd == N_INDEX && arr_index(c, get(p, e, 2)) != NONE) {
-        return reads(c, get(p, e, 4))          // un tableau local : aucune variable pour base
+        reads(c, get(p, e, 4), out)            // un tableau local : aucune variable pour base
+        return
     }
     if (kd == N_INDEX) {                       // la base, puis l'indice (exprs._names)
         var bv: u64 = vindex(c, get(p, e, 2))
         if (bv == NONE) {
             refuse_in(c, "un accès p[i] hors d'une variable ptr<entier>", get(p, e, 2))
         }
-        return (1 << bv) | reads(c, get(p, e, 4))
+        vs_put(out, bv)
+        reads(c, get(p, e, 4), out)
+        return
     }
     if (kd == N_FNCALL || kd == N_VALUES) {
-        var out: u64 = 0
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
-            out = out | reads(c, a)
+            reads(c, a, out)
             a = get(p, a, 7)
         }
-        return out
+        return
     }
     if (kd == N_ATOMIC) {                      // s.misplaced_atomic : l'erreur de Python
         unsupported("une opération atomique ailleurs que seule sur sa ligne")
     }
     unsupported("une expression hors du premier jalon")
-    return 0
 }
 
 // ce que lisent les arguments d'une opération atomique (exprs._names)
-fn atomic_reads(c: ptr<C>, e: u64) -> u64 {
+fn atomic_reads(c: ptr<C>, e: u64, out: ptr<u64>) {
     var p: ptr<P> = c[0].p
-    var out: u64 = 0
     var a: u64 = get(p, e, 4)
     while (a != NIL) {
-        out = out | reads(c, a)
+        reads(c, a, out)
         a = get(p, a, 7)
     }
-    return out
-    return 0
 }
 
 fn grow(c: ptr<C>, at: u64) {
-    while (c[0].use.len <= at) {
-        vec_push_or_exit(u64, &c[0].use, &c[0].p[0].heap, 0)
-        vec_push_or_exit(u64, &c[0].defs, &c[0].p[0].heap, 0)
+    while (c[0].succ.len <= at) {
+        for (var w: u64 = 0; w < VW; w += 1) {
+            vec_push_or_exit(u64, &c[0].use, &c[0].p[0].heap, 0)
+            vec_push_or_exit(u64, &c[0].defs, &c[0].p[0].heap, 0)
+        }
         vec_push_or_exit(u64, &c[0].succ, &c[0].p[0].heap, NIL)
     }
 }
 
-fn touch(c: ptr<C>, at: u64, bits: u64, write: u64) {
+fn touch(c: ptr<C>, at: u64, s: ptr<u64>, write: u64) {
     grow(c, at)
     if (write == 1) {
-        vput(&c[0].defs, at, vget(&c[0].defs, at) | bits)
+        pv_or(&c[0].defs, at, s)
     } else {
-        vput(&c[0].use, at, vget(&c[0].use, at) | bits)
+        pv_or(&c[0].use, at, s)
     }
+}
+
+fn touch1(c: ptr<C>, at: u64, v: u64, write: u64) {
+    var s: [u64; 6]
+    vs_zero(&s[0])
+    vs_put(&s[0], v)
+    touch(c, at, &s[0], write)
+}
+
+// touch des variables que lit e
+fn touch_reads(c: ptr<C>, at: u64, e: u64) {
+    var s: [u64; 6]
+    vs_zero(&s[0])
+    reads(c, e, &s[0])
+    touch(c, at, &s[0], 0)
 }
 
 // les positions : une par instruction ; if et do-while en prennent une, puis leurs corps (le test
@@ -9573,57 +9690,66 @@ fn visit(c: ptr<C>, head: u64) {
         } else if (cas_of(p, k)) {             // lock cmpxchg : rax seul (taken_at), le bit 62
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at | (1 << 62))
         }
-        var by: u64 = 0
+        var by: [u64; 6]
+        vs_zero(&by[0])
         if (kd == N_VARDECL || kd == N_RETURN) {
-            by = turn_counts(c, get(p, k, 4))
+            turn_counts(c, get(p, k, 4), &by[0])
         } else if (kd == N_ASSIGN) {
-            by = turn_counts(c, get(p, k, 5))
+            turn_counts(c, get(p, k, 5), &by[0])
         }
-        if (by != 0) {                         // sema : live.turns
+        if (!vs_empty(&by[0])) {               // sema : live.turns (la position, puis VW mots)
             vec_push_or_exit(u64, &c[0].turns, &p[0].heap, at)
-            vec_push_or_exit(u64, &c[0].turns, &p[0].heap, by)
+            pv_push(&c[0].turns, &p[0].heap, &by[0])
         }
         if (kd == N_VARDECL && arr_index(c, get(p, k, 2)) != NONE) {
             // un tableau local : aucune variable, rien de vivant (son adresse est x29 / rsp + k)
         } else if (kd == N_VARDECL) {
             var dv: u64 = vindex(c, get(p, k, 2))
             if (get(p, k, 4) != NIL) {
-                touch(c, at, reads(c, get(p, k, 4)), 0)
-                touch(c, at, 1 << dv, 1)
+                touch_reads(c, at, get(p, k, 4))
+                touch1(c, at, dv, 1)
             } else if (c[0].declared[dv] == NONE) {
                 c[0].declared[dv] = at          // sans valeur : pas vivante ; jamais utilisée, sa place est ici
             }
         } else if (kd == N_ASSIGN && is_kind(p, get(p, k, 5), N_ATOMIC)) {
-            var ar: u64 = atomic_reads(c, get(p, k, 5))
+            var ar: [u64; 6]
+            vs_zero(&ar[0])
+            atomic_reads(c, get(p, k, 5), &ar[0])
             var atg: u64 = get(p, k, 4)
             if (is_kind(p, atg, N_NAME)) {     // old = atomic_add(c[i], v) : assign
-                var atv: u64 = 1 << vindex(c, get(p, atg, 2))
-                if ((ar & atv) == 0) {
-                    touch(c, at, ar, 0)
-                    touch(c, at, atv, 1)
+                var atv: u64 = vindex(c, get(p, atg, 2))
+                if (!vs_has(&ar[0], atv)) {
+                    touch(c, at, &ar[0], 0)
+                    touch1(c, at, atv, 1)
                 } else {
-                    touch(c, at, atv | ar, 0)
+                    touch(c, at, &ar[0], 0)
                 }
             } else {                           // atomic_add(c[i], 1), fence() : sans résultat
-                touch(c, at, ar, 0)
+                touch(c, at, &ar[0], 0)
             }
         } else if (kd == N_ASSIGN) {
             var target: u64 = get(p, k, 4)
             if (get(p, target, 0) == N_INDEX) {    // un store : il lit la base, l'indice et la valeur
-                touch(c, at, reads(c, target) | reads(c, get(p, k, 5)), 0)
+                touch_reads(c, at, target)
+                touch_reads(c, at, get(p, k, 5))
                 c[0].npos += 1
                 k = get(p, k, 7)
                 continue
             }
             if (get(p, target, 0) == N_VALUES) {   // q, r = divmod(a, b) : les deux écrites
-                var rv: u64 = reads(c, get(p, k, 5))
-                var wv: u64 = reads(c, target)
+                var rv: [u64; 6]
+                var wv: [u64; 6]
+                vs_zero(&rv[0])
+                vs_zero(&wv[0])
+                reads(c, get(p, k, 5), &rv[0])
+                reads(c, target, &wv[0])
                 var vop: slice<u8> = text_of(p, get(p, k, 2))
-                if (vop.len == 0 && (rv & wv) == 0) {
-                    touch(c, at, rv, 0)
-                    touch(c, at, wv, 1)
+                if (vop.len == 0 && !vs_meets(&rv[0], &wv[0])) {
+                    touch(c, at, &rv[0], 0)
+                    touch(c, at, &wv[0], 1)
                 } else {
-                    touch(c, at, wv | rv, 0)
+                    touch(c, at, &wv[0], 0)
+                    touch(c, at, &rv[0], 0)
                 }
                 c[0].npos += 1
                 k = get(p, k, 7)
@@ -9632,26 +9758,29 @@ fn visit(c: ptr<C>, head: u64) {
             if (get(p, target, 0) != N_NAME) {
                 unsupported("une affectation à autre chose qu'une variable")
             }
-            var tv: u64 = 1 << vindex(c, get(p, target, 2))
-            var rd: u64 = reads(c, get(p, k, 5))
+            var tv: u64 = vindex(c, get(p, target, 2))
+            var rd: [u64; 6]
+            vs_zero(&rd[0])
+            reads(c, get(p, k, 5), &rd[0])
             var op: slice<u8> = text_of(p, get(p, k, 2))
-            if (op.len == 0 && (rd & tv) == 0) {
-                touch(c, at, rd, 0)
-                touch(c, at, tv, 1)
+            if (op.len == 0 && !vs_has(&rd[0], tv)) {
+                touch(c, at, &rd[0], 0)
+                touch1(c, at, tv, 1)
             } else {
-                touch(c, at, tv | rd, 0)
+                vs_put(&rd[0], tv)
+                touch(c, at, &rd[0], 0)
             }
         } else if (kd == N_RETURN || kd == N_CALLSTMT) {
-            touch(c, at, reads(c, get(p, k, 4)), 0)
+            touch_reads(c, at, get(p, k, 4))
         } else if (kd == N_LOOP) {
             c[0].npos += 1
             visit(c, get(p, k, 5))
             visit(c, get(p, k, 6))
             var test: u64 = c[0].npos
-            touch(c, test, reads(c, get(p, k, 4)), 0)
+            touch_reads(c, test, get(p, k, 4))
             vput(&c[0].loop_end, k, test)
         } else if (kd == N_IF) {
-            touch(c, at, reads(c, get(p, k, 4)), 0)
+            touch_reads(c, at, get(p, k, 4))
             c[0].npos += 1
             var isc: u64 = 0
             if (get(p, k, 3) == 1) {
@@ -9662,7 +9791,7 @@ fn visit(c: ptr<C>, head: u64) {
             c[0].colddepth -= isc
             visit(c, get(p, k, 6))
         } else if (kd == N_MATCH) {             // comme un if à plusieurs branches
-            touch(c, at, reads(c, get(p, k, 4)), 0)
+            touch_reads(c, at, get(p, k, 4))
             c[0].npos += 1
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
@@ -9670,21 +9799,22 @@ fn visit(c: ptr<C>, head: u64) {
                 am = get(p, am, 7)
             }
         } else if (kd == N_GOTO) {             // sans durées de vie ensuite (nolive)
-            touch(c, at, reads(c, get(p, k, 4)), 0)
+            touch_reads(c, at, get(p, k, 4))
         } else if (kd == N_INSTR) {            // live_ranges : les noms lus, le premier écrit entier (_written_whole)
             var wv: u64 = instr_whole(c, k)
-            var ir: u64 = 0
+            var ir: [u64; 6]
+            vs_zero(&ir[0])
             var io: u64 = get(p, k, 4)
             if (wv != NONE) {
                 io = get(p, io, 7)
             }
             while (io != NIL) {
-                ir = ir | instr_reads(c, io)
+                instr_reads(c, io, &ir[0])
                 io = get(p, io, 7)
             }
-            touch(c, at, ir, 0)
+            touch(c, at, &ir[0], 0)
             if (wv != NONE) {
-                touch(c, at, 1 << wv, 1)
+                touch1(c, at, wv, 1)
             }
         } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_LABEL && kd != N_MODE) {
             unsupported("une instruction hors du premier jalon")
@@ -9695,31 +9825,35 @@ fn visit(c: ptr<C>, head: u64) {
 }
 
 // les variables qu'un opérande d'instruction écrite nomme (un registre : aucune)
-fn instr_reads(c: ptr<C>, o: u64) -> u64 {
+fn instr_reads(c: ptr<C>, o: u64, out: ptr<u64>) {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, o, 0)
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, o, 2))
-        if (v == NONE) {
-            return 0
+        if (v != NONE) {
+            vs_put(out, v)
         }
-        return 1 << v
+        return
     }
     if (kd == N_MEM) {
-        var out: u64 = 0
         var t: u64 = get(p, o, 4)
         while (t != NIL) {
             if (get(p, t, 2) != NONE) {
                 var tv: u64 = vindex(c, get(p, t, 2))
                 if (tv != NONE) {
-                    out = out | (1 << tv)
+                    vs_put(out, tv)
                 }
             }
             t = get(p, t, 7)
         }
-        return out
     }
-    return 0
+}
+
+fn instr_has(c: ptr<C>, o: u64, v: u64) -> bool {
+    var s: [u64; 6]
+    vs_zero(&s[0])
+    instr_reads(c, o, &s[0])
+    return vs_has(&s[0], v)
 }
 
 // exprs._written_whole : la variable que l'instruction écrit sans la lire (tzcnt k, m), NONE ;
@@ -9754,7 +9888,7 @@ fn instr_whole(c: ptr<C>, k: u64) -> u64 {
     }
     o = get(p, first, 7)
     while (o != NIL) {
-        if ((instr_reads(c, o) & (1 << v)) != 0) {
+        if (instr_has(c, o, v)) {
             return NONE
         }
         o = get(p, o, 7)
@@ -9875,13 +10009,16 @@ fn liveness(c: ptr<C>) {
     var p: ptr<P> = c[0].p
     var n: u64 = c[0].npos
     grow(c, n)
-    var seen: u64 = 0
+    var seen: [u64; 6]
+    vs_zero(&seen[0])
     for (var j: u64 = 0; j < n; j += 1) {
-        seen = seen | vget(&c[0].use, j) | vget(&c[0].defs, j)
+        for (var w: u64 = 0; w < VW; w += 1) {
+            seen[w] = seen[w] | vget(&c[0].use, j * VW + w) | vget(&c[0].defs, j * VW + w)
+        }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {  // déclarée, jamais utilisée : écrite à sa déclaration
-        if (c[0].declared[v] != NONE && (seen & (1 << v)) == 0) {
-            touch(c, c[0].declared[v], 1 << v, 1)
+        if (c[0].declared[v] != NONE && !vs_has(&seen[0], v)) {
+            touch1(c, c[0].declared[v], v, 1)
         }
     }
     var live_in: Vec<u64>
@@ -9891,8 +10028,10 @@ fn liveness(c: ptr<C>) {
     var node_at: Vec<u64>                     // 1 : une position de l'arbre (un nœud du flot)
     vec_init(u64, &node_at)
     for (var j: u64 = 0; j <= n; j += 1) {
-        vec_push_or_exit(u64, &live_in, &p[0].heap, 0)
-        vec_push_or_exit(u64, &held, &p[0].heap, 0)
+        for (var w: u64 = 0; w < VW; w += 1) {
+            vec_push_or_exit(u64, &live_in, &p[0].heap, 0)
+            vec_push_or_exit(u64, &held, &p[0].heap, 0)
+        }
         vec_push_or_exit(u64, &node_at, &p[0].heap, 0)
     }
     vput(&node_at, 0, 1)
@@ -9908,6 +10047,7 @@ fn liveness(c: ptr<C>) {
             vput(&node_at, ends[j], 1)
         }
     }
+    var after: [u64; 6]
     var changed: u64 = 1
     while (changed == 1) {                     // en arrière, jusqu'au point fixe
         changed = 0
@@ -9917,16 +10057,20 @@ fn liveness(c: ptr<C>) {
             if (vget(&node_at, at) == 0) {
                 continue
             }
-            var after: u64 = 0
+            vs_zero(&after[0])
             var e: u64 = vget(&c[0].succ, at)
             while (e != NIL) {
-                after = after | vget(&live_in, get(p, e, 2))
+                for (var w: u64 = 0; w < VW; w += 1) {
+                    after[w] = after[w] | vget(&live_in, get(p, e, 2) * VW + w)
+                }
                 e = get(p, e, 7)
             }
-            var now: u64 = vget(&c[0].use, at) | (after & (vget(&c[0].defs, at) ^ 0xFFFFFFFFFFFFFFFF))
-            if (now != vget(&live_in, at)) {
-                vput(&live_in, at, now)
-                changed = 1
+            for (var w: u64 = 0; w < VW; w += 1) {
+                var now: u64 = vget(&c[0].use, at * VW + w) | (after[w] & (vget(&c[0].defs, at * VW + w) ^ 0xFFFFFFFFFFFFFFFF))
+                if (now != vget(&live_in, at * VW + w)) {
+                    vput(&live_in, at * VW + w, now)
+                    changed = 1
+                }
             }
         }
     }
@@ -9937,15 +10081,17 @@ fn liveness(c: ptr<C>) {
             if (vget(&node_at, a) == 0) {
                 continue
             }
-            var out: u64 = vget(&held, a) | vget(&c[0].defs, a) | vget(&c[0].use, a)
-            var e: u64 = vget(&c[0].succ, a)
-            while (e != NIL) {
-                var b: u64 = get(p, e, 2)
-                if ((vget(&held, b) | out) != vget(&held, b)) {
-                    vput(&held, b, vget(&held, b) | out)
-                    changed = 1
+            for (var w: u64 = 0; w < VW; w += 1) {
+                var out: u64 = vget(&held, a * VW + w) | vget(&c[0].defs, a * VW + w) | vget(&c[0].use, a * VW + w)
+                var e: u64 = vget(&c[0].succ, a)
+                while (e != NIL) {
+                    var hb: u64 = get(p, e, 2) * VW + w
+                    if ((vget(&held, hb) | out) != vget(&held, hb)) {
+                        vput(&held, hb, vget(&held, hb) | out)
+                        changed = 1
+                    }
+                    e = get(p, e, 7)
                 }
-                e = get(p, e, 7)
             }
         }
     }
@@ -9953,21 +10099,24 @@ fn liveness(c: ptr<C>) {
     vec_init(u64, &c[0].came)
     vec_init(u64, &c[0].goes)
     for (var j: u64 = 0; j <= n; j += 1) {
-        var arriving: u64 = vget(&live_in, j) & vget(&held, j)
-        vec_push_or_exit(u64, &c[0].came, &p[0].heap, arriving)
-        vec_push_or_exit(u64, &c[0].taken, &p[0].heap, arriving | vget(&c[0].use, j) | vget(&c[0].defs, j))
+        for (var w: u64 = 0; w < VW; w += 1) {
+            var arriving: u64 = vget(&live_in, j * VW + w) & vget(&held, j * VW + w)
+            vec_push_or_exit(u64, &c[0].came, &p[0].heap, arriving)
+            vec_push_or_exit(u64, &c[0].taken, &p[0].heap, arriving | vget(&c[0].use, j * VW + w) | vget(&c[0].defs, j * VW + w))
+        }
     }
     for (var j: u64 = 0; j <= n; j += 1) {
-        var leaving: u64 = 0
-        var e: u64 = vget(&c[0].succ, j)
-        while (e != NIL) {
-            leaving = leaving | vget(&c[0].came, get(p, e, 2))
-            e = get(p, e, 7)
+        for (var w: u64 = 0; w < VW; w += 1) {
+            var leaving: u64 = 0
+            var e: u64 = vget(&c[0].succ, j)
+            while (e != NIL) {
+                leaving = leaving | vget(&c[0].came, get(p, e, 2) * VW + w)
+                e = get(p, e, 7)
+            }
+            vec_push_or_exit(u64, &c[0].goes, &p[0].heap, leaving)
         }
-        vec_push_or_exit(u64, &c[0].goes, &p[0].heap, leaving)
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {  // les morceaux, sur les positions de l'arbre seulement
-        var bit: u64 = 1 << v
         var open: u64 = NONE
         var previous: u64 = 0
         var pieces: u64 = NIL
@@ -9975,11 +10124,11 @@ fn liveness(c: ptr<C>) {
             if (vget(&node_at, j) == 0) {
                 continue
             }
-            var here: u64 = vget(&c[0].taken, j) & bit
-            if (here == 0 && open != NONE) {
+            var here: bool = pv_has(&c[0].taken, j, v)
+            if (!here && open != NONE) {
                 pieces = append(p, pieces, node(p, N_PAIR, 0, open, previous, 0, 0, 0))
                 open = NONE
-            } else if (here != 0 && open == NONE) {
+            } else if (here && open == NONE) {
                 open = j
             }
             previous = j
@@ -10023,13 +10172,11 @@ fn pieces_meet(c: ptr<C>, a: u64, b: u64, lo_out: ptr<u64>, hi_out: ptr<u64>) ->
 }
 
 fn ends_at(c: ptr<C>, v: u64, at: u64) -> bool {
-    var b: u64 = 1 << v
-    return (vget(&c[0].taken, at) & b) != 0 && (vget(&c[0].goes, at) & b) == 0
+    return pv_has(&c[0].taken, at, v) && !pv_has(&c[0].goes, at, v)
 }
 
 fn starts_at(c: ptr<C>, v: u64, at: u64) -> bool {
-    var b: u64 = 1 << v
-    return (vget(&c[0].taken, at) & b) != 0 && (vget(&c[0].came, at) & b) == 0
+    return pv_has(&c[0].taken, at, v) && !pv_has(&c[0].came, at, v)
 }
 
 // les copies : a = b, var a = b (a -> chaque b, et la dernière)
@@ -10071,7 +10218,7 @@ fn copy_of(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
         if (dst == a && src != NIL) {
             var sv: u64 = vindex(c, get(p, src, 2))
             last[0] = sv
-            all[0] = all[0] | (1 << sv)
+            vs_put(all, sv)
         }
         if (kd == N_LOOP) {
             copy_of(c, get(p, k, 5), a, last, all)
@@ -10105,13 +10252,13 @@ fn writes_of(c: ptr<C>, head: u64, v: u64, n: ptr<u64>, first: ptr<u64>) {
         if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME)) {
             w = vindex(c, get(p, get(p, k, 4), 2))
         }
-        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_VALUES) && (reads(c, get(p, k, 4)) & (1 << v)) != 0) {
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_VALUES) && reads_has(c, get(p, k, 4), v)) {
             w = v                              // q, r = f(x) : chacune écrite
         }
         if (kd == N_INSTR) {                   // une autre instruction : chaque nom qu'elle tient (_all_names)
             var io: u64 = get(p, k, 4)
             while (io != NIL) {
-                if ((instr_reads(c, io) & (1 << v)) != 0) {
+                if (instr_has(c, io, v)) {
                     w = v
                 }
                 io = get(p, io, 7)
@@ -10172,8 +10319,9 @@ fn same_value(c: ptr<C>, a: u64, b: u64) -> bool {
             y = a
         }
         var last: u64 = NONE
-        var all: u64 = 0
-        copy_of(c, body, x, &last, &all)
+        var all: [u64; 6]
+        vs_zero(&all[0])
+        copy_of(c, body, x, &last, &all[0])
         if (last != y || !same_kinds(c[0].p, c[0].vkind[x], c[0].vkind[y])) {
             continue                           // une copie d'un autre type n'est pas la même valeur
         }
@@ -10231,11 +10379,25 @@ fn written_between(c: ptr<C>, head: u64, v: u64, lo: u64, hi: u64) -> bool {
     return 0
 }
 
-fn sources_of(c: ptr<C>, v: u64) -> u64 {
+fn sources_of(c: ptr<C>, v: u64, out: ptr<u64>) {
     var last: u64 = NONE
-    var all: u64 = 0
-    copy_of(c, get(c[0].p, c[0].f, 5), v, &last, &all)
-    return all
+    vs_zero(out)
+    copy_of(c, get(c[0].p, c[0].f, 5), v, &last, out)
+}
+
+// une source de copie de v : o
+fn source_has(c: ptr<C>, v: u64, o: u64) -> bool {
+    var s: [u64; 6]
+    sources_of(c, v, &s[0])
+    return vs_has(&s[0], o)
+}
+
+// returned_names, et les places de _return_hints (rax, rdx) : v
+fn hinted(c: ptr<C>, v: u64) -> bool {
+    var s: [u64; 6]
+    vs_zero(&s[0])
+    returned_names(c, get(c[0].p, c[0].f, 5), &s[0])
+    return vs_has(&s[0], v) || vs_has(&c[0].hax[0], v) || vs_has(&c[0].hdx[0], v)
 }
 
 // toutes deux vivantes quelque part en même temps (exactement)
@@ -10263,10 +10425,10 @@ fn overlap(c: ptr<C>, a: u64, b: u64) -> bool {
         return 1
     }
     // t = g(..., r), r morte après : r est lue avant l'appel, t écrite après
-    if (at_call(c, at) && ((returned_names(c, get(c[0].p, c[0].f, 5)) | c[0].hax | c[0].hdx) & (1 << then)) != 0) {
+    if (at_call(c, at) && hinted(c, then)) {
         return 0
     }
-    return (sources_of(c, then) & (1 << first)) == 0  // la copie lit la source, puis écrit le même registre
+    return !source_has(c, then, first)         // la copie lit la source, puis écrit le même registre
 }
 
 fn at_call(c: ptr<C>, at: u64) -> bool {
@@ -10280,10 +10442,10 @@ fn at_call(c: ptr<C>, at: u64) -> bool {
 }
 
 // les comptes des rotations par une variable d'une expression (exprs._counts)
-fn turn_counts(c: ptr<C>, e: u64) -> u64 {
+fn turn_counts(c: ptr<C>, e: u64, out: ptr<u64>) {
     var p: ptr<P> = c[0].p
     if (e == NIL) {
-        return 0
+        return
     }
     var kd: u64 = get(p, e, 0)
     if (kd == N_BINOP) {
@@ -10297,25 +10459,25 @@ fn turn_counts(c: ptr<C>, e: u64) -> u64 {
         if (turns == 1) {
             var v: u64 = vindex(c, get(p, k, 2))
             if (v != NONE) {
-                return 1 << v
+                vs_put(out, v)
             }
-            return 0
+            return
         }
-        return turn_counts(c, get(p, e, 4)) | turn_counts(c, get(p, e, 5))
+        turn_counts(c, get(p, e, 4), out)
+        turn_counts(c, get(p, e, 5), out)
+        return
     }
     if (kd == N_CONVERT) {
-        return turn_counts(c, get(p, e, 4))
+        turn_counts(c, get(p, e, 4), out)
+        return
     }
     if (kd == N_FNCALL) {
-        var out: u64 = 0
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
-            out = out | turn_counts(c, a)
+            turn_counts(c, a, out)
             a = get(p, a, 7)
         }
-        return out
     }
-    return 0
 }
 
 // vivante à une rotation par une autre variable : mieux hors de rcx, où rol veut le compte (off_count)
@@ -10324,8 +10486,8 @@ fn off_count(c: ptr<C>, v: u64) -> bool {
         return 0
     }
     var s: slice<u64> = vec_slice(u64, &c[0].turns)
-    for (var j: u64 = 0; j < s.len; j += 2) {
-        if ((vget(&c[0].taken, s[j]) & (1 << v)) != 0 && s[j + 1] != (1 << v)) {
+    for (var j: u64 = 0; j < s.len; j += 1 + VW) {
+        if (pv_has(&c[0].taken, s[j], v) && !vs_only(&s[j + 1], v)) {
             return 1
         }
     }
@@ -10338,8 +10500,8 @@ fn counting(c: ptr<C>, v: u64) -> bool {
         return 0
     }
     var s: slice<u64> = vec_slice(u64, &c[0].turns)
-    for (var j: u64 = 0; j < s.len; j += 2) {
-        if ((s[j + 1] & (1 << v)) != 0) {
+    for (var j: u64 = 0; j < s.len; j += 1 + VW) {
+        if (vs_has(&s[j + 1], v)) {
             return 1
         }
     }
@@ -10358,7 +10520,7 @@ fn at_div(c: ptr<C>, v: u64) -> u64 {
     var out: u64 = 0
     for (var j: u64 = 0; j < s.len; j += 1) {
         var at: u64 = s[j] & ((1 << 62) - 1)
-        if ((vget(&c[0].taken, at) & (1 << v)) != 0) {
+        if (pv_has(&c[0].taken, at, v)) {
             if ((s[j] >> 62) != 0) {
                 out = out | (1 << R_AX)
             } else {
@@ -10381,7 +10543,7 @@ fn crossed(c: ptr<C>, v: u64) -> u64 {
     var s: slice<u64> = vec_slice(u64, &c[0].calls)
     for (var j: u64 = 0; j < s.len; j += 2) {
         var at: u64 = s[j]
-        if ((vget(&c[0].came, at) & vget(&c[0].goes, at) & (1 << v)) != 0) {
+        if (pv_has(&c[0].came, at, v) && pv_has(&c[0].goes, at, v)) {
             out = out | call_writes(c, s[j + 1]) | (1 << 63)   // le bit 63 : elle en traverse un
         }
     }
@@ -10462,13 +10624,12 @@ fn pair_hints(c: ptr<C>, head: u64) {
             if (is_kind(p, items, N_NAME)) {
                 var v: u64 = vindex(c, get(p, items, 2))
                 if (v != NONE) {
-                    var keep: u64 = (1 << v) ^ 0xFFFFFFFFFFFFFFFF
-                    c[0].hax = c[0].hax & keep
-                    c[0].hdx = c[0].hdx & keep
+                    vs_del(&c[0].hax[0], v)
+                    vs_del(&c[0].hdx[0], v)
                     if (pos == 0) {
-                        c[0].hax = c[0].hax | (1 << v)
+                        vs_put(&c[0].hax[0], v)
                     } else {
-                        c[0].hdx = c[0].hdx | (1 << v)
+                        vs_put(&c[0].hdx[0], v)
                     }
                 }
             }
@@ -10678,37 +10839,33 @@ fn x_return_values(c: ptr<C>, values: u64) {
 }
 
 // la valeur rendue (return x) : dans rax, sans copie (exprs._return_hints)
-fn returned_names(c: ptr<C>, head: u64) -> u64 {
+fn returned_names(c: ptr<C>, head: u64, out: ptr<u64>) {
     var p: ptr<P> = c[0].p
-    var out: u64 = 0
     var k: u64 = head
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
         if (kd == N_RETURN && get(p, k, 4) != NIL && get(p, get(p, k, 4), 0) == N_NAME) {
-            out = out | (1 << vindex(c, get(p, get(p, k, 4), 2)))
+            vs_put(out, vindex(c, get(p, get(p, k, 4), 2)))
         }
         if (kd == N_VARDECL && call_of(p, k) != NIL) {   // le résultat d'un appel : dans rax
-            out = out | (1 << vindex(c, get(p, k, 2)))
+            vs_put(out, vindex(c, get(p, k, 2)))
         }
         if (kd == N_ASSIGN && call_of(p, k) != NIL) {
-            out = out | (1 << vindex(c, get(p, get(p, k, 4), 2)))
+            vs_put(out, vindex(c, get(p, get(p, k, 4), 2)))
         }
-        if (kd == N_LOOP) {
-            out = out | returned_names(c, get(p, k, 5)) | returned_names(c, get(p, k, 6))
-        }
-        if (kd == N_IF) {
-            out = out | returned_names(c, get(p, k, 5)) | returned_names(c, get(p, k, 6))
+        if (kd == N_LOOP || kd == N_IF) {
+            returned_names(c, get(p, k, 5), out)
+            returned_names(c, get(p, k, 6), out)
         }
         if (kd == N_MATCH) {
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
-                out = out | returned_names(c, get(p, am, 5))
+                returned_names(c, get(p, am, 5), out)
                 am = get(p, am, 7)
             }
         }
         k = get(p, k, 7)
     }
-    return out
 }
 
 // --- les temporaires qu'une instruction peut vouloir (exprs._su, statement_need, temp_need) ---
@@ -11003,9 +11160,11 @@ fn usage(c: ptr<C>, head: u64, w: u64) {
         } else if (kd == N_INSTR) {            // usage : chaque nom de ses opérandes
             var uo: u64 = get(p, k, 4)
             while (uo != NIL) {
-                var ub: u64 = instr_reads(c, uo)
+                var ub: [u64; 6]
+                vs_zero(&ub[0])
+                instr_reads(c, uo, &ub[0])
                 for (var uv: u64 = 0; uv < c[0].nv; uv += 1) {
-                    if (((ub >> uv) & 1) != 0) {
+                    if (vs_has(&ub[0], uv)) {
                         c[0].weight[uv] += w
                     }
                 }
@@ -11101,7 +11260,7 @@ fn needs_free(c: ptr<C>, v: u64) -> u64 {
     }
     var s: slice<u64> = vec_slice(u64, &c[0].greedy)
     for (var j: u64 = 0; j + 1 < s.len; j += 2) {
-        if ((vget(&c[0].taken, s[j]) & (1 << v)) != 0 && s[j + 1] > most) {
+        if (pv_has(&c[0].taken, s[j], v) && s[j + 1] > most) {
             most = s[j + 1]
         }
     }
@@ -11163,7 +11322,8 @@ fn allocate_all(c: ptr<C>) {
 }
 
 fn allocate(c: ptr<C>, free_params: u64) {
-    var holders: u64 = 0                       // les variables qui ont un registre (bits)
+    var holders: [u64; 6]                      // les variables qui ont un registre
+    vs_zero(&holders[0])
     var nparams: u64 = 0
     var params_regs: u64 = 0
     c[0].nmoves = 0
@@ -11203,7 +11363,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
             }
             c[0].vreg[v] = c[0].abi[v]
             params_regs = params_regs | (1 << c[0].abi[v])
-            holders = holders | (1 << v)
+            vs_put(&holders[0], v)
         }
     }
     var held: u64 = c[0].held
@@ -11219,10 +11379,10 @@ fn allocate(c: ptr<C>, free_params: u64) {
                 spare += 1
             }
         }
-        var byuse: [u64; 64]
+        var byuse: [u64; 384]
         var nb: u64 = 0
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
-            if ((holders & (1 << v)) != 0) {
+            if (vs_has(&holders[0], v)) {
                 var j: u64 = nb
                 while (j > 0 && c[0].weight[byuse[j - 1]] > c[0].weight[v]) {
                     byuse[j] = byuse[j - 1]
@@ -11236,7 +11396,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
             var v: u64 = byuse[i]
             c[0].vmoved[v] = 1
             c[0].vreg[v] = NONE
-            holders = holders & ((1 << v) ^ 0xFFFFFFFFFFFFFFFF)
+            vs_del(&holders[0], v)
             params_regs = params_regs & ((1 << c[0].abi[v]) ^ 0xFFFFFFFFFFFFFFFF)
             c[0].moves[c[0].nmoves] = v
             c[0].nmoves += 1
@@ -11287,7 +11447,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
             c[0].nregional = got - 1
         }
     }
-    var order: [u64; 64]
+    var order: [u64; 384]
     var n: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vglob[v] == NONE && c[0].vaddr[v] == 0 && c[0].vflt[v] == 0) {
@@ -11304,14 +11464,14 @@ fn allocate(c: ptr<C>, free_params: u64) {
     }
     c[0].saved = 0
     c[0].frame = 0
-    if (color(c, &order[0], n, kept, holders, &pool[0], NPOOL) != 0) {
-        place_failed(c, &order[0], n, kept, holders, &pool[0])
+    if (color(c, &order[0], n, kept, &holders[0], &pool[0], NPOOL) != 0) {
+        place_failed(c, &order[0], n, kept, &holders[0], &pool[0])
     }
     f_allocate(c)                              // la classe vecteur
     place_memory(c)
 }
 
-fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: u64, pool: ptr<u64>) {
+fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>, pool: ptr<u64>) {
     if (c[0].mixed == 1) {                     // allocate : raw passe d'abord ; pas encore
         unsupported("trop de variables dans une fonction à instructions écrites")
     }
@@ -11330,7 +11490,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: u64, poo
     }
     // les autres : un registre callee-saved si elles servent dans une boucle (un push et un pop par
     // appel, au lieu d'accès mémoire à chaque tour), sinon la mémoire (allocate : to_callee)
-    var eligible: [u64; 64]
+    var eligible: [u64; 384]
     var ne: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
         if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8 * c[0].wscale)) {
@@ -11346,7 +11506,9 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: u64, poo
     callee[4] = 14
     callee[5] = 15
     if (ne > 0) {
-        color(c, &eligible[0], ne, 0, 0, &callee[0], 6)
+        var none: [u64; 6]
+        vs_zero(&none[0])
+        color(c, &eligible[0], ne, 0, &none[0], &callee[0], 6)
     }
     // une copie d'une variable mise dans un registre callee-saved : ce registre, s'il est libre pour elle
     for (var i: u64 = 0; i < n; i += 1) {
@@ -11355,8 +11517,9 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: u64, poo
             continue
         }
         var last: u64 = NONE
-        var all: u64 = 0
-        copy_of(c, get(c[0].p, c[0].f, 5), x, &last, &all)
+        var all: [u64; 6]
+        vs_zero(&all[0])
+        copy_of(c, get(c[0].p, c[0].f, 5), x, &last, &all[0])
         if (last == NONE || c[0].vreg[last] == NONE || in_pool(c[0].vreg[last])) {
             continue
         }
@@ -11417,21 +11580,21 @@ fn cold_saves(c: ptr<C>, end0: u64) -> u64 {
         var at: u64 = ccl[j]
         var st: u64 = ccl[j + 2]
         var writes: u64 = call_writes(c, ccl[j + 1])
-        var assigned: u64 = 0
+        var assigned: [u64; 6]
+        vs_zero(&assigned[0])
         if (get(p, st, 0) == N_VARDECL) {
-            assigned = 1 << vindex(c, get(p, st, 2))
+            vs_put(&assigned[0], vindex(c, get(p, st, 2)))
         } else if (get(p, st, 0) == N_ASSIGN) {
-            assigned = reads(c, get(p, st, 4))
+            reads(c, get(p, st, 4), &assigned[0])
         }
-        var across: u64 = vget(&c[0].came, at) & vget(&c[0].goes, at)
-        var vs: [u64; 64]
+        var vs: [u64; 384]
         var nvs: u64 = 0
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
             var r: u64 = c[0].vreg[v]
             if (r == NONE || r >= NREG || c[0].vglob[v] != NONE) {
                 continue
             }
-            if ((writes & (1 << r)) != 0 && (across & (1 << v)) != 0 && (assigned & (1 << v)) == 0) {
+            if ((writes & (1 << r)) != 0 && pv_has(&c[0].came, at, v) && pv_has(&c[0].goes, at, v) && !vs_has(&assigned[0], v)) {
                 var at2: u64 = nvs                 // trié par le nom du registre
                 while (at2 > 0 && reg_name_less(r, c[0].vreg[vs[at2 - 1]])) {
                     vs[at2] = vs[at2 - 1]
@@ -11634,19 +11797,28 @@ fn reg_in(regs: ptr<u64>, n: u64, r: u64) -> bool {
 
 // chaque variable de order reçoit un registre qu'aucune variable qui la chevauche ne tient ; un
 // registre encore jamais pris d'abord (allocate : color). Rend le nombre de celles qui n'en ont pas.
-fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u64>, nregs: u64) -> u64 {
+fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: ptr<u64>, regs: ptr<u64>, nregs: u64) -> u64 {
     var nregional: u64 = c[0].nregional
-    var holders: u64 = start
-    var hord: [u64; 64]                        // les détenteurs, dans l'ordre où ils ont pris leur registre
+    var holders: [u64; 6]
+    vs_zero(&holders[0])
+    vs_or(&holders[0], start)
+    var hord: [u64; 384]                       // les détenteurs, dans l'ordre où ils ont pris leur registre
     var nh: u64 = 0
     for (var o: u64 = 0; o < c[0].nv; o += 1) {
-        if ((start & (1 << o)) != 0) {
+        if (vs_has(start, o)) {
             hord[nh] = o
             nh += 1
         }
     }
     var failed: u64 = 0
-    var hints: u64 = returned_names(c, get(c[0].p, c[0].f, 5)) | c[0].hax | c[0].hdx
+    var rets: [u64; 6]                         // returned_names
+    vs_zero(&rets[0])
+    returned_names(c, get(c[0].p, c[0].f, 5), &rets[0])
+    var hints: [u64; 6]
+    vs_zero(&hints[0])
+    vs_or(&hints[0], &rets[0])
+    vs_or(&hints[0], &c[0].hax[0])
+    vs_or(&hints[0], &c[0].hdx[0])
     for (var i: u64 = 0; i < n; i += 1) {
         c[0].vreg[order[i]] = NONE
     }
@@ -11662,7 +11834,7 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
         forbid = forbid | (crossed(c, v) & 0x7FFFFFFFFFFFFFFF) | at_div(c, v)
         var used: u64 = 0
         for (var o: u64 = 0; o < c[0].nv; o += 1) {
-            if ((holders & (1 << o)) == 0) {
+            if (!vs_has(&holders[0], o)) {
                 continue
             }
             used = used | (1 << c[0].vreg[o])
@@ -11672,12 +11844,12 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
         }
         var hint: u64 = NONE
         if (c[0].vecpass == 1) {
-            if ((returned_names(c, get(c[0].p, c[0].f, 5)) & (1 << v)) != 0) {
+            if (vs_has(&rets[0], v)) {
                 hint = XR                      // le flottant rendu : xmm0
             }
-        } else if ((c[0].hdx & (1 << v)) != 0) {      // _return_hints : la 2e place de a, b = f(x), de return (a, b)
+        } else if (vs_has(&c[0].hdx[0], v)) {  // _return_hints : la 2e place de a, b = f(x), de return (a, b)
             hint = R_DX
-        } else if ((hints & (1 << v)) != 0) {
+        } else if (vs_has(&hints[0], v)) {
             hint = R_AX
         }
         if (c[0].vecpass == 1) {
@@ -11695,11 +11867,12 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
         } else if (counting(c, v)) {
             hint = R_CX
         }
-        var srcs: u64 = sources_of(c, v)
-        if (srcs != 0) {                       // une copie : le registre d'une source qui ne la chevauche pas
+        var srcs: [u64; 6]
+        sources_of(c, v, &srcs[0])
+        if (!vs_empty(&srcs[0])) {             // une copie : le registre d'une source qui ne la chevauche pas
             for (var h: u64 = 0; h < nh; h += 1) {
                 var o: u64 = hord[h]
-                if ((srcs & (1 << o)) != 0 && !overlap(c, o, v)) {
+                if (vs_has(&srcs[0], o) && !overlap(c, o, v)) {
                     hint = c[0].vreg[o]
                     break
                 }
@@ -11707,7 +11880,7 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
         } else {                               // la source d'une copie déjà placée : le même registre
             for (var h: u64 = 0; h < nh; h += 1) {
                 var o: u64 = hord[h]
-                if ((sources_of(c, o) & (1 << v)) != 0 && reg_in(regs, nregs, c[0].vreg[o]) && (kept & (1 << c[0].vreg[o])) == 0) {
+                if (source_has(c, o, v) && reg_in(regs, nregs, c[0].vreg[o]) && (kept & (1 << c[0].vreg[o])) == 0) {
                     hint = c[0].vreg[o]
                     break
                 }
@@ -11734,7 +11907,7 @@ fn color(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, start: u64, regs: ptr<u6
             continue
         }
         c[0].vreg[v] = reg
-        holders = holders | (1 << v)
+        vs_put(&holders[0], v)
         hord[nh] = v
         nh += 1
     }
@@ -12069,6 +12242,43 @@ fn imm_op(p: ptr<P>, v: u64, negative: u64) -> u64 {
 }
 
 // un opérande comme le texte des instructions le montre : la variable qui occupe le registre
+// s.Mem écrit tel quel (le texte d'une instruction de sema.compare) : un tableau local garde son
+// déplacement à part, [rsp + 16 + 8], [rsp + 32 + n - 1] ; sinon comme put_operand
+fn put_index_text(c: ptr<C>, e: u64, o: u64) {
+    var p: ptr<P> = c[0].p
+    var la: u64 = arr_index(c, get(p, e, 2))
+    if (la == NONE || get(p, o, 0) != O_MEM || get(p, o, 6) == 0) {
+        put_operand(c, o)
+        return
+    }
+    put_size(p, get(p, o, 4))
+    put_str(p, "[rsp + ")
+    var lat: u64 = c[0].lat[la]
+    if ((lat >> 63) == 1) {
+        put_str(p, "- ")                       // jamais : un tableau est au-dessus de rsp
+        put_number(p, 0 - lat)
+    } else {
+        put_number(p, lat)
+    }
+    if (get(p, o, 5) != NONE) {
+        put_str(p, " + ")
+        put_operand(c, reg_op(p, get(p, o, 5), 64))
+        if (get(p, o, 6) != 1) {
+            put_byte(p, '*')
+            put_number(p, get(p, o, 6))
+        }
+    }
+    var dd: u64 = get(p, o, 3) - lat
+    if (dd != 0 && (dd >> 63) == 1) {
+        put_str(p, " - ")
+        put_number(p, 0 - dd)
+    } else if (dd != 0) {
+        put_str(p, " + ")
+        put_number(p, dd)
+    }
+    put_byte(p, ']')
+}
+
 fn put_operand(c: ptr<C>, o: u64) {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, o, 0)
@@ -12244,7 +12454,7 @@ fn emit3(c: ptr<C>, mnemonic: slice<u8>, a: u64, b: u64, d: u64) {
 fn live_here(c: ptr<C>, v: u64) -> bool {
     var p: ptr<P> = c[0].p
     if (c[0].returned != NONE) {
-        return (c[0].returned & (1 << v)) != 0
+        return vs_has(&c[0].retv[0], v)
     }
     var s: u64 = c[0].seg[v]
     if (s == NIL) {
@@ -13855,7 +14065,7 @@ fn focus(c: ptr<C>, e: u64) {
 
 // chaque nom une fois, dans l'ordre de sa première lecture (sema._focus d'un return)
 fn focus_once(c: ptr<C>, e: u64) {
-    var order: [u64; 64]
+    var order: [u64; 384]
     var n: u64 = 0
     first_reads(c, e, &order[0], &n)
     for (var j: u64 = 0; j < n; j += 1) {
@@ -14303,7 +14513,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             put_str(p, ldn)
             put_str(p, ", ")
             if (is_kind(p, lhs, N_INDEX)) {
-                put_operand(c, lop)
+                put_index_text(c, lhs, lop)
             } else {
                 put_expr(p, ul)
             }
@@ -14322,7 +14532,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             var ln64: slice<u8> = reg64(tl)
             put_str(p, ln64)
         } else if (is_kind(p, lhs, N_INDEX)) {
-            put_operand(c, lop)
+            put_index_text(c, lhs, lop)
         } else {
             put_expr(p, ul)
         }
@@ -14331,7 +14541,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             var rn64: slice<u8> = reg64(tr)
             put_str(p, rn64)
         } else if (is_kind(p, rhs, N_INDEX)) {
-            put_operand(c, rop)
+            put_index_text(c, rhs, rop)
         } else {
             put_expr(p, ur)
         }
@@ -16084,7 +16294,8 @@ fn f_allocate(c: ptr<C>) {
     if (c[0].floats == 0) {
         return
     }
-    var holders: u64 = 0
+    var holders: [u64; 6]
+    vs_zero(&holders[0])
     var pregs: u64 = 0
     var nf: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -16094,11 +16305,11 @@ fn f_allocate(c: ptr<C>) {
             }
             c[0].vreg[v] = XR + nf
             nf += 1
-            holders = holders | (1 << v)
+            vs_put(&holders[0], v)
             pregs = pregs | (1 << c[0].vreg[v])
         }
     }
-    var order: [u64; 64]
+    var order: [u64; 384]
     var n: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].vparam[v] == 0 && c[0].vflt[v] != 0) {
@@ -16134,7 +16345,7 @@ fn f_allocate(c: ptr<C>) {
     var saved_regional: u64 = c[0].nregional
     c[0].nregional = 0
     c[0].vecpass = 1
-    if (color(c, &order[0], n, kept, holders, &pool[0], 16) != 0) {
+    if (color(c, &order[0], n, kept, &holders[0], &pool[0], 16) != 0) {
         for (var i: u64 = 1; i < n; i += 1) {  // les plus utilisées d'abord
             var x: u64 = order[i]
             var j: u64 = i
@@ -16144,7 +16355,7 @@ fn f_allocate(c: ptr<C>) {
             }
             order[j] = x
         }
-        if (color(c, &order[0], n, kept, holders, &pool[0], 16) != 0) {
+        if (color(c, &order[0], n, kept, &holders[0], &pool[0], 16) != 0) {
             unsupported("un flottant en mémoire (spill) : pas encore")
         }
     }
@@ -16440,10 +16651,12 @@ fn atomic_cell(c: ptr<C>, cell: u64) -> u64 {
 // les registres que lit c[i] (exprs.Lowerer.reads) : sa base, les variables de son indice
 fn cell_regs(c: ptr<C>, cell: u64) -> u64 {
     var p: ptr<P> = c[0].p
-    var vs: u64 = reads(c, cell)
+    var vs: [u64; 6]
+    vs_zero(&vs[0])
+    reads(c, cell, &vs[0])
     var out: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if ((vs & (1 << v)) != 0 && c[0].vreg[v] != NONE && c[0].slot[v] == NONE) {
+        if (vs_has(&vs[0], v) && c[0].vreg[v] != NONE && c[0].slot[v] == NONE) {
             out = out | (1 << c[0].vreg[v])
         }
     }
@@ -17160,9 +17373,11 @@ fn magic_divisor(d: u64, m: ptr<u64>, shift: ptr<u64>) -> u64 {
 // les registres des variables qu'une expression lit (bits)
 fn reg_reads(c: ptr<C>, e: u64) -> u64 {
     var out: u64 = 0
-    var rd: u64 = reads(c, e)
+    var rd: [u64; 6]
+    vs_zero(&rd[0])
+    reads(c, e, &rd[0])
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if ((rd & (1 << v)) != 0 && c[0].vreg[v] != NONE) {
+        if (vs_has(&rd[0], v) && c[0].vreg[v] != NONE) {
             out = out | (1 << c[0].vreg[v])
         }
     }
@@ -17210,7 +17425,8 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     var ns: u64 = 0
     var np: u64 = 0
     var a: u64 = get(p, call, 4)
-    var all_reads: u64 = 0
+    var all_reads: [u64; 6]
+    vs_zero(&all_reads[0])
     while (a != NIL) {
         if (kernel == 1 && np == 7) {
             unsupported("syscall : le numéro et au plus 6 arguments")
@@ -17224,7 +17440,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
             }
             sa[ns] = a
             ns += 1
-            all_reads = all_reads | reads(c, a)
+            reads(c, a, &all_reads[0])
             a = get(p, a, 7)
             continue
         }
@@ -17235,7 +17451,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
             sys_arg_checked(c, np, a)
         }
         ga[0].pr[np] = reg_reads(c, a)
-        all_reads = all_reads | reads(c, a)
+        reads(c, a, &all_reads[0])
         np += 1
         a = get(p, a, 7)
     }
@@ -17251,7 +17467,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     // la variable qui reçoit le résultat est écrite par l'appel : pendant les arguments, son
     // registre peut tenir un temporaire (sauf si un argument la lit, ou lit son registre)
     c[0].spare = 0
-    if (tv != NONE && (all_reads & (1 << tv)) == 0 && c[0].vreg[tv] != NONE) {
+    if (tv != NONE && !vs_has(&all_reads[0], tv) && c[0].vreg[tv] != NONE) {
         var shared: u64 = 0
         for (var j: u64 = 0; j < np; j += 1) {
             if ((ga[0].pr[j] & (1 << c[0].vreg[tv])) != 0) {
@@ -17646,7 +17862,9 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
     }
     c[0].returned = NONE
     if (kd == N_RETURN) {
-        c[0].returned = reads(c, get(p, k, 4))
+        c[0].returned = 1
+        vs_zero(&c[0].retv[0])
+        reads(c, get(p, k, 4), &c[0].retv[0])
     }
     var got: u64 = NIL
     var csave: u64 = NIL                       // un appel d'un bloc @cold : ses sauvegardes autour
@@ -17688,7 +17906,7 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
     } else if (fl == 2) {
         focus_once(c, get(p, k, 4))
         var fo: u64 = c[0].owner[XR]           // xmm0 se montre lui-même, pas comme une variable morte
-        if (fo == NONE || fo == SELF || (c[0].returned & (1 << fo)) == 0) {
+        if (fo == NONE || fo == SELF || !vs_has(&c[0].retv[0], fo)) {
             c[0].owner[XR] = SELF
         }
         got = lower_freturn(c, k)
@@ -17749,13 +17967,13 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         focus_once(c, get(p, k, 4))
         if (c[0].has_ret == 1 || c[0].nrets > 0) {   // le registre du résultat se montre lui-même
             var o: u64 = c[0].owner[R_AX]
-            if (o == NONE || o == SELF || (c[0].returned & (1 << o)) == 0) {
+            if (o == NONE || o == SELF || !vs_has(&c[0].retv[0], o)) {
                 c[0].owner[R_AX] = SELF
             }
         }
         if (c[0].nrets > 1) {                  // rax, rdx
             var o2: u64 = c[0].owner[R_DX]
-            if (o2 == NONE || o2 == SELF || (c[0].returned & (1 << o2)) == 0) {
+            if (o2 == NONE || o2 == SELF || !vs_has(&c[0].retv[0], o2)) {
                 c[0].owner[R_DX] = SELF
             }
         }
@@ -22674,8 +22892,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             typed = 1
         }
     }
-    c[0].hax = 0
-    c[0].hdx = 0
+    vs_zero(&c[0].hax[0])
+    vs_zero(&c[0].hdx[0])
     pair_hints(c, body)                        // exprs._return_hints : a, b = f(x), return (a, b)
     c[0].mixed = 0
     if (typed == 1 && pinned == 0 && has_instr(p, body)) {
@@ -22738,7 +22956,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     grow(c, 0)
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].vparam[v] == 1) {
-            touch(c, 0, 1 << v, 1)
+            touch1(c, 0, v, 1)
         }
     }
     visit(c, body)
@@ -22981,7 +23199,7 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     write_str(w, "] ")
     write_u64(w, c[0].frame)
     write_str(w, " [")
-    var byd: [u64; 64]                         // par déplacement croissant (sema._frame)
+    var byd: [u64; 384]                        // par déplacement croissant (sema._frame)
     var nslot: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
@@ -27247,18 +27465,19 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
 // une variable que lit un des arguments à partir de from vit dans r (_Fn._still_read)
 fn a_still_read(c: ptr<C>, args: u64, from: u64, r: u64) -> bool {
     var p: ptr<P> = c[0].p
-    var reads_bits: u64 = 0
+    var reads_bits: [u64; 6]
+    vs_zero(&reads_bits[0])
     var a: u64 = args
     var k: u64 = 0
     while (a != NIL) {
         if (k >= from) {
-            reads_bits = reads_bits | reads(c, a)
+            reads(c, a, &reads_bits[0])
         }
         k += 1
         a = get(p, a, 7)
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if ((reads_bits & (1 << v)) != 0 && c[0].vreg[v] == r) {
+        if (vs_has(&reads_bits[0], v) && c[0].vreg[v] == r) {
             return 1
         }
     }
@@ -29664,7 +29883,7 @@ fn a_across(c: ptr<C>, v: u64) -> bool {
     }
     var s: slice<u64> = vec_slice(u64, &c[0].calls)
     for (var j: u64 = 0; j < s.len; j += 2) {
-        if ((vget(&c[0].came, s[j]) & vget(&c[0].goes, s[j]) & (1 << v)) != 0) {
+        if (pv_has(&c[0].came, s[j], v) && pv_has(&c[0].goes, s[j], v)) {
             return 1
         }
     }
@@ -29676,7 +29895,7 @@ fn a_across(c: ptr<C>, v: u64) -> bool {
 // sinon x19, x20... ; trop de variables : les plus utilisées d'abord (_register_choice), la pile
 fn a_fallback(c: ptr<C>, spare: u64) {
     var leaf: u64 = 1 - c[0].calling
-    var home: [u64; 64]
+    var home: [u64; 384]
     var pool: [u64; 16]
     var npool: u64 = 0
     var nhome: u64 = 0
@@ -29714,9 +29933,12 @@ fn a_fallback(c: ptr<C>, spare: u64) {
             count += 1
         }
     }
-    var allowed: u64 = 0xFFFFFFFFFFFFFFFF
+    var allowed: [u64; 6]
+    for (var w: u64 = 0; w < VW; w += 1) {
+        allowed[w] = 0xFFFFFFFFFFFFFFFF
+    }
     if (count > gprs) {                        // les plus utilisées, les premières déclarées à égalité
-        var ranked: [u64; 64]
+        var ranked: [u64; 384]
         var nr: u64 = 0
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
             if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1) {
@@ -29730,15 +29952,15 @@ fn a_fallback(c: ptr<C>, spare: u64) {
             ranked[i] = v
             nr += 1
         }
-        allowed = 0
+        vs_zero(&allowed[0])
         for (var i: u64 = 0; i < gprs && i < nr; i += 1) {
-            allowed = allowed | (1 << ranked[i])
+            vs_put(&allowed[0], ranked[i])
         }
     }
     var saved_next: u64 = 19
     var temps_next: u64 = 15
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1 || ((allowed >> v) & 1) == 0) {
+        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1 || !vs_has(&allowed[0], v)) {
             continue
         }
         if (leaf == 1) {
@@ -29850,7 +30072,7 @@ fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
             }
         }
         if (chosen == NONE) {
-            failed = failed | (1 << v)
+            failed += 1
         } else {
             c[0].vreg[v] = chosen
         }
@@ -29863,8 +30085,9 @@ fn a_assign(c: ptr<C>, spare: u64) {
     var body: u64 = get(p, c[0].f, 5)
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         var last: u64 = NONE
-        var all: u64 = 0
-        copy_of(c, body, v, &last, &all)
+        var all: [u64; 6]
+        vs_zero(&all[0])
+        copy_of(c, body, v, &last, &all[0])
         c[0].acopy[v] = last
     }
     // une feuille : les paramètres restent où ils arrivent, sauf dans x0 qui rend le résultat
@@ -29918,7 +30141,7 @@ fn a_assign(c: ptr<C>, spare: u64) {
         c[0].aints[c[0].naints + 1] = AR + 14
         c[0].naints += 2
     }
-    var order: [u64; 64]
+    var order: [u64; 384]
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         order[v] = v
     }
