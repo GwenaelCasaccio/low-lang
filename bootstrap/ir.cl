@@ -46,6 +46,9 @@ const I_MEM = 206        // dans une expression : a[i] abaissé, a base, b indic
 const TEMPREG = 0x10000
 const STK_ARG = 0x10000000000  // abi d'un paramètre passé par la pile : | son déplacement à l'entrée (8, 16...)
 const A_SYM = 6            // la taille d'un O_MEM aarch64 sur une globale : [xN, :lo12:nom], le déplacement est le nom
+const G_FS = 0xFFFD        // la base d'un O_MEM qword fs:[0] (le bloc tls du thread) : écrit qword [0]
+const A_TPOFF = 10         // la taille d'un O_MEM [r + nom@tpoff] (tls, x86) : le déplacement est le nom
+const TLS_ADDR = 0x544C53  // N_ADDROF b : l'adresse de la copie du thread (comptime._with_tls)
 const G_RIP = 0xFFFE       // la base d'un O_MEM sur une globale : [rip + nom], le déplacement est le nom
 const I_SLOT = 205       // dans une expression : une variable en mémoire, sa case (a variable)
 const N_ADDROF = 220     // l'adresse d'un symbole (comptime : AddrOf) : a son nom ; lea [rip + nom], adrp + :lo12:
@@ -299,6 +302,7 @@ struct C {
     returned: u64           // 1 à un return (retv : les variables qu'il lit), NONE sinon
     retv: [u64; 6]
     if_count: u64
+    caddr: u64              // sema.constant_addresses : N_PAIR a nom, b symbole, c suivante (NIL)
     tables: u64             // les tables de sauts des match (des N_NAME dont a est l'I_TABLE)
     thr_match: u64          // @threaded : le match qui finit la boucle (NONE sinon), sa boucle, son numéro, sa profondeur
     thr_loop: u64
@@ -526,11 +530,24 @@ fn add_local_array(c: ptr<C>, name: u64, kind: u64) {
         unsupported("un tableau local d'autre chose que des entiers ou des structs")
     }
     var count: u64 = 0
+    var named: u64 = 0
     for (var j: u64 = semi + 2; j < kt.len - 1; j += 1) {
         if (kt[j] < '0' || kt[j] > '9') {
-            unsupported("un tableau local dont la taille n'est pas un nombre")
+            named = 1
         }
         count = count * 10 + u64(kt[j] - '0')
+    }
+    if (named == 1) {                          // [u64; N] : une const entière du programme
+        var cn: u64 = global_named(p, word_ref(p, kt[semi + 2..kt.len - 1]))
+        if (cn == NONE || const_value(p, cn) == NIL || get(p, const_value(p, cn), 3) != 0) {
+            unsupported("un tableau local dont la taille n'est ni un nombre ni une const")
+        }
+        count = get(p, const_value(p, cn), 2)
+        var km: u64 = mark(p)                  // le type écrit avec le nombre (comptime.constants)
+        put_str(p, kt[0..semi + 2])
+        put_number(p, count)
+        put_byte(p, ']')
+        kind = since(p, km)
     }
     if (vindex(c, name) != NONE || arr_index(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
@@ -548,6 +565,17 @@ fn add_local_array(c: ptr<C>, name: u64, kind: u64) {
 }
 
 // un refus qui nomme la fonction et ce qui est en cause : « msg (f : x) »
+// un refus qui dit le genre du nœud (les N_* de parser.cl)
+fn refuse_kind(p: ptr<P>, msg: slice<u8>, kd: u64) {
+    var um: u64 = mark(p)
+    put_str(p, msg)
+    put_str(p, " (nœud ")
+    put_number(p, kd)
+    put_byte(p, ')')
+    var ut: slice<u8> = text_of(p, since(p, um))
+    unsupported(ut)
+}
+
 fn refuse_in(c: ptr<C>, msg: slice<u8>, what: u64) {
     var p: ptr<P> = c[0].p
     var um: u64 = mark(p)
@@ -602,8 +630,8 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     if (vindex(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
     }
-    if (global_named(p, name) != NONE && get(p, global_named(p, name), 4) == NONE) {
-        unsupported("une variable qui porte le nom d'une globale")   // un tableau : son pointeur, ou caché
+    if (global_named(p, name) != NONE && get(p, global_named(p, name), 4) == NONE && (get(p, global_named(p, name), 6) & G_TLS) == 0) {
+        unsupported("une variable qui porte le nom d'une globale")   // un tableau, une tls var : son pointeur, ou caché
     }
     if (c[0].nv == MAXV) {
         refuse_in(c, "plus de 384 variables", NONE)
@@ -911,8 +939,8 @@ fn values_count(p: ptr<P>, head: u64) -> u64 {
 // ce que sema refuse d'une globale (une scalaire modifiable : u64 ou i64 ; autant de valeurs que
 // d'éléments), et ce qui n'est pas encore porté (align, tls, shared, une table remplie |i|)
 fn check_global(p: ptr<P>, g: u64) {
-    if (get(p, g, 6) > 1) {
-        unsupported("une globale alignée, tls ou partagée")
+    if ((get(p, g, 6) >> 8) != 0) {
+        unsupported("une globale alignée")     // tls, shared, frozen : seulement écrits
     }
     var v: u64 = get(p, g, 5)
     while (v != NIL) {
@@ -997,6 +1025,15 @@ fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64, module: u64) {
     if (module != NONE) {                      // module="std.mem" : une globale importée
         write_str(w, " module=")
         quoted_ref(p, w, module)
+    }
+    if ((get(p, g, 6) & G_TLS) != 0) {
+        write_str(w, " tls=1")
+    }
+    var share: u64 = (get(p, g, 6) >> 2) & 3   // shared global, frozen global (sharing.py)
+    if (share == 1) {
+        write_str(w, " sharing=\"shared\"")
+    } else if (share == 2) {
+        write_str(w, " sharing=\"frozen\"")
     }
     write_str(w, ")\n")
 }
@@ -1276,36 +1313,56 @@ fn in_words(list: slice<u8>, w: slice<u8>) -> bool {
 }
 
 // un @expect de boucle que sema._check_expect accepte sûrement ; les autres sont refusés (code 3)
+// le refus d'un @expect : sa métrique nommée
+fn expect_refused(p: ptr<P>, e: u64) {
+    var m: u64 = mark(p)
+    put_str(p, "un @expect hors des métriques connues (")
+    put_ref(p, get(p, e, 2))
+    put_byte(p, ')')
+    var t: slice<u8> = text_of(p, since(p, m))
+    unsupported(t)
+}
+
 fn check_expect(p: ptr<P>, e: u64) {
     var x: u64 = get(p, e, 6)
     if (get(p, x, 2) != NONE) {
         var ua: slice<u8> = text_of(p, get(p, x, 2))
         if (!in_words(" golden_cove gracemont neoverse_n2 ", ua)) {
-            unsupported("un @expect hors des métriques connues")
+            expect_refused(p, e)
         }
     }
+    var mname: slice<u8> = text_of(p, get(p, e, 2))
+    if (word_is(mname, "publishes") && get(p, e, 3) == NONE && get(p, e, 5) != NONE && get(p, x, 4) == NONE && get(p, x, 5) == 0) {
+        return                                 // publishes(c before flag) : sinon une erreur de Python (check_publishes)
+    }
+    if (word_is(mname, "own_lines") && get(p, e, 3) == NONE && get(p, e, 5) == NONE && get(p, x, 3) == NONE && get(p, x, 4) == NONE && get(p, x, 5) == 0) {
+        return                                 // une propriété vérifiée par check_own_lines : sinon une erreur
+    }
     if (get(p, x, 4) != NONE || get(p, x, 5) != 0 || get(p, e, 3) == NONE) {
-        unsupported("un @expect hors des métriques connues")
+        expect_refused(p, e)
     }
     var metric: slice<u8> = text_of(p, get(p, e, 2))
+    if (word_is(metric, "carries")) {
+        return                                 // @carries(i, memoire) : les noms, vus par le simulateur
+    }
     var op: slice<u8> = text_of(p, get(p, e, 3))
     var word: u64 = get(p, e, 5)
     if (word_is(metric, "bottleneck")) {
         if (word == NONE || !(word_is(op, "==") || word_is(op, "!="))) {
-            unsupported("un @expect hors des métriques connues")
+            expect_refused(p, e)
         }
         var wd: slice<u8> = text_of(p, word)
         if (!in_words(" ports frontend dependances memoire branchements atomiques bus smt ", wd)) {
-            unsupported("un @expect hors des métriques connues")
+            expect_refused(p, e)
         }
         return
     }
     if (word != NONE) {
-        unsupported("un @expect hors des métriques connues")
+        expect_refused(p, e)
     }
     if (word_is(metric, "carried")) {
         if (get(p, x, 3) == NONE) {
-            unsupported("un @expect hors des métriques connues")
+            expect_refused(p, e)
         }
         return
     }
@@ -1313,7 +1370,7 @@ fn check_expect(p: ptr<P>, e: u64) {
     // elles demandent @data ou une boucle générée)
     var known: slice<u8> = " aliasing_4k_per_iter atomics_per_iter barrier_cycles branch_sites branches_per_iter calls_per_iter checks_cycles_per_iter checks_per_iter code_lines code_uops contended_per_iter copies_cycles_per_iter copies_per_iter cycles_per_iter dispatch_instrs dtlb_misses_per_iter eliminated_per_iter false_deps_per_iter false_sharing_per_iter footprint_kib forward_fails_per_iter fused_per_iter held in_flight indirect_calls_per_iter l1_misses_per_iter l1i_misses_per_iter line_splits_per_iter lock_shared_lines merges_per_iter mispredicts_per_iter mlp overflow_cycles_per_iter packed_ops_per_iter page_walks_per_iter races_per_iter rc_ops_per_iter rob_full_per_iter scalar_fp_per_iter sharing_per_iter spills_per_iter store_forwards_per_iter uops_per_iter useful_bytes_ratio vector_bits "
     if (get(p, x, 3) != NONE || !in_words(known, metric)) {
-        unsupported("un @expect hors des métriques connues")
+        expect_refused(p, e)
     }
 }
 
@@ -2132,6 +2189,24 @@ fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
         if (kd == N_RANGE) {
             bl_none(p, l, names, get(p, e, 5))
         }
+        return
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {   // select(c != 0, x, y), c un bool : cmp c, 0
+        var st: u64 = get(p, e, 4)
+        if (is_kind(p, st, N_BINOP) && is_cmp(p, st) && (bl_name(p, names, get(p, st, 4)) || bl_name(p, names, get(p, st, 5)))) {
+            var sop: slice<u8> = text_of(p, get(p, st, 2))
+            var sother: u64 = get(p, st, 5)
+            if (bl_name(p, names, sother)) {
+                sother = get(p, st, 4)
+            }
+            if (!(word_is(sop, "==") || word_is(sop, "!=")) || !bl_unit(p, sother)) {
+                unsupported("un bool comparé à autre chose que 0 ou 1")
+            }
+        } else {
+            bl_none(p, l, names, st)
+        }
+        bl_none(p, l, names, get(p, get(p, e, 5), 4))
+        bl_none(p, l, names, get(p, get(p, e, 5), 5))
         return
     }
     if (kd == N_BINOP || kd == N_BOOLOP) {
@@ -3367,7 +3442,7 @@ fn sl_add_kind(s: ptr<SL>, name: u64, kind: u64) {
 
 fn sl_add_slice(s: ptr<SL>, name: u64, e: u64) {
     if (s[0].n == 64) {
-        s[0].bad = 1
+        s[0].bad = 2
         return
     }
     s[0].names[s[0].n] = name
@@ -3544,12 +3619,12 @@ fn sl_range(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, out_len: ptr<u64>) -> u64 
         endv = sl_global_count(p, sl_global(p, l, base))
         array = 1
     } else {
-        s[0].bad = 1                           // r.data[..], une base inconnue : pas encore, ou une erreur
+        s[0].bad = 3                           // r.data[..], une base inconnue : pas encore, ou une erreur
         return NIL
     }
     if (hi == NIL) {
         if (endv == NIL) {
-            s[0].bad = 1                       // la fin est nécessaire sur un pointeur (une erreur)
+            s[0].bad = 4                       // la fin est nécessaire sur un pointeur (une erreur)
             return NIL
         }
         hi = endv
@@ -3693,7 +3768,7 @@ fn sl_value(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, out_len: ptr<u64>) -> u64 
         out_len[0] = sl_imm(p, st.len, 0)
         return e
     }
-    s[0].bad = 1                               // n'est pas une tranche : une erreur de Python
+    s[0].bad = 5                               // n'est pas une tranche : une erreur de Python
     out_len[0] = sl_imm(p, 0, 0)
     return e
 }
@@ -3738,7 +3813,7 @@ fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
                 if (sl_elem(p, get(p, q, 3)) != NONE) {
                     pairs += 1
                     if (extra_of(p, q) != NIL) {
-                        s[0].bad = 1           // slice<T, n> : pas encore
+                        s[0].bad = 6           // slice<T, n> : pas encore
                     }
                 }
                 q = get(p, q, 7)
@@ -3761,7 +3836,7 @@ fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
                 var nxt: u64 = get(p, a, 7)
                 if (pr != NIL && sl_elem(p, get(p, pr, 3)) != NONE) {
                     if (sl_returns(p, l, a)) {
-                        s[0].bad = 1           // range d'abord la tranche dans une variable (une erreur)
+                        s[0].bad = 7           // range d'abord la tranche dans une variable (une erreur)
                     }
                     var ln: u64 = NIL
                     var pv: u64 = sl_value(s, p, l, a, &ln)
@@ -3800,20 +3875,20 @@ fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
                 a2 = get(p, a2, 7)
             }
             if (nas >= 1000 && nas % 1000 < nps) {
-                s[0].bad = 1
+                s[0].bad = 8
             }
         }
         if (word_is(fname, "slice") && callee == NIL) {
-            s[0].bad = 1                       // une tranche seulement dans var, =, return, un argument
+            s[0].bad = 9                       // une tranche seulement dans var, =, return, un argument
             return e
         }
     }
     if (kd == N_RANGE) {
-        s[0].bad = 1
+        s[0].bad = 10
         return e
     }
     if ((kd == N_NAME || kd == N_INDEX) && sl_field(s, p, l, e) != NONE) {
-        s[0].bad = 1                           // un champ slice nu : v.s.ptr, v.s.len (une erreur)
+        s[0].bad = 11                           // un champ slice nu : v.s.ptr, v.s.len (une erreur)
         return e
     }
     if (kd == N_CHAINED && sl_field(s, p, l, get(p, e, 4)) != NONE) {
@@ -3829,7 +3904,7 @@ fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
     if (kd == N_NAME) {
         var name: u64 = get(p, e, 2)
         if (sl_index(s, p, name) != NONE) {
-            s[0].bad = 1                       // une tranche nue : a.ptr, a.len ou a[i] (une erreur)
+            s[0].bad = 12                       // une tranche nue : a.ptr, a.len ou a[i] (une erreur)
             return e
         }
         var base: u64 = NONE
@@ -3865,7 +3940,7 @@ fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
         var mb: u64 = NONE
         var mw: u64 = sl_part(s, p, get(p, e, 2), &mb)
         if (mw == 1) {
-            s[0].bad = 1
+            s[0].bad = 13
             return e
         }
         if (mw == 2) {
@@ -3877,7 +3952,7 @@ fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
     }
     var rr: u64 = walk_roles(kd)
     if (rr == NONE) {
-        s[0].bad = 1
+        s[0].bad = 14
         return e
     }
     if (rr == 0) {
@@ -4026,7 +4101,7 @@ fn sl_write(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     var place: u64 = get(p, st, 4)
     var op: slice<u8> = text_of(p, get(p, st, 2))
     if (op.len != 0 && !word_is(op, "copy")) {
-        s[0].bad = 1                           // une tranche se remplace entière (une erreur)
+        s[0].bad = 15                           // une tranche se remplace entière (une erreur)
         return st
     }
     s[0].fields += 1
@@ -4076,11 +4151,11 @@ fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
             mt = text_of(p, get(p, st, 2))
         }
         if (kd == N_FOREACH || word_is(mt, "BoundsMode")) {
-            s[0].bad = 1                       // bounds(...), un itérateur : pas encore
+            s[0].bad = 16                       // bounds(...), un itérateur : pas encore
         }
     }
     if (kd == N_RED && get(p, get(p, st, 6), 5) != NIL) {
-        s[0].bad = 1
+        s[0].bad = 17
     }
     if (kd == N_VARDECL && sl_elem(p, get(p, st, 3)) != NONE) {
         var name: u64 = get(p, st, 2)
@@ -4111,7 +4186,7 @@ fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
         var an: u64 = get(p, get(p, st, 4), 2)
         var aop: slice<u8> = text_of(p, get(p, st, 2))
         if (aop.len != 0) {
-            s[0].bad = 1                       // une tranche se remplace entière (une erreur)
+            s[0].bad = 18                       // une tranche se remplace entière (une erreur)
             return st
         }
         var value: u64 = get(p, st, 5)
@@ -4130,14 +4205,14 @@ fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_NAME)) {
         var tb: u64 = NONE
         if (sl_part(s, p, get(p, get(p, st, 4), 2), &tb) == 1) {
-            s[0].bad = 1                       // la longueur d'une tranche se lit seulement (une erreur)
+            s[0].bad = 19                       // la longueur d'une tranche se lit seulement (une erreur)
             return st
         }
     }
     if (kd == N_RETURN && sl_elem(p, get(p, s[0].f, 3)) != NONE) {
         var rv: u64 = get(p, st, 4)
         if (rv == NIL) {
-            s[0].bad = 1
+            s[0].bad = 20
             return st
         }
         var rs: u64 = sl_copy1(p, st)
@@ -4154,17 +4229,17 @@ fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     if (kd == N_FOR) {                         // for (line = f(a); ...; line = f(a)) : le pas reçu
         var init0: u64 = get(p, st, 2)
         if (init0 != NIL && is_kind(p, init0, N_VARDECL) && sl_elem(p, get(p, init0, 3)) != NONE) {
-            s[0].bad = 1
+            s[0].bad = 21
         }
         var step: u64 = get(p, st, 5)
         if (step != NIL && is_kind(p, step, N_ASSIGN) && sl_returns(p, l, get(p, step, 5))) {
-            s[0].bad = 1
+            s[0].bad = 22
         }
     }
     // nested : les blocs de l'instruction, puis ses expressions
     var rr: u64 = walk_roles(kd)
     if (rr == NONE) {
-        s[0].bad = 1
+        s[0].bad = 23
         return st
     }
     var n: u64 = sl_copy1(p, st)
@@ -4198,7 +4273,7 @@ fn sl_collect(s: ptr<SL>, p: ptr<P>, e: u64, chain: u64) {
         if (kd == N_VARDECL) {
             sl_add_kind(s, get(p, k, 2), get(p, k, 3))
             if (extra_of(p, k) != NIL) {
-                s[0].bad = 1                   // var k: { k < n } : pas encore
+                s[0].bad = 24                   // var k: { k < n } : pas encore
             }
         }
         if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME)) {
@@ -4206,7 +4281,7 @@ fn sl_collect(s: ptr<SL>, p: ptr<P>, e: u64, chain: u64) {
                 s[0].re[s[0].nre] = get(p, get(p, k, 4), 2)
                 s[0].nre += 1
             } else {
-                s[0].bad = 1
+                s[0].bad = 25
             }
         }
         var rr: u64 = walk_roles(kd)
@@ -4243,7 +4318,7 @@ fn sl_function(p: ptr<P>, l: ptr<L>, f: u64) {
     while (q != NIL) {
         sl_add_kind(&s, get(p, q, 2), get(p, q, 3))
         if (sl_elem(p, get(p, q, 3)) != NONE && extra_of(p, q) != NIL) {
-            s.bad = 1                          // slice<T, n> : pas encore
+            s.bad = 26                          // slice<T, n> : pas encore
         }
         q = get(p, q, 7)
     }
@@ -4254,21 +4329,18 @@ fn sl_function(p: ptr<P>, l: ptr<L>, f: u64) {
             sl_add_slice(&s, s.kn[j], e)
         }
     }
-    var attrs: u64 = get(p, f, 6)
-    if (s.n > 0 && attrs != NIL && (get(p, attrs, 2) != NIL || get(p, attrs, 3) != NIL)) {
-        s.bad = 1                              // @data sur une fonction à slices : pas encore
-    }
+    // @data(mem.len = n) : slices._data renomme les clés (mem_len, mem_ptr) ; rien dans l'IR
     for (var j: u64 = 0; j < s.n; j += 1) {    // s_ptr, s_len : réservés
         var pn: u64 = sl_named(p, s.names[j], "_ptr")
         var ln: u64 = sl_named(p, s.names[j], "_len")
         if (sl_kind(&s, p, pn) != NONE || sl_kind(&s, p, ln) != NONE) {
-            s.bad = 1
+            s.bad = 28
         }
     }
     sl_constants(&s, p, l, get(p, f, 5), 1)
     var body: u64 = sl_block(&s, p, l, get(p, f, 5))
-    if (s.bad == 1) {
-        gen_poison(p, l, f, 9)
+    if (s.bad != 0) {
+        gen_poison(p, l, f, 9 + 100 * s.bad)   // 9 : slices ; la centaine dit quelle forme (sl_why)
         return
     }
     set(p, f, 5, body)
@@ -5868,10 +5940,10 @@ fn th_block(p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
 
 // sur l.fns : tous les modules (p ne tient que le dernier lu)
 fn threads_all(p: ptr<P>, l: ptr<L>) {
-    var ts: slice<u64> = vec_slice(u64, &l[0].tst)   // un test n'est pas abaissé, mais ses spawns et
-    for (var j: u64 = 0; j < ts.len; j += 1) {        // ses parallel for font des fonctions (__spawn_f)
-        if (th_has(p, get(p, ts[j], 5), N_SPAWN) || th_has(p, get(p, ts[j], 5), N_PARALLEL)) {
-            unsupported("un spawn ou un parallel for dans un test (threads.rewrite : ses fonctions __spawn_f, pas encore)")
+    var ts: slice<u64> = vec_slice(u64, &l[0].tst)   // un test n'est pas abaissé, mais ses parallel for
+    for (var j: u64 = 0; j < ts.len; j += 1) {        // font des fonctions (parallel.rewrite)
+        if (th_has(p, get(p, ts[j], 5), N_PARALLEL)) {
+            unsupported("un parallel for dans un test (parallel.rewrite : pas encore)")
         }
     }
     var fs0: slice<u64> = vec_slice(u64, &l[0].fns)
@@ -5883,6 +5955,11 @@ fn threads_all(p: ptr<P>, l: ptr<L>) {
                 unsupported("un spawn dans un module importé (son avertissement nomme son fichier)")
             }
             set(p, fj, 5, th_block(p, l, get(p, fj, 5)))
+        }
+    }
+    for (var j: u64 = 0; j < ts.len; j += 1) {        // les tests après les fonctions : leurs __spawn_f à la suite
+        if (th_has(p, get(p, ts[j], 5), N_SCOPE) || th_has(p, get(p, ts[j], 5), N_SPAWN)) {
+            set(p, ts[j], 5, th_block(p, l, get(p, ts[j], 5)))
         }
     }
     var fs1: slice<u64> = vec_slice(u64, &l[0].fns)
@@ -6192,6 +6269,9 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
         }
         return
     }
+    if (FD_NOT == 1) {
+        return                                 // pas un candidat pour Python (ni fold ni aliases) : une variable gardée
+    }
     if (vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
         if (a64 == 0 || vw_offset(p, init) || vw_indexed(p, init)) {   // aarch64 : views.aliases fond celles sans décalage
             return                             // (u64(p) + c, c != 0 : un décalage, pas un alias)
@@ -6393,6 +6473,7 @@ fn fd_scale_ok(c: u64) -> bool {
 // la déclaration k : une vue (views._candidates et _view) ? v : racine, élément, indice ou NONE,
 // échelle, déplacement (complément à deux)
 fn fd_view(p: ptr<P>, f: u64, body: u64, k: u64, v: ptr<u64>) -> bool {
+    FD_NOT = 0
     var kind: u64 = get(p, k, 3)
     var init: u64 = get(p, k, 4)
     if (init == NIL || !scalar_ptr(p, kind)) {
@@ -6465,18 +6546,20 @@ fn fd_view(p: ptr<P>, f: u64, body: u64, k: u64, v: ptr<u64>) -> bool {
             scale = coefs[j]
         }
     }
+    FD_NOT = 1                                 // l'affine connue : les règles qui suivent sont celles de Python
     if (count > 1) {
-        return 0
+        return 0                               // deux indices (views._view)
     }
     if (count == 1 && (!fd_word(p, vw_kind_of(p, f, body, index)) || !fd_scale_ok(scale))) {
-        return 0
+        return 0                               // un indice ni u64 ni i64, une échelle hors de 1, 2, 4, 8
     }
     if (!vw_fixed_top(p, f, body, root)) {
-        return 0
+        return 0                               // views._candidates : {root, index} <= fixed & top
     }
     if (index != NONE && !vw_fixed_top(p, f, body, index)) {
         return 0
     }
+    FD_NOT = 0
     v[0] = root
     v[1] = ptr_elem(p, kind)
     v[2] = index
@@ -6574,11 +6657,11 @@ fn fd_moved(p: ptr<P>, e: u64, v: ptr<u64>) -> u64 {
 // refusée, accès comptés, un accès à indice non constant
 struct FD {
     n: u64
-    name: [u64; 16]
-    v: [u64; 80]
-    refused: [u64; 16]
-    nat: [u64; 16]
-    nonimm: [u64; 16]
+    name: [u64; 64]
+    v: [u64; 320]
+    refused: [u64; 64]
+    nat: [u64; 64]
+    nonimm: [u64; 64]
     calls: u64
     unsure: u64
 }
@@ -6659,8 +6742,8 @@ fn fd_collect(p: ptr<P>, f: u64, body: u64, e: u64, chain: u64, d: ptr<FD>) {
         if (kd == N_VARDECL) {
             var v: [u64; 5]
             if (fd_view(p, f, body, k, &v[0])) {
-                if (d[0].n == 16) {
-                    unsupported("plus de 16 vues dans une fonction (views.fold)")
+                if (d[0].n == 64) {
+                    unsupported("plus de 64 vues dans une fonction (views.fold)")
                 }
                 var j: u64 = d[0].n
                 d[0].name[j] = get(p, k, 2)
@@ -8216,7 +8299,7 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
             }
         } else if (kd == N_CALLSTMT) {
             if (get(p, get(p, k, 4), 0) != N_FNCALL) {
-                unsupported("une instruction hors du premier jalon")
+                refuse_kind(p, "un appel seul d'une autre forme", get(p, get(p, k, 4), 0))
             }
             set(p, k, 4, fold_consts(p, get(p, k, 4)))
         } else if (kd == N_GOTO) {
@@ -8228,7 +8311,7 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
         } else if (kd == N_MODE) {
             wrap_mode(p, k)
         } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_INSTR && kd != N_LABEL) {
-            unsupported("une instruction hors du premier jalon")
+            refuse_kind(p, "une instruction hors du premier jalon", kd)
         }
         p[0].sized -= own
         prev = k
@@ -8258,6 +8341,9 @@ fn needs_stmt(p: ptr<P>, h: ptr<H>, e: u64) -> bool {
     }
     var kd: u64 = get(p, e, 0)
     if (kd == N_FNCALL || kd == N_CHAINED || (is_div(p, e) && float_bits(p, kind_of(p, h, e)) == 0)) {
+        return 1
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
         return 1
     }
     if (kd == N_BINOP) {
@@ -8930,7 +9016,7 @@ fn unsigned_kind(p: ptr<P>, kind: u64) -> bool {
         return 0
     }
     var k: slice<u8> = text_of(p, kind)
-    return k[0] == 'u' || word_is(k, "bool") || k[0] == 'f'   // fn(...) : sans signe
+    return k[0] == 'u' || word_is(k, "bool") || k[0] == 'f' || k[0] == 'p'   // fn(...), ptr<T> : sans signe
 }
 
 // kind, ou le type autour quand c'est un entier plus large (conditions.wider)
@@ -9043,6 +9129,9 @@ fn kind_of(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
         }
         return ptr_elem(p, kind_of_name(p, h, get(p, e, 2)))
     }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
+        return kind_of(p, h, get(p, e, 5))     // Kinds.of : le test, une comparaison, n'a pas de type
+    }
     if (kd == N_BINOP) {
         var a: u64 = kind_of(p, h, get(p, e, 4))
         var b: u64 = kind_of(p, h, get(p, e, 5))
@@ -9097,6 +9186,89 @@ fn temp_decl(p: ptr<P>, line: u64, name: u64, kind: u64, init: u64) -> u64 {
     return node(p, N_VARDECL, line, name, kind, init, 0, 0)
 }
 
+// select(c, x, y) (conditions._Hoister.select) : sur des variables et des constantes, le reste
+// calculé avant ; entre entiers ou pointeurs seulement (les flottants, les vecteurs : pas encore)
+fn hs_select(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
+    var pk: u64 = get(p, e, 5)
+    var test: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, NONE, pre)
+    var lanes: u64 = NONE
+    for (var k: u64 = 4; k < 6 && lanes == NONE; k += 1) {
+        var xk: u64 = get(p, pk, k)
+        if (!is_kind(p, xk, N_IMM) && !is_kind(p, xk, N_FLOAT)) {
+            lanes = kind_of_field(p, h, xk)
+        }
+    }
+    if (lanes == NONE) {
+        lanes = kind
+    }
+    if (lanes == NONE || (int_bits(p, lanes) == 0 && ptr_elem(p, lanes) == NONE)) {
+        unsupported("select entre autre chose que des entiers ou des pointeurs (vblendv, fcsel : pas encore)")
+    }
+    if (!is_kind(p, test, N_BINOP) || !is_cmp(p, test)) {
+        unsupported("select sur autre chose qu'une comparaison")
+    }
+    for (var k: u64 = 4; k < 6; k += 1) {
+        var sk: u64 = get(p, test, k)
+        if (!is_kind(p, sk, N_IMM) && !is_kind(p, sk, N_FLOAT)) {
+            var known: u64 = kind_of_field(p, h, sk)
+            if (known != NONE && float_bits(p, known) != 0) {
+                unsupported("select sur une comparaison de flottants (pas encore)")
+            }
+        }
+    }
+    if (is_kind(p, get(p, test, 4), N_IMM) && is_kind(p, get(p, test, 5), N_IMM)) {
+        var held0: u64 = hoisted_name(p, h, get(p, test, 4), word_ref(p, "u64"), NONE, line, pre)
+        test = node(p, N_BINOP, get(p, test, 1), get(p, test, 2), get(p, test, 3), held0, get(p, test, 5), get(p, test, 6))
+    }
+    test = bool_compared(p, h, test, word_ref(p, "bool"), line, pre)
+    for (var k: u64 = 4; k < 6; k += 1) {
+        var sk2: u64 = get(p, test, k)
+        var kk: u64 = kind_of_field(p, h, sk2)
+        if (kk != NONE && float_bits(p, kk) != 0) {
+            unsupported("select sur une comparaison de flottants (pas encore)")
+        }
+    }
+    var sides: [u64; 2]
+    for (var k: u64 = 0; k < 2; k += 1) {
+        var x: u64 = get(p, test, 4 + k)
+        var keep: u64 = 0
+        if (is_kind(p, x, N_NAME) || (is_kind(p, x, N_IMM) && fits32(p, x))) {
+            keep = 1
+        }
+        if (keep == 1) {
+            sides[k] = x
+        } else {
+            var xk2: u64 = kind_of_field(p, h, x)
+            if (xk2 == NONE) {
+                xk2 = word_ref(p, "u64")
+            }
+            sides[k] = hoisted_name(p, h, x, xk2, NONE, line, pre)
+        }
+    }
+    test = node(p, N_BINOP, get(p, test, 1), get(p, test, 2), get(p, test, 3), sides[0], sides[1], get(p, test, 6))
+    var held: u64 = kind_of_field(p, h, get(p, pk, 4))
+    if (held == NONE) {
+        held = kind_of_field(p, h, get(p, pk, 5))
+    }
+    if (held == NONE) {
+        held = kind
+    }
+    held = wider(p, held, kind)
+    if (held == NONE) {
+        held = kind
+    }
+    var vals: [u64; 2]
+    vals[0] = hoist_expr(p, h, get(p, pk, 4), line, 0, held, pre)
+    vals[1] = hoist_expr(p, h, get(p, pk, 5), line, 0, held, pre)
+    for (var k: u64 = 0; k < 2; k += 1) {
+        if (!is_kind(p, vals[k], N_NAME) && !is_kind(p, vals[k], N_IMM)) {
+            vals[k] = hoisted_name(p, h, vals[k], held, held, line, pre)
+        }
+    }
+    var pick: u64 = node(p, N_BINOP, get(p, pk, 1), get(p, pk, 2), get(p, pk, 3), vals[0], vals[1], get(p, pk, 6))
+    return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), test, pick, get(p, e, 6))
+}
+
 // e avec chaque appel qui n'en est pas le tout (top) calculé avant dans une variable, ceux de
 // l'intérieur d'abord, de gauche à droite (calls) ; pre reçoit les déclarations. Rend des nœuds
 // neufs : une condition de while sert au if et à la boucle.
@@ -9109,6 +9281,25 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
             return call
         }
         return hoisted_name(p, h, call, word_ref(p, "u64"), NONE, line, pre)
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
+        var pk: u64 = get(p, e, 5)
+        var two: u64 = 0                       // deux constantes : le type où elles sont voulues
+        if ((is_kind(p, get(p, pk, 4), N_IMM) || is_kind(p, get(p, pk, 4), N_FLOAT)) && (is_kind(p, get(p, pk, 5), N_IMM) || is_kind(p, get(p, pk, 5), N_FLOAT))) {
+            two = 1
+        }
+        var skind: u64 = want
+        if (two == 0 || want == NONE) {
+            skind = wider(p, kind_of(p, h, pk), want)
+            if (skind == NONE) {
+                skind = word_ref(p, "u64")
+            }
+        }
+        var chosen: u64 = hs_select(p, h, e, skind, line, pre)
+        if (top == 1) {
+            return chosen
+        }
+        return hoisted_name(p, h, chosen, skind, NONE, line, pre)
     }
     if (kd == N_BINOP) {
         var l: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, want, pre)
@@ -9375,6 +9566,9 @@ fn split(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u
         var b: u64 = div_operand(p, h, get(p, e, 5), kind, line, pre)
         var div: u64 = node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), a, b, get(p, e, 6))
         return hoisted_name(p, h, div, kind, NONE, line, pre)
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
+        return hoisted_name(p, h, hs_select(p, h, e, kind, line, pre), kind, NONE, line, pre)
     }
     if (kd == N_BINOP) {
         var l: u64 = split(p, h, get(p, e, 4), kind, line, pre)
@@ -10061,7 +10255,7 @@ fn visit(c: ptr<C>, head: u64) {
                 touch1(c, at, wv, 1)
             }
         } else if (kd != N_BREAK && kd != N_CONTINUE && kd != N_LABEL && kd != N_MODE) {
-            unsupported("une instruction hors du premier jalon")
+            refuse_kind(p, "une instruction hors du premier jalon (variables)", kd)
         }
         c[0].npos += 1
         k = get(p, k, 7)
@@ -12200,6 +12394,11 @@ fn precedence(op: slice<u8>) -> u64 {
     return 0
 }
 
+// min(a, b), max(a, b) sur des entiers (exprs.SELECT) : mov, cmp, cmov ; cmp, csel
+fn is_minmax(op: slice<u8>) -> bool {
+    return word_is(op, "min") || word_is(op, "max")
+}
+
 fn commutative(op: slice<u8>) -> bool {
     if (word_is(op, "+") || word_is(op, "*") || word_is(op, "&")) {
         return 1
@@ -12237,6 +12436,16 @@ fn put_side(p: ptr<P>, e: u64, outer: slice<u8>, right: u64) {
 
 fn put_expr(p: ptr<P>, e: u64) {
     var kd: u64 = get(p, e, 0)
+    if (kd == N_BINOP && op_is(p, e, "select") && is_kind(p, get(p, e, 5), N_BINOP)) {
+        put_str(p, "select(")                  // str(BinOp) : select(c, x, y)
+        put_expr(p, get(p, e, 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, get(p, e, 5), 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, get(p, e, 5), 5))
+        put_byte(p, ')')
+        return
+    }
     if (kd == N_FLOAT) {                       // repr(float)
         put_ref(p, get(p, e, 2))
         return
@@ -12293,6 +12502,15 @@ fn put_expr(p: ptr<P>, e: u64) {
                 put_str(p, ", ")
             }
         }
+        put_byte(p, ')')
+        return
+    }
+    if (kd == N_BINOP && (op_is(p, e, "min") || op_is(p, e, "max"))) {   // min(a, b), max(a, b)
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '(')
+        put_expr(p, get(p, e, 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, e, 5))
         put_byte(p, ')')
         return
     }
@@ -12532,12 +12750,12 @@ fn put_index_text(c: ptr<C>, e: u64, o: u64) {
         return
     }
     put_size(p, get(p, o, 4))
-    put_str(p, "[rsp + ")
     var lat: u64 = c[0].lat[la]
     if ((lat >> 63) == 1) {
-        put_str(p, "- ")                       // jamais : un tableau est au-dessus de rsp
+        put_str(p, "[rsp - ")                  // la zone rouge : s.Mem.__str__, un terme négatif
         put_number(p, 0 - lat)
     } else {
+        put_str(p, "[rsp + ")
         put_number(p, lat)
     }
     if (get(p, o, 5) != NONE) {
@@ -12564,6 +12782,16 @@ fn put_operand(c: ptr<C>, o: u64) {
     var kd: u64 = get(p, o, 0)
     if (kd == O_IMM) {
         put_signed(p, get(p, o, 2), get(p, o, 3))
+        return
+    }
+    if (kd == O_MEM && get(p, o, 2) == G_FS) {    // fs:[0] : le texte n'a pas le segment
+        put_str(p, "qword [0]")
+        return
+    }
+    if (kd == O_MEM && get(p, o, 4) == A_TPOFF) {  // [r + x@tpoff] : le texte, le symbole seul
+        put_byte(p, '[')
+        put_ref(p, get(p, o, 3))
+        put_byte(p, ']')
         return
     }
     if (kd == O_MEM && get(p, o, 2) == G_RIP) {   // qword [nom], [nom + k]
@@ -13125,6 +13353,10 @@ fn x_canonical(c: ptr<C>, e: u64, ty: u64) -> bool {
     }
     if (kd == N_BINOP && is_cmp(p, e)) {
         return 1                               // 0 ou 1
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {   // l'une des deux, entière
+        var pk: u64 = get(p, e, 5)
+        return x_canonical(c, get(p, pk, 4), ty) && x_canonical(c, get(p, pk, 5), ty)
     }
     if (kd == N_BINOP && (op_is(p, e, "&") || op_is(p, e, "|") || op_is(p, e, "^")) && bl_kind(p, ty)) {
         return 1                               // de deux bool : un bool
@@ -13760,9 +13992,78 @@ fn in_register(c: ptr<C>, v: u64) -> u64 {
         return idx
     }
     var r: u64 = index_temp(c)
+    var sym: u64 = ca_symbol(p, c[0].caddr, c[0].vname[v])
+    if (sym != NONE) {                         // l'adresse d'une globale : recalculée, pas rechargée
+        raw2(c, "lea", reg_op(p, r, 64), node(p, O_MEM, 0, G_RIP, sym, 0, NONE, 0))
+        scaled_keep(c, c[0].vname[v], 0, TEMPREG | r, 1)
+        return TEMPREG | r
+    }
     raw2(c, "mov", reg_op(p, r, 64), slot_op(c, v))
     scaled_keep(c, c[0].vname[v], 0, TEMPREG | r, 1)
     return TEMPREG | r
+}
+
+// sema.constant_addresses : les variables qui tiennent l'adresse d'une globale toute la fonction
+// (var G: ptr<T> = &G, jamais réaffectée) ; N_PAIR a nom, b symbole, c suivante
+fn constant_addresses(p: ptr<P>, body: u64) -> u64 {
+    var found: u64 = NIL
+    var written: u64 = NIL
+    ca_walk(p, body, &found, &written)
+    var out: u64 = NIL
+    var k: u64 = found
+    while (k != NIL) {
+        if (ca_symbol(p, written, get(p, k, 2)) == NONE) {
+            out = node(p, N_PAIR, 0, get(p, k, 2), get(p, k, 3), out, 0, 0)
+        }
+        k = get(p, k, 4)
+    }
+    return out
+}
+
+// la liste d'instructions head et tout ce qu'elle contient
+fn ca_walk(p: ptr<P>, head: u64, found: ptr<u64>, written: ptr<u64>) {
+    var k: u64 = head
+    while (k != NIL) {
+        ca_node(p, k, found, written)
+        k = get(p, k, 7)
+    }
+}
+
+fn ca_node(p: ptr<P>, e: u64, found: ptr<u64>, written: ptr<u64>) {
+    if (e == NIL) {
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_VARDECL && get(p, e, 4) != NIL && get(p, get(p, e, 4), 0) == N_ADDROF) {
+        found[0] = node(p, N_PAIR, 0, get(p, e, 2), get(p, get(p, e, 4), 2), found[0], 0, 0)
+    } else if (kd == N_VARDECL) {
+        written[0] = node(p, N_PAIR, 0, get(p, e, 2), 0, written[0], 0, 0)
+    } else if (kd == N_ASSIGN && is_kind(p, get(p, e, 4), N_NAME)) {
+        written[0] = node(p, N_PAIR, 0, get(p, get(p, e, 4), 2), 0, written[0], 0, 0)
+    }
+    var rr: u64 = fs_roles(kd)
+    if (rr == NONE) {
+        return
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            ca_node(p, get(p, e, fd), found, written)
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            ca_walk(p, get(p, e, fd), found, written)
+        }
+    }
+}
+
+// le symbole du nom dans la liste (N_PAIR a nom, b symbole, c suivante), NONE s'il n'y est pas
+fn ca_symbol(p: ptr<P>, list: u64, name: u64) -> u64 {
+    var k: u64 = list
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), name)) {
+            return get(p, k, 3)
+        }
+        k = get(p, k, 4)
+    }
+    return NONE
 }
 
 // la taille d'accès d'un élément : 0 (rien, 64 bits), 3 dword, 4 word, 5 byte
@@ -13962,6 +14263,10 @@ fn x_check(c: ptr<C>, e: u64, ty: u64) {
         if (int_bits(p, get(p, e, 2)) > int_bits(p, ty)) {
             unsupported("une valeur plus large que sa destination, sans conversion")
         }
+    } else if (kd == N_BINOP && op_is(p, e, "select")) {   // check_compare_int, puis les deux valeurs
+        x_check_compare(c, get(p, e, 4))
+        x_check(c, get(p, get(p, e, 5), 4), ty)
+        x_check(c, get(p, get(p, e, 5), 5), ty)
     } else if (kd == N_BINOP && is_cmp(p, e)) {
         x_check_compare(c, e)
     } else if (kd == N_BINOP) {
@@ -13982,6 +14287,10 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     var kd: u64 = get(p, e, 0)
     if (kd == N_BINOP && is_cmp(p, e)) {
         x_setcc(c, e, t)
+        return
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {
+        int_choose(c, e, t)
         return
     }
     if (kd == N_BINOP) {
@@ -14015,6 +14324,15 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
     if (kd == N_CONVERT) {
         c[0].cvt_at = get(p, e, 3)
         convert_int(c, get(p, e, 2), get(p, e, 4), t)
+        return
+    }
+    if (kd == N_ADDROF && get(p, e, 3) == TLS_ADDR) {   // la copie du thread : fs:0 tient l'adresse du bloc
+        raw2(c, "mov", reg_op(p, t, 64), node(p, O_MEM, 0, G_FS, 0, 1, NONE, 0))
+        var tm: u64 = mark(p)
+        put_ref(p, get(p, e, 2))
+        put_str(p, "@tpoff")
+        var tsym: u64 = since(p, tm)
+        raw2(c, "lea", reg_op(p, t, 64), node(p, O_MEM, 0, t, tsym, A_TPOFF, NONE, 0))
         return
     }
     if (kd == N_ADDROF) {                      // lea t, [rip + nom]
@@ -14284,7 +14602,7 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
     }
     var tbit: u64 = 1 << t
     if ((regs_read(c, rhs) & tbit) != 0) {
-        if (commutative(op) && (regs_read(c, lhs) & tbit) == 0) {
+        if ((commutative(op) || is_minmax(op)) && (regs_read(c, lhs) & tbit) == 0) {
             var x: u64 = lhs
             lhs = rhs
             rhs = x
@@ -14334,6 +14652,10 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
             }
         }
     }
+    if (is_minmax(op)) {
+        int_select(c, op, lhs, rhs, t)
+        return
+    }
     if (!plain_op(op) || word_is(op, "/") || word_is(op, "%")) {
         unsupported("un opérateur hors du premier jalon (/, %, min, max...)")
     }
@@ -14366,6 +14688,163 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
         return
     }
     int_apply(c, get(p, e, 2), t, rhs)
+}
+
+// le suffixe de cmov/set d'une comparaison qui tient (SETCC), ou qui ne tient pas (KEEP)
+fn cc_of(op: slice<u8>, sgn: u64, fails: u64) -> slice<u8> {
+    if (word_is(op, "==")) {
+        if (fails == 1) {
+            return "ne"
+        }
+        return "e"
+    }
+    if (word_is(op, "!=")) {
+        if (fails == 1) {
+            return "e"
+        }
+        return "ne"
+    }
+    var k: u64 = 0                             // <, <=, >, >= ; la négation : >=, >, <=, <
+    if (word_is(op, "<=")) {
+        k = 1
+    } else if (word_is(op, ">")) {
+        k = 2
+    } else if (word_is(op, ">=")) {
+        k = 3
+    }
+    if (fails == 1) {
+        k = 3 - k
+    }
+    if (sgn == 1) {
+        if (k == 0) {
+            return "l"
+        } else if (k == 1) {
+            return "le"
+        } else if (k == 2) {
+            return "g"
+        }
+        return "ge"
+    }
+    if (k == 0) {
+        return "b"
+    } else if (k == 1) {
+        return "be"
+    } else if (k == 2) {
+        return "a"
+    }
+    return "ae"
+}
+
+// t = select(a op b, x, y) (exprs.int_choose) : cmp a, b ; mov t, y ; cmov<cc> t, x. t déjà x, ou x
+// une constante : la condition contraire et l'autre valeur (cmov ne prend pas d'immédiat)
+fn int_choose(c: ptr<C>, e: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var cond: u64 = get(p, e, 4)
+    var pick: u64 = get(p, e, 5)
+    var lhs: u64 = get(p, cond, 4)
+    var rhs: u64 = get(p, cond, 5)
+    var op: slice<u8> = text_of(p, get(p, cond, 2))
+    if (is_kind(p, lhs, N_IMM)) {
+        lhs = get(p, cond, 5)
+        rhs = get(p, cond, 4)
+        if (word_is(op, "<")) {
+            op = ">"
+        } else if (word_is(op, "<=")) {
+            op = ">="
+        } else if (word_is(op, ">")) {
+            op = "<"
+        } else if (word_is(op, ">=")) {
+            op = "<="
+        }
+    }
+    var a: u64 = operand(c, lhs)
+    var b: u64 = operand(c, rhs)
+    var x: u64 = operand(c, get(p, pick, 4))
+    var y: u64 = operand(c, get(p, pick, 5))
+    var base: u64 = y
+    var src: u64 = x
+    var fails: u64 = 0
+    var x_in: u64 = 0
+    if (is_kind(p, x, O_REG) && get(p, x, 2) == t) {
+        x_in = 1
+    }
+    var y_in: u64 = 0
+    if (is_kind(p, y, O_REG) && get(p, y, 2) == t) {
+        y_in = 1
+    }
+    if (x_in == 1 || (is_kind(p, x, O_IMM) && y_in == 0)) {
+        base = x
+        src = y
+        fails = 1
+    }
+    var cc: slice<u8> = cc_of(op, c[0].xcmps, fails)
+    var t1: u64 = NONE
+    var t2: u64 = NONE
+    if (is_kind(p, a, O_MEM) && is_kind(p, b, O_MEM)) {   // deux variables en mémoire : cmp en prend une
+        t1 = temp(c)
+        raw2(c, "mov", reg_op(p, t1, 64), a)
+        a = reg_op(p, t1, 64)
+    }
+    if (is_kind(p, src, O_IMM)) {
+        t2 = temp(c)
+        raw2(c, "mov", reg_op(p, t2, 64), src)
+        src = reg_op(p, t2, 64)
+    }
+    if (is_kind(p, a, O_MEM) && is_kind(p, b, O_IMM)) {
+        a = copy_node(p, a)
+        set(p, a, 4, 1)                        // qword
+    }
+    raw2(c, "cmp", a, b)
+    if (!is_kind(p, base, O_REG) || get(p, base, 2) != t) {
+        raw2(c, "mov", reg_op(p, t, 64), base)
+    }
+    var mm: u64 = mark(p)
+    put_str(p, "cmov")
+    put_str(p, cc)
+    var mn: slice<u8> = text_of(p, since(p, mm))
+    raw2(c, mn, reg_op(p, t, 64), src)
+    if (t1 != NONE) {
+        release(c, t1)
+    }
+    if (t2 != NONE) {
+        release(c, t2)
+    }
+}
+
+// exprs.int_select : t = min(a, b) / max(a, b) sans branche : mov, cmp, cmov ; une constante
+// chargée à part (cmov ne prend pas d'immédiat)
+fn int_select(c: ptr<C>, op: slice<u8>, lhs0: u64, rhs0: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var lhs: u64 = lhs0
+    var rhs: u64 = rhs0
+    if (is_kind(p, lhs, N_IMM) && !is_kind(p, rhs, N_IMM)) {
+        lhs = rhs0
+        rhs = lhs0
+    }
+    gen_int(c, lhs, t)
+    var sgn: bool = x_signed(p, c[0].xty)
+    var cm: slice<u8> = "cmova"
+    if (word_is(op, "min") && sgn) {
+        cm = "cmovg"
+    } else if (word_is(op, "max") && !sgn) {
+        cm = "cmovb"
+    } else if (word_is(op, "max")) {
+        cm = "cmovl"
+    }
+    if (is_kind(p, rhs, N_NAME) && int_simple(c, rhs)) {
+        var src: u64 = operand(c, rhs)
+        if (is_kind(p, src, O_REG)) {
+            emit2(c, "cmp", reg_op(p, t, 64), src)
+            var src2: u64 = operand(c, rhs)
+            emit2(c, cm, reg_op(p, t, 64), src2)
+            return
+        }
+    }
+    var tmp: u64 = temp(c)
+    gen_int(c, rhs, tmp)
+    emit2(c, "cmp", reg_op(p, t, 64), reg_op(p, tmp, 64))
+    emit2(c, cm, reg_op(p, t, 64), reg_op(p, tmp, 64))
+    release(c, tmp)
 }
 
 // --- les instructions du source (sema._lower_block) ---------------------------------------------
@@ -15058,8 +15537,8 @@ fn branch_checked(c: ptr<C>, st: u64, cond: u64) {
         unsupported("un @branch avec des contrats")
     }
     var prof: u64 = get(p, st, 2)
-    if (prof != NIL && (get(p, prof, 4) != 0 || get(p, cond, 0) != N_COND)) {
-        unsupported("un @branch(check) ou sur une condition composée")
+    if (prof != NIL && get(p, cond, 0) != N_COND) {
+        unsupported("un @branch sur une condition composée")
     }
 }
 
@@ -15068,10 +15547,13 @@ fn cold_calls_in(p: ptr<P>, e: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_FNCALL || kd == N_INSTR || kd == N_SPAWN || kd == N_ATOMIC) {
+        if (kd == N_FNCALL || kd == N_SPAWN || kd == N_ATOMIC || (kd == N_INSTR && op_is(p, k, "call"))) {
             return 1
         }
         var rr: u64 = child_roles(kd)
+        if (kd == N_INSTR) {
+            rr = 0                             // ud2, une instruction écrite : pas un appel (exprs.cold_calls)
+        }
         if (rr == NONE) {
             return 1
         }
@@ -16786,6 +17268,18 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
         lower_store(c, target, op, value)
         return c[0].out
     }
+    var pstep: u64 = ptr_step(c, target, o)
+    if (pstep != 0 && is_kind(p, value, N_NAME) && word_is(o, "+")) {
+        advance_by(c, target, value, pstep)    // exprs.advance_by : lea a, [a + n*4]
+        return c[0].out
+    }
+    if (pstep != 0) {                          // exprs.advance : a += 6 sur un ptr<f32>, add a, 24
+        if (!is_kind(p, value, N_IMM)) {
+            unsupported("un pointeur typé avance d'une constante ou d'une variable (+= n)")
+        }
+        value = imm_node(p, get(p, value, 2) * pstep, get(p, value, 3))
+        e = value
+    }
     if (o.len > 0) {
         e = node(p, N_BINOP, 0, op, 0, target, value, 0)
     }
@@ -16835,6 +17329,43 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
     e = unspill(c, e)
     gen_typed(c, e, reg_of(c, target))         // exprs.Lowerer.gen_typed
     return c[0].out
+}
+
+// p += k, p -= k sur un ptr<T> : la taille d'un T (k éléments plus loin, comme C) ; 0 sinon
+fn ptr_step(c: ptr<C>, target: u64, o: slice<u8>) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (!is_kind(p, target, N_NAME) || !(word_is(o, "+") || word_is(o, "-"))) {
+        return 0
+    }
+    var v: u64 = vindex(c, get(p, target, 2))
+    if (v == NONE) {
+        return 0
+    }
+    var pe: u64 = ptr_elem(p, c[0].vkind[v])
+    if (pe == NONE) {
+        return 0
+    }
+    var size: u64 = size_align(p, pe, 0)
+    if (size == 0) {
+        unsupported("un pointeur typé dont on ne connaît pas la taille d'un élément")
+    }
+    return size
+}
+
+// exprs.advance_by : a += n sur un ptr<T>, n éléments : lea a, [a + n*size], les deux en registre
+fn advance_by(c: ptr<C>, target: u64, count: u64, size: u64) {
+    var p: ptr<P> = c[0].p
+    var tv: u64 = var_of(c, target)
+    var nv: u64 = var_of(c, count)
+    if (int_bits(p, c[0].vkind[nv]) == 0 || ptr_elem(p, c[0].vkind[nv]) != NONE) {
+        unsupported("un pointeur avance d'un entier (nombre d'éléments)")
+    }
+    if (c[0].slot[tv] != NONE || c[0].slot[nv] != NONE || !(size == 1 || size == 2 || size == 4 || size == 8)) {
+        refuse_in(c, "un pointeur en mémoire, ou des éléments d'une taille hors de 1, 2, 4, 8, avancé d'une variable", get(p, target, 2))
+    }
+    var ra: u64 = c[0].vreg[tv]
+    var rn: u64 = c[0].vreg[nv]
+    emit2(c, "lea", reg_op(p, ra, 64), mem_op(p, ra, rn, size, 0, 0))
 }
 
 // @copy a = b : l'affectation d'une struct entière
@@ -18100,9 +18631,6 @@ fn lower_tail(c: ptr<C>, st: u64, call: u64) -> u64 {
     var g: u64 = fn_index(m, p, get(p, call, 2))
     if (g == NONE || g >= m[0].n) {
         unsupported("return tail d'une fonction hors du module")
-    }
-    if (g == c[0].me) {
-        unsupported("return tail de la fonction elle-même (une boucle)")
     }
     if (g == m[0].sysg) {
         unsupported("return tail d'un syscall")
@@ -20430,6 +20958,14 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
         if (get(p, o, 5) == 2) {
             write_str(w, " results=[\"rax\" \"rdx\"]")
         }
+    } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_FS) {
+        write_str(w, "(MemOp nil nil size=\"qword\" segment=\"fs\"")
+    } else if (get(p, o, 0) == O_MEM && get(p, o, 4) == A_TPOFF) {
+        write_str(w, "(MemOp ")
+        var tb: slice<u8> = reg64(get(p, o, 2))
+        quoted_str(w, tb)
+        write_str(w, " nil symbol=")
+        quoted_ref(p, w, get(p, o, 3))
     } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_RIP && get(p, o, 6) != 0) {
         write_str(w, "(MemOp \"rip\" nil disp=")  // [rip + G + k] (views.globals_at)
         signed_out(w, get(p, o, 6))
@@ -20618,6 +21154,9 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
                 }
                 quoted_ref(p, w, get(p, prof, 3))
             }
+            if (get(p, prof, 4) != 0) {
+                write_str(w, " bounds=1")     // @branch(check) : BranchProfile(0.0, bounds=True)
+            }
             write_byte(w, ')')
         }
         if (kd == I_BR0) {
@@ -20802,7 +21341,7 @@ fn collect(c: ptr<C>, head: u64) {
 // N_FATTR sans rien : ni @data, ni @hot, ni drapeaux, ni N_FATTR2 rempli
 // sans attribut qui change l'IR : @data (les valeurs du simulateur) n'en change rien
 // @unsafe, @trusted, unsafe { } : rien dans l'IR (unsafes.py ne fait que les compter), sans @safety
-// les @expect d'une fonction : seulement vs_c <= x (ir.vs_c, pour against.py : absent du texte de l'IR)
+// les @expect d'une fonction : seulement [uarch:] vs_c <= x (ir.vs_c, pour against.py : absent du texte de l'IR)
 fn vs_c_only(p: ptr<P>, list: u64) -> bool {
     var k: u64 = list
     while (k != NIL) {
@@ -20814,8 +21353,8 @@ fn vs_c_only(p: ptr<P>, list: u64) -> bool {
         if (!word_is(mt, "vs_c") || !word_is(op, "<=")) {
             return 0
         }
-        var e2: u64 = get(p, k, 6)             // uarch, arg, per : aucun
-        if (e2 != NIL && e2 != 0 && (get(p, e2, 2) != NONE || get(p, e2, 3) != NONE || get(p, e2, 4) != NONE)) {
+        var e2: u64 = get(p, k, 6)             // arg, per : aucun ; golden_cove: vs_c <= x permis
+        if (e2 != NIL && e2 != 0 && (get(p, e2, 3) != NONE || get(p, e2, 4) != NONE)) {
             return 0
         }
         k = get(p, k, 7)
@@ -21015,10 +21554,57 @@ fn strings_all(p: ptr<P>, l: ptr<L>, km: u64) {
 
 fn wg_array(p: ptr<P>, name: u64) -> u64 {
     var g: u64 = global_named(p, name)
-    if (g == NONE || get(p, g, 4) == NONE) {
-        return NONE                            // pas un tableau (count None : un scalaire, une const)
+    if (g == NONE || get(p, g, 4) == NONE || (get(p, g, 6) & G_TLS) != 0) {
+        return NONE                            // pas un tableau (count None : un scalaire, une const ; tls à part)
     }
     return g
+}
+
+// une tls var visible (pas cachée) : son nœud, NONE sinon
+fn tls_visible(p: ptr<P>, f: u64, name: u64) -> u64 {
+    var g: u64 = global_named(p, name)
+    if (g == NONE || (get(p, g, 6) & G_TLS) == 0 || wg_hidden(p, f, name)) {
+        return NONE
+    }
+    return g
+}
+
+// comptime._with_tls : les tls var lues (used), x -> x[0] pour un scalaire (&x : &x[0])
+fn tls_walk(p: ptr<P>, f: u64, e: u64, chain: u64, used: ptr<Vec<u64>>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if ((kd == N_NAME || kd == N_INDEX) && tls_visible(p, f, get(p, k, 2)) != NONE) {
+            var g: u64 = tls_visible(p, f, get(p, k, 2))
+            if (!has_text(p, used, get(p, k, 2))) {
+                vec_push_or_exit(u64, used, &p[0].heap, get(p, k, 2))
+            }
+            if (kd == N_NAME && get(p, g, 4) == NONE) {
+                set(p, k, 0, N_INDEX)          // Index(x, Imm(0)) : la copie du thread, par son pointeur
+                set(p, k, 3, NONE)
+                set(p, k, 4, imm(p, 0))
+                kd = N_INDEX
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            unsupported("une tls var, et une instruction que son parcours ne connaît pas (comptime._with_tls)")
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                tls_walk(p, f, get(p, k, fd), 0, used)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                tls_walk(p, f, get(p, k, fd), 1, used)
+            }
+        }
+        if (kd == N_MATCH) {
+            tls_walk(p, f, get(p, k, 5), 1, used)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
 }
 
 // les noms que la fonction déclare (paramètres, variables), hors le pointeur d'un tableau global
@@ -21408,15 +21994,46 @@ fn fn_addrs(p: ptr<P>, m: ptr<M>, f: u64, e: u64, chain: u64) {
 // avant tout le reste (comptime.expand) : les pointeurs des tableaux globaux en tête du corps
 fn with_globals(p: ptr<P>, f: u64) {
     var any: u64 = 0
+    var tany: u64 = 0
     var gs: slice<u64> = vec_slice(u64, &p[0].globals)
     for (var j: u64 = 0; j < gs.len; j += 1) {
-        if (get(p, gs[j], 4) != NONE) {
+        if ((get(p, gs[j], 6) & G_TLS) != 0) {
+            tany = 1
+        } else if (get(p, gs[j], 4) != NONE) {
             any = 1
         }
     }
     var body: u64 = get(p, f, 5)
-    if (any == 0 || body == NIL) {
+    if ((any == 0 && tany == 0) || body == NIL) {
         return
+    }
+    if (tany == 1) {                           // _with_tls d'abord : son pointeur en tête du corps
+        var tused: Vec<u64>
+        vec_init(u64, &tused)
+        tls_walk(p, f, body, 1, &tused)
+        var tfirst: u64 = get(p, body, 1)
+        var thead: u64 = NIL
+        for (var j: u64 = 0; j < gs.len; j += 1) {
+            var tn: u64 = get(p, gs[j], 2)
+            if ((get(p, gs[j], 6) & G_TLS) == 0 || !has_text(p, &tused, tn) || global_named(p, tn) != gs[j]) {
+                continue
+            }
+            var tm: u64 = mark(p)
+            put_str(p, "ptr<")
+            put_ref(p, get(p, gs[j], 3))
+            put_byte(p, '>')
+            var tk: u64 = since(p, tm)
+            var tinit: u64 = node(p, N_ADDROF, 0, tn, TLS_ADDR, 0, 0, 0)   // tls (fs:0 + @tpoff, tpidr_el0)
+            thead = append(p, thead, node(p, N_VARDECL, tfirst, tn, tk, tinit, 0, 0))
+        }
+        if (thead != NIL) {
+            set(p, last_of(p, thead), 7, body)
+            body = thead
+            set(p, f, 5, body)
+        }
+        if (any == 0) {
+            return
+        }
     }
     var used: Vec<u64>
     vec_init(u64, &used)
@@ -21470,16 +22087,15 @@ fn sf_inside(p: ptr<P>, f: u64, ln: u64) -> bool {
 
 // un appel qui pourrait être brut (unsafes._Raw) : slice(p, n), une fonction @unsafe, une
 // fonction dont un paramètre ptr porte un contrat (p: ptr<T> { p.len >= n }) ; les autres non
-fn sf_call(p: ptr<P>, m: ptr<M>, k: u64) -> bool {
+fn sf_call(p: ptr<P>, l: ptr<L>, k: u64) -> bool {
     var name: slice<u8> = text_of(p, get(p, k, 2))
     if (word_is(name, "slice")) {
         return 1
     }
-    var g: u64 = fn_index(m, p, get(p, k, 2))
-    if (g == NONE) {
+    var gf: u64 = sf_fn_named(p, l, get(p, k, 2))
+    if (gf == NONE) {
         return 0                               // un builtin (atomic_load, syscall...) : jamais @unsafe
     }
-    var gf: u64 = m[0].fnode[g]
     var ga: u64 = get(p, gf, 6)
     if (ga != NIL && ga != NONE && (get(p, ga, 5) & F_UNSAFE) != 0) {
         return 1
@@ -21763,8 +22379,84 @@ fn sf_contracted(p: ptr<P>, f: u64, prm: u64) -> bool {
     return !sf_written(p, get(p, f, 5), pt, 1) && !sf_names_written(p, f, n)
 }
 
+// init = g(...), g dont le résultat dit sa taille (-> r: ptr<T> { r.len == n }, slices.sized) et
+// rend kind ; la taille faite des arguments, purs et jamais écrits (unsafes._origins, _given)
+fn sf_sized(p: ptr<P>, l: ptr<L>, f: u64, init: u64, kind: u64) -> bool {
+    if (!is_kind(p, init, N_FNCALL)) {
+        return 0
+    }
+    var g: u64 = sf_fn_named(p, l, get(p, init, 2))
+    if (g == NONE || get(p, g, 3) == NONE || !same_text(p, get(p, g, 3), kind) || !kt_starts(p, kind, "ptr<")) {
+        return 0
+    }
+    var at: u64 = get(p, g, 6)
+    if (at == NIL || at == NONE) {
+        return 0
+    }
+    var rw: u64 = extra_of(p, get(p, at, 6))
+    if (rw == NIL) {
+        return 0
+    }
+    var c: u64 = get(p, rw, 3)
+    if (c == NIL || get(p, c, 7) != NIL || !is_kind(p, c, N_COND) || !op_is(p, c, "==") || !is_kind(p, get(p, c, 4), N_NAME)) {
+        return 0
+    }
+    var lm: u64 = mark(p)
+    put_ref(p, get(p, rw, 2))
+    put_str(p, ".len")
+    var rlen: u64 = since(p, lm)
+    if (!same_text(p, get(p, get(p, c, 4), 2), rlen) || count(p, get(p, g, 4)) != count(p, get(p, init, 4))) {
+        return 0
+    }
+    return sf_given(p, f, g, init, get(p, c, 5))
+}
+
+// le type écrit du champ name de la struct générique de sk (Map<u64, u64> : Map), pas encore
+// instanciée (instantiate_all vient après) ; NONE sinon. Son préfixe (ptr<, slice<) ne dépend pas de K, V
+fn sf_template_field(p: ptr<P>, l: ptr<L>, sk: u64, name: u64) -> u64 {
+    if (sk == NONE) {
+        return NONE
+    }
+    var s: slice<u8> = text_of(p, sk)
+    var g: u64 = generic_head(p, l, s, 0)
+    if (g == NONE) {
+        return NONE
+    }
+    var fd: u64 = get(p, g, 4)
+    while (fd != NIL) {
+        if (same_text(p, get(p, fd, 2), name)) {
+            return get(p, fd, 3)
+        }
+        fd = get(p, fd, 7)
+    }
+    return NONE
+}
+
+// unsafes._given : chaque nom de e un paramètre de g, son argument pur et ses noms jamais écrits
+fn sf_given(p: ptr<P>, f: u64, g: u64, call: u64, e: u64) -> bool {
+    if (is_kind(p, e, N_IMM)) {
+        return 1
+    }
+    if (is_kind(p, e, N_BINOP)) {
+        return sf_given(p, f, g, call, get(p, e, 4)) && sf_given(p, f, g, call, get(p, e, 5))
+    }
+    if (!is_kind(p, e, N_NAME)) {
+        return 0
+    }
+    var prm: u64 = get(p, g, 4)
+    var a: u64 = get(p, call, 4)
+    while (prm != NIL && a != NIL) {
+        if (same_text(p, get(p, prm, 2), get(p, e, 2))) {
+            return sf_pure(p, a) && !sf_names_written(p, f, a)
+        }
+        prm = get(p, prm, 7)
+        a = get(p, a, 7)
+    }
+    return 0
+}
+
 // p vient d'une slice (unsafes.root) : a.ptr, ou var p: ptr<T> = &a[k] jamais écrite
-fn sf_root(p: ptr<P>, f: u64, base: u64) -> bool {
+fn sf_root(p: ptr<P>, l: ptr<L>, f: u64, base: u64) -> bool {
     var a: u64 = sf_ptr_of(p, base)
     if (a != NONE) {
         return sf_slice_elem(p, f, a) != NONE
@@ -21781,6 +22473,9 @@ fn sf_root(p: ptr<P>, f: u64, base: u64) -> bool {
     var bt: slice<u8> = text_of(p, base)
     if (sf_written(p, get(p, f, 5), bt, 1)) {
         return 0
+    }
+    if (sf_sized(p, l, f, get(p, last, 4), get(p, last, 3))) {
+        return 1                               // var p: ptr<T> = alloc_or_exit(T, h, n) : p vient de p.block
     }
     var elem: u64 = sf_origin(p, f, get(p, last, 4))
     if (elem == NONE) {
@@ -21809,7 +22504,7 @@ fn sf_not_ptr(p: ptr<P>, f: u64, t: u64) -> bool {
 }
 
 // e déjà une adresse (unsafes._Raw.address) : &x, une chaîne, une variable ptr, slice, tableau, ?ptr
-fn sf_address(p: ptr<P>, f: u64, e: u64) -> bool {
+fn sf_address(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> bool {
     if (is_kind(p, e, N_REF) || is_kind(p, e, N_STR)) {
         return 1
     }
@@ -21821,7 +22516,8 @@ fn sf_address(p: ptr<P>, f: u64, e: u64) -> bool {
         }
         var st: u64 = struct_named(p, ptr_elem(p, bk))
         if (st == NONE) {
-            return 0
+            kind = sf_template_field(p, l, ptr_elem(p, bk), get(p, e, 3))
+            return kt_starts(p, kind, "ptr<") || kt_starts(p, kind, "slice<") || kt_starts(p, kind, "[") || kt_starts(p, kind, "?ptr")
         }
         var off: u64 = 0
         kind = field_of(p, st, get(p, e, 3), &off)
@@ -21909,7 +22605,7 @@ fn sf_widened(p: ptr<P>, f: u64, kind: u64, arg: u64) -> bool {
 
 // slice(q, n) sûrement pas brut : q vient d'une slice, ou q n'est pas un ptr<T> pour pointers._Checker
 // (s[0].v.data : un champ à points, inconnu) ; seulement slice(), pas une fonction @unsafe
-fn sf_plain_slice(p: ptr<P>, f: u64, k: u64) -> bool {
+fn sf_plain_slice(p: ptr<P>, l: ptr<L>, f: u64, k: u64) -> bool {
     var name: slice<u8> = text_of(p, get(p, k, 2))
     var q: u64 = get(p, k, 4)
     if (!word_is(name, "slice") || q == NIL || get(p, q, 7) == NIL || get(p, get(p, q, 7), 7) != NIL) {
@@ -21918,10 +22614,10 @@ fn sf_plain_slice(p: ptr<P>, f: u64, k: u64) -> bool {
     if (sf_origin(p, f, q) != NONE) {
         return 1
     }
-    if (is_kind(p, q, N_NAME) && sf_root(p, f, get(p, q, 2)) && sf_ptr_of(p, get(p, q, 2)) == NONE) {
+    if (is_kind(p, q, N_NAME) && sf_root(p, l, f, get(p, q, 2)) && sf_ptr_of(p, get(p, q, 2)) == NONE) {
         return 1                               // un nom des origins
     }
-    if (is_kind(p, q, N_REF) && is_kind(p, get(p, q, 4), N_INDEX) && sf_ptr_of(p, get(p, get(p, q, 4), 2)) == NONE && sf_root(p, f, get(p, get(p, q, 4), 2))) {
+    if (is_kind(p, q, N_REF) && is_kind(p, get(p, q, 4), N_INDEX) && sf_ptr_of(p, get(p, get(p, q, 4), 2)) == NONE && sf_root(p, l, f, get(p, get(p, q, 4), 2))) {
         return 1                               // &p[k], p des origins
     }
     if (is_kind(p, q, N_INDEX) && get(p, q, 3) != NONE) {
@@ -21936,7 +22632,7 @@ fn sf_plain_slice(p: ptr<P>, f: u64, k: u64) -> bool {
 }
 
 // une opération qui pourrait être brute (unsafes._Raw), hors de unsafe
-fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
+fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var at: u64 = ln
@@ -21951,7 +22647,7 @@ fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         if (kd == N_INDEX && (imm_is(p, get(p, k, 4), 0) || is_view(p, k) || !sf_ptr_name(p, f, get(p, k, 2)))) {
             raw = 0                            // p[0], a[i] d'un tableau : jamais brut (unsafes._zero, pointer)
         }
-        if ((kd == N_INDEX || kd == N_RANGE) && sf_root(p, f, get(p, k, 2))) {
+        if ((kd == N_INDEX || kd == N_RANGE) && sf_root(p, l, f, get(p, k, 2))) {
             raw = 0                            // p = &a[k], a.ptr : p[i] est a[k + i] (unsafes.root)
         }
         if (kd == N_RANGE && sf_not_ptr(p, f, get(p, k, 2))) {
@@ -21960,19 +22656,27 @@ fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         if (kd == N_CHAINED && imm_is(p, get(p, k, 5), 0)) {
             raw = 0
         }
+        if (kd == N_CHAINED && raw == 1) {     // r[0].calm[k] : un champ tableau n'est pas un pointeur (pointer(inner))
+            var ik: u64 = pk_kind(p, l, f, get(p, k, 4))
+            if (!kt_starts(p, ik, "ptr<")) {
+                raw = 0
+            }
+        }
         if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
             raw = 1
-            if (imm_is(p, get(p, k, 4), 0) || (sf_address(p, f, get(p, k, 4)) && !sf_widened(p, f, get(p, k, 2), get(p, k, 4)))) {
+            if (imm_is(p, get(p, k, 4), 0) || (sf_address(p, l, f, get(p, k, 4)) && !sf_widened(p, f, get(p, k, 2), get(p, k, 4)))) {
                 raw = 0                        // ptr<T>(0), ptr<u8>(q) d'une adresse : pas une adresse neuve
             }
         }
-        if (kd == N_FNCALL && sf_call(p, m, k)) {
+        if (kd == N_FNCALL && sf_call(p, l, k)) {
             raw = 1
-            if (sf_plain_slice(p, f, k)) {
+            if (sf_plain_slice(p, l, f, k)) {
                 raw = 0                        // slice(&a[k], n), slice(s[0].v.data, n) : longueur connue, ou pas un ptr<T>
             }
         }
         if (raw == 1 && !sf_inside(p, f, at)) {
+            SF_BAD = k
+            SF_LINE = at
             return 1
         }
         var rr: u64 = child_roles(kd)
@@ -21981,19 +22685,19 @@ fn sf_raw(p: ptr<P>, m: ptr<M>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
-                if (sf_raw(p, m, f, get(p, k, fd), at, 0)) {
+                if (sf_raw(p, l, f, get(p, k, fd), at, 0)) {
                     return 1
                 }
             } else if (((rr >> (fd + 8)) & 1) != 0) {
-                if (sf_raw(p, m, f, get(p, k, fd), at, 1)) {
+                if (sf_raw(p, l, f, get(p, k, fd), at, 1)) {
                     return 1
                 }
             }
         }
-        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, m, f, get(p, k, 6), at, 1)) {
+        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, l, f, get(p, k, 6), at, 1)) {
             return 1
         }
-        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, m, f, get(p, k, 4), at, 1)) {
+        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, l, f, get(p, k, 4), at, 1)) {
             return 1
         }
         if (chain == 0) {
@@ -22058,7 +22762,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
                 rr = 1 << 4
             } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
                 rr = 1 << 12
-            } else {
+            } else if (kd != N_MODE && kd != N_LABEL) {
                 out = out | 2                  // un nœud inconnu : prudent
             }
         }
@@ -22080,13 +22784,48 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
     return out
 }
 
-fn safety_check(p: ptr<P>, m: ptr<M>, f: u64) {
+global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
+global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
+global SF_LINE: u64 = 0
+
+// unsafes.mark : sur chaque fonction après generics.instantiate, avant slices.rewrite (s.ptr encore écrit)
+fn safety_all(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var fa: u64 = get(p, f, 6)
+        if (!generic_fn(p, f) && !(fa != NIL && fa != NONE && (get(p, fa, 5) & F_GEN) != 0)) {
+            safety_check(p, l, f)              // une gen fn : fondue dans sa boucle (generators.fuse) avant sema
+        }
+    }
+}
+
+// la fonction (pas une générique) nommée r, parmi toutes celles du module ; NONE sinon
+fn sf_fn_named(p: ptr<P>, l: ptr<L>, r: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (same_text(p, get(p, f, 2), r) && !generic_fn(p, f)) {
+            return f
+        }
+    }
+    return NONE
+}
+
+fn safety_check(p: ptr<P>, l: ptr<L>, f: u64) {
     var a: u64 = get(p, f, 6)
     if ((get(p, a, 5) & F_SAFE_PTR) == 0 || (get(p, a, 5) & F_UNSAFE) != 0 || get(p, get(p, a, 6), 4) != NONE) {
         return                                 // pas sous @safety, ou admise (@unsafe, @trusted)
     }
-    if (sf_raw(p, m, f, get(p, f, 5), get(p, f, 1), 1)) {
-        unsupported("@safety(ptr) : une opération sur pointeur hors de unsafe, son avertissement (unsafes.py) : pas encore")
+    if (sf_raw(p, l, f, get(p, f, 5), get(p, f, 1), 1)) {
+        var sm: u64 = mark(p)
+        put_str(p, "@safety(ptr) : une opération sur pointeur hors de unsafe, son avertissement (unsafes.py) : pas encore (")
+        put_ref(p, get(p, f, 2))
+        put_str(p, ", l. ")
+        put_number(p, SF_LINE)
+        put_byte(p, ' ')
+        put_expr(p, SF_BAD)
+        put_byte(p, ')')
+        var st: slice<u8> = text_of(p, since(p, sm))
+        unsupported(st)
     }
 }
 
@@ -23504,6 +24243,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].f = f
     c[0].nv = 0
     c[0].nla = 0
+    c[0].caddr = constant_addresses(p, get(p, f, 5))
     c[0].fname = get(p, f, 2)
     c[0].debug = debug
     c[0].raw = 0
@@ -23998,7 +24738,6 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     kinds_collect(p, &hs, body)
     body = hoist_block(p, &hs, body)
     calls_checked(p, body)
-    safety_check(p, m, f)                       // unsafes.warnings : avant views.fold (sema, puis l'abaissement)
     set(p, f, 5, body)
     m[0].x[0].sraw[j] = 0                       // la suite après inline.py (prepare_views)
 }
@@ -27709,6 +28448,279 @@ fn il_own(p: ptr<P>, m: ptr<M>, st: ptr<IS>, j: u64) -> u64 {
     return body
 }
 
+// --- tailcall.py : return tail f(a) vers f elle-même, hors des boucles : le corps dans une boucle ------
+
+// e lit-il le nom t ? les N_NAME seuls (tailcall._nodes : Index.base est un texte) ; 2 : un nœud inconnu
+fn tc_reads(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME && same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+        if (kd == N_REF || kd == N_ADDROF) {
+            return 2                           // &x : refusé (la mémoire d'un tour resservirait)
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            return 2
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            var r: u64 = 0
+            if (((rr >> fd) & 1) != 0) {
+                r = tc_reads(p, get(p, k, fd), t, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                r = tc_reads(p, get(p, k, fd), t, 1)
+            }
+            if (r != 0) {
+                return r
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// st : return tail f(...) vers f elle-même (sans via) ?
+fn tc_self(p: ptr<P>, f: u64, st: u64) -> bool {
+    if (get(p, st, 0) != N_RETURN || get(p, st, 4) == NIL || get(p, st, 4) == NONE) {
+        return 0
+    }
+    var v: u64 = get(p, st, 4)
+    if (!tail_call(p, v)) {
+        return 0
+    }
+    return same_text(p, get(p, v, 2), get(p, f, 2))
+}
+
+// un return tail vers f hors des boucles, dans ces instructions, les if et les match (tailcall._outer)
+fn tc_outer(p: ptr<P>, f: u64, stmts: u64) -> bool {
+    var k: u64 = stmts
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (tc_self(p, f, k)) {
+            return 1
+        }
+        if (kd == N_IF) {
+            if (tc_outer(p, f, get(p, k, 5)) || tc_outer(p, f, get(p, k, 6))) {
+                return 1
+            }
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (tc_outer(p, f, get(p, am, 5))) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// les paramètres leurs nouvelles valeurs, comme d'un coup (tailcall._assign) : un paramètre dès
+// qu'aucune valeur encore à calculer ne le lit ; un cycle passe la première par une variable
+fn tc_assign(p: ptr<P>, f: u64, call: u64, line: u64, counter: ptr<u64>) -> u64 {
+    var pn: [u64; 16]
+    var pk: [u64; 16]
+    var av: [u64; 16]
+    var pend: [u64; 16]
+    var n: u64 = 0
+    var prm: u64 = get(p, f, 4)
+    var a: u64 = get(p, call, 4)
+    while (prm != NIL && a != NIL) {
+        if (n == 16) {
+            unsupported("return tail : plus de 16 paramètres")
+        }
+        pn[n] = get(p, prm, 2)
+        pk[n] = get(p, prm, 3)
+        av[n] = a
+        pend[n] = 1
+        if (get(p, a, 0) == N_NAME && same_text(p, get(p, a, 2), pn[n])) {
+            pend[n] = 0                        // a == Name(p.name) : rien à faire
+        }
+        n += 1
+        prm = get(p, prm, 7)
+        a = get(p, a, 7)
+    }
+    if (prm != NIL || a != NIL) {
+        unsupported("return tail : un autre nombre d'arguments (une erreur pour tailcall)")
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        set(p, av[j], 7, NIL)
+    }
+    var out: u64 = NIL
+    var deferred: u64 = NIL
+    var left: u64 = 0
+    for (var j: u64 = 0; j < n; j += 1) {
+        left += pend[j]
+    }
+    while (left > 0) {
+        var free: u64 = NONE
+        for (var j: u64 = 0; j < n && free == NONE; j += 1) {
+            if (pend[j] == 1) {
+                var read: u64 = 0
+                for (var q: u64 = 0; q < n; q += 1) {
+                    if (pend[q] == 1 && q != j) {
+                        var r: u64 = tc_reads(p, av[q], pn[j], 0)
+                        if (r == 2) {
+                            unsupported("return tail : un argument d'une forme pas encore lue (tailcall._nodes)")
+                        }
+                        read = read | r
+                    }
+                }
+                if (read == 0) {
+                    free = j
+                }
+            }
+        }
+        if (free != NONE) {
+            var tg: u64 = node(p, N_NAME, 0, pn[free], 0, 0, 0, 0)
+            out = append(p, out, node(p, N_ASSIGN, line, word_ref(p, ""), 0, tg, av[free], 0))
+            pend[free] = 0
+        } else {
+            var first: u64 = 0
+            while (pend[first] == 0) {
+                first += 1
+            }
+            counter[0] += 1
+            var tm: u64 = mark(p)
+            put_ref(p, get(p, f, 2))
+            put_str(p, ".tail.")
+            put_number(p, counter[0])
+            put_byte(p, '.')
+            put_ref(p, pn[first])
+            var tmp: u64 = since(p, tm)
+            out = append(p, out, node(p, N_VARDECL, line, tmp, pk[first], av[first], 0, 0))
+            var tg2: u64 = node(p, N_NAME, 0, pn[first], 0, 0, 0, 0)
+            var src: u64 = node(p, N_NAME, 0, tmp, 0, 0, 0, 0)
+            deferred = append(p, deferred, node(p, N_ASSIGN, line, word_ref(p, ""), 0, tg2, src, 0))
+            pend[first] = 0
+        }
+        left -= 1
+    }
+    if (deferred != NIL) {
+        out = append(p, out, deferred)
+    }
+    return out
+}
+
+// tailcall._block : chaque return tail vers f, ses affectations puis continue ; dans les if, les match
+fn tc_block(p: ptr<P>, f: u64, stmts: u64, counter: ptr<u64>) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = stmts
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (tc_self(p, f, k)) {
+            var ln: u64 = get(p, k, 1)
+            var sets: u64 = tc_assign(p, f, get(p, k, 4), ln, counter)
+            if (sets != NIL) {
+                out = append(p, out, sets)
+            }
+            out = append(p, out, node(p, N_CONTINUE, ln, 0, 0, 0, 0, 0))
+        } else {
+            if (kd == N_IF) {
+                set(p, k, 5, tc_block(p, f, get(p, k, 5), counter))
+                set(p, k, 6, tc_block(p, f, get(p, k, 6), counter))
+            } else if (kd == N_MATCH) {
+                var am: u64 = get(p, k, 5)
+                while (am != NIL) {
+                    set(p, am, 5, tc_block(p, f, get(p, am, 5), counter))
+                    am = get(p, am, 7)
+                }
+            }
+            out = append(p, out, k)
+        }
+        k = next
+    }
+    return out
+}
+
+// FN_METRICS : les contrats de la fonction, pas de sa boucle
+fn tc_fn_metric(p: ptr<P>, e: u64) -> bool {
+    if (get(p, e, 2) == NONE) {
+        return 0
+    }
+    var mt: slice<u8> = text_of(p, get(p, e, 2))
+    return word_is(mt, "in_register") || word_is(mt, "vs_c") || word_is(mt, "scaling") || word_is(mt, "leaks") || word_is(mt, "use_after_free")
+}
+
+// tailcall.tail_calls : après inline.py (copies_all), avant les appels abaissés
+fn tails_all(p: ptr<P>, m: ptr<M>, count: u64) {
+    for (var j: u64 = 0; j < count; j += 1) {
+        var f: u64 = m[0].fnode[j]
+        var body: u64 = get(p, f, 5)
+        if (!tc_outer(p, f, body)) {
+            continue
+        }
+        var prm: u64 = get(p, f, 4)
+        while (prm != NIL) {
+            var ks: slice<u8> = text_of(p, get(p, prm, 3))
+            if (x86_reg(ks) != NONE || a64_reg_name(ks)) {
+                unsupported("return tail : un paramètre en registre (une erreur pour tailcall)")
+            }
+            prm = get(p, prm, 7)
+        }
+        var counter: u64 = 0
+        var nb: u64 = tc_block(p, f, body, &counter)
+        var last: u64 = NIL
+        var k: u64 = nb
+        var before: u64 = NIL
+        while (k != NIL) {
+            before = last
+            last = k
+            k = get(p, k, 7)
+        }
+        if (last != NIL && get(p, last, 0) == N_CONTINUE) {
+            if (before == NIL) {
+                nb = NIL
+            } else {
+                set(p, before, 7, NIL)
+            }
+        } else if (get(p, f, 3) == NONE) {
+            nb = append(p, nb, node(p, N_RETURN, get(p, f, 1), 0, 0, NIL, 0, 0))
+        }
+        var cond: u64 = node(p, N_COND, 0, word_ref(p, "=="), 0, imm(p, 1), imm(p, 1), 0)
+        var loop: u64 = node(p, N_LOOP, get(p, f, 1), 0, 0, cond, nb, 0)
+        set(p, f, 5, loop)
+        var attrs: u64 = get(p, f, 6)          // les @expect avant fn : ceux de la boucle, sauf FN_METRICS
+        if (attrs == NIL || attrs == 0) {
+            continue
+        }
+        var kept: u64 = NIL
+        var mine: u64 = NIL
+        var e: u64 = loop_expects(p, attrs)
+        while (e != NIL) {
+            var en: u64 = get(p, e, 7)
+            set(p, e, 7, NIL)
+            if (tc_fn_metric(p, e)) {
+                kept = append(p, kept, e)
+            } else {
+                mine = append(p, mine, e)
+            }
+            e = en
+        }
+        var pr: u64 = p[0].expects
+        while (pr != NIL) {
+            if (get(p, pr, 2) == attrs) {
+                set(p, pr, 3, kept)
+            }
+            pr = get(p, pr, 7)
+        }
+        if (mine != NIL) {
+            var pair: u64 = node(p, N_PAIR, 0, loop, mine, 0, 0, 0)
+            set(p, pair, 7, p[0].expects)
+            p[0].expects = pair
+        }
+    }
+}
+
 fn copies_all(p: ptr<P>, m: ptr<M>) {
     var asked: u64 = 0
     for (var j: u64 = 0; j < m[0].n; j += 1) {
@@ -28387,6 +29399,37 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         a_emit2(c, "cset", reg_op(p, rc, 32), a_lab(c, since(p, cm)))
         return a_val(rc, dest)
     }
+    if (get(p, e, 0) == N_BINOP && op_is(p, e, "select")) {   // les deux valeurs, cmp, csel
+        var spk: u64 = get(p, e, 5)
+        var sx: u64 = a_value(c, get(p, spk, 4), t0, NONE)
+        var sy: u64 = a_value(c, get(p, spk, 5), t0, NONE)
+        var scnd: u64 = get(p, e, 4)
+        cmp_simple(c, scnd)
+        var ssg: u64 = a_compare(c, scnd)
+        a_release(c, sx)
+        a_release(c, sy)
+        var rsel: u64 = a_dest(c, dest)
+        var sop: slice<u8> = text_of(p, get(p, scnd, 2))
+        var scc: slice<u8> = a_cc(sop, ssg, 0)
+        var sm: u64 = mark(p)
+        put_str(p, scc[2..scc.len])
+        a_emit4(c, "csel", a_reg(c, rsel), a_reg(c, sx & 0xFFFF), a_reg(c, sy & 0xFFFF), a_lab(c, since(p, sm)))
+        return a_val(rsel, dest)
+    }
+    if (get(p, e, 0) == N_ADDROF && get(p, e, 3) == TLS_ADDR) {   // tpidr_el0 + son déplacement
+        var rt: u64 = a_dest(c, dest)
+        a_emit2(c, "mrs", a_reg(c, rt), a_lab(c, word_ref(p, "tpidr_el0")))
+        var hm: u64 = mark(p)
+        put_str(p, ":tprel_hi12:")
+        put_ref(p, get(p, e, 2))
+        put_str(p, ", lsl #12")
+        a_emit3(c, "add", a_reg(c, rt), a_reg(c, rt), a_lab(c, since(p, hm)))
+        var lm2: u64 = mark(p)
+        put_str(p, ":tprel_lo12_nc:")
+        put_ref(p, get(p, e, 2))
+        a_emit3(c, "add", a_reg(c, rt), a_reg(c, rt), a_lab(c, since(p, lm2)))
+        return a_val(rt, dest)
+    }
     if (get(p, e, 0) == N_ADDROF) {            // adrp pour sa page, add de :lo12:nom
         var ra: u64 = a_dest(c, dest)
         a_emit2(c, "adrp", a_reg(c, ra), a_lab(c, get(p, e, 2)))
@@ -28464,7 +29507,7 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     }
     if (kd == N_BINOP) {
         var o: slice<u8> = text_of(p, get(p, e, 2))
-        if (!plain_op(o) && !word_is(o, "mulhi")) {   // mulhi : umulh
+        if (!plain_op(o) && !word_is(o, "mulhi") && !is_minmax(o)) {   // mulhi : umulh ; min, max : csel
             unsupported("une opération hors du premier jalon")
         }
         var out: u64 = a_binop(c, get(p, e, 2), get(p, e, 4), get(p, e, 5), t, dest)
@@ -28863,6 +29906,17 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
     } else if (word_is(o, "%")) {              // a - (a / b) * b
         a_emit3(c, div, a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
         a_emit4(c, "msub", a_reg(c, out5), a_reg(c, A_X16), a_reg(c, rb), a_reg(c, ra))
+    } else if (is_minmax(o)) {                 // pas de drapeaux de l'arithmétique : cmp, puis csel
+        a_emit2(c, "cmp", a_reg(c, ra), a_reg(c, rb))
+        var mcc: slice<u8> = "lo"
+        if (word_is(o, "max") && sgn) {
+            mcc = "gt"
+        } else if (word_is(o, "max")) {
+            mcc = "hi"
+        } else if (sgn) {
+            mcc = "lt"
+        }
+        a_emit4(c, "csel", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb), a_lab(c, word_ref(p, mcc)))
     } else if (word_is(o, "mulhi")) {
         var hmn: slice<u8> = "umulh"
         if (sgn) {
@@ -29180,6 +30234,9 @@ fn a_type(c: ptr<C>, e: u64) -> u64 {
             return NONE
         }
         return get(p, f, 3)
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {   // aarch64.type_of : le type des deux valeurs
+        return a_type(c, get(p, e, 5))
     }
     if (kd == N_BINOP) {
         var a: u64 = a_type(c, get(p, e, 4))
@@ -30238,6 +31295,19 @@ fn a_statement(c: ptr<C>, st: u64) {
             unsupported("une affectation hors du premier jalon")
         }
         var v: u64 = vindex(c, get(p, target, 2))
+        var astep: u64 = ptr_step(c, target, aop)
+        if (astep != 0) {                     // p += 2 sur un ptr<P> : 2 éléments plus loin (comme C)
+            var by: u64 = get(p, st, 5)
+            if (is_kind(p, by, N_IMM)) {
+                a_store(c, v, node(p, N_BINOP, get(p, st, 1), get(p, st, 2), 0, target, imm_node(p, get(p, by, 2) * astep, get(p, by, 3)), 0))
+            } else if (is_kind(p, by, N_NAME) && word_is(aop, "+")) {
+                var scaled: u64 = node(p, N_BINOP, get(p, st, 1), word_ref(p, "*"), 0, by, imm_node(p, astep, 0), 0)
+                a_store(c, v, node(p, N_BINOP, get(p, st, 1), get(p, st, 2), 0, target, scaled, 0))
+            } else {
+                unsupported("un pointeur typé avance d'une constante ou d'une variable (+= n)")
+            }
+            return
+        }
         if (aop.len == 0) {
             a_store(c, v, get(p, st, 5))
         } else {
@@ -30321,6 +31391,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_goto(c, st)
     } else if (kd == N_CALLSTMT) {
         a_call(c, get(p, st, 4))
+    } else if (kd == N_INSTR && op_is(p, st, "ud2") && get(p, st, 4) == NIL) {
+        a_emit(c, "brk", a_imm(c, 1))         // le piège d'une vérification (SIGTRAP)
     } else if (kd == N_INSTR && c[0].mixed == 1) {
         a_raw_spilled(c, st)
     } else if (kd == N_MODE) {
@@ -31333,9 +32405,6 @@ fn a_tail_checked(c: ptr<C>, st: u64, call: u64) {
     if (g == NONE || g >= m[0].n || g == m[0].sysg) {
         unsupported("return tail d'une fonction hors du module")
     }
-    if (g == c[0].me) {
-        unsupported("return tail de la fonction elle-même (une boucle)")
-    }
     if (c[0].nrets > 0) {
         if (get(p, m[0].fnode[g], 3) == NONE || !same_text(p, get(p, m[0].fnode[g], 3), get(p, c[0].f, 3))) {
             unsupported("return tail d'une fonction qui ne rend pas les mêmes valeurs")
@@ -31408,8 +32477,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     var p: ptr<P> = c[0].p
     var f: u64 = c[0].f
     var body: u64 = get(p, f, 5)
-    var a_last: u64 = last_of(p, body)
-    if ((!ends(p, body) || endless(p, a_last)) && c[0].has_ret == 1) {
+    if (!ends(p, body) && c[0].has_ret == 1) {    // while (1 == 1) en dernier : fin aussi (tailcall.py)
         unsupported("une fonction qui rend un u64 sans return à la fin")
     }
     a_attempt(c, 2)                            // aarch64.lower_module : spare 2, puis 0
@@ -35591,6 +36659,9 @@ fn af_expr(p: ptr<P>, a: ptr<AF>, e: u64, address: u64) -> u64 {
         }
     }
     var rr: u64 = child_roles(kd)
+    if (rr == NONE && (kd == N_MODE || kd == N_LABEL || kd == N_GOTO)) {
+        return e                               // @overflow(check), un label : rien dedans
+    }
     if (rr == NONE) {
         a[0].bad = 1                           // refusée si atteinte (poison why=10)
         return e
@@ -36103,6 +37174,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
+    safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
     slices_all(&p, &ld)                        // slices.rewrite : chaque slice<T> en (s_ptr, s_len)
@@ -36139,8 +37211,16 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
                 } else if (why == 10) {
                     unsupported("arrayfields : une forme pas encore parcourue (sum, parallel, for ... in)")
-                } else if (why == 9) {
-                    unsupported("slices : une forme pas encore portée (slice<T, n>, bounds, un itérateur, une slice pour une paire, une erreur)")
+                } else if (why % 100 == 9) {
+                    var swm: u64 = mark(&p)
+                    put_str(&p, "slices : une forme pas encore portée, cas ")
+                    put_number(&p, why / 100)
+                    put_str(&p, " (")
+                    put_ref(&p, get(&p, rf[j], 2))
+                    put_str(&p, ")")
+                    var sw_text: u64 = since(&p, swm)
+                    var sws: slice<u8> = text_of(&p, sw_text)
+                    unsupported(sws)
                 }
                 if (why == 3) {
                     unsupported("generics : un appel de générique d'une autre forme (interface, nombre, fonction comptime, slice)")
@@ -36248,6 +37328,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         prepare(&p, m, j, fns[j])
     }
     copies_all(&p, m)                          // inline.py : après le hoisting, avant views.fold
+    tails_all(&p, m, fns.len)                  // tailcall.tail_calls : return tail f vers elle-même, une boucle
     var nlow: u64 = fns.len                    // les closures (au bout) : recopiées, rien à elles
     while (nlow > 0 && (il_flags(&p, fns[nlow - 1]) & F_CLOSURE) != 0) {
         nlow -= 1
