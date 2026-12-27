@@ -202,7 +202,7 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     struct_slices.cl: a slice field laid out as { ptr, len } (slices._laid_out), a struct held by
     value in another, its fields flattened (p[0].src.len, exprs.register_structs); index_refs.cl:
     &s[t[i]] with its index loaded first, a view of a global array folded by views.fold and then
-    views.globals_at, in that order."""
+    views.globals_at, in that order, &h[0].nodes the address of a struct held by value."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)

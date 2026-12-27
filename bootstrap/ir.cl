@@ -516,6 +516,22 @@ fn add_local_array(c: ptr<C>, name: u64, kind: u64) {
     c[0].nla += 1
 }
 
+// un refus qui nomme la fonction et ce qui est en cause : « msg (f : x) »
+fn refuse_in(c: ptr<C>, msg: slice<u8>, what: u64) {
+    var p: ptr<P> = c[0].p
+    var um: u64 = mark(p)
+    put_str(p, msg)
+    put_str(p, " (")
+    put_ref(p, c[0].fname)
+    if (what != NONE) {
+        put_str(p, " : ")
+        put_ref(p, what)
+    }
+    put_byte(p, ')')
+    var ut: slice<u8> = text_of(p, since(p, um))
+    unsupported(ut)
+}
+
 fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     var p: ptr<P> = c[0].p
     var kt: slice<u8> = text_of(p, kind)
@@ -9415,7 +9431,7 @@ unsupported("un nom qui n'est pas une variable de la fonction")
     if (kd == N_INDEX) {                       // la base, puis l'indice (exprs._names)
         var bv: u64 = vindex(c, get(p, e, 2))
         if (bv == NONE) {
-            unsupported("un accès p[i] hors d'une variable ptr<entier>")
+            refuse_in(c, "un accès p[i] hors d'une variable ptr<entier>", get(p, e, 2))
         }
         return (1 << bv) | reads(c, get(p, e, 4))
     }
@@ -11093,7 +11109,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         c[0].vmoved[v] = 0
         if (c[0].vparam[v] == 1 && c[0].vflt[v] == 0) {
             if (nparams == 6) {
-                unsupported("plus de six paramètres")
+                refuse_in(c, "plus de six paramètres", c[0].vname[v])
             }
             c[0].abi[v] = abi_reg(nparams)
             nparams += 1
@@ -12806,7 +12822,7 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
     }
     var bv: u64 = vindex(c, get(p, e, 2))
     if (bv == NONE) {
-        unsupported("un accès p[i] hors d'une variable ptr<entier>")
+        refuse_in(c, "un accès p[i] hors d'une variable ptr<entier>", get(p, e, 2))
     }
     var bk: u64 = alias_kind(c, get(p, e, 2))  // aarch64 : un alias lit avec son type à lui, pas celui de sa racine
     if (bk == NONE) {
@@ -12825,6 +12841,9 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
             unsupported("un champ inconnu ou dans une struct intérieure")
         }
         stride[0] = struct_size(p, st)
+        if (c[0].whole == 1 && struct_named(p, elem) != NONE) {
+            return elem                        // &p[i].f d'une struct par valeur : son adresse seule
+        }
     } else if (c[0].whole == 1 && struct_named(p, elem) != NONE) {
         stride[0] = struct_size(p, struct_named(p, elem))
         return elem                            // @copy : la struct entière, son adresse seule
@@ -12835,7 +12854,7 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
         stride[0] = int_bits(p, elem) >> 3
     }
     if (elem == NONE || int_bits(p, elem) == 0) {
-        unsupported("un accès p[i] hors d'une variable ptr<entier>")
+        refuse_in(c, "un accès p[i] hors d'une variable ptr<entier>", get(p, e, 2))
     }
     return elem
 }
