@@ -1288,36 +1288,56 @@ fn in_words(list: slice<u8>, w: slice<u8>) -> bool {
 }
 
 // un @expect de boucle que sema._check_expect accepte sûrement ; les autres sont refusés (code 3)
+// le refus d'un @expect : sa métrique nommée
+fn expect_refused(p: ptr<P>, e: u64) {
+    var m: u64 = mark(p)
+    put_str(p, "un @expect hors des métriques connues (")
+    put_ref(p, get(p, e, 2))
+    put_byte(p, ')')
+    var t: slice<u8> = text_of(p, since(p, m))
+    unsupported(t)
+}
+
 fn check_expect(p: ptr<P>, e: u64) {
     var x: u64 = get(p, e, 6)
     if (get(p, x, 2) != NONE) {
         var ua: slice<u8> = text_of(p, get(p, x, 2))
         if (!in_words(" golden_cove gracemont neoverse_n2 ", ua)) {
-            unsupported("un @expect hors des métriques connues")
+            expect_refused(p, e)
         }
     }
+    var mname: slice<u8> = text_of(p, get(p, e, 2))
+    if (word_is(mname, "publishes") && get(p, e, 3) == NONE && get(p, e, 5) != NONE && get(p, x, 4) == NONE && get(p, x, 5) == 0) {
+        return                                 // publishes(c before flag) : sinon une erreur de Python (check_publishes)
+    }
+    if (word_is(mname, "own_lines") && get(p, e, 3) == NONE && get(p, e, 5) == NONE && get(p, x, 3) == NONE && get(p, x, 4) == NONE && get(p, x, 5) == 0) {
+        return                                 // une propriété vérifiée par check_own_lines : sinon une erreur
+    }
     if (get(p, x, 4) != NONE || get(p, x, 5) != 0 || get(p, e, 3) == NONE) {
-        unsupported("un @expect hors des métriques connues")
+        expect_refused(p, e)
     }
     var metric: slice<u8> = text_of(p, get(p, e, 2))
+    if (word_is(metric, "carries")) {
+        return                                 // @carries(i, memoire) : les noms, vus par le simulateur
+    }
     var op: slice<u8> = text_of(p, get(p, e, 3))
     var word: u64 = get(p, e, 5)
     if (word_is(metric, "bottleneck")) {
         if (word == NONE || !(word_is(op, "==") || word_is(op, "!="))) {
-            unsupported("un @expect hors des métriques connues")
+            expect_refused(p, e)
         }
         var wd: slice<u8> = text_of(p, word)
         if (!in_words(" ports frontend dependances memoire branchements atomiques bus smt ", wd)) {
-            unsupported("un @expect hors des métriques connues")
+            expect_refused(p, e)
         }
         return
     }
     if (word != NONE) {
-        unsupported("un @expect hors des métriques connues")
+        expect_refused(p, e)
     }
     if (word_is(metric, "carried")) {
         if (get(p, x, 3) == NONE) {
-            unsupported("un @expect hors des métriques connues")
+            expect_refused(p, e)
         }
         return
     }
@@ -1325,7 +1345,7 @@ fn check_expect(p: ptr<P>, e: u64) {
     // elles demandent @data ou une boucle générée)
     var known: slice<u8> = " aliasing_4k_per_iter atomics_per_iter barrier_cycles branch_sites branches_per_iter calls_per_iter checks_cycles_per_iter checks_per_iter code_lines code_uops contended_per_iter copies_cycles_per_iter copies_per_iter cycles_per_iter dispatch_instrs dtlb_misses_per_iter eliminated_per_iter false_deps_per_iter false_sharing_per_iter footprint_kib forward_fails_per_iter fused_per_iter held in_flight indirect_calls_per_iter l1_misses_per_iter l1i_misses_per_iter line_splits_per_iter lock_shared_lines merges_per_iter mispredicts_per_iter mlp overflow_cycles_per_iter packed_ops_per_iter page_walks_per_iter races_per_iter rc_ops_per_iter rob_full_per_iter scalar_fp_per_iter sharing_per_iter spills_per_iter store_forwards_per_iter uops_per_iter useful_bytes_ratio vector_bits "
     if (get(p, x, 3) != NONE || !in_words(known, metric)) {
-        unsupported("un @expect hors des métriques connues")
+        expect_refused(p, e)
     }
 }
 
