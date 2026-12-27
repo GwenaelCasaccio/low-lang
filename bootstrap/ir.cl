@@ -13714,6 +13714,12 @@ fn f_kind_word(p: ptr<P>, bits: u64) -> u64 {
 }
 
 // une feuille flottante hors d'une conversion vers un entier que convert_int sait faire
+// x * 2 sur un flottant : l'entier lu comme la constante 2.0 (exprs.Lowerer.indexed) ; pas 0
+// (gardé tel quel), ni un négatif ou un grand nombre (repr, arrondi f32 : pas encore)
+fn f_imm_ok(p: ptr<P>, e: u64) -> bool {
+    return is_kind(p, e, N_IMM) && get(p, e, 3) == 0 && get(p, e, 2) != 0 && get(p, e, 2) < 16777216
+}
+
 // un calcul fait de littéraux flottants seuls (1.5 * 3.25) : un f64, comme le littéral
 fn f_literal(p: ptr<P>, e: u64) -> bool {
     var kd: u64 = get(p, e, 0)
@@ -16676,6 +16682,12 @@ fn f_type(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_BINOP) {
         var l: u64 = f_type(c, get(p, e, 4))
         var r: u64 = f_type(c, get(p, e, 5))
+        if (l == 0 && r != 0 && r != NONE && f_imm_ok(p, get(p, e, 4))) {
+            l = NONE                           // 2 * x : la constante 2.0
+        }
+        if (r == 0 && l != 0 && l != NONE && f_imm_ok(p, get(p, e, 5))) {
+            r = NONE
+        }
         if (l == NONE) {
             return r
         }
@@ -16746,6 +16758,9 @@ fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
     }
     if (kd == N_INDEX) {
         return f_type(c, e) == t
+    }
+    if (kd == N_IMM) {
+        return f_imm_ok(p, e)
     }
     if (kd == N_CONVERT) {
         var a: u64 = get(p, e, 4)
@@ -16840,6 +16855,14 @@ fn f_indexed(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_FLOAT) {
         f_const(c, e)
         return e
+    }
+    if (kd == N_IMM && f_imm_ok(p, e)) {       // x * 2 : la constante 2.0 de .rodata
+        var im: u64 = mark(p)
+        put_number(p, get(p, e, 2))
+        put_str(p, ".0")
+        var fl: u64 = node(p, N_FLOAT, get(p, e, 1), since(p, im), 0, 0, 0, 0)
+        f_const(c, fl)
+        return fl
     }
     if (kd == N_CONVERT && float_bits(p, get(p, e, 2)) != 0) {
         var cft: u64 = f_type(c, get(p, e, 4))
@@ -17318,6 +17341,12 @@ fn f_cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64) -> u64 {
     }
     var tl: u64 = f_type(c, lhs)
     var tr: u64 = f_type(c, rhs)
+    if (tl == 0 && tr != 0 && tr != NONE && f_imm_ok(p, lhs)) {
+        tl = NONE                              // y > 4 : la constante 4.0
+    }
+    if (tr == 0 && tl != 0 && tl != NONE && f_imm_ok(p, rhs)) {
+        tr = NONE
+    }
     var t: u64 = tl
     if (tl == NONE) {
         t = tr
