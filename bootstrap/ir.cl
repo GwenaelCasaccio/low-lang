@@ -185,13 +185,13 @@ const MAXV = 64         // variables par fonction (un mot de bits par position)
 // qu'un appel à chacune écrit, connu une fois qu'elle est abaissée (sema : writes, written)
 // la suite de M (chaque fonction) : à part, M dépasserait 32 Kio
 struct MX {
-    sown: [u64; 256]        // stacks.own_bytes : la pile que la fonction prend elle-même
-    sloop: [u64; 256]       // 1 : une boucle dans son IR
-    scalls: [u64; 256]      // les fonctions qu'elle appelle (N_PAIR a nom, c suivant) ; NONE : par un registre
-    sneed: [u64; 256]       // stacks.needs : NONE pas encore, NONE - 1 en cours
-    alias: [u64; 256]       // aarch64 : views.aliases de la fonction (N_PAIR a nom, b racine, c suivant), NIL
-    sraw: [u64; 256]        // 1 : écrite en instructions (prepare s'arrête là)
-    finst: [u64; 256]       // instance="sum(T = u32)" (generics), ou NONE
+    sown: ptr<u64>          // stacks.own_bytes : la pile que la fonction prend elle-même
+    sloop: ptr<u64>         // 1 : une boucle dans son IR
+    scalls: ptr<u64>        // les fonctions qu'elle appelle (N_PAIR a nom, c suivant) ; NONE : par un registre
+    sneed: ptr<u64>         // stacks.needs : NONE pas encore, NONE - 1 en cours
+    alias: ptr<u64>         // aarch64 : views.aliases de la fonction (N_PAIR a nom, b racine, c suivant), NIL
+    sraw: ptr<u64>          // 1 : écrite en instructions (prepare s'arrête là)
+    finst: ptr<u64>         // instance="sum(T = u32)" (generics), ou NONE
 }
 
 struct M {
@@ -202,14 +202,14 @@ struct M {
     cloneg: u64             // cl_clone3 : le builtin (exprs.CL_CLONE3) ; NONE sinon
     i64_kind: u64           // le texte i64 (le type d'une constante passée à syscall)
     ne: u64
-    fnode: [u64; 256]       // la fonction (N_FUNCTION)
-    fmod: [u64; 256]        // le module d'où elle vient (import), NONE pour le fichier
-    body: [u64; 256]        // son corps, récrit (while, conditions finies par ||)
-    nparams: [u64; 256]
-    has_ret: [u64; 256]
-    rank: [u64; 256]        // sa place dans l'ordre d'abaissement
-    writes: [u64; 256]      // les registres qu'un appel écrit (bits), une fois abaissée
-    state: [u64; 256]
+    fnode: ptr<u64>         // la fonction (N_FUNCTION)
+    fmod: ptr<u64>          // le module d'où elle vient (import), NONE pour le fichier
+    body: ptr<u64>          // son corps, récrit (while, conditions finies par ||)
+    nparams: ptr<u64>  
+    has_ret: ptr<u64>  
+    rank: ptr<u64>          // sa place dans l'ordre d'abaissement
+    writes: ptr<u64>        // les registres qu'un appel écrit (bits), une fois abaissée
+    state: ptr<u64>  
     nsort: u64              // les avertissements triés (sema : diags.sort) ; stacks.check vient après
     x: ptr<MX>              // la suite, à part : un champ de M au-delà de 32 Kio (ldr aarch64, #794)
     a64: u64                // 1 : la cible aarch64 (--target aarch64, ou la ligne `target aarch64`)
@@ -8252,12 +8252,12 @@ fn check_calls(p: ptr<P>, st: u64) {
 // --- une boucle finie par || : sa condition dans un drapeau, recalculée au latch (conditions.hoist) ---
 
 struct H {
-    lines: [u64; 64]        // les lignes déjà nommées, et combien de noms chacune
-    counts: [u64; 64]
+    lines: [u64; 512]       // les lignes déjà nommées, et combien de noms chacune
+    counts: [u64; 512]
     n: u64
     m: ptr<M>               // les fonctions du module : leurs paramètres et leur résultat
-    kn: [u64; 256]          // conditions.Kinds.vars : nom -> type (texte)
-    kk: [u64; 256]
+    kn: [u64; 1024]         // conditions.Kinds.vars : nom -> type (texte)
+    kk: [u64; 1024]
     nk: u64
     ret: u64                // le type rendu par la fonction, ou NONE
 }
@@ -8666,8 +8666,8 @@ fn wider(p: ptr<P>, kind: u64, want: u64) -> u64 {
 }
 
 fn kind_add(h: ptr<H>, name: u64, kind: u64) {
-    if (h[0].nk == 256) {
-        unsupported("plus de 256 noms dans une fonction")
+    if (h[0].nk == 1024) {
+        unsupported("plus de 1024 noms dans une fonction")
     }
     h[0].kn[h[0].nk] = name
     h[0].kk[h[0].nk] = kind
@@ -9320,8 +9320,8 @@ fn flag_name(p: ptr<P>, h: ptr<H>, line: u64) -> u64 {
         }
     }
     if (at == NONE) {
-        if (h[0].n == 64) {
-            unsupported("plus de 64 lignes à drapeau")
+        if (h[0].n == 512) {
+            unsupported("plus de 512 lignes à drapeau")
         }
         at = h[0].n
         h[0].lines[at] = line
@@ -24956,10 +24956,12 @@ fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
 // le corps, plusieurs résultats, des étiquettes ou un goto, une récursion. Des instructions écrites sur
 // des variables typées : acceptées (fields.promote ôte ensuite les copies, prepare_views).
 
+const FMAX = 1024                       // les fonctions d'un programme (les tables par fonction)
+
 struct IS {
-    done: [u64; 256]        // le corps de la fonction, ses propres appels copiés (NONE : pas encore)
-    active: [u64; 256]      // 1 : en cours (un cycle : récursion)
-    copies: [u64; 256]      // les copies faites dans chaque appelant (f.1, f.r.2, ...)
+    done: ptr<u64>          // le corps de la fonction, ses propres appels copiés (NONE : pas encore)
+    active: ptr<u64>        // 1 : en cours (un cycle : récursion)
+    copies: ptr<u64>        // les copies faites dans chaque appelant (f.1, f.r.2, ...)
 }
 
 struct IR {
@@ -25999,7 +26001,11 @@ fn copies_all(p: ptr<P>, m: ptr<M>) {
         return
     }
     var sts: IS
-    for (var j: u64 = 0; j < 256; j += 1) {
+    var isbuf: [u64; 3072]                     // 3 * FMAX
+    sts.done = &isbuf[0]
+    sts.active = &isbuf[FMAX]
+    sts.copies = &isbuf[2 * FMAX]
+    for (var j: u64 = 0; j < FMAX; j += 1) {
         sts.done[j] = NONE
         sts.active[j] = 0
         sts.copies[j] = 0
@@ -33994,14 +34000,30 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     writer_init(&w, 1, out[..])
     var fns: slice<u64> = vec_slice(u64, &p.functions)
     var exs: slice<u64> = vec_slice(u64, &ld.exs)
-    if (fns.len + exs.len > 256) {
-        unsupported("plus de 256 fonctions")
+    if (fns.len + exs.len > FMAX - 2) {        // syscall et cl_clone3 ajoutés plus bas
+        unsupported("plus de 1022 fonctions")
     }
     var ms: M
     var m: ptr<M> = &ms
     var mx: MX
     m[0].x = &mx
-    for (var j: u64 = 0; j < 256; j += 1) {
+    var ftab: [u64; 15360]                     // 15 * FMAX : les tables par fonction de M et MX
+    m[0].fnode = &ftab[0]
+    m[0].fmod = &ftab[1024]
+    m[0].body = &ftab[2048]
+    m[0].nparams = &ftab[3072]
+    m[0].has_ret = &ftab[4096]
+    m[0].rank = &ftab[5120]
+    m[0].writes = &ftab[6144]
+    m[0].state = &ftab[7168]
+    mx.sown = &ftab[8192]
+    mx.sloop = &ftab[9216]
+    mx.scalls = &ftab[10240]
+    mx.sneed = &ftab[11264]
+    mx.alias = &ftab[12288]
+    mx.sraw = &ftab[13312]
+    mx.finst = &ftab[14336]
+    for (var j: u64 = 0; j < FMAX; j += 1) {
         mx.finst[j] = NONE
     }
     m[0].n = fns.len
@@ -34015,7 +34037,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     m[0].nlc = 0
     m[0].sysg = NONE                           // sema.front : syscall, s'il n'est pas déclaré (pas dans externs=)
     var sname: u64 = word_ref(&p, "syscall")
-    if (fn_index(m, &p, sname) == NONE && m[0].ne < 256) {
+    if (fn_index(m, &p, sname) == NONE && m[0].ne < FMAX) {
         var sprm: u64 = node(&p, N_PARAM, 0, word_ref(&p, "n"), word_ref(&p, "u64"), 0, 0, 0)
         var sattr: u64 = node(&p, N_FATTR, 0, NIL, NIL, NIL, F_EXTERN | F_VARIADIC, node(&p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
         var sfn: u64 = node(&p, N_FUNCTION, 0, sname, m[0].i64_kind, sprm, NIL, sattr)
@@ -34026,7 +34048,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     var cname: u64 = word_ref(&p, "cl_clone3")   // exprs.CL_CLONE3 : clone3, écrit par le compilateur (std.thread)
     m[0].cloneg = NONE
-    if (fn_index(m, &p, cname) == NONE && m[0].ne < 256) {
+    if (fn_index(m, &p, cname) == NONE && m[0].ne < FMAX) {
         m[0].cloneg = m[0].ne
         var cprm: u64 = node(&p, N_PARAM, 0, word_ref(&p, "args"), word_ref(&p, "ptr<u64>"), 0, 0, 0)
         var cattr: u64 = node(&p, N_FATTR, 0, NIL, NIL, NIL, F_EXTERN, node(&p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
