@@ -350,12 +350,12 @@ struct C {
     vmoved: [u64; 384]       // 1 : un paramètre copié hors de ce registre à l'entrée, placé comme une variable
     vaddr: [u64; 384]        // 1 : &x quelque part (exprs.address_taken) : x vit dans sa case
     nla: u64                // les tableaux locaux (var t: [T; N]) : dans le cadre, après les cases
-    lname: [u64; 8]
-    lelem: [u64; 8]         // T (texte)
-    lcount: [u64; 8]
-    lesz: [u64; 8]          // les octets d'un élément (ELEM_SIZE : une struct, sa taille)
-    lkind: [u64; 8]         // [T; N] tel qu'écrit
-    lat: [u64; 8]           // x86 : [rsp + lat] ; aarch64 : [x29 + lat]
+    lname: [u64; 32]
+    lelem: [u64; 32]         // T (texte)
+    lcount: [u64; 32]
+    lesz: [u64; 32]          // les octets d'un élément (ELEM_SIZE : une struct, sa taille)
+    lkind: [u64; 32]         // [T; N] tel qu'écrit
+    lat: [u64; 32]           // x86 : [rsp + lat] ; aarch64 : [x29 + lat]
     moves: [u64; 6]         // ces paramètres, dans l'ordre de leurs copies (entry_moves)
     nmoves: u64
     debug: u64              // ir FICHIER -v : chaque allocation, sur stderr
@@ -470,6 +470,17 @@ fn vindex(c: ptr<C>, name: u64) -> u64 {
     return NONE
 }
 
+// vindex sans les alias : exprs.usage compte un alias sous son propre nom, que l'allocation ignore
+fn vindex_own(c: ptr<C>, name: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    for (var k: u64 = 0; k < c[0].nv; k += 1) {
+        if (same_text(p, c[0].vname[k], name)) {
+            return k
+        }
+    }
+    return NONE
+}
+
 // le type déclaré d'un alias (views.aliases : d -> (racine, type de d)), NONE si name n'en est pas un
 fn alias_kind(c: ptr<C>, name: u64) -> u64 {
     var p: ptr<P> = c[0].p
@@ -524,8 +535,8 @@ fn add_local_array(c: ptr<C>, name: u64, kind: u64) {
     if (vindex(c, name) != NONE || arr_index(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
     }
-    if (c[0].nla == 8) {
-        unsupported("plus de 8 tableaux locaux")
+    if (c[0].nla == 32) {
+        unsupported("plus de 32 tableaux locaux")
     }
     c[0].lname[c[0].nla] = name
     c[0].lelem[c[0].nla] = elem
@@ -1166,6 +1177,9 @@ fn fold_consts(p: ptr<P>, e: u64) -> u64 {
     }
     if (kd == N_INDEX) {
         return node(p, N_INDEX, get(p, e, 1), get(p, e, 2), get(p, e, 3), fold_consts(p, get(p, e, 4)), 0, 0)
+    }
+    if (kd == N_REF) {                         // &buf[K] : l'indice plié aussi
+        return node(p, N_REF, get(p, e, 1), get(p, e, 2), get(p, e, 3), fold_consts(p, get(p, e, 4)), 0, 0)
     }
     if (is_size_call(p, e)) {                  // exprs.fold_sizes : un nombre
         var ty: u64 = get(p, e, 4)
@@ -9763,7 +9777,7 @@ fn reads(c: ptr<C>, e: u64, out: ptr<u64>) {
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, e, 2))
         if (v == NONE) {
-            unsupported("un nom qui n'est pas une variable de la fonction")
+            refuse_in(c, "un nom qui n'est pas une variable de la fonction (lu)", get(p, e, 2))
         }
         vs_put(out, v)
         return
@@ -11297,7 +11311,7 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
     }
     var kd: u64 = get(p, e, 0)
     if (kd == N_NAME) {
-        var v: u64 = vindex(c, get(p, e, 2))
+        var v: u64 = vindex_own(c, get(p, e, 2))
         if (v != NONE) {
             c[0].weight[v] += w
         }
@@ -11307,20 +11321,20 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
     } else if (kd == N_NOT || kd == N_CONVERT || kd == N_REF || kd == N_BUILTIN) {
         count_names(c, get(p, e, 4), w)        // &p[i], hsum(v) : ce qu'ils lisent (exprs._names)
     } else if (kd == N_INDEX) {
-        var bv: u64 = vindex(c, get(p, e, 2))
+        var bv: u64 = vindex_own(c, get(p, e, 2))
         if (bv != NONE) {
             c[0].weight[bv] += w
         }
         count_names(c, get(p, e, 4), w)
     } else if (kd == N_MASKED) {               // masked(a[i], on) : le masque, puis le lieu
-        var mv: u64 = vindex(c, get(p, e, 2))
+        var mv: u64 = vindex_own(c, get(p, e, 2))
         if (mv != NONE) {
             c[0].weight[mv] += w
         }
         count_names(c, get(p, e, 4), w)
     } else if (kd == N_FNCALL || kd == N_ATOMIC || kd == N_VALUES) {
         if (kd == N_FNCALL) {                  // un appel indirect lit la variable qui tient l'adresse
-            var fv: u64 = vindex(c, get(p, e, 2))   // fnptrs : une variable fn(...) seulement (via) ;
+            var fv: u64 = vindex_own(c, get(p, e, 2))   // fnptrs : une variable fn(...) seulement (via) ;
             if (fv != NONE && kt_starts(p, c[0].vkind[fv], "fn(")) {   // text(p, w, a) et var text : direct
                 c[0].weight[fv] += w
             }
@@ -11560,7 +11574,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         c[0].vmoved[v] = 0
         if (c[0].vparam[v] == 1 && c[0].vflt[v] == 0) {
             if (nparams >= 6) {                // System V : au-delà du 6e entier, la pile (arg_locations)
-                if (int_bits(c[0].p, c[0].vkind[v]) != 64 || c[0].vaddr[v] == 1) {
+                if (int_bits(c[0].p, c[0].vkind[v]) != 64) {
                     refuse_in(c, "un paramètre de pile étroit ou dont l'adresse est prise", c[0].vname[v])
                 }
                 c[0].abi[v] = STK_ARG | (8 * (nparams - 5))
@@ -12759,6 +12773,17 @@ fn temp(c: ptr<C>) -> u64 {
     if (c[0].short == 1) {
         return R_AX
     }
+    var r: u64 = temp_try(c)
+    if (r == NONE) {
+        shortage(c)
+        return R_AX
+    }
+    return r
+}
+
+// sema._Fn.temp : un registre libre, ou celui d'une variable morte ici (prêté) ; NONE sans
+// recommencer (temp, lui, note la ligne et sema recommence avec plus de registres gardés)
+fn temp_try(c: ptr<C>) -> u64 {
     var busy: u64 = c[0].reserved | c[0].temps
     for (var r: u64 = 0; r < NREG; r += 1) {
         if (c[0].owner[r] != NONE) {
@@ -12781,8 +12806,38 @@ fn temp(c: ptr<C>) -> u64 {
             return r
         }
     }
-    shortage(c)
-    return R_AX
+    return NONE
+}
+
+// temp_try trouverait-il un registre ? (sans le prendre ni le prêter)
+fn temp_free(c: ptr<C>) -> u64 {
+    var temps: u64 = c[0].temps
+    var lent: u64 = c[0].lent
+    var r: u64 = temp_try(c)
+    c[0].temps = temps
+    c[0].lent = lent
+    if (r == NONE) {
+        return 0
+    }
+    return 1
+}
+
+// sema._Fn._own_index : un registre 64 bits de l'adresse de m, temporaire en usage, quand m est
+// un qword : il peut recevoir la valeur lue à cette adresse ; NONE sinon
+fn own_index(c: ptr<C>, m: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (m == NIL || !is_kind(p, m, O_MEM) || (get(p, m, 4) != 0 && get(p, m, 4) != 1)) {
+        return NONE
+    }
+    var b: u64 = get(p, m, 2)
+    if (b != NONE && b < 64 && (c[0].temps & (1 << b)) != 0) {
+        return b
+    }
+    var x: u64 = get(p, m, 5)
+    if (x != NONE && x < 64 && (c[0].temps & (1 << x)) != 0) {
+        return x
+    }
+    return NONE
 }
 
 // plus de registre libre pour un résultat intermédiaire : l'instruction est abandonnée (ses
@@ -12825,7 +12880,7 @@ fn release(c: ptr<C>, r: u64) {
 fn var_of(c: ptr<C>, e: u64) -> u64 {
     var v: u64 = vindex(c, get(c[0].p, e, 2))
     if (v == NONE) {
-unsupported("un nom qui n'est pas une variable de la fonction")
+        refuse_in(c, "un nom qui n'est pas une variable de la fonction", get(c[0].p, e, 2))
     }
     return v
 }
@@ -13495,7 +13550,7 @@ fn index_mem(c: ptr<C>, e: u64) -> u64 {
         if (coefs[j] != 0) {
             var v: u64 = vindex(c, names[j])
             if (v == NONE) {
-unsupported("un nom qui n'est pas une variable de la fonction")
+                refuse_in(c, "un nom qui n'est pas une variable de la fonction (indice)", names[j])
             }
             vs[m] = v
             cs[m] = coefs[j]
@@ -14387,8 +14442,13 @@ fn first_reads(c: ptr<C>, e: u64, order: ptr<u64>, n: ptr<u64>) {
     } else if (kd == N_BINOP) {
         first_reads(c, get(p, e, 4), order, n)
         first_reads(c, get(p, e, 5), order, n)
-    } else if (kd == N_CONVERT) {
+    } else if (kd == N_CONVERT || kd == N_BUILTIN) {
         first_reads(c, get(p, e, 4), order, n)
+    } else if (kd == N_REF) {                  // exprs._names : Ref(arg) ; &t d'un tableau local : aucune variable
+        var rt: u64 = get(p, e, 4)
+        if (get(p, rt, 0) != N_NAME || vindex(c, get(p, rt, 2)) != NONE) {
+            first_reads(c, rt, order, n)
+        }
     } else if (kd == N_INDEX && (is_gview(p, e) || arr_index(c, get(p, e, 2)) != NONE)) {
         first_reads(c, get(p, e, 4), order, n)
     } else if (kd == N_INDEX) {
@@ -14794,7 +14854,28 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         if (is_kind(p, ur, I_SLOT) || (is_kind(p, rhs, N_INDEX) && rop != NIL && is_kind(p, rop, O_MEM))) {
             rmem = 1
         }
-        if (tl == NONE && tr == NONE && lmem == 1 && rmem == 1) {
+        var rown: u64 = NONE                   // le côté droit chargé dans son propre registre d'indice
+        if (tl == NONE && tr == NONE && lmem == 1 && rmem == 1 && c[0].short == 0 && temp_free(c) == 0) {
+            rown = own_index(c, rop)           // plus de registre : mov own, [rhs] ; cmp [lhs], own
+            if (rown == NONE) {
+                refuse_in(c, "deux opérandes en mémoire et plus de registre pour en charger un", NONE)
+            }
+            var mow: u64 = mark(p)
+            var own64: slice<u8> = reg64(rown)
+            put_str(p, "mov ")
+            put_str(p, own64)
+            put_str(p, ", ")
+            if (is_kind(p, rhs, N_INDEX)) {
+                put_index_text(c, rhs, rop)
+            } else {
+                put_expr(p, ur)
+            }
+            var ow_text: u64 = since(p, mow)
+            var ow_ops: u64 = reg_op(p, rown, 64)
+            set(p, ow_ops, 7, rop)
+            c[0].out = append(p, c[0].out, node(p, I_INSTR, get(p, e, 1), word_ref(p, "mov"), ow_text, ow_ops, NONE, P_NONE))
+            rop = reg_op(p, rown, 64)
+        } else if (tl == NONE && tr == NONE && lmem == 1 && rmem == 1) {
             // x86 compare une seule case mémoire : la première dans un registre (sema._Fn.compare)
             var ld: u64 = temp(c)
             if (c[0].short == 1) {
@@ -14831,7 +14912,10 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             put_expr(p, ul)
         }
         put_str(p, ", ")
-        if (tr != NONE) {
+        if (rown != NONE) {
+            var ro64: slice<u8> = reg64(rown)
+            put_str(p, ro64)
+        } else if (tr != NONE) {
             var rn64: slice<u8> = reg64(tr)
             put_str(p, rn64)
         } else if (is_kind(p, rhs, N_INDEX)) {
@@ -22006,6 +22090,40 @@ fn safety_check(p: ptr<P>, m: ptr<M>, f: u64) {
     }
 }
 
+// un break au niveau de la boucle : dans ses if et ses match, pas dans les boucles internes
+// (sema._own_level)
+fn own_break(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_BREAK) {
+            return 1
+        }
+        if (kd == N_IF && (own_break(p, get(p, k, 5)) || own_break(p, get(p, k, 6)))) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            var arm: u64 = get(p, k, 5)
+            while (arm != NIL) {
+                if (own_break(p, get(p, arm, 5))) {
+                    return 1
+                }
+                arm = get(p, arm, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// while (1 == 1) en dernier, quitté par ses return seulement : la fonction finit là (sema._ends)
+fn endless(p: ptr<P>, last: u64) -> bool {
+    if (last == NIL || get(p, last, 0) != N_LOOP || get(p, last, 4) == NIL || !a_always(p, get(p, last, 4))) {
+        return 0
+    }
+    return !own_break(p, get(p, last, 5))
+}
+
 fn ends(p: ptr<P>, head: u64) -> bool {
     var last: u64 = NIL                        // la dernière avant les fins de mode (sema._ends)
     var k: u64 = head
@@ -22015,7 +22133,7 @@ fn ends(p: ptr<P>, head: u64) -> bool {
         }
         k = get(p, k, 7)
     }
-    return last != NIL && get(p, last, 0) == N_RETURN
+    return last != NIL && (get(p, last, 0) == N_RETURN || endless(p, last))
 }
 
 // --- le cadre et les registres sauvegardés (sema._with_frame, _with_saved) ---
@@ -22880,6 +22998,9 @@ fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
         if (word_is(lm, "ret") || word_is(lm, "jmp")) {
             ended = 1
         }
+    }
+    if (endless(p, last)) {
+        ended = 1
     }
     if (ended == 0) {
         var end: u64 = get(p, f, 1)
@@ -23759,7 +23880,7 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     }
     var nout: u64 = 0
     var ai: u64 = 0                            // les tableaux, par déplacement croissant, mêlés aux cases
-    var order_a: [u64; 8]
+    var order_a: [u64; 32]
     for (var a: u64 = 0; a < c[0].nla; a += 1) {
         var j: u64 = a
         while (j > 0 && (c[0].lat[order_a[j - 1]] ^ 0x8000000000000000) > (c[0].lat[a] ^ 0x8000000000000000)) {
@@ -24873,6 +24994,10 @@ fn fs_scan(p: ptr<P>, fs: ptr<FS>, e: u64, n: u64) {
     }
     if (kd == N_ATOMIC) {
         fs[0].refused = fs[0].refused | fs_named_mask(p, fs, e, 0xFFFFFFFFFFFFFFFF)
+    }
+    if (kd == N_INDEX && fs_vi(p, fs, get(p, e, 2)) != NONE && af_inside_at(p, get(p, e, 3)) != NONE) {
+        fs_scan(p, fs, get(p, e, 4), n)        // un élément d'un tableau du champ : aucun autre champ
+        return
     }
     if (kd == N_INDEX && fs_vi(p, fs, get(p, e, 2)) != NONE) {
         var key2: u64 = fs_key(p, fs, e)
@@ -31283,7 +31408,8 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     var p: ptr<P> = c[0].p
     var f: u64 = c[0].f
     var body: u64 = get(p, f, 5)
-    if (!ends(p, body) && c[0].has_ret == 1) {
+    var a_last: u64 = last_of(p, body)
+    if ((!ends(p, body) || endless(p, a_last)) && c[0].has_ret == 1) {
         unsupported("une fonction qui rend un u64 sans return à la fin")
     }
     a_attempt(c, 2)                            // aarch64.lower_module : spare 2, puis 0

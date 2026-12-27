@@ -8693,7 +8693,9 @@ Un champ tableau d'une struct (`regs: [u64; 8]`) est un seul accès, `c[0].regs[
 calculés comme Python (au plus proche pair, sommes de Neumaier, l'ordre d'un `set` de CPython) :
 `bootstrap/ir.cl` les tient en bits dans des u64, sans instruction flottante.
 `bootstrap/lex.cl`, `bootstrap/lexer.cl`, `bootstrap/parse.cl` et `bootstrap/parser.cl` donnent
-l'IR de Python sur x86-64 et sur aarch64.
+l'IR de Python sur x86-64 et sur aarch64, et `bootstrap/ir.cl` aussi sur lui-même : `ir ir.cl`
+écrit octet pour octet ce qu'écrit `cpu-lang ir bootstrap/ir.cl` (environ 22 Mo, 1 480 fonctions),
+sur les deux cibles.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
