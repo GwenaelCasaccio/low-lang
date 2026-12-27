@@ -6,9 +6,11 @@ module's functions, pointers p[i], functions written in instructions), on x86-64
 
 from __future__ import annotations
 
+import math
 import random
 import re
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -573,8 +575,6 @@ def test_the_soft_floats_are_ieee_doubles(tmp_path: Path) -> None:
     when @cold, Neumaier sums): ir.cl computes them on u64 bit patterns, rounded to nearest even. Its
     module, pasted into a bench, must give Python's bits for +, -, *, /, f64(u64) and <, subnormals,
     ties and overflows (refused) included."""
-    import struct  # noqa: PLC0415
-
     ir_source = (ROOT / "bootstrap" / "ir.cl").read_text()
     start = ir_source.index("// --- un f64 logiciel")
     module = ir_source[start : ir_source.index("// sum() de Python", start)]
@@ -601,9 +601,9 @@ def test_the_soft_floats_are_ieee_doubles(tmp_path: Path) -> None:
         want: float | None
         try:
             want = [x + y, x - y, x * y, x / y if y else None, float(int(b, 16))][int(op)]
-        except (ZeroDivisionError, OverflowError):
+        except ZeroDivisionError, OverflowError:
             want = None
-        if want is None or want != want or abs(want) == float("inf"):
+        if want is None or math.isnan(want) or math.isinf(want):
             assert int(r, 16) == 0x7FF8DEAD00000000, line
             continue
         assert int(r, 16) == bits(want), line
