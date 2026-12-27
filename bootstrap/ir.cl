@@ -11091,8 +11091,8 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
         count_names(c, get(p, e, 4), w)
     } else if (kd == N_FNCALL || kd == N_ATOMIC || kd == N_VALUES) {
         if (kd == N_FNCALL) {                  // un appel indirect lit la variable qui tient l'adresse
-            var fv: u64 = vindex(c, get(p, e, 2))
-            if (fv != NONE) {
+            var fv: u64 = vindex(c, get(p, e, 2))   // fnptrs : une variable fn(...) seulement (via) ;
+            if (fv != NONE && kt_starts(p, c[0].vkind[fv], "fn(")) {   // text(p, w, a) et var text : direct
                 c[0].weight[fv] += w
             }
         }
@@ -13114,8 +13114,12 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
             unsupported("un champ d'autre chose qu'une struct")
         }
         var lf: u64 = field_of(p, lst, get(p, e, 3), off)
+        if (lf != NONE && c[0].whole == 1 && struct_named(p, lf) != NONE) {
+            stride[0] = c[0].lesz[ba]          // &s[0].f d'une struct par valeur : son adresse seule
+            return lf
+        }
         if (lf == NONE || int_bits(p, lf) == 0) {
-            unsupported("un champ inconnu ou dans une struct intérieure")
+            refuse_in(c, "un champ inconnu ou dans une struct intérieure", get(p, e, 3))
         }
         stride[0] = c[0].lesz[ba]
         return lf
@@ -13141,7 +13145,7 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
         }
         elem = field_of(p, st, get(p, e, 3), off)
         if (elem == NONE) {
-            unsupported("un champ inconnu ou dans une struct intérieure")
+            refuse_in(c, "un champ inconnu ou dans une struct intérieure", get(p, e, 3))
         }
         stride[0] = struct_size(p, st)
         if (c[0].whole == 1 && struct_named(p, elem) != NONE) {

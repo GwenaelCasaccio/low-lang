@@ -8686,8 +8686,8 @@ constante au-delà de 12 bits est coupé en deux (une frame de plus de 4 Kio).
 Une fonction a jusqu'à 384 variables (des ensembles de six mots de bits, par position pour les
 durées de vie) ; la comparaison d'un élément de tableau local s'écrit comme Python, le déplacement du
 tableau à part (`cmp qword [rsp + 16 + 8], 0`).
-`bootstrap/lex.cl`, `bootstrap/lexer.cl` et `bootstrap/parser.cl` donnent l'IR de Python sur
-x86-64 et sur aarch64.
+`bootstrap/lex.cl`, `bootstrap/lexer.cl`, `bootstrap/parse.cl` et `bootstrap/parser.cl` donnent
+l'IR de Python sur x86-64 et sur aarch64.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

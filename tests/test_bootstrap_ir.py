@@ -226,7 +226,8 @@ def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
     the result from x0; a variable live across a call in x19-x28, a function that calls always has a
     frame. aarch64/rot.cl: rotations, bit fields, constants, while (1 == 1) with no test first;
     many_vars.cl: 150 variables (sets of six words, up to 384), a local array element compared in
-    place written like Python ([rsp + 0 + 8], [rsp + 32 + n - 1]);
+    place written like Python ([rsp + 0 + 8], [rsp + 32 + n - 1]), &o.inner of a local struct, a
+    variable named like the function a loop calls (fnptrs: a direct call, not a read);
     aarch64/vectors.cl: u8x16 and i32x4 loaded and stored (ldr q / str q, homes from v31 down), a
     frame past 4 KiB (sub sp in two), &s[i] kept as a value (no alias: it has an index);
     types.cl and signed.cl: narrow and signed integers, kept extended to 64 bits (sxtb, uxth, mov w
@@ -381,6 +382,21 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
     assert got.returncode == 0, (source.name, got.stderr)
+    assert got.stderr.decode() + got.stdout.decode() == _want(source, "--target", target), source.name
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("name", ["lex", "lexer", "parse", "parser"])
+def test_the_bootstrap_sources_are_pythons(x86_ir: list[str], name: str, target: str) -> None:
+    """bootstrap/lex.cl, lexer.cl, parse.cl and parser.cl themselves: std.mem's vector copies
+    (f32x8 on x86-64, u8x16 on aarch64), more than 64 variables (other_stmt: 265), a local struct's
+    field held by value (&p.imports), a call to text() beside a variable named text (not a read of it)."""
+    lib = ROOT / "src" / "cpu_lang" / "lib"
+    source = ROOT / "bootstrap" / f"{name}.cl"
+    args = [str(source), "--target", target, "--lib", str(lib)]
+    got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=120)
+    assert got.returncode == 0, (source.name, got.stderr[:300])
     assert got.stderr.decode() + got.stdout.decode() == _want(source, "--target", target), source.name
 
 

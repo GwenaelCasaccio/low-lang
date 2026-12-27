@@ -171,3 +171,52 @@ fn flags(p: ptr<u64>, n: u64) -> u64 {
     }
     return got
 }
+
+struct In {
+    a: u64
+    b: u64
+}
+
+struct Out {
+    n: u64
+    inner: In
+}
+
+fn fill(q: ptr<In>) {
+    q[0].a = 1
+    q[0].b = 2
+}
+
+fn outer() -> u64 {
+    var o: Out
+    o.n = 3
+    fill(&o.inner)
+    return o.n + o.inner.b
+}
+
+// une variable du nom d'une fonction : l'appel text(i) ne la lit pas (fnptrs : direct), son poids reste petit
+fn text(x: u64) -> u64 {
+    return x + 1
+}
+
+fn shadow(n: u64) -> u64 {
+    var k0: u64 = n + 0
+    var k1: u64 = n + 1
+    var k2: u64 = n + 2
+    var k3: u64 = n + 3
+    var k4: u64 = n + 4
+    var k5: u64 = n + 5
+    var k6: u64 = n + 6
+    var k7: u64 = n + 7
+    var k8: u64 = n + 8
+    var k9: u64 = n + 9
+    var k10: u64 = n + 10
+    var k11: u64 = n + 11
+    var k12: u64 = n + 12
+    var k13: u64 = n + 13
+    var text: u64 = n
+    for (var i: u64 = 0; i < n; i += 1) {
+        k0 += text(i) + text(k1) + text(k2)
+    }
+    return k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7 + k8 + k9 + k10 + k11 + k12 + k13 + text
+}
