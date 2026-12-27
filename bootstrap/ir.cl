@@ -6083,6 +6083,13 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
         root = get(p, init, 2)
     } else if (ik == N_REF && get(p, get(p, init, 4), 0) == N_INDEX && get(p, get(p, init, 4), 3) == NONE) {
         root = get(p, get(p, init, 4), 2)
+        var an: [u64; 8]
+        var ac: [u64; 8]
+        var ann: u64 = 0
+        var akk: u64 = 0
+        if (!affine_of(p, get(p, get(p, init, 4), 4), &an[0], &ac[0], &ann, &akk, 1)) {
+            return                             // &p[q[i]] : exprs.affine None, pas une vue (views._view)
+        }
     } else {
         var count: u64 = 0
         root = vw_root(p, init, &count)
@@ -6108,7 +6115,14 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
             return                             // (u64(p) + c, c != 0 : un décalage, pas un alias)
         }
     }
-    unsupported("un pointeur qui ne nomme qu'une place d'un autre (views.py) : pas encore")
+    var um: u64 = mark(p)
+    put_str(p, "un pointeur qui ne nomme qu'une place d'un autre (views.py) : pas encore (")
+    put_ref(p, get(p, f, 2))
+    put_str(p, " : ")
+    put_ref(p, get(p, k, 2))
+    put_byte(p, ')')
+    var ut: slice<u8> = text_of(p, since(p, um))
+    unsupported(ut)
 }
 
 // t lue ailleurs que comme base d'un accès t[i] (views._Uses.refused : le nom seul)
@@ -6298,12 +6312,6 @@ fn fd_view(p: ptr<P>, f: u64, body: u64, k: u64, v: ptr<u64>) -> bool {
     }
     if (get(p, init, 0) == N_CONVERT && same_text(p, get(p, init, 2), kind)) {
         init = get(p, init, 4)
-    }
-    if (get(p, init, 0) == N_REF && get(p, get(p, init, 4), 0) == N_INDEX) {
-        var gb: slice<u8> = text_of(p, get(p, get(p, init, 4), 2))
-        if (gb.len > 0 && gb[0] == '&') {      // Python replie la vue d'abord, puis globals_at : l'ordre inverse ici
-            unsupported("views.fold : une vue d'un tableau global (views.globals_at la replierait après)")
-        }
     }
     var names: [u64; 8]
     var coefs: [u64; 8]
@@ -8146,7 +8154,7 @@ fn needs_stmt(p: ptr<P>, h: ptr<H>, e: u64) -> bool {
     if (kd == N_BINOP) {
         return needs_stmt(p, h, get(p, e, 4)) || needs_stmt(p, h, get(p, e, 5))
     }
-    if (kd == N_CONVERT) {
+    if (kd == N_CONVERT || (kd == N_REF && is_kind(p, get(p, e, 4), N_INDEX))) {
         return needs_stmt(p, h, get(p, e, 4))
     }
     if (kd == N_INDEX) {                       // un indice qu'une adresse ne tient pas : calculé avant
@@ -8848,6 +8856,9 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
     }
     if (kd == N_CONVERT) {
         return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), 0, hoist_expr(p, h, get(p, e, 4), line, 0, NONE, pre), 0, 0)
+    }
+    if (kd == N_REF && is_kind(p, get(p, e, 4), N_INDEX)) {   // &a[idx[i]] : Ref(calls(target))
+        return node(p, N_REF, get(p, e, 1), get(p, e, 2), get(p, e, 3), hoist_index(p, h, get(p, e, 4), line, pre), 0, 0)
     }
     if (kd == N_INDEX) {
         return hoist_index(p, h, e, line, pre)
@@ -19953,7 +19964,7 @@ fn wg_uses(p: ptr<P>, e: u64, x: u64, chain: u64, w: ptr<WG>) {
         var kd: u64 = get(p, k, 0)
         if (kd == N_INDEX && same_text(p, get(p, k, 2), x)) {
             w[0].seen += 1
-            if (get(p, k, 3) != NONE || !wg_constant(p, get(p, k, 4))) {
+            if ((get(p, k, 3) != NONE && !is_view(p, k)) || !wg_constant(p, get(p, k, 4))) {
                 w[0].varying = 1
             }
         } else if (kd == N_NAME && same_text(p, get(p, k, 2), x)) {
@@ -20104,12 +20115,18 @@ fn ga_moved(p: ptr<P>, e: u64, x: u64, root: u64, field: u64, size: u64, chain: 
             if (!affine_of(p, get(p, k, 4), &names[0], &coefs[0], &nn, &at, 1)) {
                 unsupported("views.globals_at : un indice qui n'est pas affine")
             }
-            var bytes: u64 = at * size
+            var unit: u64 = size
+            var vf: u64 = field
+            if (is_view(p, k)) {               // T@x[octets] laissé par views.fold : déjà en octets (_moved : byte)
+                unit = 1
+                vf = get(p, k, 3)
+            }
+            var bytes: u64 = at * unit
             if (!(bytes < 0x80000000 || bytes >= 0xFFFFFFFF80000000)) {
                 unsupported("views.globals_at : un déplacement hors de 32 bits")
             }
             set(p, k, 2, root)
-            set(p, k, 3, field)
+            set(p, k, 3, vf)
             set(p, k, 4, node(p, N_IMM, get(p, get(p, k, 4), 1), bytes, bytes >> 63, 0, 0, 0))
         }
         var rr: u64 = child_roles(kd)
@@ -22626,9 +22643,6 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     p[0].clets = NIL
     with_globals(p, f)                         // comptime._with_globals : var G: ptr<T> = &G
     fn_addrs(p, m, f, get(p, f, 5), 1)         // &f : l'adresse de la fonction
-    if (m[0].a64 == 0) {
-        globals_at(p, f)
-    }
     var body: u64 = front_block(p, get(p, f, 5))
     if (p[0].fn_sized > 0 && p[0].known_ifs > 0) {
         unsupported("un if décidé par une taille (exprs._decided)")
@@ -24931,6 +24945,9 @@ fn promote_copies(p: ptr<P>, f: u64) {
 // views.fold, après inline.py (sema.front, puis l'abaissement)
 fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
     if (m[0].x[0].sraw[j] == 1) {
+        if (m[0].a64 == 0) {
+            globals_at(p, m[0].fnode[j])       // views.globals_at, après views.fold (sema.lower_function)
+        }
         return
     }
     var f: u64 = m[0].fnode[j]
@@ -24944,6 +24961,9 @@ fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
         body = vw_undeclared(p, body, als)
     }
     set(p, f, 5, body)                         // la fonction telle que l'IR la voit (returned_names, same_value)
+    if (m[0].a64 == 0) {
+        globals_at(p, f)                       // views.globals_at, après views.fold (sema.lower_function)
+    }
 }
 
 // --- inline.py : @inline f, inline f(x) : chaque appel remplacé par une copie du corps -------------
