@@ -923,8 +923,8 @@ fn values_count(p: ptr<P>, head: u64) -> u64 {
 // ce que sema refuse d'une globale (une scalaire modifiable : u64 ou i64 ; autant de valeurs que
 // d'éléments), et ce qui n'est pas encore porté (align, tls, shared, une table remplie |i|)
 fn check_global(p: ptr<P>, g: u64) {
-    if (get(p, g, 6) > 1) {
-        unsupported("une globale alignée, tls ou partagée")
+    if ((get(p, g, 6) & G_TLS) != 0 || (get(p, g, 6) >> 8) != 0) {
+        unsupported("une globale alignée ou tls")   // shared, frozen : seulement écrits (sharing.py vérifie)
     }
     var v: u64 = get(p, g, 5)
     while (v != NIL) {
@@ -1009,6 +1009,12 @@ fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64, module: u64) {
     if (module != NONE) {                      // module="std.mem" : une globale importée
         write_str(w, " module=")
         quoted_ref(p, w, module)
+    }
+    var share: u64 = (get(p, g, 6) >> 2) & 3   // shared global, frozen global (sharing.py)
+    if (share == 1) {
+        write_str(w, " sharing=\"shared\"")
+    } else if (share == 2) {
+        write_str(w, " sharing=\"frozen\"")
     }
     write_str(w, ")\n")
 }
@@ -5897,10 +5903,10 @@ fn th_block(p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
 
 // sur l.fns : tous les modules (p ne tient que le dernier lu)
 fn threads_all(p: ptr<P>, l: ptr<L>) {
-    var ts: slice<u64> = vec_slice(u64, &l[0].tst)   // un test n'est pas abaissé, mais ses spawns et
-    for (var j: u64 = 0; j < ts.len; j += 1) {        // ses parallel for font des fonctions (__spawn_f)
-        if (th_has(p, get(p, ts[j], 5), N_SPAWN) || th_has(p, get(p, ts[j], 5), N_PARALLEL)) {
-            unsupported("un spawn ou un parallel for dans un test (threads.rewrite : ses fonctions __spawn_f, pas encore)")
+    var ts: slice<u64> = vec_slice(u64, &l[0].tst)   // un test n'est pas abaissé, mais ses parallel for
+    for (var j: u64 = 0; j < ts.len; j += 1) {        // font des fonctions (parallel.rewrite)
+        if (th_has(p, get(p, ts[j], 5), N_PARALLEL)) {
+            unsupported("un parallel for dans un test (parallel.rewrite : pas encore)")
         }
     }
     var fs0: slice<u64> = vec_slice(u64, &l[0].fns)
@@ -5912,6 +5918,11 @@ fn threads_all(p: ptr<P>, l: ptr<L>) {
                 unsupported("un spawn dans un module importé (son avertissement nomme son fichier)")
             }
             set(p, fj, 5, th_block(p, l, get(p, fj, 5)))
+        }
+    }
+    for (var j: u64 = 0; j < ts.len; j += 1) {        // les tests après les fonctions : leurs __spawn_f à la suite
+        if (th_has(p, get(p, ts[j], 5), N_SCOPE) || th_has(p, get(p, ts[j], 5), N_SPAWN)) {
+            set(p, ts[j], 5, th_block(p, l, get(p, ts[j], 5)))
         }
     }
     var fs1: slice<u64> = vec_slice(u64, &l[0].fns)
