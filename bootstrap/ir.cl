@@ -527,11 +527,24 @@ fn add_local_array(c: ptr<C>, name: u64, kind: u64) {
         unsupported("un tableau local d'autre chose que des entiers ou des structs")
     }
     var count: u64 = 0
+    var named: u64 = 0
     for (var j: u64 = semi + 2; j < kt.len - 1; j += 1) {
         if (kt[j] < '0' || kt[j] > '9') {
-            unsupported("un tableau local dont la taille n'est pas un nombre")
+            named = 1
         }
         count = count * 10 + u64(kt[j] - '0')
+    }
+    if (named == 1) {                          // [u64; N] : une const entière du programme
+        var cn: u64 = global_named(p, word_ref(p, kt[semi + 2..kt.len - 1]))
+        if (cn == NONE || const_value(p, cn) == NIL || get(p, const_value(p, cn), 3) != 0) {
+            unsupported("un tableau local dont la taille n'est ni un nombre ni une const")
+        }
+        count = get(p, const_value(p, cn), 2)
+        var km: u64 = mark(p)                  // le type écrit avec le nombre (comptime.constants)
+        put_str(p, kt[0..semi + 2])
+        put_number(p, count)
+        put_byte(p, ']')
+        kind = since(p, km)
     }
     if (vindex(c, name) != NONE || arr_index(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
@@ -6620,11 +6633,11 @@ fn fd_moved(p: ptr<P>, e: u64, v: ptr<u64>) -> u64 {
 // refusée, accès comptés, un accès à indice non constant
 struct FD {
     n: u64
-    name: [u64; 16]
-    v: [u64; 80]
-    refused: [u64; 16]
-    nat: [u64; 16]
-    nonimm: [u64; 16]
+    name: [u64; 64]
+    v: [u64; 320]
+    refused: [u64; 64]
+    nat: [u64; 64]
+    nonimm: [u64; 64]
     calls: u64
     unsure: u64
 }
@@ -6705,8 +6718,8 @@ fn fd_collect(p: ptr<P>, f: u64, body: u64, e: u64, chain: u64, d: ptr<FD>) {
         if (kd == N_VARDECL) {
             var v: [u64; 5]
             if (fd_view(p, f, body, k, &v[0])) {
-                if (d[0].n == 16) {
-                    unsupported("plus de 16 vues dans une fonction (views.fold)")
+                if (d[0].n == 64) {
+                    unsupported("plus de 64 vues dans une fonction (views.fold)")
                 }
                 var j: u64 = d[0].n
                 d[0].name[j] = get(p, k, 2)
@@ -12592,12 +12605,12 @@ fn put_index_text(c: ptr<C>, e: u64, o: u64) {
         return
     }
     put_size(p, get(p, o, 4))
-    put_str(p, "[rsp + ")
     var lat: u64 = c[0].lat[la]
     if ((lat >> 63) == 1) {
-        put_str(p, "- ")                       // jamais : un tableau est au-dessus de rsp
+        put_str(p, "[rsp - ")                  // la zone rouge : s.Mem.__str__, un terme négatif
         put_number(p, 0 - lat)
     } else {
+        put_str(p, "[rsp + ")
         put_number(p, lat)
     }
     if (get(p, o, 5) != NONE) {
