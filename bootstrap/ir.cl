@@ -14018,8 +14018,8 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
     } else if (c[0].whole == 1 && struct_named(p, elem) != NONE) {
         stride[0] = struct_size(p, struct_named(p, elem))
         return elem                            // @copy : la struct entière, son adresse seule
-    } else if (elem != NONE && c[0].fidx == 1 && float_bits(p, elem) != 0) {
-        stride[0] = float_bits(p, elem) >> 3   // un élément flottant (une instruction flottante)
+    } else if (elem != NONE && (c[0].fidx == 1 || c[0].whole == 1) && float_bits(p, elem) != 0) {
+        stride[0] = float_bits(p, elem) >> 3   // un élément flottant (une instruction flottante, ou &p[i])
         return elem
     } else if (elem != NONE) {
         stride[0] = int_bits(p, elem) >> 3
@@ -16886,6 +16886,9 @@ fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
         var rt: slice<u8> = text_of(p, get(p, e, 2))
         if (!float_text_short(rt)) {
             return 0
+        }
+        if (t == 64) {                         // f64 : le texte est le repr, .LCk le garde tel quel
+            return 1
         }
         var digits: u64 = 0                    // f32 : un littéral trop grand est une erreur (too_big_for_f32)
         for (var j: u64 = 0; j < rt.len; j += 1) {
