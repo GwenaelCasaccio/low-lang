@@ -16716,18 +16716,36 @@ fn copy_assign(p: ptr<P>, st: u64) -> bool {
     return word_is(o, "copy")
 }
 
-// la struct de p[i], p un ptr<S> de la fonction, sans champ (exprs.struct_of) ; refusé sinon
+// p[i].pos, une struct tenue dans st (exprs.struct_of) : la struct de pos ; refusé sinon
+fn copied_field(c: ptr<C>, st: u64, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (get(p, e, 3) == NONE) {
+        return st
+    }
+    var off: u64 = 0
+    var fk: u64 = field_of(p, st, get(p, e, 3), &off)
+    var inner: u64 = NONE
+    if (fk != NONE) {
+        inner = struct_named(p, fk)
+    }
+    if (inner == NONE || get(p, inner, 3) == 1) {
+        unsupported("@copy d'un champ qui n'est pas une struct tenue par valeur")
+    }
+    return inner
+}
+
+// la struct de p[i], p un ptr<S> de la fonction, ou de p[i].pos (exprs.struct_of) ; refusé sinon
 fn copied_struct(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
-    if (is_kind(p, e, N_INDEX) && get(p, e, 3) == NONE && arr_index(c, get(p, e, 2)) != NONE) {
+    if (is_kind(p, e, N_INDEX) && arr_index(c, get(p, e, 2)) != NONE && !is_view(p, e)) {
         var la: u64 = arr_index(c, get(p, e, 2))   // it[0] d'une struct tenue (structvars) : son tableau
         var lst: u64 = struct_named(p, c[0].lelem[la])
         if (lst == NONE) {
             unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
         }
-        return lst
+        return copied_field(c, lst, e)
     }
-    if (!is_kind(p, e, N_INDEX) || get(p, e, 3) != NONE || is_view(p, e) || is_gview(p, e) || arr_index(c, get(p, e, 2)) != NONE) {
+    if (!is_kind(p, e, N_INDEX) || is_view(p, e) || is_gview(p, e) || arr_index(c, get(p, e, 2)) != NONE) {
         unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
     }
     var bv: u64 = vindex(c, get(p, e, 2))
@@ -16742,7 +16760,7 @@ fn copied_struct(c: ptr<C>, e: u64) -> u64 {
     if (st == NONE) {
         unsupported("@copy hors de p[i] = q[j] d'un ptr<struct>")
     }
-    return st
+    return copied_field(c, st, e)
 }
 
 // les morceaux d'une copie de size octets (exprs.copy_plan) : le k-ième, sa largeur (0 : fini)
