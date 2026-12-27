@@ -24928,57 +24928,146 @@ fn fs_copies(p: ptr<P>, fs: ptr<FS>, key: u64, stores: ptr<Vec<u64>>, loads: ptr
     return 1
 }
 
-// la somme des poids des nœuds de ks (n), la même dans tout ordre ; sinon refusée : Python les
-// parcourt dans l'ordre d'un set (stores, puis loads)
-fn fs_copy_sum(ws: slice<f64>, ks: ptr<u64>, n: u64) -> f64 {
-    if (n == 0) {
+// sum() de Python (3.12+) sur des flottants : le premier terme tel quel (0 + x), puis Neumaier ;
+// sc[0] la somme, sc[1] la compensation
+fn ns_add(sc: ptr<f64>, started: ptr<u64>, x: f64) {
+    if (started[0] == 0) {
+        sc[0] = 0.0 + x
+        sc[1] = 0.0
+        started[0] = 1
+        return
+    }
+    var f: f64 = sc[0]
+    var t: f64 = f + x
+    var af: f64 = f
+    if (af < 0.0) {
+        af = 0.0 - af
+    }
+    var mx: f64 = x
+    if (mx < 0.0) {
+        mx = 0.0 - mx
+    }
+    if (af >= mx) {
+        sc[1] = sc[1] + ((f - t) + x)
+    } else {
+        sc[1] = sc[1] + ((x - t) + f)
+    }
+    sc[0] = t
+}
+
+fn ns_total(sc: ptr<f64>, started: u64) -> f64 {
+    if (started == 0) {
         return 0.0
     }
-    if (n > 5) {
-        unsupported("fields.promote : plus de 5 copies autour des appels (l'ordre d'un set)")
+    var c: f64 = sc[1]
+    var d: f64 = c - c                         // 0 si c est fini (isfinite)
+    if (c != 0.0 && d == 0.0) {
+        return sc[0] + c
     }
-    var perm: [u64; 5]
-    for (var j: u64 = 0; j < n; j += 1) {
-        perm[j] = j
-    }
-    var first: f64 = 0.0
-    var have: u64 = 0
+    return sc[0]
+}
+
+const PYSET_MAX = 256                          // éléments d'un set émulé : sa table tient en 2048
+
+// un set d'entiers de CPython (setobject.c) : les clés insérées dans l'ordre de ks, puis lues
+// dans l'ordre de la table (sondage linéaire de 9, perturbation, agrandissement) -> out ; n rendu
+fn pyset_clean(table: ptr<u64>, mask: u64, h: u64) {
+    var perturb: u64 = h
+    var i: u64 = h & mask
     while (1 == 1) {
-        var t: f64 = 0.0
-        for (var j: u64 = 0; j < n; j += 1) {
-            t = t + ws[ks[perm[j]]]
+        if (table[i] == NONE) {
+            table[i] = h
+            return
         }
-        if (have == 0) {
-            first = t
-            have = 1
-        } else if (t != first) {
-            unsupported("fields.promote : une somme de poids qui dépend de l'ordre d'un set")
+        if (i + 9 <= mask) {
+            for (var j: u64 = 1; j <= 9; j += 1) {
+                if (table[i + j] == NONE) {
+                    table[i + j] = h
+                    return
+                }
+            }
         }
-        var a: u64 = n - 1                     // la permutation suivante (ordre lexicographique)
-        while (a > 0 && perm[a - 1] > perm[a]) {
-            a -= 1
+        perturb = perturb >> 5
+        i = (i * 5 + 1 + perturb) & mask
+    }
+}
+
+fn pyset_order(ks: ptr<u64>, n: u64, out: ptr<u64>) -> u64 {
+    if (n > PYSET_MAX) {
+        unsupported("fields.promote : plus de 256 copies autour des appels (l'ordre d'un set)")
+    }
+    var table: [u64; 2048]
+    var old: [u64; 2048]
+    var mask: u64 = 7
+    for (var j: u64 = 0; j < 8; j += 1) {
+        table[j] = NONE
+    }
+    var fill: u64 = 0
+    for (var q: u64 = 0; q < n; q += 1) {
+        var h: u64 = ks[q]
+        var perturb: u64 = h
+        var i: u64 = h & mask
+        var done: u64 = 0
+        var dup: u64 = 0
+        while (done == 0) {
+            var probes: u64 = 0
+            if (i + 9 <= mask) {
+                probes = 9
+            }
+            var j2: u64 = i
+            var going: u64 = 1
+            while (going == 1) {
+                if (table[j2] == NONE) {
+                    table[j2] = h
+                    done = 1
+                    going = 0
+                } else if (table[j2] == h) {
+                    done = 1
+                    dup = 1
+                    going = 0
+                } else if (probes == 0) {
+                    going = 0
+                } else {
+                    j2 += 1
+                    probes -= 1
+                }
+            }
+            if (done == 0) {
+                perturb = perturb >> 5
+                i = (i * 5 + 1 + perturb) & mask
+            }
         }
-        if (a == 0) {
-            return first
+        if (dup == 0) {
+            fill += 1
         }
-        var b: u64 = n - 1
-        while (perm[b] < perm[a - 1]) {
-            b -= 1
-        }
-        var sw: u64 = perm[a - 1]
-        perm[a - 1] = perm[b]
-        perm[b] = sw
-        var lo: u64 = a
-        var hi: u64 = n - 1
-        while (lo < hi) {
-            var s2: u64 = perm[lo]
-            perm[lo] = perm[hi]
-            perm[hi] = s2
-            lo += 1
-            hi -= 1
+        if (fill * 5 >= mask * 3) {            // set_table_resize(used * 4)
+            var ns: u64 = 8
+            while (ns <= fill * 4) {
+                ns = ns << 1
+            }
+            for (var j3: u64 = 0; j3 <= mask; j3 += 1) {
+                old[j3] = table[j3]
+            }
+            var om: u64 = mask
+            mask = ns - 1
+            for (var j4: u64 = 0; j4 <= mask; j4 += 1) {
+                table[j4] = NONE
+            }
+            for (var j5: u64 = 0; j5 <= om; j5 += 1) {
+                if (old[j5] != NONE) {
+                    pyset_clean(&table[0], mask, old[j5])
+                }
+            }
         }
     }
-    return first
+    var m: u64 = 0
+    for (var j6: u64 = 0; j6 <= mask; j6 += 1) {
+        if (table[j6] != NONE) {
+            out[m] = table[j6]
+            m += 1
+        }
+    }
+    return m
 }
 
 // _Flow.gain : ce que pèsent ses lectures et écritures, moins les copies autour des appels
@@ -24986,15 +25075,17 @@ fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> f64 {
     var n: u64 = fs[0].weight.len
     var ws: slice<f64> = vec_slice(f64, &fs[0].weight)
     var any: u64 = 0
-    var sum: f64 = 0.0
+    var usc: [f64; 2]                          // sum(n.weight * c for n, c in uses)
+    var ustarted: u64 = 0
     for (var k: u64 = 0; k < n; k += 1) {
         var c: u64 = fs_has(fs, &fs[0].ukeys, vget(&fs[0].u0, k), vget(&fs[0].u1, k), key)
         c += fs_has(fs, &fs[0].dkeys, vget(&fs[0].d0, k), vget(&fs[0].d1, k), key)
         if (c > 0 && vget(&fs[0].inloop, k) == 1) {
             any = 1
         }
-        sum = sum + ws[k] * f64(c)
+        ns_add(&usc[0], &ustarted, ws[k] * f64(c))
     }
+    var sum: f64 = ns_total(&usc[0], ustarted)
     if (any == 0) {
         return 0.0
     }
@@ -25003,21 +25094,49 @@ fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> f64 {
     if (!fs_copies(p, fs, key, &st, &ld)) {
         return 0.0
     }
-    var ks: [u64; 6]
-    var nk: u64 = 0
+    // lends = {k ...} (croissants), stores et loads : des sets lus dans l'ordre de lends ;
+    // sum(weight for k in [*stores, *loads]) dans l'ordre de leurs tables
+    var vi: u64 = key / 64
+    var lk: [u64; 256]
+    var nl: u64 = 0
     for (var k: u64 = 0; k < n; k += 1) {
-        if (vget(&st, k) == 1 && nk < 6) {
-            ks[nk] = k
-            nk += 1
+        if (((vget(&fs[0].lends, k) >> vi) & 1) == 1) {
+            if (nl == PYSET_MAX) {
+                unsupported("fields.promote : plus de 256 appels qui prêtent la struct")
+            }
+            lk[nl] = k
+            nl += 1
         }
     }
-    for (var k: u64 = 0; k < n; k += 1) {
-        if (vget(&ld, k) == 1 && nk < 6) {
-            ks[nk] = k
-            nk += 1
+    var lo: [u64; 256]
+    var nlo: u64 = pyset_order(&lk[0], nl, &lo[0])
+    var sk: [u64; 256]
+    var ns2: u64 = 0
+    var dk: [u64; 256]
+    var nd: u64 = 0
+    for (var j: u64 = 0; j < nlo; j += 1) {
+        if (vget(&st, lo[j]) == 1) {
+            sk[ns2] = lo[j]
+            ns2 += 1
+        }
+        if (vget(&ld, lo[j]) == 1) {
+            dk[nd] = lo[j]
+            nd += 1
         }
     }
-    return sum - fs_copy_sum(ws, &ks[0], nk)
+    var so: [u64; 256]
+    var nso: u64 = pyset_order(&sk[0], ns2, &so[0])
+    var dor: [u64; 256]
+    var ndo: u64 = pyset_order(&dk[0], nd, &dor[0])
+    var csc: [f64; 2]
+    var cstarted: u64 = 0
+    for (var j: u64 = 0; j < nso; j += 1) {
+        ns_add(&csc[0], &cstarted, ws[so[j]])
+    }
+    for (var j: u64 = 0; j < ndo; j += 1) {
+        ns_add(&csc[0], &cstarted, ws[dor[j]])
+    }
+    return sum - ns_total(&csc[0], cstarted)
 }
 
 // --- _lent : (fonction, paramètre) des pointeurs que la fonction ne garde pas
