@@ -2185,7 +2185,14 @@ fn bl_cond(p: ptr<P>, l: ptr<L>, names: u64, c: u64) {
             call = rhs
         }
         if (!(word_is(cop, "==") || word_is(cop, "!=")) || !bl_unit(p, cother)) {
-            unsupported("le résultat d'une fonction bool comparé à autre chose que 0 ou 1")
+            var bm: u64 = mark(p)
+            put_str(p, "le résultat d'une fonction bool comparé à autre chose que 0 ou 1 (")
+            put_ref(p, get(p, call, 2))
+            put_str(p, ", ligne ")
+            put_number(p, get(p, c, 1))
+            put_byte(p, ')')
+            var bt: slice<u8> = text_of(p, since(p, bm))
+            unsupported(bt)
         }
         bl_args(p, l, names, call)
         return
@@ -2328,7 +2335,7 @@ fn bl_names(p: ptr<P>, head: u64, names: u64, any: ptr<u64>) -> u64 {
 fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
     // les fonctions qu'on n'atteint pas (modules.reached) ne sont pas abaissées : leurs bool non plus ;
     // un scope ou un spawn appellera std.thread plus tard (threads.rewrite) : alors toutes
-    var seen: [u64; 1024]
+    var seen: [u64; 2048]
     var all: Vec<u64>
     vec_init(u64, &all)
     reach_marks(p, l, km, &seen[0], &all)
@@ -7022,6 +7029,19 @@ fn ks_minus_assigned(p: ptr<P>, s: u64, body: u64) -> u64 {
 }
 
 // --- les types ---------------------------------------------------------------------------------
+
+// a != b de deux bool, par deux u64 (bool != bool : refusé par bool_all)
+fn bool_differ(a: bool, b: bool) -> bool {
+    var x: u64 = 0
+    var y: u64 = 0
+    if (a) {
+        x = 1
+    }
+    if (b) {
+        y = 1
+    }
+    return x != y
+}
 
 fn kt_starts(p: ptr<P>, k: u64, w: slice<u8>) -> bool {
     if (k == NONE || k == NIL) {
@@ -12732,7 +12752,15 @@ fn widens(p: ptr<P>, src: u64, dst: u64) -> bool {
         return 0
     }
     if (sw == dw) {
-        return x_signed(p, src) == x_signed(p, dst)
+        var ss: u64 = 0                        // deux u64 : pas de bool == bool
+        var ds: u64 = 0
+        if (x_signed(p, src)) {
+            ss = 1
+        }
+        if (x_signed(p, dst)) {
+            ds = 1
+        }
+        return ss == ds
     }
     return sw < dw && (x_signed(p, dst) || !x_signed(p, src))
 }
@@ -14372,7 +14400,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         if (get(p, e, 6) != 0 || name_signed(c, lhs) || name_signed(c, rhs)) {
             named = 1
         }
-        if (typed_name(c, lhs) && typed_name(c, rhs) && name_signed(c, lhs) != name_signed(c, rhs)) {
+        if (typed_name(c, lhs) && typed_name(c, rhs) && bool_differ(name_signed(c, lhs), name_signed(c, rhs))) {
             mixed_signs(c, get(p, e, 1), e)
         }
         var sgn: u64 = named
@@ -25642,7 +25670,7 @@ fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
 // le corps, plusieurs résultats, des étiquettes ou un goto, une récursion. Des instructions écrites sur
 // des variables typées : acceptées (fields.promote ôte ensuite les copies, prepare_views).
 
-const FMAX = 1024                       // les fonctions d'un programme (les tables par fonction)
+const FMAX = 2048                       // les fonctions d'un programme (les tables par fonction)
 
 struct IS {
     done: ptr<u64>          // le corps de la fonction, ses propres appels copiés (NONE : pas encore)
@@ -26688,7 +26716,7 @@ fn copies_all(p: ptr<P>, m: ptr<M>) {
         return
     }
     var sts: IS
-    var isbuf: [u64; 3072]                     // 3 * FMAX
+    var isbuf: [u64; 6144]                     // 3 * FMAX
     sts.done = &isbuf[0]
     sts.active = &isbuf[FMAX]
     sts.copies = &isbuf[2 * FMAX]
@@ -27947,7 +27975,7 @@ fn a_compare(c: ptr<C>, e: u64) -> u64 {
     if (get(p, e, 6) != 0 || (left != NONE && a_signed(c, left)) || (right != NONE && a_signed(c, right))) {
         sgn = 1
     }
-    if (left != NONE && right != NONE && a_signed(c, left) != a_signed(c, right)) {
+    if (left != NONE && right != NONE && bool_differ(a_signed(c, left), a_signed(c, right))) {
         mixed_signs(c, c[0].line, e)
     }
     var a: u64 = a_value(c, lhs, t, NONE)
@@ -28245,7 +28273,7 @@ fn a_convert(c: ptr<C>, to: u64, arg: u64, dest: u64) -> u64 {
     var v: u64 = a_value(c, arg, src, dest)
     var tw: u64 = a_bits(c, to)
     var other_sign: u64 = 0
-    if (a_signed(c, to) != a_signed(c, src)) {
+    if (bool_differ(a_signed(c, to), a_signed(c, src))) {
         other_sign = 1
     }
     if (tw < 64 && (tw < a_bits(c, src) || other_sign == 1)) {
@@ -31727,7 +31755,7 @@ fn pk_differs(p: ptr<P>, have: u64, wanted: u64) -> bool {
     if (a == NONE || b == NONE || same_text(p, a, b)) {
         return 0
     }
-    if (kt_starts(p, a, "ptr<") != kt_starts(p, b, "ptr<")) {
+    if (bool_differ(kt_starts(p, a, "ptr<"), kt_starts(p, b, "ptr<"))) {
         return 0
     }
     return 1
@@ -31740,7 +31768,7 @@ fn pk_same(p: ptr<P>, have: u64, wanted: u64, where: u64, what: u64, line: u64, 
     if (a == NONE || b == NONE || same_text(p, a, b)) {
         return
     }
-    if (kt_starts(p, a, "ptr<") != kt_starts(p, b, "ptr<")) {
+    if (bool_differ(kt_starts(p, a, "ptr<"), kt_starts(p, b, "ptr<"))) {
         return                                 // ptr et slice : a.split("<")[0] != b.split("<")[0]
     }
     pk_plain(p, a)
@@ -34613,10 +34641,10 @@ fn merged_view(p: ptr<P>, l: ptr<L>, k: u64) {
 fn reach_marks(p: ptr<P>, l: ptr<L>, k: u64, seen: ptr<u64>, all: ptr<Vec<u64>>) {
     var f0: u64 = l[0].f0[k]
     var nf: u64 = l[0].f1[k] - f0
-    if (nf > 1024) {
-        unsupported("plus de 1024 fonctions")
+    if (nf > FMAX) {
+        unsupported("plus de 2048 fonctions")
     }
-    var todo: [u64; 1024]
+    var todo: [u64; 2048]
     var nt: u64 = 0
     for (var j: u64 = 0; j < nf; j += 1) {
         seen[j] = 0
@@ -34663,7 +34691,7 @@ fn reach_marks(p: ptr<P>, l: ptr<L>, k: u64, seen: ptr<u64>, all: ptr<Vec<u64>>)
 fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64>>) {
     var f0: u64 = l[0].f0[k]
     var nf: u64 = l[0].f1[k] - f0
-    var seen: [u64; 1024]
+    var seen: [u64; 2048]
     var all: Vec<u64>
     vec_init(u64, &all)
     reach_marks(p, l, k, &seen[0], &all)
@@ -34834,28 +34862,28 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var fns: slice<u64> = vec_slice(u64, &p.functions)
     var exs: slice<u64> = vec_slice(u64, &ld.exs)
     if (fns.len + exs.len > FMAX - 2) {        // syscall et cl_clone3 ajoutés plus bas
-        unsupported("plus de 1022 fonctions")
+        unsupported("plus de 2046 fonctions")
     }
     var ms: M
     var m: ptr<M> = &ms
     var mx: MX
     m[0].x = &mx
-    var ftab: [u64; 15360]                     // 15 * FMAX : les tables par fonction de M et MX
+    var ftab: [u64; 30720]                     // 15 * FMAX : les tables par fonction de M et MX
     m[0].fnode = &ftab[0]
-    m[0].fmod = &ftab[1024]
-    m[0].body = &ftab[2048]
-    m[0].nparams = &ftab[3072]
-    m[0].has_ret = &ftab[4096]
-    m[0].rank = &ftab[5120]
-    m[0].writes = &ftab[6144]
-    m[0].state = &ftab[7168]
-    mx.sown = &ftab[8192]
-    mx.sloop = &ftab[9216]
-    mx.scalls = &ftab[10240]
-    mx.sneed = &ftab[11264]
-    mx.alias = &ftab[12288]
-    mx.sraw = &ftab[13312]
-    mx.finst = &ftab[14336]
+    m[0].fmod = &ftab[1 * FMAX]
+    m[0].body = &ftab[2 * FMAX]
+    m[0].nparams = &ftab[3 * FMAX]
+    m[0].has_ret = &ftab[4 * FMAX]
+    m[0].rank = &ftab[5 * FMAX]
+    m[0].writes = &ftab[6 * FMAX]
+    m[0].state = &ftab[7 * FMAX]
+    mx.sown = &ftab[8 * FMAX]
+    mx.sloop = &ftab[9 * FMAX]
+    mx.scalls = &ftab[10 * FMAX]
+    mx.sneed = &ftab[11 * FMAX]
+    mx.alias = &ftab[12 * FMAX]
+    mx.sraw = &ftab[13 * FMAX]
+    mx.finst = &ftab[14 * FMAX]
     for (var j: u64 = 0; j < FMAX; j += 1) {
         mx.finst[j] = NONE
     }
