@@ -8939,7 +8939,7 @@ fn unsigned_kind(p: ptr<P>, kind: u64) -> bool {
         return 0
     }
     var k: slice<u8> = text_of(p, kind)
-    return k[0] == 'u' || word_is(k, "bool") || k[0] == 'f'   // fn(...) : sans signe
+    return k[0] == 'u' || word_is(k, "bool") || k[0] == 'f' || k[0] == 'p'   // fn(...), ptr<T> : sans signe
 }
 
 // kind, ou le type autour quand c'est un entier plus large (conditions.wider)
@@ -12209,6 +12209,11 @@ fn precedence(op: slice<u8>) -> u64 {
     return 0
 }
 
+// min(a, b), max(a, b) sur des entiers (exprs.SELECT) : mov, cmp, cmov ; cmp, csel
+fn is_minmax(op: slice<u8>) -> bool {
+    return word_is(op, "min") || word_is(op, "max")
+}
+
 fn commutative(op: slice<u8>) -> bool {
     if (word_is(op, "+") || word_is(op, "*") || word_is(op, "&")) {
         return 1
@@ -12302,6 +12307,15 @@ fn put_expr(p: ptr<P>, e: u64) {
                 put_str(p, ", ")
             }
         }
+        put_byte(p, ')')
+        return
+    }
+    if (kd == N_BINOP && (op_is(p, e, "min") || op_is(p, e, "max"))) {   // min(a, b), max(a, b)
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '(')
+        put_expr(p, get(p, e, 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, e, 5))
         put_byte(p, ')')
         return
     }
@@ -14362,7 +14376,7 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
     }
     var tbit: u64 = 1 << t
     if ((regs_read(c, rhs) & tbit) != 0) {
-        if (commutative(op) && (regs_read(c, lhs) & tbit) == 0) {
+        if ((commutative(op) || is_minmax(op)) && (regs_read(c, lhs) & tbit) == 0) {
             var x: u64 = lhs
             lhs = rhs
             rhs = x
@@ -14412,6 +14426,10 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
             }
         }
     }
+    if (is_minmax(op)) {
+        int_select(c, op, lhs, rhs, t)
+        return
+    }
     if (!plain_op(op) || word_is(op, "/") || word_is(op, "%")) {
         unsupported("un opérateur hors du premier jalon (/, %, min, max...)")
     }
@@ -14444,6 +14462,42 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
         return
     }
     int_apply(c, get(p, e, 2), t, rhs)
+}
+
+// exprs.int_select : t = min(a, b) / max(a, b) sans branche : mov, cmp, cmov ; une constante
+// chargée à part (cmov ne prend pas d'immédiat)
+fn int_select(c: ptr<C>, op: slice<u8>, lhs0: u64, rhs0: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var lhs: u64 = lhs0
+    var rhs: u64 = rhs0
+    if (is_kind(p, lhs, N_IMM) && !is_kind(p, rhs, N_IMM)) {
+        lhs = rhs0
+        rhs = lhs0
+    }
+    gen_int(c, lhs, t)
+    var sgn: bool = x_signed(p, c[0].xty)
+    var cm: slice<u8> = "cmova"
+    if (word_is(op, "min") && sgn) {
+        cm = "cmovg"
+    } else if (word_is(op, "max") && !sgn) {
+        cm = "cmovb"
+    } else if (word_is(op, "max")) {
+        cm = "cmovl"
+    }
+    if (is_kind(p, rhs, N_NAME) && int_simple(c, rhs)) {
+        var src: u64 = operand(c, rhs)
+        if (is_kind(p, src, O_REG)) {
+            emit2(c, "cmp", reg_op(p, t, 64), src)
+            var src2: u64 = operand(c, rhs)
+            emit2(c, cm, reg_op(p, t, 64), src2)
+            return
+        }
+    }
+    var tmp: u64 = temp(c)
+    gen_int(c, rhs, tmp)
+    emit2(c, "cmp", reg_op(p, t, 64), reg_op(p, tmp, 64))
+    emit2(c, cm, reg_op(p, t, 64), reg_op(p, tmp, 64))
+    release(c, tmp)
 }
 
 // --- les instructions du source (sema._lower_block) ---------------------------------------------
@@ -16864,6 +16918,18 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
         lower_store(c, target, op, value)
         return c[0].out
     }
+    var pstep: u64 = ptr_step(c, target, o)
+    if (pstep != 0 && is_kind(p, value, N_NAME) && word_is(o, "+")) {
+        advance_by(c, target, value, pstep)    // exprs.advance_by : lea a, [a + n*4]
+        return c[0].out
+    }
+    if (pstep != 0) {                          // exprs.advance : a += 6 sur un ptr<f32>, add a, 24
+        if (!is_kind(p, value, N_IMM)) {
+            unsupported("un pointeur typé avance d'une constante ou d'une variable (+= n)")
+        }
+        value = imm_node(p, get(p, value, 2) * pstep, get(p, value, 3))
+        e = value
+    }
     if (o.len > 0) {
         e = node(p, N_BINOP, 0, op, 0, target, value, 0)
     }
@@ -16913,6 +16979,43 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
     e = unspill(c, e)
     gen_typed(c, e, reg_of(c, target))         // exprs.Lowerer.gen_typed
     return c[0].out
+}
+
+// p += k, p -= k sur un ptr<T> : la taille d'un T (k éléments plus loin, comme C) ; 0 sinon
+fn ptr_step(c: ptr<C>, target: u64, o: slice<u8>) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (!is_kind(p, target, N_NAME) || !(word_is(o, "+") || word_is(o, "-"))) {
+        return 0
+    }
+    var v: u64 = vindex(c, get(p, target, 2))
+    if (v == NONE) {
+        return 0
+    }
+    var pe: u64 = ptr_elem(p, c[0].vkind[v])
+    if (pe == NONE) {
+        return 0
+    }
+    var size: u64 = size_align(p, pe, 0)
+    if (size == 0) {
+        unsupported("un pointeur typé dont on ne connaît pas la taille d'un élément")
+    }
+    return size
+}
+
+// exprs.advance_by : a += n sur un ptr<T>, n éléments : lea a, [a + n*size], les deux en registre
+fn advance_by(c: ptr<C>, target: u64, count: u64, size: u64) {
+    var p: ptr<P> = c[0].p
+    var tv: u64 = var_of(c, target)
+    var nv: u64 = var_of(c, count)
+    if (int_bits(p, c[0].vkind[nv]) == 0 || ptr_elem(p, c[0].vkind[nv]) != NONE) {
+        unsupported("un pointeur avance d'un entier (nombre d'éléments)")
+    }
+    if (c[0].slot[tv] != NONE || c[0].slot[nv] != NONE || !(size == 1 || size == 2 || size == 4 || size == 8)) {
+        refuse_in(c, "un pointeur en mémoire, ou des éléments d'une taille hors de 1, 2, 4, 8, avancé d'une variable", get(p, target, 2))
+    }
+    var ra: u64 = c[0].vreg[tv]
+    var rn: u64 = c[0].vreg[nv]
+    emit2(c, "lea", reg_op(p, ra, 64), mem_op(p, ra, rn, size, 0, 0))
 }
 
 // @copy a = b : l'affectation d'une struct entière
@@ -22164,7 +22267,12 @@ fn safety_check(p: ptr<P>, m: ptr<M>, f: u64) {
         return                                 // pas sous @safety, ou admise (@unsafe, @trusted)
     }
     if (sf_raw(p, m, f, get(p, f, 5), get(p, f, 1), 1)) {
-        unsupported("@safety(ptr) : une opération sur pointeur hors de unsafe, son avertissement (unsafes.py) : pas encore")
+        var sm: u64 = mark(p)
+        put_str(p, "@safety(ptr) : une opération sur pointeur hors de unsafe, son avertissement (unsafes.py) : pas encore (")
+        put_ref(p, get(p, f, 2))
+        put_byte(p, ')')
+        var st: slice<u8> = text_of(p, since(p, sm))
+        unsupported(st)
     }
 }
 
@@ -28543,7 +28651,7 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     }
     if (kd == N_BINOP) {
         var o: slice<u8> = text_of(p, get(p, e, 2))
-        if (!plain_op(o) && !word_is(o, "mulhi")) {   // mulhi : umulh
+        if (!plain_op(o) && !word_is(o, "mulhi") && !is_minmax(o)) {   // mulhi : umulh ; min, max : csel
             unsupported("une opération hors du premier jalon")
         }
         var out: u64 = a_binop(c, get(p, e, 2), get(p, e, 4), get(p, e, 5), t, dest)
@@ -28942,6 +29050,17 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
     } else if (word_is(o, "%")) {              // a - (a / b) * b
         a_emit3(c, div, a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
         a_emit4(c, "msub", a_reg(c, out5), a_reg(c, A_X16), a_reg(c, rb), a_reg(c, ra))
+    } else if (is_minmax(o)) {                 // pas de drapeaux de l'arithmétique : cmp, puis csel
+        a_emit2(c, "cmp", a_reg(c, ra), a_reg(c, rb))
+        var mcc: slice<u8> = "lo"
+        if (word_is(o, "max") && sgn) {
+            mcc = "gt"
+        } else if (word_is(o, "max")) {
+            mcc = "hi"
+        } else if (sgn) {
+            mcc = "lt"
+        }
+        a_emit4(c, "csel", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb), a_lab(c, word_ref(p, mcc)))
     } else if (word_is(o, "mulhi")) {
         var hmn: slice<u8> = "umulh"
         if (sgn) {
@@ -30317,6 +30436,19 @@ fn a_statement(c: ptr<C>, st: u64) {
             unsupported("une affectation hors du premier jalon")
         }
         var v: u64 = vindex(c, get(p, target, 2))
+        var astep: u64 = ptr_step(c, target, aop)
+        if (astep != 0) {                     // p += 2 sur un ptr<P> : 2 éléments plus loin (comme C)
+            var by: u64 = get(p, st, 5)
+            if (is_kind(p, by, N_IMM)) {
+                a_store(c, v, node(p, N_BINOP, get(p, st, 1), get(p, st, 2), 0, target, imm_node(p, get(p, by, 2) * astep, get(p, by, 3)), 0))
+            } else if (is_kind(p, by, N_NAME) && word_is(aop, "+")) {
+                var scaled: u64 = node(p, N_BINOP, get(p, st, 1), word_ref(p, "*"), 0, by, imm_node(p, astep, 0), 0)
+                a_store(c, v, node(p, N_BINOP, get(p, st, 1), get(p, st, 2), 0, target, scaled, 0))
+            } else {
+                unsupported("un pointeur typé avance d'une constante ou d'une variable (+= n)")
+            }
+            return
+        }
         if (aop.len == 0) {
             a_store(c, v, get(p, st, 5))
         } else {
