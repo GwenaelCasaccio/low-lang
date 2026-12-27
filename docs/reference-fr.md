@@ -8680,7 +8680,10 @@ mémoire) ; une struct par valeur dans une autre a ses champs aplatis (`p[0].src
 entier et les suivants passent par la pile (System V) : rangés à `[rsp + 8k]` avant l'appel, au bas
 du cadre (`outgoing`), chargés après le prologue chez l'appelée (`stack_args`) ; sur aarch64, huit
 registres suffisent. Les `@expect` d'une boucle suivent ses copies (inline, instances, slices).
-`bootstrap/lex.cl` et `bootstrap/lexer.cl` donnent l'IR de Python sur x86-64.
+Sur aarch64, les vecteurs entiers de 128 bits (`u8x16`, `i32x4`) sont lus et écrits (`ldr q` /
+`str q`, de v31 vers le bas comme `homes.assign`), pas encore calculés ; un `add` / `sub` d'une
+constante au-delà de 12 bits est coupé en deux (une frame de plus de 4 Kio).
+`bootstrap/lex.cl` et `bootstrap/lexer.cl` donnent l'IR de Python sur x86-64 et sur aarch64.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.

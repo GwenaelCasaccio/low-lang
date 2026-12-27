@@ -565,6 +565,8 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
         flag = 1
     } else if (fb != 0 && c[0].m[0].a64 == 0) {
         c[0].floats = 1                        // un f32, un f64 : un registre xmm
+    } else if (c[0].m[0].a64 == 1 && param == 0 && a64_is_vec(p, kind)) {
+        fb = 128                               // u8x16, i32x4 : un registre v entier (lu, écrit seulement)
     } else if (vb != 0 && c[0].m[0].a64 == 0 && param == 0) {
         c[0].floats = 1                        // f32x8, f32x4 : un registre ymm, xmm (lu, écrit seulement)
         fb = vb
@@ -6174,7 +6176,7 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
         return
     }
     if (vw_bare(p, body, get(p, k, 2), 1)) {  // lue comme une valeur : views._Uses la garde
-        if (a64 == 0 || vw_offset(p, init)) {  // aarch64 : views.aliases fond celles sans décalage
+        if (a64 == 0 || vw_offset(p, init) || vw_indexed(p, init)) {   // aarch64 : views.aliases fond celles sans décalage
             return                             // (u64(p) + c, c != 0 : un décalage, pas un alias)
         }
     }
@@ -6186,6 +6188,15 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
     put_byte(p, ')')
     var ut: slice<u8> = text_of(p, since(p, um))
     unsupported(ut)
+}
+
+// &p[i] avec un indice autre que 0 : un décalage (v.index ou v.disp), pas un alias (views.aliases)
+fn vw_indexed(p: ptr<P>, init: u64) -> bool {
+    if (get(p, init, 0) != N_REF || get(p, get(p, init, 4), 0) != N_INDEX) {
+        return 0
+    }
+    var ix: u64 = get(p, get(p, init, 4), 4)
+    return !(get(p, ix, 0) == N_IMM && get(p, ix, 2) == 0)
 }
 
 // t lue ailleurs que comme base d'un accès t[i] (views._Uses.refused : le nom seul)
@@ -15295,6 +15306,27 @@ fn vec_bits(p: ptr<P>, kind: u64) -> u64 {
     return 0
 }
 
+// aarch64 : un vecteur NEON de 128 bits à éléments entiers (u8x16, i32x4), lu et écrit seulement ;
+// son type d'élément (le texte avant le x), 0 sinon
+fn a64_vec_lane(p: ptr<P>, kind: u64) -> slice<u8> {
+    if (kind == NONE || kind == NIL) {
+        return ""
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (word_is(kt, "u8x16")) {
+        return kt[0..2]
+    }
+    if (word_is(kt, "i32x4")) {
+        return kt[0..3]
+    }
+    return ""
+}
+
+fn a64_is_vec(p: ptr<P>, kind: u64) -> bool {
+    var lane: slice<u8> = a64_vec_lane(p, kind)
+    return lane.len > 0
+}
+
 // un argument flottant ou vecteur dans l'appel
 fn f_args(c: ptr<C>, call: u64) -> bool {
     var a: u64 = get(c[0].p, call, 4)
@@ -19484,6 +19516,12 @@ fn quoted_ref(p: ptr<P>, w: ptr<Writer>, r: u64) {
 
 // "rax", "ymm3" : un registre x86 (16 + k : xmm, ymm ou zmm k)
 fn quoted_reg(w: ptr<Writer>, r: u64, bits: u64) {
+    if (r >= AQ && r < AQ + 32) {              // aarch64 : q<k>
+        write_str(w, "\"q")
+        write_u64(w, r - AQ)
+        write_byte(w, '"')
+        return
+    }
     if (r >= 16 && r < 48) {
         write_byte(w, '"')
         if (bits == 128) {
@@ -26680,8 +26718,17 @@ const A_SP = 96
 const A_X16 = 80
 const A_X17 = 81
 const A_T = 0x10000     // une valeur (_Val) : son registre, | A_T si c'est un temporaire à rendre
+const AQ = 128          // aarch64 : q<k> (un vecteur entier dans v<k>) est le registre AQ + k
 
 fn a64_reg(r: u64, bits: u64) -> slice<u8> {
+    if (r >= AQ && r < AQ + 32) {
+        var qs: slice<u8> = "q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10q11q12q13q14q15q16q17q18q19q20q21q22q23q24q25q26q27q28q29q30q31"
+        var kq: u64 = (r - AQ) * 3
+        if (qs[kq + 2] == ' ') {
+            return qs[kq..kq + 2]
+        }
+        return qs[kq..kq + 3]
+    }
     var xs: slice<u8> = "x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10x11x12x13x14x15x16x17x18x19x20x21x22x23x24x25x26x27x28x29x30xzrxsp"
     var ws: slice<u8> = "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 w10w11w12w13w14w15w16w17w18w19w20w21w22w23w24w25w26w27w28w29w30wzrwsp"
     var names: slice<u8> = xs
@@ -26781,7 +26828,27 @@ fn a_instr(c: ptr<C>, kind: u64, mnemonic: slice<u8>, ops: u64) -> u64 {
 }
 
 fn a_emit(c: ptr<C>, mnemonic: slice<u8>, ops: u64) {
-    c[0].out = append(c[0].p, c[0].out, a_instr(c, I_INSTR, mnemonic, ops))
+    var p: ptr<P> = c[0].p
+    if (word_is(mnemonic, "add") || word_is(mnemonic, "sub")) {   // 12 bits, ou 12 bits décalés de 12 :
+        var b: u64 = get(p, ops, 7)                                // une grande frame, un tableau loin dedans
+        var last: u64 = NIL
+        if (b != NIL) {
+            last = get(p, b, 7)
+        }
+        if (last != NIL && get(p, last, 7) == NIL && get(p, last, 0) == O_IMM && get(p, last, 3) == 0) {
+            var v: u64 = get(p, last, 2)
+            if (v > 4095 && (v & 4095) != 0) {
+                var r: u64 = get(p, ops, 2)
+                var rb: u64 = get(p, ops, 3)
+                var hi: u64 = a_ops(p, reg_op(p, r, rb), b, imm_op(p, v & (0 - 4096), 0), NIL)
+                c[0].out = append(p, c[0].out, a_instr(c, I_INSTR, mnemonic, hi))
+                var lo: u64 = a_ops(p, reg_op(p, r, rb), reg_op(p, r, rb), imm_op(p, v & 4095, 0), NIL)
+                c[0].out = append(p, c[0].out, a_instr(c, I_INSTR, mnemonic, lo))
+                return
+            }
+        }
+    }
+    c[0].out = append(p, c[0].out, a_instr(c, I_INSTR, mnemonic, ops))
 }
 
 fn a_ops(p: ptr<P>, a: u64, b: u64, d: u64, e: u64) -> u64 {
@@ -27051,6 +27118,9 @@ fn a_u64_name(c: ptr<C>, e: u64) -> u64 {
 
 fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    if (a_vec_name(c, e) != NONE) {
+        refuse_in(c, "un vecteur dans un calcul (aarch64 : lu et écrit seulement)", get(p, e, 2))
+    }
     if (get(p, e, 0) == N_BINOP && is_cmp(p, e)) {   // un bool : cmp, puis cset
         cmp_simple(c, e)
         var rc: u64 = a_dest(c, dest)
@@ -28485,6 +28555,56 @@ fn a_load(c: ptr<C>, idx: u64, dest: u64) {
     a_release(c, held[3])
 }
 
+// la variable vecteur que nomme e (aarch64), NONE sinon
+fn a_vec_name(c: ptr<C>, e: u64) -> u64 {
+    if (!is_kind(c[0].p, e, N_NAME)) {
+        return NONE
+    }
+    var v: u64 = vindex(c, get(c[0].p, e, 2))
+    if (v == NONE || c[0].vflt[v] == 0) {
+        return NONE
+    }
+    return v
+}
+
+// p[i] comme vecteur : les éléments de p sont ceux du vecteur (lanes_of)
+fn a_vec_lanes(c: ptr<C>, idx: u64, v: u64) {
+    var p: ptr<P> = c[0].p
+    var lane: slice<u8> = a64_vec_lane(p, c[0].vkind[v])
+    var elem: u64 = index_elem(c, idx)
+    var et: slice<u8> = text_of(p, elem)
+    if (!word_is(et, lane)) {
+        refuse_in(c, "un vecteur lu ou écrit dans un tableau d'un autre type", c[0].vname[v])
+    }
+}
+
+// v = a[i] : les 16 octets depuis a[i], dans un registre q (aarch64.load_vec)
+fn a_vec_load(c: ptr<C>, v: u64, idx: u64) {
+    if (!is_kind(c[0].p, idx, N_INDEX)) {
+        refuse_in(c, "un vecteur calculé (aarch64 : lu et écrit seulement)", c[0].vname[v])
+    }
+    a_vec_lanes(c, idx, v)
+    var held: [u64; 4]
+    var at: u64 = a_address(c, idx, &held[0], 16)
+    a_emit2(c, "ldr", a_reg(c, c[0].vreg[v]), at)
+    a_release(c, held[0])
+    a_release(c, held[1])
+    a_release(c, held[2])
+    a_release(c, held[3])
+}
+
+// a[i] = v : 16 octets depuis a[i] (aarch64.store_index, str q)
+fn a_vec_store(c: ptr<C>, idx: u64, v: u64) {
+    a_vec_lanes(c, idx, v)
+    var held: [u64; 4]
+    var at: u64 = a_address(c, idx, &held[0], 16)
+    a_emit2(c, "str", a_reg(c, c[0].vreg[v]), at)
+    a_release(c, held[0])
+    a_release(c, held[1])
+    a_release(c, held[2])
+    a_release(c, held[3])
+}
+
 // p[i] = e : la valeur, puis l'adresse, str / strb / strh (aarch64.store_index)
 fn a_store_index(c: ptr<C>, idx: u64, e: u64) {
     var p: ptr<P> = c[0].p
@@ -28820,10 +28940,18 @@ fn a_statement(c: ptr<C>, st: u64) {
         if (get(p, st, 4) != NIL) {
             unsupported("un tableau local avec une valeur")
         }
+    } else if (kd == N_VARDECL && c[0].vflt[vindex(c, get(p, st, 2))] != 0) {
+        if (get(p, st, 4) != NIL) {
+            a_vec_load(c, vindex(c, get(p, st, 2)), get(p, st, 4))
+        }
     } else if (kd == N_VARDECL) {
         if (get(p, st, 4) != NIL) {
             a_store(c, vindex(c, get(p, st, 2)), get(p, st, 4))
         }
+    } else if (kd == N_ASSIGN && a_vec_name(c, get(p, st, 4)) != NONE && plain_assign(p, st)) {
+        a_vec_load(c, a_vec_name(c, get(p, st, 4)), get(p, st, 5))
+    } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_INDEX) && a_vec_name(c, get(p, st, 5)) != NONE && plain_assign(p, st)) {
+        a_vec_store(c, get(p, st, 4), a_vec_name(c, get(p, st, 5)))
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && is_kind(p, get(p, st, 5), N_FNCALL)) {
         a_receive(c, get(p, st, 4), get(p, st, 5))
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 5), N_ATOMIC)) {
@@ -29636,20 +29764,71 @@ fn a_fallback(c: ptr<C>, spare: u64) {
 }
 
 // un registre à chacune, dans cet ordre ; les variables qui n'en ont pas eu (bits)
-fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
-    for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        c[0].vreg[v] = NONE
+// homes.assign : les vecteurs d'abord, dans l'ordre des déclarations : v31 à v20 (FP_TEMPS sans les
+// quatre gardés), puis v7 à v0 sans appel ; leur registre q<k> est AQ + k
+fn a_color_vectors(c: ptr<C>) {
+    var calls: slice<u64> = vec_slice(u64, &c[0].calls)
+    var ccalls: slice<u64> = vec_slice(u64, &c[0].ccalls)
+    var ch: [u64; 20]
+    var n: u64 = 0
+    for (var k: u64 = 31; k >= 20; k -= 1) {
+        ch[n] = AQ + k
+        n += 1
     }
-    var failed: u64 = 0
-    var ch: [u64; 64]
-    for (var i: u64 = 0; i < names.len; i += 1) {
-        var v: u64 = names[i]
-        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1) {   // une globale, &x : en mémoire, jamais dans un registre
+    if (calls.len == 0 && ccalls.len == 0) {
+        for (var k: u64 = 8; k > 0; k -= 1) {
+            ch[n] = AQ + k - 1
+            n += 1
+        }
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vflt[v] == 0) {
             continue
         }
         var busy: u64 = 0
         for (var o: u64 = 0; o < c[0].nv; o += 1) {
-            if (c[0].vreg[o] != NONE && a_meet(c, o, v)) {
+            if (o != v && c[0].vflt[o] != 0 && c[0].vreg[o] != NONE && a_meet(c, o, v)) {
+                busy = busy | (1 << (c[0].vreg[o] - AQ))
+            }
+        }
+        var hint: u64 = NONE
+        if (c[0].acopy[v] != NONE && c[0].vflt[c[0].acopy[v]] != 0) {
+            hint = c[0].vreg[c[0].acopy[v]]
+        }
+        var chosen: u64 = NONE
+        for (var k: u64 = 0; k < n; k += 1) {
+            if ((busy & (1 << (ch[k] - AQ))) == 0) {
+                if (chosen == NONE) {
+                    chosen = ch[k]
+                }
+                if (ch[k] == hint) {
+                    chosen = hint
+                    break
+                }
+            }
+        }
+        if (chosen == NONE) {
+            refuse_in(c, "plus de registre v libre", c[0].vname[v])
+        }
+        c[0].vreg[v] = chosen
+    }
+}
+
+fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        c[0].vreg[v] = NONE
+    }
+    a_color_vectors(c)
+    var failed: u64 = 0
+    var ch: [u64; 64]
+    for (var i: u64 = 0; i < names.len; i += 1) {
+        var v: u64 = names[i]
+        if (c[0].vglob[v] != NONE || c[0].vaddr[v] == 1 || c[0].vflt[v] != 0) {   // une globale, &x : en mémoire ; un vecteur : fait
+            continue
+        }
+        var busy: u64 = 0
+        for (var o: u64 = 0; o < c[0].nv; o += 1) {
+            if (c[0].vreg[o] != NONE && c[0].vflt[o] == 0 && a_meet(c, o, v)) {
                 busy = busy | (1 << (c[0].vreg[o] - AR))
             }
         }

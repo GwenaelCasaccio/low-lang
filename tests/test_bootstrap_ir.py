@@ -225,6 +225,8 @@ def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
     its register (x0-x7), one whose register a variable still read holds waits in a temporary, bl,
     the result from x0; a variable live across a call in x19-x28, a function that calls always has a
     frame. aarch64/rot.cl: rotations, bit fields, constants, while (1 == 1) with no test first;
+    aarch64/vectors.cl: u8x16 and i32x4 loaded and stored (ldr q / str q, homes from v31 down), a
+    frame past 4 KiB (sub sp in two), &s[i] kept as a value (no alias: it has an index);
     types.cl and signed.cl: narrow and signed integers, kept extended to 64 bits (sxtb, uxth, mov w
     after an operation that carries, a parameter, a call's result, a conversion), shifts of a narrow
     integer in w registers, signed divisions by a constant (asr, smulh or a 32-bit magic number), sdiv,
