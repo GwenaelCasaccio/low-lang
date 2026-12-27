@@ -195,7 +195,7 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     cold.cl: @cold if, a jump when true to its block after the function's code (cold=[...]), its uses
     weighing 64 times less; cold_calls.cl: calls in a cold block, the variables they would overwrite
     kept in the frame around them on x86-64 (exprs._cold_saves), plain calls on aarch64 (homes.py);
-    x86/floats.cl: f32 and f64 scalars in xmm registers (no call in such a function yet), a * b + c
+    x86/floats.cl: f32 and f64 scalars in xmm registers, a * b + c
     fused (vfmadd231), literals in .rodata (.LCk), comparisons by vucomisd (jp for == and !=);
     x86/vectors.cl: f32x8 and f32x4 loaded and stored (vmovups) like std.mem's copy, vzeroupper before
     ret, return tail alone in a vector function, its registers out of what the callees write;
@@ -346,11 +346,8 @@ def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], ta
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
     runner = x86_ir
-    path = tmp_path / "f64.cl"  # a call in a function with floats (xmm across the call: not yet)
-    path.write_text(
-        "fn g(a: u64) -> u64 {\n    return a\n}\n\n"
-        "fn f(a: f64, b: u64) -> f64 {\n    var c: u64 = g(b)\n    return a\n}\n"
-    )
+    path = tmp_path / "f64.cl"  # a float comparison kept in a bool (float_setcc: not yet)
+    path.write_text("fn f(x: f64, y: f64) -> bool {\n    var b: bool = x < y\n    return b\n}\n")
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr
