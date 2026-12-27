@@ -44,6 +44,7 @@ const I_MEM = 206        // dans une expression : a[i] abaissé, a base, b indic
                          // d déplacement, e élément étroit ou NONE (exprs.index_mem) ; base et indice :
                          // une variable, ou TEMPREG | un registre temporaire
 const TEMPREG = 0x10000
+const STK_ARG = 0x10000000000  // abi d'un paramètre passé par la pile : | son déplacement à l'entrée (8, 16...)
 const A_SYM = 6            // la taille d'un O_MEM aarch64 sur une globale : [xN, :lo12:nom], le déplacement est le nom
 const G_RIP = 0xFFFE       // la base d'un O_MEM sur une globale : [rip + nom], le déplacement est le nom
 const I_SLOT = 205       // dans une expression : une variable en mémoire, sa case (a variable)
@@ -339,6 +340,7 @@ struct C {
     vglob: [u64; 64]        // une globale scalaire modifiable (sema._declare_globals) : son N_GLOBAL, NONE sinon
     saved: u64              // les registres callee-saved pris par des variables (bits)
     frame: u64              // sub rsp, frame (0 : les variables en mémoire sous rsp, la red zone)
+    outgoing: u64           // au bas du cadre : les arguments de pile des appels (exprs.allocate : outgoing)
     abi: [u64; 64]          // par paramètre : son registre d'arrivée (System V)
     vmoved: [u64; 64]       // 1 : un paramètre copié hors de ce registre à l'entrée, placé comme une variable
     vaddr: [u64; 64]        // 1 : &x quelque part (exprs.address_taken) : x vit dans sa case
@@ -411,6 +413,19 @@ fn written(c: ptr<C>, g: u64) -> u64 {
     return POOL_BITS
 }
 
+// outgoing : les octets de ses arguments de pile (le 7e entier et au-delà), le plus grand des appels
+fn max_outgoing(c: ptr<C>, g: u64, have: u64) -> u64 {
+    var m: ptr<M> = c[0].m
+    if (g == m[0].sysg || m[0].nparams[g] <= 6 || m[0].a64 == 1) {
+        return have                            // aarch64 : huit registres d'argument
+    }
+    var need: u64 = 8 * (m[0].nparams[g] - 6)
+    if (need > have) {
+        return need
+    }
+    return have
+}
+
 // les registres qu'un appel à g écrit : les siens, rax, ses arguments (sema : call_writes)
 fn call_writes(c: ptr<C>, g: u64) -> u64 {
     if (g == c[0].m[0].sysg) {                 // le noyau garde tout sauf rax, rcx, r11 ; ses registres
@@ -420,7 +435,7 @@ fn call_writes(c: ptr<C>, g: u64) -> u64 {
     if (g < c[0].m[0].n && ret_count(c[0].p, get(c[0].p, c[0].m[0].fnode[g], 3)) == 2) {
         out = out | (1 << R_DX)                // results_of : rax, rdx
     }
-    for (var k: u64 = 0; k < c[0].m[0].nparams[g]; k += 1) {
+    for (var k: u64 = 0; k < c[0].m[0].nparams[g] && k < 6; k += 1) {
         out = out | (1 << abi_reg(k))
     }
     return out
@@ -1298,6 +1313,21 @@ fn check_expects(p: ptr<P>, st: u64) {
     }
 }
 
+// une copie d'une boucle (slices.rewrite) a les @expect de l'original, qui les garde aussi
+fn copy_expects(p: ptr<P>, from: u64, to: u64) {
+    var kd: u64 = get(p, from, 0)
+    if (kd != N_WHILE && kd != N_LOOP && kd != N_FOR && kd != N_FOREACH && kd != N_CFOR && kd != N_GENFOR) {
+        return
+    }
+    var list: u64 = loop_expects(p, from)
+    if (list == NIL) {
+        return
+    }
+    var pair: u64 = node(p, N_PAIR, 0, to, list, 0, 0, 0)
+    set(p, pair, 7, p[0].expects)
+    p[0].expects = pair
+}
+
 // la boucle récrite en un autre nœud garde ses @expect
 fn move_expects(p: ptr<P>, from: u64, to: u64) {
     var k: u64 = p[0].expects
@@ -1399,6 +1429,7 @@ fn dcopy(p: ptr<P>, e: u64) -> u64 {
         unsupported("un defer dont le corps a une instruction pas encore copiée")
     }
     var n: u64 = node(p, kd, get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
+    copy_expects(p, e, n)
     for (var fd: u64 = 2; fd < 7; fd += 1) {
         if (((rr >> fd) & 1) != 0) {
             set(p, n, fd, dcopy(p, get(p, e, fd)))
@@ -2640,6 +2671,7 @@ fn gen_copy(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) -> u64 {
         var kd: u64 = get(p, k, 0)
         var rr: u64 = gen_roles(kd)
         var n: u64 = node(p, kd, get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
+        copy_expects(p, k, n)
         if (rr == NONE) {
             l[0].gbad = 1
             rr = 0
@@ -3651,6 +3683,7 @@ fn sl_value(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, out_len: ptr<u64>) -> u64 
 fn sl_copy1(p: ptr<P>, e: u64) -> u64 {
     var n: u64 = sl_n(p, get(p, e, 0), get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
     set(p, n, 7, NIL)
+    copy_expects(p, e, n)
     return n
 }
 
@@ -8411,13 +8444,24 @@ fn struct_named(p: ptr<P>, name: u64) -> u64 {
 }
 
 // enums._with_niche : deux variantes, une seule valeur, un pointeur, une slice, un bool ou une enum
-fn union_niche(p: ptr<P>, st: u64, uname: u64) -> bool {
+// les enums où chercher : celles de tous les fichiers lus (l.ens), sinon celles du fichier en lecture
+fn niche_enums(p: ptr<P>, l: ptr<L>, uname: u64) -> slice<u64> {
+    var all: slice<u64> = vec_slice(u64, &l[0].ens)
+    for (var j: u64 = 0; j < all.len; j += 1) {
+        if (get(p, all[j], 5) != NONE && same_text(p, get(p, all[j], 5), uname)) {
+            return all
+        }
+    }
+    return vec_slice(u64, &p[0].enums)
+}
+
+fn union_niche(p: ptr<P>, l: ptr<L>, st: u64, uname: u64) -> bool {
     var payload: u64 = get(p, get(p, st, 4), 7)
     if (payload == NIL || get(p, payload, 7) != NIL) {
         return 0
     }
     var nvar: u64 = 0
-    var ens: slice<u64> = vec_slice(u64, &p[0].enums)
+    var ens: slice<u64> = niche_enums(p, l, uname)   // une instance faite dans un autre module que l'union
     for (var j: u64 = 0; j < ens.len; j += 1) {
         if (get(p, ens[j], 5) != NONE && same_text(p, get(p, ens[j], 5), uname)) {
             var vr: u64 = get(p, ens[j], 4)
@@ -8443,12 +8487,14 @@ fn union_niche(p: ptr<P>, st: u64, uname: u64) -> bool {
 }
 
 const NICHE_BIT = 1 << 62                  // N_STRUCT e : une union sans tag (enums._with_niche)
+const NICHE_BAD = 1 << 61                  // la niche d'un bool, d'une enum, d'une slice : refusée à l'usage
 
 // une niche de pointeur : notée (regunions la met dans un registre) ; d'un bool, d'une enum, d'une slice : refusée
 fn niche_mark(p: ptr<P>, st: u64) {
     var k: slice<u8> = text_of(p, get(p, get(p, get(p, st, 4), 7), 3))
     if (!(k.len > 4 && word_is(k[0..4], "ptr<"))) {
-        unsupported("une union sans tag (enums._with_niche : la valeur libre d'un bool, d'une enum, d'une slice)")
+        set(p, st, 6, get(p, st, 6) | NICHE_BAD)
+        return
     }
     set(p, st, 6, get(p, st, 6) | NICHE_BIT)
 }
@@ -8458,6 +8504,9 @@ fn niche_mark(p: ptr<P>, st: u64) {
 fn union_field(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
     if ((get(p, st, 6) & NICHE_BIT) != 0) {
         unsupported("une union sans tag en mémoire (exprs : un pointeur seul, pas encore)")
+    }
+    if ((get(p, st, 6) & NICHE_BAD) != 0) {
+        unsupported("une union sans tag (enums._with_niche : la valeur libre d'un bool, d'une enum, d'une slice)")
     }
     var tagf: u64 = get(p, st, 4)
     var tag_size: u64 = field_size(p, get(p, tagf, 3))
@@ -8846,7 +8895,9 @@ struct T {
 }
 
 fn copy_node(p: ptr<P>, e: u64) -> u64 {
-    return node(p, get(p, e, 0), get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
+    var n: u64 = node(p, get(p, e, 0), get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
+    copy_expects(p, e, n)                      // une boucle copiée (inline, instances) garde ses @expect
+    return n
 }
 
 fn temp_decl(p: ptr<P>, line: u64, name: u64, kind: u64, init: u64) -> u64 {
@@ -11108,8 +11159,15 @@ fn allocate(c: ptr<C>, free_params: u64) {
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         c[0].vmoved[v] = 0
         if (c[0].vparam[v] == 1 && c[0].vflt[v] == 0) {
-            if (nparams == 6) {
-                refuse_in(c, "plus de six paramètres", c[0].vname[v])
+            if (nparams >= 6) {                // System V : au-delà du 6e entier, la pile (arg_locations)
+                if (int_bits(c[0].p, c[0].vkind[v]) != 64 || c[0].vaddr[v] == 1) {
+                    refuse_in(c, "un paramètre de pile étroit ou dont l'adresse est prise", c[0].vname[v])
+                }
+                c[0].abi[v] = STK_ARG | (8 * (nparams - 5))
+                nparams += 1
+                c[0].vmoved[v] = 1             // placé comme une variable, chargé après le prologue
+                c[0].vreg[v] = NONE
+                continue
             }
             c[0].abi[v] = abi_reg(nparams)
             nparams += 1
@@ -11484,6 +11542,9 @@ fn place_memory(c: ptr<C>) {
         if ((c[0].vparam[v] == 1 && c[0].vmoved[v] == 0) || c[0].vglob[v] != NONE) {
             continue
         }
+        if (c[0].vreg[v] == NONE && c[0].vparam[v] == 1 && (c[0].abi[v] & STK_ARG) != 0) {
+            refuse_in(c, "un paramètre de pile laissé en mémoire (où l'appelant l'a mis)", c[0].vname[v])
+        }
         if (c[0].vreg[v] == NONE) {
             c[0].slot[v] = end                 // dans l'ordre des déclarations
             end += 8
@@ -11513,14 +11574,25 @@ fn place_memory(c: ptr<C>) {
                 pushed += 8
             }
         }
-        c[0].frame = end + (8 - (end + pushed) % 16) % 16
+        var total: u64 = c[0].outgoing + end
+        c[0].frame = total + (8 - (total + pushed) % 16) % 16
+    }
+    if (c[0].outgoing > 0 && c[0].frame == 0) {
+        unsupported("des arguments de pile sans cadre")
+    }
+    if (c[0].outgoing > 0 && c[0].csaves != NIL) {
+        unsupported("des arguments de pile et des appels froids (leurs cases après outgoing : pas encore)")
     }
     for (var a: u64 = 0; a < c[0].nla; a += 1) {
+        c[0].lat[a] += c[0].outgoing           // au-dessus des arguments de pile (0 sans eux)
         if (c[0].frame == 0) {                 // la red zone : sous rsp
             c[0].lat[a] = 0 - (c[0].lat[a] + (c[0].lesz[a]) * c[0].lcount[a])
         }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
+            c[0].slot[v] += c[0].outgoing
+        }
         if (c[0].slot[v] != NONE && c[0].frame == 0) {
             c[0].slot[v] = 0 - (c[0].slot[v] + 8)   // [rsp - 8], [rsp - 16]...
         }
@@ -17092,6 +17164,8 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     var gs: A
     var ga: ptr<A> = &gs
     var pa: [u64; 7]                           // les arguments : l'expression
+    var sa: [u64; 8]                           // au-delà du 6e : sur la pile, [rsp + 8*(k - 6)]
+    var ns: u64 = 0
     var np: u64 = 0
     var a: u64 = get(p, call, 4)
     var all_reads: u64 = 0
@@ -17099,8 +17173,18 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (kernel == 1 && np == 7) {
             unsupported("syscall : le numéro et au plus 6 arguments")
         }
-        if (kernel == 0 && (np == m[0].nparams[g] || np == 6)) {
+        if (kernel == 0 && np + ns == m[0].nparams[g]) {
             unsupported("un appel avec trop d'arguments")
+        }
+        if (kernel == 0 && np == 6) {
+            if (g >= m[0].n || tail_call(p, call) || ns == 8) {
+                unsupported("un argument de pile vers une fonction C, par un return tail, ou plus de 14")
+            }
+            sa[ns] = a
+            ns += 1
+            all_reads = all_reads | reads(c, a)
+            a = get(p, a, 7)
+            continue
         }
         pa[np] = a
         ga[0].pd[np] = abi_reg(np)
@@ -17113,7 +17197,7 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         np += 1
         a = get(p, a, 7)
     }
-    if (np != m[0].nparams[g] && (kernel == 0 || np == 0)) {
+    if (np + ns != m[0].nparams[g] && (kernel == 0 || np == 0)) {
         unsupported("un appel avec trop peu d'arguments")
     }
     if (tv != NONE && g < m[0].n && ret_count(p, get(p, m[0].fnode[g], 3)) > 1) {
@@ -17135,6 +17219,9 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (shared == 0) {
             c[0].spare = 1 << c[0].vreg[tv]
         }
+    }
+    for (var j: u64 = 0; j < ns && c[0].short == 0; j += 1) {   // les arguments de pile d'abord
+        stack_arg(c, get(p, call, 2), 6 + j, sa[j])
     }
     ga[0].np = np
     ga[0].nd = 0
@@ -17273,6 +17360,33 @@ fn pending_reads(g: ptr<A>, k: u64, r: u64) -> bool {
 
 // un argument différé va dans son registre dès qu'aucun en attente ne le lit
 // l'argument k de fn dans d, calculé dans le type de son paramètre (exprs._load)
+// l'argument k (7e et au-delà) à [rsp + 8*(k - 6)] : une constante, une variable en registre, ou par
+// un temporaire (exprs : place - 8, [rsp + 8] à l'entrée est [rsp] à l'appel)
+fn stack_arg(c: ptr<C>, fname: u64, k: u64, a: u64) {
+    var p: ptr<P> = c[0].p
+    var slot: u64 = mem_op(p, R_SP, NONE, 1, 8 * (k - 6), 1)
+    var kd: u64 = get(p, a, 0)
+    if (kd == N_IMM && fits32(p, a)) {
+        emit2(c, "mov", slot, imm_op(p, get(p, a, 2), get(p, a, 3)))
+        return
+    }
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, a, 2))
+        if (v != NONE && c[0].slot[v] == NONE && c[0].vreg[v] != NONE && c[0].vflt[v] == 0 && arr_index(c, get(p, a, 2)) == NONE) {
+            if (int_bits(p, c[0].vkind[v]) != 64) {
+                refuse_in(c, "un argument de pile plus étroit que 64 bits", get(p, a, 2))
+            }
+            x_check(c, a, param_kind(p, c[0].m, fname, k))
+            emit2(c, "mov", slot, reg_op(p, c[0].vreg[v], 64))
+            return
+        }
+    }
+    var tmp: u64 = temp(c)
+    arg_typed(c, fname, k, a, tmp)
+    emit2(c, "mov", slot, reg_op(p, tmp, 64))
+    release(c, tmp)
+}
+
 fn arg_typed(c: ptr<C>, fname: u64, k: u64, a: u64, d: u64) {
     var p: ptr<P> = c[0].p
     var kind: u64 = param_kind(p, c[0].m, fname, k)
@@ -21167,6 +21281,72 @@ fn before_rets(c: ptr<C>, head: u64, what: u64) -> u64 {
 // les paramètres copiés hors de leur registre d'arrivée, après le prologue ; les copies ont lieu
 // à la fois : l'une attend qu'aucune autre à faire ne lise sa destination, un cycle se casse par
 // un xchg (sema._with_entry_moves, _parallel)
+// un paramètre passé par la pile (System V, au-delà du 6e entier)
+fn stk_param(c: ptr<C>, v: u64) -> bool {
+    return c[0].vparam[v] == 1 && c[0].vflt[v] == 0 && (c[0].abi[v] & STK_ARG) != 0
+}
+
+// les instructions du prologue : les push des callee-saved, le sub du cadre
+fn prologue_len(c: ptr<C>) -> u64 {
+    var skip: u64 = 0
+    for (var k: u64 = 0; k < 6; k += 1) {
+        if ((c[0].saved & (1 << callee_reg(k))) != 0) {
+            skip += 1
+        }
+    }
+    if (c[0].frame != 0) {
+        skip += 1
+    }
+    return skip
+}
+
+// les paramètres de pile, chargés dans leur registre après le prologue (sema._with_stack_args)
+fn with_stack_args(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var loads: u64 = NIL
+    var skip: u64 = prologue_len(c)
+    var pushed: u64 = skip
+    if (c[0].frame != 0) {
+        pushed -= 1
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (!stk_param(c, v) || c[0].vreg[v] == NONE) {
+            continue
+        }
+        var disp: u64 = (c[0].abi[v] & 0xFFFFFFFF) + 8 * pushed + c[0].frame
+        var ops: u64 = reg_op(p, c[0].vreg[v], 64)
+        set(p, ops, 7, mem_op(p, R_SP, NONE, 1, disp, 1))
+        var mt: u64 = mark(p)
+        put_str(p, "mov ")
+        put_ref(p, c[0].vname[v])
+        put_str(p, ", qword [rsp + ")
+        put_number(p, disp)
+        put_byte(p, ']')
+        var text: u64 = since(p, mt)
+        var mo: u64 = mark(p)
+        put_byte(p, '\'')
+        put_ref(p, c[0].vname[v])
+        put_str(p, "' : argument passé par la pile (System V, au-delà du 6e entier)")
+        var origin: u64 = since(p, mo)
+        var ld: u64 = node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, "mov"), text, ops, origin, P_NONE)
+        set(p, ld, 7, NIL)
+        loads = append(p, loads, ld)
+    }
+    if (loads == NIL) {
+        return body
+    }
+    if (skip == 0) {
+        return append(p, loads, body)
+    }
+    var last: u64 = body
+    for (var k: u64 = 1; k < skip; k += 1) {
+        last = get(p, last, 7)
+    }
+    var after: u64 = get(p, last, 7)
+    set(p, last, 7, NIL)
+    return append(p, append(p, body, loads), after)
+}
+
 fn has_narrow_param(c: ptr<C>) -> bool {
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].vparam[v] == 1 && int_bits(c[0].p, c[0].vkind[v]) < 64 && c[0].vreg[v] != NONE && c[0].vflt[v] == 0) {
@@ -22520,6 +22700,10 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].kernel = 0
     c[0].clobbered = 0
     var plain: u64 = 0                         // les appels qui ne sont pas des syscalls, tail compris
+    c[0].outgoing = 0
+    for (var j: u64 = 0; j < cl.len; j += 2) {
+        c[0].outgoing = max_outgoing(c, cl[j + 1], c[0].outgoing)
+    }
     for (var j: u64 = 0; j < cl.len; j += 2) {
         if (cl[j + 1] != c[0].m[0].sysg) {
             plain += 1
@@ -22529,6 +22713,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         c[0].clobbered = c[0].clobbered | call_writes(c, cl[j + 1])
     }
     var ccl: slice<u64> = vec_slice(u64, &c[0].ccalls)   // les appels froids : strict, clobbered aussi
+    for (var j: u64 = 0; j < ccl.len; j += 3) {
+        c[0].outgoing = max_outgoing(c, ccl[j + 1], c[0].outgoing)
+    }
     for (var j: u64 = 0; j < ccl.len; j += 3) {
         if (ccl[j + 1] != c[0].m[0].sysg) {
             plain += 1
@@ -22624,6 +22811,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (c[0].saved != 0) {
         ir = with_saved(c, ir)
     }
+    ir = with_stack_args(c, ir)
     if (c[0].nmoves > 0 || has_narrow_param(c)) {
         ir = with_entry_moves(c, ir)
     }
@@ -22697,11 +22885,40 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     if (np > 0) {
         write_byte(w, ']')
     }
-    if (ret != NONE) {
+    var pos: u64 = 0                           // stack_args : un champ de plus, ceux qui suivent sans nom
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (stk_param(c, v)) {
+            if (pos == 0) {
+                write_str(w, " [")
+            } else {
+                write_byte(w, ' ')
+            }
+            pos = 1
+            write_byte(w, '[')
+            quoted_ref(p, w, c[0].vname[v])
+            write_byte(w, ' ')
+            write_u64(w, c[0].abi[v] & 0xFFFFFFFF)
+            write_byte(w, ']')
+        }
+    }
+    if (pos == 1) {
+        write_byte(w, ']')
+    }
+    if (ret == NONE) {
+        pos = 0
+    }
+    if (ret != NONE && pos == 1) {
+        write_byte(w, ' ')
+        quoted_ref(p, w, ret)
+    } else if (ret != NONE) {
         write_str(w, " ret=")
         quoted_ref(p, w, ret)
     }
-    write_str(w, " stack=(Frame [")
+    if (pos == 1) {
+        write_str(w, " (Frame [")
+    } else {
+        write_str(w, " stack=(Frame [")
+    }
     var ns: u64 = 0
     for (var k: u64 = 0; k < 6; k += 1) {
         if ((c[0].saved & (1 << callee_reg(k))) != 0) {
@@ -22778,7 +22995,11 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
         write_byte(w, ')')
         sk += 1
     }
-    write_str(w, "]) body=")
+    if (pos == 1) {
+        write_str(w, "]) ")
+    } else {
+        write_str(w, "]) body=")
+    }
     dump_nodes(p, w, ir)
     dump_tables(c, w)
     fn_loop_align(p, w, m[0].fnode[me])
@@ -25282,6 +25503,7 @@ fn il_copy(p: ptr<P>, e: u64, chain: u64) -> u64 {
             unsupported("@inline : un corps avec une instruction pas encore copiée")
         }
         var n: u64 = node(p, kd, get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
+        copy_expects(p, k, n)
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
                 set(p, n, fd, il_copy(p, get(p, k, fd), 0))
@@ -30368,7 +30590,7 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
             vec_push_or_exit(u64, &l[0].gen, &p[0].heap, ss[j])
             continue
         }
-        if (get(p, ss[j], 3) == 1 && union_niche(p, ss[j], get(p, ss[j], 2))) {
+        if (get(p, ss[j], 3) == 1 && union_niche(p, l, ss[j], get(p, ss[j], 2))) {
             niche_mark(p, ss[j])
         }
         vec_push_or_exit(u64, &own_s, &p[0].heap, ss[j])
@@ -30713,7 +30935,7 @@ fn instance_of(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, ln: u64) -
         f = get(p, f, 7)
     }
     set(p, st, 4, fields)
-    if (get(p, st, 3) == 1 && union_niche(p, st, get(p, g, 2))) {
+    if (get(p, st, 3) == 1 && union_niche(p, l, st, get(p, g, 2))) {
         niche_mark(p, st)
     }
     return name
@@ -32044,7 +32266,7 @@ fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
             continue
         }
         var prefix: u64 = get(p, st, 2)
-        var gl: u64 = get(p, st, 6) & (NICHE_BIT - 1)
+        var gl: u64 = get(p, st, 6) & (NICHE_BAD - 1)
         if (gl != 0) {                         // une instance : le nom de la générique
             prefix = get(p, gl - 1, 2)
         }

@@ -8676,7 +8676,11 @@ calcul. Une `slice<T>` devient
 ses deux parties, `a_ptr` et `a_len` (`slices.rewrite`) : `a.len`, `a[i]`, `a.ptr`, `a[lo..hi]`,
 `slice(p, n)`, une chaîne, un résultat slice rendu en paire, un champ slice (`{ ptr, len }` en
 mémoire) ; une struct par valeur dans une autre a ses champs aplatis (`p[0].src.len`) ;
-`slice<T, n>`, `bounds(check)` et les itérateurs sont encore refusés.
+`slice<T, n>`, `bounds(check)` et les itérateurs sont encore refusés. Sur x86-64, le 7e paramètre
+entier et les suivants passent par la pile (System V) : rangés à `[rsp + 8k]` avant l'appel, au bas
+du cadre (`outgoing`), chargés après le prologue chez l'appelée (`stack_args`) ; sur aarch64, huit
+registres suffisent. Les `@expect` d'une boucle suivent ses copies (inline, instances, slices).
+`bootstrap/lex.cl` et `bootstrap/lexer.cl` donnent l'IR de Python sur x86-64.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
