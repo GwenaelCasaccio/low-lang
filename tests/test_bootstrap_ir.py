@@ -588,10 +588,10 @@ def test_the_soft_floats_are_ieee_doubles(tmp_path: Path) -> None:
     out = subprocess.run([str(exe)], capture_output=True, check=True, timeout=60).stdout.decode()
 
     def value(h: str) -> float:
-        return struct.unpack("<d", struct.pack("<Q", int(h, 16)))[0]
+        return float(struct.unpack("<d", struct.pack("<Q", int(h, 16)))[0])
 
     def bits(x: float) -> int:
-        return struct.unpack("<Q", struct.pack("<d", x))[0]
+        return int(struct.unpack("<Q", struct.pack("<d", x))[0])
 
     lines = out.splitlines()
     assert len(lines) == 100000
