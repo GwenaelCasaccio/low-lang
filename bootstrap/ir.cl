@@ -30055,7 +30055,37 @@ fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
         a_load(c, e, r3)
         return a_val(r3, dest)
     }
-    unsupported("aarch64 : un calcul flottant d'une autre forme (conversion, appel : pas encore)")
+    if (kd == N_CONVERT && float_bits(p, get(p, e, 2)) == fb) {
+        var arg: u64 = get(p, e, 4)
+        var src: u64 = a_type(c, arg)
+        if (src == NONE) {
+            src = a_u64(c)
+        }
+        var sb: u64 = float_bits(p, src)
+        if (sb == fb) {
+            return a_fvalue(c, arg, fb, dest)
+        }
+        if (sb != 0) {                         // l'autre précision : fcvt d16, s17
+            var ca: u64 = a_fvalue(c, arg, sb, NONE)
+            a_release(c, ca)
+            var co: u64 = a_fdest(c, dest)
+            a_emit2(c, "fcvt", reg_op(p, co, view), reg_op(p, ca & 0xFFFF, sb + 1))
+            return a_val(co, dest)
+        }
+        if (int_bits(p, src) == 0) {
+            unsupported("aarch64 : une conversion d'une autre forme")
+        }
+        var ia: u64 = a_value(c, arg, src, NONE)   // un entier : scvtf (signé), ucvtf
+        a_release(c, ia)
+        var io: u64 = a_fdest(c, dest)
+        var imn: slice<u8> = "ucvtf"
+        if (a_signed(c, src)) {
+            imn = "scvtf"
+        }
+        a_emit2(c, imn, reg_op(p, io, view), a_reg(c, ia & 0xFFFF))
+        return a_val(io, dest)
+    }
+    unsupported("aarch64 : un calcul flottant d'une autre forme (appel : pas encore)")
     return NONE
 }
 
@@ -31096,6 +31126,10 @@ fn a_cc(op: slice<u8>, sgn: u64, inverse: u64) -> slice<u8> {
         direct = "b.eqb.neb.ltb.leb.gtb.ge"
         inverted = "b.neb.eqb.geb.gtb.leb.lt"
     }
+    if (sgn == 2) {                            // flottant : faux quand non ordonné (mi, ls)
+        direct = "b.eqb.neb.mib.lsb.gtb.ge"
+        inverted = "b.neb.eqb.plb.hib.leb.lt"
+    }
     var names: slice<u8> = direct
     if (inverse == 1) {
         names = inverted
@@ -31118,14 +31152,20 @@ fn a_compare(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
-    if (a_floaty(c, lhs) || a_floaty(c, rhs) || a_float_expr(c, lhs) || a_float_expr(c, rhs)) {
-        unsupported("aarch64 : une comparaison flottante (fcmp : pas encore)")
-    }
     var left: u64 = a_type(c, lhs)
     var right: u64 = a_type(c, rhs)
     var t: u64 = left
     if (t == NONE) {
         t = right
+    }
+    if (t != NONE && float_bits(p, t) != 0) {  // fcmp ; rend 2 : les conditions flottantes (_CC_FLOAT)
+        var fa: u64 = a_value(c, lhs, t, NONE)
+        var fb2: u64 = a_value(c, rhs, t, NONE)
+        var fv: u64 = float_bits(p, t) + 1
+        a_emit2(c, "fcmp", reg_op(p, fa & 0xFFFF, fv), reg_op(p, fb2 & 0xFFFF, fv))
+        a_release(c, fa)
+        a_release(c, fb2)
+        return 2
     }
     if (t == NONE) {
         t = a_u64(c)
@@ -31206,6 +31246,10 @@ fn a_jump(c: ptr<C>, e: u64, target: u64, when: u64, branch: u64) {
     var zero: u64 = 0
     if ((word_is(op, "==") || word_is(op, "!=")) && is_kind(p, rhs, N_IMM) && get(p, rhs, 2) == 0) {
         zero = 1
+        var zt: u64 = a_type(c, lhs)
+        if (zt != NONE && float_bits(p, zt) != 0) {
+            zero = 0                           // zero_test : pas un flottant (fcmp avec 0.0)
+        }
     }
     if (zero == 1 && !is_kind(p, lhs, N_IMM)) {  // cbz / cbnz : ni cmp, ni drapeaux
         var a: u64 = a_value(c, lhs, NONE, NONE)
@@ -31340,7 +31384,7 @@ fn a_type(c: ptr<C>, e: u64) -> u64 {
         var a: u64 = a_type(c, get(p, e, 4))
         var b: u64 = a_type(c, get(p, e, 5))
         var o: slice<u8> = text_of(p, get(p, e, 2))
-        if (word_is(o, "<<") || word_is(o, ">>") || a == NONE || b == NONE) {
+        if (word_is(o, "<<") || word_is(o, ">>") || a == NONE || b == NONE || float_bits(p, a) != 0 || float_bits(p, b) != 0) {
             if (a != NONE) {
                 return a
             }
@@ -31432,8 +31476,21 @@ fn a_carry(c: ptr<C>, op: u64) -> bool {
 }
 
 fn a_convert(c: ptr<C>, to: u64, arg: u64, dest: u64) -> u64 {
-    if (float_bits(c[0].p, to) != 0 || a_float_expr(c, arg)) {
-        unsupported("aarch64 : une conversion d'un flottant ou vers un flottant (pas encore)")
+    if (float_bits(c[0].p, to) != 0) {
+        unsupported("aarch64 : une conversion vers un flottant dans un calcul entier (une erreur pour check)")
+    }
+    var fsrc: u64 = a_type(c, arg)
+    if (fsrc != NONE && float_bits(c[0].p, fsrc) != 0 && int_bits(c[0].p, to) != 0) {
+        var fa: u64 = a_value(c, arg, fsrc, NONE)   // vers zéro, comme C : fcvtzs x9, d16
+        a_release(c, fa)
+        var fo: u64 = a_dest(c, dest)
+        var fmn: slice<u8> = "fcvtzu"
+        if (a_signed(c, to) || int_bits(c[0].p, to) < 64) {
+            fmn = "fcvtzs"
+        }
+        a_emit2(c, fmn, a_reg(c, fo), reg_op(c[0].p, fa & 0xFFFF, float_bits(c[0].p, fsrc) + 1))
+        a_normalize(c, fo, to)
+        return a_val(fo, dest)
     }
     if (int_bits(c[0].p, to) == 0) {
         unsupported("une conversion hors des entiers")
