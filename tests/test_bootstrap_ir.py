@@ -346,8 +346,8 @@ def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], ta
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
     runner = x86_ir
-    path = tmp_path / "f64.cl"  # a float comparison kept in a bool (float_setcc: not yet)
-    path.write_text("fn f(x: f64, y: f64) -> bool {\n    var b: bool = x < y\n    return b\n}\n")
+    path = tmp_path / "f64.cl"  # a mutable float global (only u64 and i64 ones yet)
+    path.write_text("global G: f64 = 1.5\n\nfn f(x: f64) -> f64 {\n    G = x\n    return x\n}\n")
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3
     assert got.stderr.startswith(b"ir : "), got.stderr

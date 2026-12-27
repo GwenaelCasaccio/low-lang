@@ -13464,6 +13464,9 @@ fn x_normalize(c: ptr<C>, ty: u64, t: u64, force: u64) {
 // Python le range d'abord dans une variable (pas encore ici : refusé), sur les deux cibles
 fn cmp_simple(c: ptr<C>, e: u64) {
     var p: ptr<P> = c[0].p
+    if (f_bool_cmp(c, e)) {                    // deux f32 ou deux f64 : float_setcc
+        return
+    }
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
     var both: u64 = 0
@@ -13497,10 +13500,34 @@ fn cmp_simple(c: ptr<C>, e: u64) {
     }
 }
 
+// b = x < y avec deux variables flottantes du même type (exprs.Lowerer.setcc : float_setcc)
+fn f_bool_cmp(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (get(p, e, 0) != N_BINOP || !is_cmp(p, e)) {
+        return 0
+    }
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    if (!is_kind(p, lhs, N_NAME) || !is_kind(p, rhs, N_NAME)) {
+        return 0
+    }
+    var a: u64 = vindex(c, get(p, lhs, 2))
+    var b: u64 = vindex(c, get(p, rhs, 2))
+    if (a == NONE || b == NONE) {
+        return 0
+    }
+    var fa: u64 = float_bits(p, c[0].vkind[a])
+    return fa != 0 && fa == float_bits(p, c[0].vkind[b])
+}
+
 // b = x < y (exprs.Lowerer.check_compare_int) : des variables entières ou des constantes, ou un
 // élément de 64 bits ; signée si l'un l'est
 fn x_check_compare(c: ptr<C>, e: u64) {
     var p: ptr<P> = c[0].p
+    if (f_bool_cmp(c, e)) {
+        c[0].xcmps = 2                         // float_setcc
+        return
+    }
     cmp_simple(c, e)
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
@@ -13550,6 +13577,13 @@ fn x_setcc(c: ptr<C>, e: u64, t: u64) {
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
     var op: slice<u8> = text_of(p, get(p, e, 2))
+    if (f_bool_cmp(c, e)) {
+        x_float_setcc(c, e, t)
+        return
+    }
+    if (c[0].xcmps == 2) {                     // un côté en mémoire : Python compare alors en entier (cmp xmm)
+        unsupported("une comparaison flottante rangée d'une variable en mémoire")
+    }
     if (is_kind(p, lhs, N_IMM)) {
         var x: u64 = lhs
         lhs = rhs
@@ -13622,6 +13656,57 @@ fn x_setcc(c: ptr<C>, e: u64, t: u64) {
     raw1(c, mn, reg_op(p, t, 8))
     if (zero_first == 0) {
         raw2(c, "movzx", reg_op(p, t, 32), reg_op(p, t, 8))
+    }
+}
+
+// t = (x op y), faux avec un NaN sauf pour != (comme C) : vucomis puis seta / setae, dont les
+// drapeaux disent faux quand non ordonné (x < y : y > x) ; == et != : le masque de vcmp, son bit bas
+// (exprs.Lowerer.float_setcc)
+fn x_float_setcc(c: ptr<C>, e: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var op: slice<u8> = text_of(p, get(p, e, 2))
+    var xa: u64 = c[0].vreg[vindex(c, get(p, get(p, e, 4), 2))]
+    var xb: u64 = c[0].vreg[vindex(c, get(p, get(p, e, 5), 2))]
+    if (xa == NONE || xb == NONE || xa < XR || xb < XR) {
+        unsupported("une comparaison flottante rangée d'une variable hors de son registre")
+    }
+    var dbl: u64 = 0
+    if (float_bits(p, c[0].vkind[vindex(c, get(p, get(p, e, 4), 2))]) == 64) {
+        dbl = 1
+    }
+    if (word_is(op, "==") || word_is(op, "!=")) {
+        var mask: u64 = ftemp(c)
+        var pred: u64 = 0
+        if (word_is(op, "!=")) {
+            pred = 4
+        }
+        var cmn: slice<u8> = "vcmpss"
+        if (dbl == 1) {
+            cmn = "vcmpsd"
+        }
+        var o3: u64 = reg_op(p, xb, 128)
+        set(p, o3, 7, imm_op(p, pred, 0))
+        emit3(c, cmn, reg_op(p, mask, 128), reg_op(p, xa, 128), o3)
+        raw2(c, "vmovd", reg_op(p, t, 32), reg_op(p, mask, 128))
+        raw2(c, "and", reg_op(p, t, 32), imm_op(p, 1, 0))
+        release(c, mask)
+        return
+    }
+    if (word_is(op, "<") || word_is(op, "<=")) {
+        var sw: u64 = xa
+        xa = xb
+        xb = sw
+    }
+    raw2(c, "xor", reg_op(p, t, 32), reg_op(p, t, 32))
+    var umn: slice<u8> = "vucomiss"
+    if (dbl == 1) {
+        umn = "vucomisd"
+    }
+    raw2(c, umn, reg_op(p, xa, 128), reg_op(p, xb, 128))
+    if (word_is(op, ">") || word_is(op, "<")) {
+        raw1(c, "seta", reg_op(p, t, 8))
+    } else {
+        raw1(c, "setae", reg_op(p, t, 8))
     }
 }
 
@@ -19316,6 +19401,10 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         fl = 1
     } else if (c[0].floats == 1 && kd == N_RETURN && c[0].fret != 0) {
         fl = 2
+    } else if (c[0].floats == 1 && (kd == N_VARDECL || kd == N_RETURN) && get(p, k, 4) != NIL && f_bool_cmp(c, get(p, k, 4))) {
+        fl = 0                                 // var b: bool = x < y : float_setcc
+    } else if (c[0].floats == 1 && kd == N_ASSIGN && f_bool_cmp(c, get(p, k, 5)) && !f_mentions(c, get(p, k, 4))) {
+        fl = 0
     } else if (c[0].floats == 1 && (kd == N_VARDECL || kd == N_RETURN) && f_hidden(c, get(p, k, 4))) {
         unsupported("un flottant dans un calcul entier (conversion, comparaison rangée)")
     } else if (c[0].floats == 1 && kd == N_ASSIGN && (f_hidden(c, get(p, k, 5)) || f_mentions(c, get(p, k, 4)))) {
@@ -30594,7 +30683,7 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     if (t0 != NONE && float_bits(p, t0) != 0) {
         return a_fvalue(c, e, float_bits(p, t0), dest)
     }
-    if (a_floaty(c, e)) {
+    if (a_floaty(c, e) && !f_bool_cmp(c, e)) {
         unsupported("aarch64 : un flottant dans un calcul entier (une erreur pour check)")
     }
     if (a_vec_name(c, e) != NONE) {
