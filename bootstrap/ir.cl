@@ -4376,6 +4376,51 @@ fn rd_any(p: ptr<P>, e: u64, chain: u64) -> bool {
     return 0
 }
 
+// unroll = U : la constante comptime U de tête de la fonction (un entier écrit) ; les options sont
+// refaites, pas récrites (une copie de schedule partage celles de l'original)
+fn rd_consts(p: ptr<P>, e: u64, clets: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_RED) {
+            var more: u64 = get(p, k, 6)
+            var out: u64 = NIL
+            var changed: u64 = 0
+            var op: u64 = get(p, more, 2)
+            while (op != NIL) {
+                var ov: u64 = get(p, op, 3)
+                var on: slice<u8> = text_of(p, get(p, op, 2))
+                if (word_is(on, "unroll") && get(p, ov, 0) == N_NAME) {
+                    var c: u64 = clets
+                    while (c != NIL && get(p, c, 0) == N_CLET) {
+                        var cv: u64 = get(p, c, 4)
+                        if (same_text(p, get(p, c, 2), get(p, ov, 2)) && get(p, c, 5) == NONE && is_kind(p, cv, N_IMM) && get(p, cv, 3) == 0) {
+                            ov = imm(p, get(p, cv, 2))
+                            changed = 1
+                        }
+                        c = get(p, c, 7)
+                    }
+                }
+                out = append(p, out, node(p, N_PAIR, get(p, op, 1), get(p, op, 2), ov, get(p, op, 4), get(p, op, 5), get(p, op, 6)))
+                op = get(p, op, 7)
+            }
+            if (changed == 1) {
+                set(p, more, 2, out)
+            }
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                rd_consts(p, get(p, k, fd), clets)
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
 fn reductions_all(p: ptr<P>, l: ptr<L>) {
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
         var f: u64 = vget(&l[0].fns, j)
@@ -4388,6 +4433,7 @@ fn reductions_all(p: ptr<P>, l: ptr<L>) {
         if (twice == 1 || generic_fn(p, f) || !rd_any(p, get(p, f, 5), 1)) {
             continue
         }
+        rd_consts(p, get(p, f, 5), get(p, f, 5))
         var decls: u64 = NIL
         var fp: u64 = get(p, f, 4)
         while (fp != NIL) {
@@ -4435,6 +4481,205 @@ fn comptime_all(p: ptr<P>, l: ptr<L>) {
             set(p, fs[j], 5, ct_block(p, l, get(p, fs[j], 5)))              // (refusée si atteinte)
         }
     }
+}
+
+// --- comptime.expand, les schedules : schedule dot8 = dot(U = 8), une copie de dot dont les constantes
+// comptime de tête prennent les valeurs données ; elle vient au bout des fonctions du fichier. Ici :
+// des nombres seulement, ni variante (for golden_cove), ni choix de planification, ni flottant, ni
+// vs_c ; un schedule d'un module importé : refusé.
+
+fn schedules_all(p: ptr<P>, l: ptr<L>, km: u64) {
+    for (var j: u64 = 0; j < l[0].sch.len; j += 1) {
+        var sc: u64 = vget(&l[0].sch, j)
+        if (get(p, sc, 5) != NIL) {
+            unsupported("schedule ... for : une variante (pas encore)")
+        }
+        if (l[0].f1[km] != l[0].fns.len) {
+            unsupported("schedule : le fichier n'est pas la dernière vue (pas encore)")
+        }
+        var f: u64 = NONE
+        for (var i: u64 = l[0].f0[km]; i < l[0].f1[km]; i += 1) {
+            var g: u64 = vget(&l[0].fns, i)
+            if (vget(&l[0].fmod, i) == NONE && get(p, g, 0) == N_FUNCTION && same_text(p, get(p, g, 2), get(p, sc, 3))) {
+                f = g
+            }
+            if (same_text(p, get(p, g, 2), get(p, sc, 2))) {
+                unsupported("schedule : ce nom est déjà pris (une erreur pour comptime)")
+            }
+        }
+        if (f == NONE || generic_fn(p, f)) {
+            unsupported("schedule : une fonction inconnue, importée ou générique")
+        }
+        var sx: u64 = loop_expects(p, sc)
+        var e: u64 = sx
+        while (e != NIL) {
+            var mt: slice<u8> = text_of(p, get(p, e, 2))
+            if (get(p, e, 0) != N_EXPECT || word_is(mt, "vs_c")) {
+                unsupported("schedule : un @expect(vs_c) (pas encore)")
+            }
+            e = get(p, e, 7)
+        }
+        var a: u64 = get(p, sc, 4)              // chaque argument : une constante comptime de tête, un nombre
+        while (a != NIL) {
+            if (!is_kind(p, get(p, a, 3), N_IMM) || get(p, get(p, a, 3), 3) != 0) {
+                unsupported("schedule : un choix de planification ou un flottant (pas encore)")
+            }
+            var found: u64 = 0
+            var st: u64 = get(p, f, 5)
+            while (st != NIL && get(p, st, 0) == N_CLET) {
+                if (same_text(p, get(p, st, 2), get(p, a, 2))) {
+                    if (get(p, st, 5) != NONE || !is_kind(p, get(p, st, 4), N_IMM)) {
+                        unsupported("schedule : une constante typée ou calculée (pas encore)")
+                    }
+                    found = 1
+                }
+                st = get(p, st, 7)
+            }
+            if (found == 0) {
+                unsupported("schedule : pas une constante comptime en tête (une erreur pour comptime)")
+            }
+            a = get(p, a, 7)
+        }
+        var attrs: u64 = get(p, f, 6)           // sans @same_as (dataclasses.replace(..., same_as=None))
+        var nattrs: u64 = attrs
+        if (attrs != NIL && attrs != 0) {
+            nattrs = node(p, get(p, attrs, 0), get(p, attrs, 1), get(p, attrs, 2), get(p, attrs, 3), get(p, attrs, 4), get(p, attrs, 5), get(p, attrs, 6))
+            var more: u64 = get(p, attrs, 6)
+            if (more != NIL && more != 0) {
+                var nmore: u64 = node(p, get(p, more, 0), get(p, more, 1), get(p, more, 2), NONE, get(p, more, 4), get(p, more, 5), get(p, more, 6))
+                set(p, nattrs, 6, nmore)
+            }
+            var fx: u64 = loop_expects(p, attrs)
+            if (fx != NIL) {
+                var pair: u64 = node(p, N_PAIR, 0, nattrs, fx, 0, 0, 0)
+                set(p, pair, 7, p[0].expects)
+                p[0].expects = pair
+            }
+        }
+        l[0].gbad = 0
+        var body: u64 = gen_copy(p, l, get(p, f, 5), 1)
+        var params: u64 = NIL                   // les paramètres : des nœuds à part (une passe les récrit)
+        var pr: u64 = get(p, f, 4)
+        while (pr != NIL) {
+            params = append(p, params, node(p, N_PARAM, get(p, pr, 1), get(p, pr, 2), get(p, pr, 3), get(p, pr, 4), get(p, pr, 5), get(p, pr, 6)))
+            pr = get(p, pr, 7)
+        }
+        if (l[0].gbad != 0) {
+            unsupported("schedule : une instruction pas encore copiée")
+        }
+        var st2: u64 = body                     // les valeurs données
+        while (st2 != NIL && get(p, st2, 0) == N_CLET) {
+            var a2: u64 = get(p, sc, 4)
+            while (a2 != NIL) {
+                if (same_text(p, get(p, st2, 2), get(p, a2, 2))) {
+                    set(p, st2, 4, imm(p, get(p, get(p, a2, 3), 2)))
+                }
+                a2 = get(p, a2, 7)
+            }
+            st2 = get(p, st2, 7)
+        }
+        var nf: u64 = node(p, N_FUNCTION, get(p, f, 1), get(p, sc, 2), get(p, f, 3), params, body, nattrs)
+        vec_push_or_exit(u64, &l[0].fns, &p[0].heap, nf)
+        vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, NONE)
+        vec_push_or_exit(u64, &l[0].schf, &p[0].heap, nf)
+        l[0].f1[km] = l[0].fns.len
+    }
+    if (l[0].sch.len > 0) {
+        merged_view(p, l, km)
+    }
+}
+
+// comptime._replace_expects : les @expect d'un schedule remplacent ceux des boucles les plus
+// intérieures (pas d'un reste généré) ; dans un if aussi, pas dans un while
+fn sched_replace(p: ptr<P>, head: u64, list: u64) {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_LOOP) {
+            var inner: u64 = 0
+            var b: u64 = get(p, k, 5)
+            while (b != NIL && b != NONE) {
+                if (get(p, b, 0) == N_LOOP) {
+                    inner = 1
+                }
+                b = get(p, b, 7)
+            }
+            sched_replace(p, get(p, k, 5), list)
+            var own: u64 = inner
+            var rw: u64 = get(p, k, 2)
+            if (rw != 0 && rw != NIL && rw != NONE) {
+                var role: slice<u8> = text_of(p, rw)
+                if (role_has(role, "reste")) {
+                    own = 1                    // un reste généré : ses @expect ne sont pas ceux de la boucle
+                }
+            }
+            if (own == 0) {
+                var pair: u64 = node(p, N_PAIR, 0, k, list, 0, 0, 0)
+                set(p, pair, 7, p[0].expects)
+                p[0].expects = pair
+            }
+        } else if (kd == N_IF) {
+            sched_replace(p, get(p, k, 5), list)
+            sched_replace(p, get(p, k, 6), list)
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// "reste" in st.role
+fn role_has(s: slice<u8>, w: slice<u8>) -> bool {
+    for (var i: u64 = 0; i + w.len <= s.len; i += 1) {
+        if (bytes_same(s[i..i + w.len], w)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn sched_expects(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].schf.len; j += 1) {
+        var list: u64 = loop_expects(p, vget(&l[0].sch, j))
+        if (list != NIL) {
+            var f: u64 = vget(&l[0].schf, j)
+            sched_replace(p, get(p, f, 5), list)
+        }
+    }
+}
+
+// les copies des schedules au bout de la vue du fichier : après les instances et les closures
+fn sched_tail(p: ptr<P>, l: ptr<L>, km: u64) {
+    if (l[0].schf.len == 0) {
+        return
+    }
+    if (l[0].f1[km] != l[0].fns.len) {
+        unsupported("schedule : le fichier n'est pas la dernière vue (pas encore)")
+    }
+    var nfns: Vec<u64>
+    var nmod: Vec<u64>
+    vec_init(u64, &nfns)
+    vec_init(u64, &nmod)
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var mine: u64 = 0
+        for (var i: u64 = 0; i < l[0].schf.len; i += 1) {
+            if (vget(&l[0].schf, i) == f) {
+                mine = 1
+            }
+        }
+        if (mine == 0) {
+            vec_push_or_exit(u64, &nfns, &p[0].heap, f)
+            vec_push_or_exit(u64, &nmod, &p[0].heap, vget(&l[0].fmod, j))
+        }
+    }
+    for (var i: u64 = 0; i < l[0].schf.len; i += 1) {
+        vec_push_or_exit(u64, &nfns, &p[0].heap, vget(&l[0].schf, i))
+        vec_push_or_exit(u64, &nmod, &p[0].heap, NONE)
+    }
+    @copy
+    l[0].fns = nfns
+    @copy
+    l[0].fmod = nmod
+    merged_view(p, l, km)
 }
 
 // --- generics.instantiate : sum(u32, a, n) appelle l'instance sum__u32, le corps de sum où T est u32 ---
@@ -38082,6 +38327,8 @@ struct L {
     stack: [u64; 64]        // ceux en cours de lecture : un import circulaire
     ns: u64
     sps: Vec<u64>           // les spawns récrits (threads.rewrite : module.spawns) : N_PAIR a fonction, b stack, c ligne
+    sch: Vec<u64>           // les schedules du fichier (N_SCHED), gardés avant que ses imports relisent p
+    schf: Vec<u64>          // la copie de chacun : une fonction de plus (comptime.expand)
     names: Vec<u64>         // ce que nomme une fonction (mentions)
     calls: Vec<u64>
     locals: Vec<u64>
@@ -38547,8 +38794,11 @@ fn from_lib(p: ptr<P>, l: ptr<L>, path: u64) -> bool {
 }
 
 fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
-    if (p[0].schedules.len != 0) {
-        unsupported("des schedules")
+    if (p[0].schedules.len != 0 && l[0].ns != 0) {
+        unsupported("des schedules dans un module importé (pas encore)")
+    }
+    for (var j: u64 = 0; j < p[0].schedules.len; j += 1) {
+        vec_push_or_exit(u64, &l[0].sch, &p[0].heap, vget(&p[0].schedules, j))
     }
     // les interfaces et les impls d'un import : leurs méthodes renommées Type__f (generics._impls,
     // gen_methods) ; celles du fichier : refusées
@@ -42890,6 +43140,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.alnode)
     vec_init(u64, &ld.alpre)
     vec_init(u64, &ld.gen)
+    vec_init(u64, &ld.sch)
+    vec_init(u64, &ld.schf)
     vec_init(u64, &ld.sps)
     ld.nm = 0
     ld.ns = 0
@@ -42919,6 +43171,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.path = slice(name, len)                  // les erreurs des passes : celles du fichier
     p.src = slice(src, u64(n))
     p.tk = main_tk
+    schedules_all(&p, &ld, km)                 // comptime.expand : une copie par schedule, ses constantes
     cfor_all(&p, &ld)                          // comptime for : le corps recopié, avant toute autre passe
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
     reductions_all(&p, &ld)                   // comptime.reduction : s = sum(i in lo..hi) e
@@ -42932,6 +43185,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
     slices_all(&p, &ld)                        // slices.rewrite : chaque slice<T> en (s_ptr, s_len)
     vectorize_insts(&p, &ld, 1)                // @vectorize dans une slice : sur a_ptr, a_len
+    sched_expects(&p, &ld)                     // comptime._replace_expects : ceux d'un schedule
     strings_all(&p, &ld, km)                   // comptime._literals : les .LstrN
     instantiate_all(&p, &ld, km)
     pointers_all(&p, &ld)                      // pointers.check : après generics.instantiate, avant unsafes.mark
@@ -42942,6 +43196,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     fnptrs_all(&p, &ld)                        // fnptrs.rewrite : h(x) par une variable fn(...)
     structvars_all(&p, &ld)                    // structvars.by_value : var it: Item -> [Item; 1]
     same_as_all(&p, &ld)                       // sema.check_same_as
+    sched_tail(&p, &ld, km)                    // les schedules au bout, après instances et closures
     p.path = slice(name, len)
     p.src = slice(src, u64(n))
     p.tk = main_tk
