@@ -37073,10 +37073,7 @@ fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>, acc: u64) -> u64 {
     held[3] = A_ZR
     var ix: u64 = get(p, idx, 4)
     if (is_kind(p, ix, N_IMM)) {
-        var v: u64 = get(p, ix, 2)
-        if (get(p, ix, 3) != 0) {
-            v = 0 - v
-        }
+        var v: u64 = get(p, ix, 2)             // un négatif : déjà en complément à deux (q[-2])
         var disp: u64 = v * size + offset
         if ((disp >> 63) == 0 && disp < 4096 * access && (disp & (access - 1)) == 0) {
             return node(p, O_MEM, 0, base & 0xFFFF, disp, 0, NONE, 1)
@@ -37091,10 +37088,7 @@ fn a_address(c: ptr<C>, idx: u64, held: ptr<u64>, acc: u64) -> u64 {
         return node(p, O_MEM, 0, base & 0xFFFF, 0, 0, i & 0xFFFF, size)
     }
     if (is_kind(p, ix, N_BINOP) && op_is(p, ix, "+") && is_kind(p, get(p, ix, 5), N_IMM)) {
-        var n: u64 = get(p, get(p, ix, 5), 2)  // a[i + 4] : la constante va au déplacement
-        if (get(p, get(p, ix, 5), 3) != 0) {
-            n = 0 - n
-        }
+        var n: u64 = get(p, get(p, ix, 5), 2)  // a[i + 4] : la constante va au déplacement (a[i + -4] : non)
         var d: u64 = n * size + offset
         if ((d >> 63) == 0 && d < 4096 * access && (d & (access - 1)) == 0) {
             ix = get(p, ix, 4)
@@ -39193,6 +39187,9 @@ fn a_color_vectors(c: ptr<C>) {
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].vflt[v] < 128) {
             continue
+        }
+        if ((c[0].nolive == 1 && calls.len > 0) || (c[0].nolive == 0 && a_across(c, v))) {
+            refuse_in(c, "aarch64 : un vecteur vivant à travers un appel (vec_spill : pas encore)", c[0].vname[v])
         }
         var busy: u64 = 0
         for (var o: u64 = 0; o < c[0].nv; o += 1) {
@@ -43225,6 +43222,34 @@ fn sc_add(p: ptr<P>, sc: ptr<SC>, r: u64) {
 }
 
 // _written : les cibles des affectations (walk), puis chaque &e et ptr<..>(e) dans tout le corps
+// les champs fils pour structcalls : child_roles, et ce que @vectorize et les réductions laissent
+// (mode, étiquette, goto, réduction, itérateur sans liaisons) ; NONE : pas encore
+fn sc_roles(p: ptr<P>, k: u64) -> u64 {
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_MODE || kd == N_LABEL) {
+        return 0
+    }
+    if (kd == N_GOTO) {
+        return (1 << 4) | (1 << 13)
+    }
+    if (kd == N_RED) {
+        return (1 << 4) | (1 << 5) | (1 << 6)
+    }
+    if (kd == N_RED2) {
+        if (get(p, k, 5) == NIL) {
+            return 1 << 3
+        }
+        return (1 << 3) | (1 << 5)
+    }
+    if (kd == N_ITER) {
+        if (get(p, k, 5) == NIL) {
+            return 1 << 12
+        }
+        return NONE
+    }
+    return child_roles(kd)
+}
+
 fn sc_written(p: ptr<P>, sc: ptr<SC>, e: u64, chain: u64) {
     var k: u64 = e
     while (k != NIL && k != NONE) {
@@ -43235,8 +43260,19 @@ fn sc_written(p: ptr<P>, sc: ptr<SC>, e: u64, chain: u64) {
                 sc[0].bad = 1                  // a, b = f(x) : _root d'un Values, pas encore
             }
             sc_add(p, sc, sc_root(p, t))
-        } else if (kd == N_RED || kd == N_INSTR) {
-            sc[0].bad = 1
+        } else if (kd == N_RED) {             // s = sum(...) : la cible
+            var rest: u64 = NONE
+            var head: u64 = sv_split(p, get(p, k, 2), &rest)
+            if (head == NONE) {
+                head = get(p, k, 2)
+            }
+            sc_add(p, sc, head)
+        } else if (kd == N_INSTR) {           // une instruction écrite : chacun de ses opérandes
+            var o: u64 = get(p, k, 4)
+            while (o != NIL) {
+                sc_add(p, sc, sc_root(p, o))
+                o = get(p, o, 7)
+            }
         } else if (kd == N_REF) {
             sc_add(p, sc, sc_root(p, get(p, k, 4)))
         } else if (kd == N_CONVERT) {
@@ -43245,7 +43281,7 @@ fn sc_written(p: ptr<P>, sc: ptr<SC>, e: u64, chain: u64) {
                 sc_add(p, sc, sc_root(p, get(p, k, 4)))
             }
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = sc_roles(p, k)
         if (rr == NONE) {
             sc[0].bad = 1
             rr = 0
@@ -43281,7 +43317,7 @@ fn sc_args(p: ptr<P>, sc: ptr<SC>, e: u64, chain: u64) {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = sc_roles(p, k)
         if (rr == NONE) {
             sc[0].bad = 1
             rr = 0
@@ -43374,7 +43410,7 @@ fn sc_any_sret(p: ptr<P>, sc: ptr<SC>, e: u64, chain: u64) -> bool {
             return 1
         }
         var kd: u64 = get(p, k, 0)
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = sc_roles(p, k)
         if (rr == NONE) {
             rr = 0
         }
@@ -43400,7 +43436,7 @@ fn sc_block(p: ptr<P>, sc: ptr<SC>, head: u64, ret: u64) -> u64 {
         var nxt: u64 = get(p, st, 7)
         set(p, st, 7, NIL)
         var kd: u64 = get(p, st, 0)
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = sc_roles(p, st)
         if (rr == NONE) {
             sc[0].bad = 1
             rr = 0
@@ -43485,7 +43521,7 @@ fn sc_stmt(p: ptr<P>, sc: ptr<SC>, st: u64, ret: u64, out0: u64) -> u64 {
         set(p, st, 4, NIL)
         return append(p, out, st)
     }
-    var rr: u64 = child_roles(kd)
+    var rr: u64 = sc_roles(p, st)
     if (rr == NONE) {
         rr = 0
     }
