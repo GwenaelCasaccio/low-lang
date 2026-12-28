@@ -1466,10 +1466,33 @@ fn check_expect(p: ptr<P>, e: u64) {
     }
 }
 
+// cycles_per_element <= x d'une boucle générée (sum, max, min, for : ses éléments par itération)
+fn per_element(p: ptr<P>, e: u64, st: u64) -> bool {
+    if (get(p, e, 0) != N_EXPECT || get(p, st, 0) != N_LOOP || (get(p, st, 3) >> 8) == 0) {
+        return 0
+    }
+    var x: u64 = get(p, e, 6)
+    if (x != NIL && x != 0) {
+        if (get(p, x, 2) != NONE) {
+            var ua: slice<u8> = text_of(p, get(p, x, 2))
+            if (!in_words(" golden_cove gracemont neoverse_n2 ", ua)) {
+                return 0
+            }
+        }
+        if (get(p, x, 3) != NONE || get(p, x, 4) != NONE || get(p, x, 5) != 0) {
+            return 0
+        }
+    }
+    var mt: slice<u8> = text_of(p, get(p, e, 2))
+    return word_is(mt, "cycles_per_element") && get(p, e, 3) != NONE && get(p, e, 5) == NONE
+}
+
 fn check_expects(p: ptr<P>, st: u64) {
     var e: u64 = loop_expects(p, st)
     while (e != NIL) {
-        check_expect(p, e)
+        if (!per_element(p, e, st)) {
+            check_expect(p, e)
+        }
         e = get(p, e, 7)
     }
 }
@@ -4491,9 +4514,6 @@ fn comptime_all(p: ptr<P>, l: ptr<L>) {
 fn schedules_all(p: ptr<P>, l: ptr<L>, km: u64) {
     for (var j: u64 = 0; j < l[0].sch.len; j += 1) {
         var sc: u64 = vget(&l[0].sch, j)
-        if (get(p, sc, 5) != NIL) {
-            unsupported("schedule ... for : une variante (pas encore)")
-        }
         if (l[0].f1[km] != l[0].fns.len) {
             unsupported("schedule : le fichier n'est pas la dernière vue (pas encore)")
         }
@@ -38327,6 +38347,10 @@ struct L {
     stack: [u64; 64]        // ceux en cours de lecture : un import circulaire
     ns: u64
     sps: Vec<u64>           // les spawns récrits (threads.rewrite : module.spawns) : N_PAIR a fonction, b stack, c ligne
+    core: u64               // le cœur de la machine (variant_bit : 4 golden_cove, 8 gracemont, 16 neoverse_n2)
+    vonly: [u64; 16]        // les for d'un groupe de variantes (variant_group)
+    vwl: Vec<u64>           // les avertissements de variants.select : ligne
+    vwm: Vec<u64>           //   et message
     sch: Vec<u64>           // les schedules du fichier (N_SCHED), gardés avant que ses imports relisent p
     schf: Vec<u64>          // la copie de chacun : une fonction de plus (comptime.expand)
     names: Vec<u64>         // ce que nomme une fonction (mentions)
@@ -38653,80 +38677,225 @@ fn variant_of(p: ptr<P>, f: u64) -> u64 {
     return NIL
 }
 
-// 1 : une variante pour la cible, -1 : pour l'autre, 0 : sans for (variants._score, sans les cœurs)
-fn variant_score(p: ptr<P>, f: u64, a64: u64) -> u64 {
-    var v: u64 = variant_of(p, f)
-    if (v == NIL) {
-        return 0
+// le bit d'un nom de for : 1 x86_64, 2 aarch64, 4 golden_cove, 8 gracemont, 16 neoverse_n2
+fn variant_bit(w: slice<u8>) -> u64 {
+    if (word_is(w, "x86_64")) {
+        return 1
     }
-    var out: u64 = 0 - 1
+    if (word_is(w, "aarch64")) {
+        return 2
+    }
+    if (word_is(w, "golden_cove")) {
+        return 4
+    }
+    if (word_is(w, "gracemont")) {
+        return 8
+    }
+    if (word_is(w, "neoverse_n2")) {
+        return 16
+    }
+    unsupported("un nom inconnu dans un for (une erreur pour variants)")
+    return 0
+}
+
+// variants._score, plus un : 3 pour le cœur ua, 2 pour la cible, 1 sans for, 0 pour une autre machine
+fn variant_score(p: ptr<P>, v: u64, a64: u64, ua: u64) -> u64 {
+    if (v == NIL) {
+        return 1
+    }
+    var tb: u64 = 1 + a64
+    var out: u64 = 0
     while (v != NIL) {
-        var w: slice<u8> = text_of(p, get(p, v, 2))
-        if ((a64 == 1 && word_is(w, "aarch64")) || (a64 == 0 && word_is(w, "x86_64"))) {
-            out = 1
+        var b: u64 = variant_bit(text_of(p, get(p, v, 2)))
+        if (b == ua) {
+            out = 3
+        } else if (b == tb && out < 2) {
+            out = 2
         }
         v = get(p, v, 7)
     }
     return out
 }
 
-// variants.select : pour chaque nom, la définition que la cible compile
-fn select_variants(p: ptr<P>, l: ptr<L>) {
-    if (p[0].only == NIL) {
+// le cœur que la machine simule : la ligne uarch du fichier si c'est un cœur de la cible, sinon
+// celui par défaut (Golden Cove, Neoverse N2)
+fn machine_core(p: ptr<P>, a64: u64) -> u64 {
+    if (a64 == 1) {
+        return 16
+    }
+    if (p[0].uarch != NONE) {
+        var u: slice<u8> = text_of(p, p[0].uarch)
+        if (word_is(u, "gracemont")) {
+            return 8
+        }
+    }
+    return 4
+}
+
+fn core_name(ua: u64) -> slice<u8> {
+    if (ua == 4) {
+        return "Golden Cove"
+    }
+    if (ua == 8) {
+        return "Gracemont"
+    }
+    return "Neoverse N2"
+}
+
+// variants._hybrid : ce que le cœur voisin d'un processeur hybride aurait pris, s'il en prend une autre
+// (defs, vars, lines : les n définitions du nom ; chosen : l'indice retenu)
+fn variant_hybrid(p: ptr<P>, l: ptr<L>, name: u64, defs: ptr<u64>, n: u64, chosen: u64) {
+    var ua: u64 = l[0].core
+    if (ua != 4 && ua != 8) {
         return
     }
-    var k: u64 = p[0].only
-    while (k != NIL) {
-        var v: u64 = get(p, k, 3)
-        var seen: u64 = 0
+    var sib: u64 = 12 - ua
+    var best: u64 = 0
+    var theirs: u64 = NONE
+    for (var i: u64 = 0; i < n; i += 1) {
+        var sc: u64 = variant_score(p, l[0].vonly[i], l[0].a64, sib)
+        if (sc > best) {
+            best = sc
+            theirs = i
+        }
+    }
+    if (theirs == chosen) {
+        return
+    }
+    var m: u64 = mark(p)
+    put_ref(p, name)
+    put_str(p, " : variante pour ")
+    put_str(p, core_name(ua))
+    put_str(p, " retenue ; sur un processeur hybride, le même binaire tourne aussi sur ")
+    put_str(p, core_name(sib))
+    put_str(p, " si le programme n'est pas épinglé (taskset) : ")
+    if (theirs == NONE) {
+        put_str(p, "aucune définition n'est prévue pour lui")
+    } else if (l[0].vonly[theirs] != NIL) {
+        put_str(p, "il aurait pris la variante for ")
+        var v: u64 = l[0].vonly[theirs]
         while (v != NIL) {
-            var w: slice<u8> = text_of(p, get(p, v, 2))
-            var bit: u64 = 0
-            if (word_is(w, "x86_64")) {
-                bit = 1
-            } else if (word_is(w, "aarch64")) {
-                bit = 2
-            } else {
-                unsupported("une variante pour un cœur (fn f() for golden_cove), ou un nom inconnu")
+            put_ref(p, get(p, v, 2))
+            if (get(p, v, 7) != NIL) {
+                put_str(p, ", ")
             }
-            if ((seen & bit) != 0) {
-                unsupported("deux fois la même cible dans un for")
-            }
-            seen = seen | bit
             v = get(p, v, 7)
         }
-        k = get(p, k, 7)
+        put_str(p, " (ligne ")
+        put_number(p, get(p, defs[theirs], 1))
+        put_str(p, "), absente de ce binaire")
+    } else {
+        put_str(p, "il aurait pris la définition sans `for` (ligne ")
+        put_number(p, get(p, defs[theirs], 1))
+        put_byte(p, ')')
     }
-    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
-    var keep: Vec<u64>
-    vec_init(u64, &keep)
-    for (var j: u64 = 0; j < fs.len; j += 1) {
-        var name: u64 = get(p, fs[j], 2)
-        var variants: u64 = 0
-        var generic: u64 = 0
-        var best: u64 = NONE                   // le premier au meilleur score
-        var bscore: u64 = 0 - 2
-        for (var i: u64 = 0; i < fs.len; i += 1) {
-            if (same_text(p, get(p, fs[i], 2), name)) {
-                var sc: u64 = variant_score(p, fs[i], l[0].a64)
-                if (sc == 0) {
-                    generic += 1
-                } else {
-                    variants += 1
-                }
+    var msg: u64 = since(p, m)
+    vec_push_or_exit(u64, &l[0].vwl, &p[0].heap, get(p, defs[chosen], 1))
+    vec_push_or_exit(u64, &l[0].vwm, &p[0].heap, msg)
+}
+
+// le groupe de définitions de name dans fs (fonctions : for dans p.only ; schedules : leur champ 5) ;
+// rend l'indice retenu dans fs, NONE si aucune n'est pour cette machine
+fn variant_group(p: ptr<P>, l: ptr<L>, fs: slice<u64>, j: u64, sched: u64, first: u64) -> u64 {
+    var name: u64 = get(p, fs[j], 2)
+    var defs: [u64; 16]
+    var idx: [u64; 16]
+    var n: u64 = 0
+    var variants: u64 = 0
+    var generic: u64 = 0
+    var seen: u64 = 0
+    for (var i: u64 = 0; i < fs.len; i += 1) {
+        if (same_text(p, get(p, fs[i], 2), name)) {
+            if (n == 16) {
+                unsupported("plus de 16 variantes d'un nom")
+            }
+            var v: u64 = NIL
+            if (sched == 1) {
+                v = get(p, fs[i], 5)
+            } else {
+                v = variant_of(p, fs[i])
                 if (!same_signature(p, fs[i], fs[j])) {
                     unsupported("des variantes de signatures différentes")
                 }
-                if (((sc + 2) & 0xFF) > ((bscore + 2) & 0xFF)) {
-                    bscore = sc
-                    best = i
+            }
+            if (v == NIL) {
+                generic += 1
+            } else {
+                variants += 1
+            }
+            var w: u64 = v
+            while (w != NIL) {
+                var b: u64 = variant_bit(text_of(p, get(p, w, 2)))
+                if ((seen & b) != 0) {
+                    unsupported("deux variantes pour la même machine (une erreur pour variants)")
                 }
+                seen = seen | b
+                w = get(p, w, 7)
+            }
+            defs[n] = fs[i]
+            idx[n] = i
+            l[0].vonly[n] = v
+            n += 1
+        }
+    }
+    if (variants == 0) {
+        return j
+    }
+    if (generic > 1) {
+        unsupported("une fonction définie deux fois sans for")
+    }
+    var best: u64 = 0
+    var chosen: u64 = NONE
+    for (var i: u64 = 0; i < n; i += 1) {
+        var sc: u64 = variant_score(p, l[0].vonly[i], l[0].a64, l[0].core)
+        if (sc > best) {
+            best = sc
+            chosen = i
+        }
+    }
+    if (chosen == NONE) {
+        return NONE
+    }
+    if (best == 3 && first == 1) {
+        if (l[0].ns != 0) {
+            unsupported("une variante pour un cœur dans un module importé (son avertissement nomme son fichier)")
+        }
+        variant_hybrid(p, l, name, &defs[0], n, chosen)
+    }
+    return idx[chosen]
+}
+
+// variants.select : pour chaque nom, la définition que la cible compile (les fonctions, puis les
+// schedules ; les avertissements dans cet ordre, une fois par nom)
+fn select_variants(p: ptr<P>, l: ptr<L>) {
+    var none: u64 = 1
+    var ss: slice<u64> = vec_slice(u64, &p[0].schedules)
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        if (get(p, ss[j], 5) != NIL) {
+            none = 0
+        }
+    }
+    if (p[0].only == NIL && none == 1) {
+        return
+    }
+    var fs: slice<u64> = vec_slice(u64, &p[0].functions)
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        for (var i: u64 = 0; i < fs.len; i += 1) {
+            if (same_text(p, get(p, fs[i], 2), get(p, ss[j], 2))) {
+                unsupported("un nom à la fois fonction et schedule (une erreur pour variants)")
             }
         }
-        if (generic > 1 && variants > 0) {
-            unsupported("une fonction définie deux fois sans for")
+    }
+    var keep: Vec<u64>
+    vec_init(u64, &keep)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        var first: u64 = 1
+        for (var i: u64 = 0; i < j; i += 1) {
+            if (same_text(p, get(p, fs[i], 2), get(p, fs[j], 2))) {
+                first = 0
+            }
         }
-        if (variants == 0 || (best == j && bscore != 0 - 1)) {
+        if (variant_group(p, l, fs, j, 0, first) == j) {
             vec_push_or_exit(u64, &keep, &p[0].heap, fs[j])
         }
     }
@@ -38735,7 +38904,41 @@ fn select_variants(p: ptr<P>, l: ptr<L>) {
         fs[j] = ks[j]
     }
     p[0].functions.len = ks.len
+    var keep2: Vec<u64>
+    vec_init(u64, &keep2)
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        var first: u64 = 1
+        for (var i: u64 = 0; i < j; i += 1) {
+            if (same_text(p, get(p, ss[i], 2), get(p, ss[j], 2))) {
+                first = 0
+            }
+        }
+        if (variant_group(p, l, ss, j, 1, first) == j) {
+            vec_push_or_exit(u64, &keep2, &p[0].heap, ss[j])
+        }
+    }
+    var ks2: slice<u64> = vec_slice(u64, &keep2)
+    for (var j: u64 = 0; j < ks2.len; j += 1) {
+        set(p, ks2[j], 5, NIL)
+        ss[j] = ks2[j]
+    }
+    p[0].schedules.len = ks2.len
     p[0].only = NIL
+}
+
+// les avertissements de variants.select : avant ceux de sema (cli._load : [*chosen, *diags])
+fn print_variant_warnings(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].vwl.len; j += 1) {
+        var mk: u64 = mark(p)
+        put_str(p, p[0].path)
+        put_byte(p, ':')
+        put_number(p, vget(&l[0].vwl, j))
+        put_str(p, ": avertissement: ")
+        put_ref(p, vget(&l[0].vwm, j))
+        var line: u64 = since(p, mk)
+        var lt: slice<u8> = text_of(p, line)
+        eprint_wrapped(lt)
+    }
 }
 
 // T.x, T une struct, une union ou une enum du module c (ses imports fusionnés) : le tag suit son type
@@ -38797,6 +39000,10 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     if (p[0].schedules.len != 0 && l[0].ns != 0) {
         unsupported("des schedules dans un module importé (pas encore)")
     }
+    if (l[0].ns == 0) {
+        l[0].core = machine_core(p, l[0].a64)
+    }
+    select_variants(p, l)
     for (var j: u64 = 0; j < p[0].schedules.len; j += 1) {
         vec_push_or_exit(u64, &l[0].sch, &p[0].heap, vget(&p[0].schedules, j))
     }
@@ -38804,7 +39011,6 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     // gen_methods) ; celles du fichier : refusées
     // generics._impls les vérifie, atteintes ou non : une impl fausse est une erreur pour Python,
     // hors de la comparaison ; celles du fichier sont prises comme celles de la bibliothèque
-    select_variants(p, l)
     var ens: slice<u64> = vec_slice(u64, &p[0].enums)
     for (var j: u64 = 0; j < ens.len; j += 1) {    // modules._merge : ceux des imports après
         vec_push_or_exit(u64, &l[0].ens, &p[0].heap, ens[j])
@@ -43141,6 +43347,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.alpre)
     vec_init(u64, &ld.gen)
     vec_init(u64, &ld.sch)
+    vec_init(u64, &ld.vwl)
+    vec_init(u64, &ld.vwm)
     vec_init(u64, &ld.schf)
     vec_init(u64, &ld.sps)
     ld.nm = 0
@@ -43386,6 +43594,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     stack_check(&p, m, &ld)
+    print_variant_warnings(&p, &ld)
     print_warnings(&p, m)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
