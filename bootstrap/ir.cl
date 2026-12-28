@@ -6316,13 +6316,30 @@ fn th_spawn(p: ptr<P>, l: ptr<L>, spn: u64, head: u64) -> u64 {
         unsupported("spawn sans import std.thread")
     }
     var ssize: u64 = NONE
+    var pin: u64 = NONE                        // pin = pcore(i), pcore(*), ecore(i), ecore(*) : 1 ou 2
+    var rank: u64 = NIL
     var op: u64 = get(p, spn, 5)
     while (op != NIL) {
         var on: slice<u8> = text_of(p, get(p, op, 2))
-        if (!word_is(on, "stack")) {
-            unsupported("spawn : une option autre que stack (pin : pas encore)")
+        if (word_is(on, "pin")) {
+            var pv: u64 = get(p, op, 3)
+            if (get(p, pv, 0) != N_FNCALL || (get(p, pv, 4) != NIL && get(p, get(p, pv, 4), 7) != NIL)) {
+                unsupported("spawn : pin = auto (placement.py, par la simulation) ou une autre forme")
+            }
+            var pn: slice<u8> = text_of(p, get(p, pv, 2))
+            if (word_is(pn, "pcore")) {
+                pin = 1
+            } else if (word_is(pn, "ecore") && l[0].a64 == 0) {
+                pin = 2
+            } else {
+                unsupported("spawn : pin = une autre sorte de cœur (ecore sur aarch64 : une erreur pour stacks)")
+            }
+            rank = get(p, pv, 4)
+        } else if (word_is(on, "stack")) {
+            ssize = get(p, op, 3)
+        } else {
+            unsupported("spawn : une option autre que stack et pin (une erreur pour threads)")
         }
-        ssize = get(p, op, 3)
         op = get(p, op, 7)
     }
     if (ssize == NONE || get(p, ssize, 0) != N_IMM) {
@@ -6399,6 +6416,18 @@ fn th_spawn(p: ptr<P>, l: ptr<L>, spn: u64, head: u64) -> u64 {
         }
         var ix: u64 = node(p, N_INDEX, 0, t, NONE, imm(p, k), 0, 0)
         out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, ix, word, 0))
+    }
+    if (pin != NONE) {                         // thread_pin(t, kind, rank) avant thread_start ; * : 2^64 - 1
+        if (rank == NIL) {
+            rank = imm_node(p, 0xFFFFFFFFFFFFFFFF, 0)
+        }
+        var pa1: u64 = node(p, N_NAME, 0, t, 0, 0, 0, 0)
+        var pa2: u64 = imm(p, pin)
+        set(p, pa1, 7, pa2)
+        set(p, pa2, 7, rank)
+        set(p, rank, 7, NIL)
+        var pcall: u64 = node(p, N_FNCALL, 0, word_ref(p, "thread_pin"), 0, pa1, 0, 0)
+        out = append(p, out, node(p, N_CALLSTMT, ln, 0, 0, pcall, 0, 0))
     }
     var start: u64 = node(p, N_FNCALL, 0, word_ref(p, "thread_start"), 0, node(p, N_NAME, 0, t, 0, 0, 0, 0), 0, 0)
     out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, node(p, N_NAME, 0, head, 0, 0, 0, 0), start, 0))
