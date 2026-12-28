@@ -3659,6 +3659,93 @@ fn vw_load(p: ptr<P>, ln: u64, i: u64, to: u64, base: u64) -> u64 {
     return vw_assign(p, ln, to, "", at)
 }
 
+// la comparaison d'un vecteur mk avec la clé kk, les voies de sortie (ou celles qui continuent : mvn
+// ensuite, dans vw_end) : vcmpps / vpcmpeq ; cmeq, fcmgt...
+fn vw_cmp(p: ptr<P>, vz: ptr<u64>, mk: u64, kk: u64, lanes: u64) -> u64 {
+    var ln: u64 = vz[8]
+    var et: slice<u8> = text_of(p, vz[4])
+    var op: u64 = vz[5]
+    if (vz[6] == 0 && vz[7] == 1) {
+        var cm: slice<u8> = "vcmppd"
+        if (word_is(et, "f32")) {
+            cm = "vcmpps"
+        }
+        var preds: [u64; 6]
+        preds[0] = 4                           // EXIT_PREDICATE : les voies où la recherche s'arrête
+        preds[1] = 0
+        preds[2] = 5
+        preds[3] = 6
+        preds[4] = 10
+        preds[5] = 9
+        return vw_instr(p, ln, cm, rd_name(p, mk), rd_name(p, mk), rd_name(p, kk), imm(p, preds[op]))
+    }
+    if (vz[6] == 0) {
+        var ce: slice<u8> = "vpcmpeqb"
+        if (lanes == 8) {
+            ce = "vpcmpeqd"
+        } else if (lanes == 4) {
+            ce = "vpcmpeqq"
+        }
+        return vw_instr(p, ln, ce, rd_name(p, mk), rd_name(p, mk), rd_name(p, kk), NONE)
+    }
+    if (op >= 2) {                             // NEON_CONTINUE : les voies qui continuent
+        var nm: slice<u8> = "fcmge"
+        if (op == 2 || op == 4) {
+            nm = "fcmgt"
+        }
+        if (op <= 3) {
+            return vw_instr(p, ln, nm, rd_name(p, mk), rd_name(p, kk), rd_name(p, mk), NONE)
+        }
+        return vw_instr(p, ln, nm, rd_name(p, mk), rd_name(p, mk), rd_name(p, kk), NONE)
+    }
+    var em: slice<u8> = "cmeq"
+    if (vz[7] == 1) {
+        em = "fcmeq"
+    }
+    return vw_instr(p, ln, em, rd_name(p, mk), rd_name(p, mk), rd_name(p, kk), NONE)
+}
+
+// les voies marquées continuent (== sur des entiers ; aarch64 : aussi < <= > >=) : à inverser
+fn vw_turn(vz: ptr<u64>) -> bool {
+    if (vz[6] == 1) {
+        return vz[5] != 1
+    }
+    return vz[7] == 0 && vz[5] == 0
+}
+
+// le masque de mk dans i.b : vmovmskps (et xor de toutes les voies) ; [mvn], shrn, fmov
+fn vw_end(p: ptr<P>, vz: ptr<u64>, mk: u64, lanes: u64) -> u64 {
+    var ln: u64 = vz[8]
+    var et: slice<u8> = text_of(p, vz[4])
+    var bn: u64 = vw_name(p, vz[0], "b")
+    if (vz[6] == 0) {
+        var mv: slice<u8> = "vpmovmskb"
+        if (word_is(et, "f32") || lanes == 8) {
+            mv = "vmovmskps"
+        } else if (word_is(et, "f64") || lanes == 4) {
+            mv = "vmovmskpd"
+        }
+        var out: u64 = vw_instr(p, ln, mv, rd_name(p, bn), rd_name(p, mk), NONE, NONE)
+        if (vw_turn(vz)) {                     // vpcmpeq marque les voies égales : sortie sur les autres
+            out = append(p, out, vw_assign(p, ln, rd_name(p, bn), "^", imm(p, (1 << lanes) - 1)))
+        }
+        return out
+    }
+    var out2: u64 = NIL
+    if (vw_turn(vz)) {
+        out2 = vw_instr(p, ln, "mvn", rd_name(p, mk), rd_name(p, mk), NONE, NONE)
+    }
+    var sh: u64 = 4
+    if (lanes == 4) {
+        sh = 16
+    } else if (lanes == 2) {
+        sh = 32
+    }
+    out2 = append(p, out2, vw_instr(p, ln, "shrn", rd_name(p, mk), rd_name(p, mk), imm(p, sh), NONE))
+    out2 = append(p, out2, vw_instr(p, ln, "fmov", rd_name(p, bn), rd_name(p, mk), NONE, NONE))
+    return out2
+}
+
 // le test d'un vecteur : i.m = a[i] ; la comparaison ; le masque dans i.b ; i += voies (half : les
 // 16 octets de _half_vector, i.hm, i.hk)
 fn vw_body(p: ptr<P>, vz: ptr<u64>, half: u64) -> u64 {
@@ -3672,77 +3759,79 @@ fn vw_body(p: ptr<P>, vz: ptr<u64>, half: u64) -> u64 {
         ms = "hm"
         ks = "hk"
     }
-    var out: u64 = vw_load(p, ln, i, vw_var(p, i, ms), vz[1])
+    var mk: u64 = vw_name(p, i, ms)
+    var kk: u64 = vw_name(p, i, ks)
+    var out: u64 = vw_load(p, ln, i, rd_name(p, mk), vz[1])
     if (vz[2] != NONE) {
-        out = append(p, out, vw_load(p, ln, i, vw_var(p, i, ks), vz[2]))
+        out = append(p, out, vw_load(p, ln, i, rd_name(p, kk), vz[2]))
     }
-    var et: slice<u8> = text_of(p, vz[4])
-    var op: u64 = vz[5]
-    if (vz[6] == 0) {
-        var cm: slice<u8> = "vpcmpeqb"
-        var mv: slice<u8> = "vpmovmskb"
-        if (word_is(et, "f32") || word_is(et, "f64")) {
-            cm = "vcmppd"
-            mv = "vmovmskpd"
-            if (word_is(et, "f32")) {
-                cm = "vcmpps"
-                mv = "vmovmskps"
-            }
-            var preds: [u64; 6]
-            preds[0] = 4                       // EXIT_PREDICATE : les voies où la recherche s'arrête
-            preds[1] = 0
-            preds[2] = 5
-            preds[3] = 6
-            preds[4] = 10
-            preds[5] = 9
-            out = append(p, out, vw_instr(p, ln, cm, vw_var(p, i, ms), vw_var(p, i, ms), vw_var(p, i, ks), imm(p, preds[op])))
-        } else {
-            if (lanes == 8) {
-                cm = "vpcmpeqd"
-                mv = "vmovmskps"
-            } else if (lanes == 4) {
-                cm = "vpcmpeqq"
-                mv = "vmovmskpd"
-            }
-            out = append(p, out, vw_instr(p, ln, cm, vw_var(p, i, ms), vw_var(p, i, ms), vw_var(p, i, ks), NONE))
-        }
-        out = append(p, out, vw_instr(p, ln, mv, vw_var(p, i, "b"), vw_var(p, i, ms), NONE, NONE))
-        if (vz[7] == 0 && op == 0) {          // vpcmpeq marque les voies égales : sortie sur les autres
-            out = append(p, out, vw_assign(p, ln, vw_var(p, i, "b"), "^", imm(p, (1 << lanes) - 1)))
-        }
-    } else {
-        if (op >= 2) {                         // NEON_CONTINUE : les voies qui continuent, puis mvn
-            var nm: slice<u8> = "fcmge"
-            if (op == 2 || op == 4) {
-                nm = "fcmgt"
-            }
-            if (op <= 3) {
-                out = append(p, out, vw_instr(p, ln, nm, vw_var(p, i, ms), vw_var(p, i, ks), vw_var(p, i, ms), NONE))
-            } else {
-                out = append(p, out, vw_instr(p, ln, nm, vw_var(p, i, ms), vw_var(p, i, ms), vw_var(p, i, ks), NONE))
-            }
-            out = append(p, out, vw_instr(p, ln, "mvn", vw_var(p, i, ms), vw_var(p, i, ms), NONE, NONE))
-        } else {
-            var em: slice<u8> = "cmeq"
-            if (vz[7] == 1) {
-                em = "fcmeq"
-            }
-            out = append(p, out, vw_instr(p, ln, em, vw_var(p, i, ms), vw_var(p, i, ms), vw_var(p, i, ks), NONE))
-            if (op == 0) {
-                out = append(p, out, vw_instr(p, ln, "mvn", vw_var(p, i, ms), vw_var(p, i, ms), NONE, NONE))
-            }
-        }
-        var sh: u64 = 4
-        if (lanes == 4) {
-            sh = 16
-        } else if (lanes == 2) {
-            sh = 32
-        }
-        out = append(p, out, vw_instr(p, ln, "shrn", vw_var(p, i, ms), vw_var(p, i, ms), imm(p, sh), NONE))
-        out = append(p, out, vw_instr(p, ln, "fmov", vw_var(p, i, "b"), vw_var(p, i, ms), NONE, NONE))
-    }
+    out = append(p, out, vw_cmp(p, vz, mk, kk, lanes))
+    out = append(p, out, vw_end(p, vz, mk, lanes))
     out = append(p, out, vw_assign(p, ln, rd_name(p, i), "+", imm(p, lanes)))
     return out
+}
+
+// _wide : unroll = U, U vecteurs comparés par test, leurs masques fusionnés dans i.m (and des voies
+// qui continuent, or des voies de sortie), un test ; arrêté : retour au début des U (vz[10] : U)
+fn vw_wide(p: ptr<P>, vz: ptr<u64>, vt: u64, w: u64) -> u64 {
+    var i: u64 = vz[0]
+    var ln: u64 = vz[8]
+    var lanes: u64 = vz[3]
+    var unroll: u64 = vz[10]
+    var step: u64 = lanes * unroll
+    var mk0: u64 = vw_name(p, i, "m")
+    var kk: u64 = vw_name(p, i, "k")
+    var merge: slice<u8> = "vpor"
+    if (vz[6] == 1) {
+        merge = "orr"
+    }
+    if (vw_turn(vz)) {
+        merge = "vpand"
+        if (vz[6] == 1) {
+            merge = "and"
+        }
+    }
+    var decls: u64 = NIL
+    var body: u64 = NIL
+    for (var v: u64 = 0; v < unroll; v += 1) {
+        var mk: u64 = mk0
+        var at: u64 = rd_name(p, i)
+        if (v > 0) {
+            var mm: u64 = mark(p)
+            put_ref(p, i)
+            put_str(p, ".m")
+            put_number(p, v)
+            mk = since(p, mm)
+            decls = append(p, decls, node(p, N_VARDECL, ln, mk, vt, NIL, 0, 0))
+            at = node(p, N_BINOP, 0, word_ref(p, "+"), 0, rd_name(p, i), imm(p, v * lanes), 0)
+        }
+        body = append(p, body, vw_assign(p, ln, rd_name(p, mk), "", node(p, N_INDEX, 0, vz[1], NONE, at, 0, 0)))
+        if (vz[2] != NONE) {
+            body = append(p, body, vw_assign(p, ln, rd_name(p, kk), "", node(p, N_INDEX, 0, vz[2], NONE, clone(p, at), 0, 0)))
+        }
+        body = append(p, body, vw_cmp(p, vz, mk, kk, lanes))
+        if (v > 0) {
+            body = append(p, body, vw_instr(p, ln, merge, rd_name(p, mk0), rd_name(p, mk0), rd_name(p, mk), NONE))
+        }
+    }
+    body = append(p, body, vw_end(p, vz, mk0, lanes))
+    body = append(p, body, vw_assign(p, ln, rd_name(p, i), "+", imm(p, step)))
+    var bn: u64 = vw_name(p, i, "b")
+    var gc: u64 = cond(p, rd_name(p, bn), "==", imm(p, 0), ln)
+    var go_on: u64 = node(p, N_BOOLOP, 0, word_ref(p, "&&"), 0, gc, vw_fits(p, vz, step), 0)
+    var rm: u64 = mark(p)
+    put_str(p, "@vectorize, ")
+    put_number(p, unroll)
+    put_str(p, " × ")
+    put_number(p, lanes)
+    put_str(p, " par test")
+    var role: u64 = since(p, rm)
+    var loop: u64 = node(p, N_LOOP, ln, role, step << 8, go_on, body, NIL)
+    move_expects(p, w, loop)
+    var back: u64 = vw_assign(p, ln, rd_name(p, i), "-", imm(p, step))
+    back = append(p, back, vw_assign(p, ln, rd_name(p, bn), "", imm(p, 0)))
+    set(p, loop, 7, node(p, N_IF, ln, 0, 0, cond(p, rd_name(p, bn), "!=", imm(p, 0), ln), back, NIL))
+    return append(p, decls, node(p, N_IF, ln, 0, 0, vw_fits(p, vz, step), loop, NIL))
 }
 
 // i + voies <= n
@@ -3809,8 +3898,8 @@ fn vw_expand(p: ptr<P>, decls: ptr<u64>, w: u64, a64: u64) -> u64 {
     var ln: u64 = get(p, w, 1)
     var wc: u64 = get(p, w, 4)
     var body: u64 = get(p, w, 5)
-    if (get(p, w, 3) != 1 || !is_kind(p, wc, N_BOOLOP) || !op_is(p, wc, "&&")) {
-        return NONE                            // unroll = k : pas encore
+    if (get(p, w, 3) < 1 || !is_kind(p, wc, N_BOOLOP) || !op_is(p, wc, "&&")) {
+        return NONE
     }
     var c1: u64 = get(p, wc, 4)
     var c2: u64 = get(p, wc, 5)
@@ -3942,6 +4031,7 @@ fn vw_expand(p: ptr<P>, decls: ptr<u64>, w: u64, a64: u64) -> u64 {
         key = node(p, N_FLOAT, 0, since(p, fm), 0, 0, 0, 0)
     }
     var vz: [u64; 12]
+    vz[10] = get(p, w, 3)
     vz[0] = i
     vz[1] = get(p, ax, 2)
     vz[2] = other
@@ -3971,8 +4061,14 @@ fn vw_expand(p: ptr<P>, decls: ptr<u64>, w: u64, a64: u64) -> u64 {
     put_str(p, " par test")
     var role: u64 = since(p, rm)
     var main: u64 = node(p, N_LOOP, ln, role, lanes << 8, go_on, vw_body(p, &vz[0], 0), NIL)
-    move_expects(p, w, main)
-    set(p, main, 7, vw_last(p, &vz[0], 0))
+    if (vz[10] == 1) {
+        move_expects(p, w, main)
+        set(p, main, 7, vw_last(p, &vz[0], 0))
+    } else {                                   // _wide, puis un vecteur par test, puis le dernier
+        var mi: u64 = node(p, N_IF, ln, 0, 0, vw_fits(p, &vz[0], lanes), main, NIL)
+        set(p, mi, 7, vw_last(p, &vz[0], 0))
+        main = append(p, vw_wide(p, &vz[0], vt, w), mi)
+    }
     var short: u64 = NIL
     if (lanes == 32) {                         // _half_vector : 16 à 31 octets, un xmm
         var hk: u64 = node(p, N_VARDECL, ln, vw_name(p, i, "hk"), word_ref(p, "u8x16"), vw_splat(p, &vz[0], key), 0, 0)
@@ -4002,7 +4098,7 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
         var next: u64 = get(p, k, 7)
         var kd: u64 = get(p, k, 0)
         set(p, k, 7, NIL)
-        if (kd == N_FOREACH) {
+        if (kd == N_FOREACH && (a64 & 2) == 0) {
             var fe: u64 = fe_expand(p, decls, k)
             if (fe != NONE) {
                 out = append(p, out, fe)
@@ -4011,14 +4107,14 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
             }
         }
         if (kd == N_WHILE && get(p, k, 2) == 1) {
-            var vw: u64 = vw_expand(p, decls, k, a64)
+            var vw: u64 = vw_expand(p, decls, k, a64 & 1)
             if (vw != NONE) {
                 out = append(p, out, vw)
                 k = next
                 continue
             }
         }
-        if (kd == N_RED) {
+        if (kd == N_RED && (a64 & 2) == 0) {
             var red: u64 = rd_expand(p, decls, k)
             if (red != NONE) {
                 out = append(p, out, red)
@@ -4087,6 +4183,35 @@ fn reductions_all(p: ptr<P>, l: ptr<L>) {
             fp = get(p, fp, 7)
         }
         set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64))
+    }
+}
+
+// les @vectorize while des instances (compare__u8 de std.mem) : dépliés avec les types concrets ;
+// late = 1 : après slices.rewrite, ceux qui restent (une recherche dans une slice : a_ptr, a_len,
+// comme Python qui récrit les slices avant comptime)
+fn vectorize_insts(p: ptr<P>, l: ptr<L>, late: u64) {
+    var fl: ptr<Vec<u64>> = &l[0].insts
+    if (late == 1) {
+        fl = &l[0].fns
+    }
+    for (var j: u64 = 0; j < fl[0].len; j += 1) {
+        var f: u64 = vget(fl, j)
+        var twice: u64 = 0
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(fl, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1 || !rd_any(p, get(p, f, 5), 1)) {
+            continue
+        }
+        var decls: u64 = NIL
+        var fp: u64 = get(p, f, 4)
+        while (fp != NIL) {
+            rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
+            fp = get(p, fp, 7)
+        }
+        set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64 | 2))
     }
 }
 
@@ -42212,6 +42337,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
     reductions_all(&p, &ld)                   // comptime.reduction : s = sum(i in lo..hi) e
     generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
+    vectorize_insts(&p, &ld, 0)                // comptime.vectorized_while dans les instances
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
@@ -42219,6 +42345,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     sstack_all(&p, &ld)                        // sstacks.rewrite : sstack { }, une marque et un defer
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
     slices_all(&p, &ld)                        // slices.rewrite : chaque slice<T> en (s_ptr, s_len)
+    vectorize_insts(&p, &ld, 1)                // @vectorize dans une slice : sur a_ptr, a_len
     strings_all(&p, &ld, km)                   // comptime._literals : les .LstrN
     instantiate_all(&p, &ld, km)
     pointers_all(&p, &ld)                      // pointers.check : après generics.instantiate, avant unsafes.mark
