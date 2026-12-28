@@ -3386,6 +3386,238 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64) -> u64 {
     return out
 }
 
+// --- comptime.elementwise : for i in lo..hi, unroll = U { c[i] = e }, un élément par tour ---
+//
+// Seule la forme scalaire est faite ici : des éléments entiers de 8 ou 16 bits, ou une valeur qui n'a
+// pas d'instruction vecteur (_in_lanes faux : un produit de 64 bits, un appel). Chaque affectation
+// passe par i.v (i.v = e ; c[i] = i.v), U fois décalée ; la boucle comme une réduction (_guarded,
+// tail = none par défaut à un élément par tour), le reste par i.e. Le reste : laissé en place.
+
+fn fe_int(p: ptr<P>, k: u64) -> bool {
+    return k != NONE && th_integer(p, k)
+}
+
+// comptime._once (éléments entiers) : une valeur qu'aucun tour ne change
+fn fe_once(p: ptr<P>, decls: u64, e: u64, el: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        return 1
+    }
+    if (kd == N_NAME) {
+        var nk: u64 = rd_kind(p, decls, get(p, e, 2))
+        return nk != NONE && same_text(p, nk, el)
+    }
+    if (kd == N_CONVERT) {
+        return get(p, get(p, e, 4), 0) == N_IMM && same_text(p, get(p, e, 2), el)
+    }
+    if (kd == N_BINOP) {
+        var op: slice<u8> = text_of(p, get(p, e, 2))
+        if (!(word_is(op, "+") || word_is(op, "-") || word_is(op, "*") || word_is(op, "&") || word_is(op, "|") || word_is(op, "^"))) {
+            return 0
+        }
+        return fe_once(p, decls, get(p, e, 4), el) && fe_once(p, decls, get(p, e, 5), el)
+    }
+    return 0
+}
+
+// comptime._in_lanes (éléments entiers)
+fn fe_lanes(p: ptr<P>, decls: u64, e: u64, el: u64) -> bool {
+    if (fe_once(p, decls, e, el)) {
+        return 1
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_INDEX) {
+        if (get(p, e, 3) != NONE) {
+            return 0
+        }
+        var bk: u64 = rd_kind(p, decls, get(p, e, 2))
+        if (bk == NONE) {
+            return 1                           // pt None : une globale, Python la croit en voies
+        }
+        var pe: u64 = ptr_elem(p, bk)
+        return pe != NONE && same_text(p, pe, el)
+    }
+    if (kd == N_BINOP) {
+        var op: slice<u8> = text_of(p, get(p, e, 2))
+        var et: slice<u8> = text_of(p, el)
+        var known: bool = 0
+        if (word_is(op, "+") || word_is(op, "-") || word_is(op, "&") || word_is(op, "|") || word_is(op, "^")) {
+            known = 1
+        }
+        if (word_is(op, "*") && (word_is(et, "u32") || word_is(et, "i32"))) {
+            known = 1
+        }
+        return known && fe_lanes(p, decls, get(p, e, 4), el) && fe_lanes(p, decls, get(p, e, 5), el)
+    }
+    if (kd == N_CONVERT && same_text(p, get(p, e, 2), el)) {
+        return fe_lanes(p, decls, get(p, e, 4), el)
+    }
+    return 0
+}
+
+fn fe_suffix(p: ptr<P>, x: u64, sfx: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, x)
+    put_str(p, sfx)
+    return since(p, m)
+}
+
+// through : reg = e décalé (c[i] op= e : c[i] op e), puis c[i + k] = reg ; NONE si un nœud n'est pas copié
+fn fe_through(p: ptr<P>, st: u64, v: u64, reg: u64, k: u64) -> u64 {
+    var ln: u64 = get(p, st, 1)
+    var ot: slice<u8> = text_of(p, get(p, st, 2))
+    var value: u64 = rd_shift(p, get(p, st, 5), v, k)
+    var target: u64 = rd_shift(p, get(p, st, 4), v, k)
+    if (value == NONE || target == NONE) {
+        return NONE
+    }
+    if (ot.len != 0) {
+        var lhs: u64 = rd_shift(p, get(p, st, 4), v, k)
+        value = node(p, N_BINOP, 0, get(p, st, 2), 0, lhs, value, 0)
+    }
+    var empty: u64 = word_ref(p, "")
+    var first: u64 = node(p, N_ASSIGN, ln, empty, 0, rd_name(p, reg), value, 0)
+    set(p, first, 7, node(p, N_ASSIGN, ln, empty, 0, target, rd_name(p, reg), 0))
+    return first
+}
+
+fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
+    var ln: u64 = get(p, f, 1)
+    var var_name: u64 = get(p, f, 2)
+    if (var_name == NONE || get(p, f, 3) != NIL || rd_kind(p, decls[0], var_name) != NONE) {
+        return NONE                            // un itérateur (slices, iterators), ou une erreur
+    }
+    var unroll: u64 = 1
+    var tail: u64 = NONE                       // le défaut : scalar si plus d'un élément par tour
+    var op: u64 = extra_of(p, f)
+    while (op != NIL && op != NONE) {
+        var on: slice<u8> = text_of(p, get(p, op, 2))
+        var ov: u64 = get(p, op, 3)
+        if (word_is(on, "unroll") && get(p, ov, 0) == N_IMM && get(p, ov, 3) == 0 && get(p, ov, 2) >= 1 && get(p, ov, 2) <= 32) {
+            unroll = get(p, ov, 2)
+        } else if (word_is(on, "tail") && get(p, ov, 0) == N_NAME) {
+            var tv: slice<u8> = text_of(p, get(p, ov, 2))
+            if (word_is(tv, "none")) {
+                tail = 0
+            } else if (word_is(tv, "scalar")) {
+                tail = 1
+            } else {
+                return NONE                    // mask (des vecteurs), une erreur
+            }
+        } else {
+            return NONE
+        }
+        op = get(p, op, 7)
+    }
+    if (tail == NONE) {
+        tail = 0
+        if (unroll > 1) {
+            tail = 1
+        }
+    }
+    var el: u64 = NONE
+    var all_lanes: u64 = 1
+    var st: u64 = get(p, f, 6)
+    if (st == NIL) {
+        return NONE
+    }
+    while (st != NIL) {
+        if (get(p, st, 0) != N_ASSIGN || get(p, get(p, st, 4), 0) != N_INDEX || get(p, get(p, st, 4), 3) != NONE) {
+            return NONE                        // le corps n'affecte que des éléments : une erreur
+        }
+        var pe: u64 = ptr_elem(p, rd_kind(p, decls[0], get(p, get(p, st, 4), 2)))
+        if (!fe_int(p, pe) || (el != NONE && !same_text(p, el, pe))) {
+            return NONE                        // des flottants, des types mêlés (une erreur)
+        }
+        el = pe
+        if (!fe_lanes(p, decls[0], get(p, st, 5), el)) {
+            all_lanes = 0
+        }
+        st = get(p, st, 7)
+    }
+    var et: slice<u8> = text_of(p, el)
+    var wide: u64 = 0
+    if (word_is(et, "u32") || word_is(et, "i32") || word_is(et, "u64") || word_is(et, "i64")) {
+        wide = 1
+    }
+    if (wide == 1 && all_lanes == 1) {
+        return NONE                            // en voies vecteur
+    }
+    var lo: u64 = fold_consts(p, get(p, f, 4))
+    var hi: u64 = fold_consts(p, get(p, f, 5))
+    if ((get(p, lo, 0) != N_IMM && get(p, lo, 0) != N_NAME) || (get(p, hi, 0) != N_IMM && get(p, hi, 0) != N_NAME)) {
+        return NONE
+    }
+    if (tail == 1 && (get(p, lo, 0) != N_IMM || get(p, lo, 3) != 0 || get(p, hi, 0) != N_NAME)) {
+        return NONE                            // avec un reste : début constant, fin variable (une erreur)
+    }
+    var vreg: u64 = fe_suffix(p, var_name, ".v")
+    var lbody: u64 = NIL
+    for (var k: u64 = 0; k < unroll; k += 1) {
+        st = get(p, f, 6)
+        while (st != NIL) {
+            var pair: u64 = fe_through(p, st, var_name, vreg, k)
+            if (pair == NONE) {
+                return NONE
+            }
+            lbody = append(p, lbody, pair)
+            st = get(p, st, 7)
+        }
+    }
+    var rest: u64 = NIL
+    var ereg: u64 = NONE
+    if (tail == 1 && unroll > 1) {
+        ereg = fe_suffix(p, var_name, ".e")
+        st = get(p, f, 6)
+        while (st != NIL) {
+            var rp: u64 = fe_through(p, st, var_name, ereg, 0)
+            if (rp == NONE) {
+                return NONE
+            }
+            rest = append(p, rest, rp)
+            st = get(p, st, 7)
+        }
+    }
+    var u64k: u64 = word_ref(p, "u64")
+    var ow: u64 = word_ref(p, "OverflowMode")
+    var plus: u64 = word_ref(p, "+")
+    var out: u64 = node(p, N_MODE, ln, ow, word_ref(p, "wrap"), 0, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, var_name, u64k, lo, 0, 0))
+    out = append(p, out, node(p, N_VARDECL, ln, vreg, el, NIL, 0, 0))
+    lbody = append(p, lbody, node(p, N_ASSIGN, ln, plus, 0, rd_name(p, var_name), imm(p, unroll), 0))
+    var last: u64 = NONE
+    if (tail == 0) {
+        var nc: u64 = cond(p, rd_name(p, var_name), "<", hi, ln)
+        out = append(p, out, node(p, N_LOOP, ln, word_ref(p, "for"), unroll << 8, nc, lbody, 0))
+    } else {
+        last = fe_suffix(p, var_name, ".last")
+        var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, rd_name(p, get(p, hi, 2)), imm(p, unroll), 0)
+        out = append(p, out, node(p, N_VARDECL, ln, last, u64k, minus, 0, 0))
+        var lc: u64 = cond(p, rd_name(p, var_name), "<=", rd_name(p, last), ln)
+        var loop: u64 = node(p, N_LOOP, ln, word_ref(p, "for, principale"), unroll << 8, lc, lbody, 0)
+        var gc: u64 = cond(p, rd_name(p, get(p, hi, 2)), ">=", imm(p, get(p, lo, 2) + unroll), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, gc, loop, NIL))
+    }
+    if (ereg != NONE) {
+        out = append(p, out, node(p, N_VARDECL, ln, ereg, el, NIL, 0, 0))
+        rest = append(p, rest, node(p, N_ASSIGN, ln, plus, 0, rd_name(p, var_name), imm(p, 1), 0))
+        var rc: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        var rloop: u64 = node(p, N_LOOP, ln, word_ref(p, "for, reste"), 1 << 8, rc, rest, 0)
+        var ic: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, ic, rloop, NIL))
+    }
+    out = append(p, out, node(p, N_MODE, ln, ow, word_ref(p, "end"), 0, 0, 0))
+    rd_decl(p, decls, var_name, u64k)
+    rd_decl(p, decls, vreg, el)
+    if (last != NONE) {
+        rd_decl(p, decls, last, u64k)
+    }
+    if (ereg != NONE) {
+        rd_decl(p, decls, ereg, el)
+    }
+    return out
+}
+
 fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64) -> u64 {
     var out: u64 = NIL
     var k: u64 = head
@@ -3393,6 +3625,14 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64) -> u64 {
         var next: u64 = get(p, k, 7)
         var kd: u64 = get(p, k, 0)
         set(p, k, 7, NIL)
+        if (kd == N_FOREACH) {
+            var fe: u64 = fe_expand(p, decls, k)
+            if (fe != NONE) {
+                out = append(p, out, fe)
+                k = next
+                continue
+            }
+        }
         if (kd == N_RED) {
             var red: u64 = rd_expand(p, decls, k)
             if (red != NONE) {
@@ -3423,7 +3663,7 @@ fn rd_any(p: ptr<P>, e: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_RED) {
+        if (kd == N_RED || kd == N_FOREACH) {
             return 1
         }
         var rr: u64 = gen_roles(kd)
