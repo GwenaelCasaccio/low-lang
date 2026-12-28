@@ -275,6 +275,7 @@ struct C {
     fint: u64               // des voies entières (8, 32, 64 : u8x32, i32x8, i64x4), 0 : flottantes
     vecpass: u64            // 1 : color place la classe vecteur
     vkind: [u64; 384]        // leur type (texte)
+    hot: [u64; 6]            // @hot(a, b) : ces variables d'abord (allocate, homes, _register_choice)
     valias: [u64; 384]       // var i: rax, p: rdi : son registre (x86_reg) | 1 << 24, 0 pour une variable typée
     profile: u64            // le @branch du if abaissé (N_PROFILE), NIL sinon : dans le BranchInfo de son saut
     raw: u64                // 1 : une fonction écrite en registres et en instructions (sema, sans allocation)
@@ -594,6 +595,70 @@ fn ir_walk(c: ptr<C>, head: u64) {
     }
 }
 
+// @hot(a, b) : le nom r est-il dans la liste de f ?
+fn is_hot(p: ptr<P>, f: u64, r: u64) -> bool {
+    var a: u64 = get(p, f, 6)
+    if (a == NIL || a == 0) {
+        return 0
+    }
+    var k: u64 = get(p, a, 4)
+    while (k != NIL && k != 0) {
+        if (same_text(p, get(p, k, 2), r)) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// c.hot : les variables de @hot ; un nom inconnu, un tableau (une erreur pour Python), un flottant ou un
+// vecteur (pas encore), trop de variables (sema.check_hot_count) : refusés
+fn hot_vars(c: ptr<C>) {
+    var p: ptr<P> = c[0].p
+    vs_zero(&c[0].hot[0])
+    var a: u64 = get(p, c[0].f, 6)
+    if (a == NIL || a == 0) {
+        return
+    }
+    var k: u64 = get(p, a, 4)
+    var n: u64 = 0
+    while (k != NIL && k != 0) {
+        var v: u64 = vindex(c, get(p, k, 2))
+        if (v == NONE || c[0].vaddr[v] != 0 || c[0].vglob[v] != NONE) {
+            unsupported("@hot : un nom qui n'est ni un paramètre ni une variable scalaire (une erreur pour Python)")
+        }
+        if (c[0].vflt[v] != 0) {
+            unsupported("@hot : un flottant ou un vecteur (pas encore)")
+        }
+        vs_put(&c[0].hot[0], v)
+        n += 1
+        k = get(p, k, 7)
+    }
+    var limit: u64 = 14                        // POOL_GPR + SAVED_GPR - 1
+    if (c[0].m[0].a64 == 1) {
+        limit = 10                             // x19 à x28
+    }
+    if (n > limit) {
+        unsupported("@hot : plus de variables que de registres (une erreur pour Python)")
+    }
+}
+
+// a passe avant b : @hot d'abord, puis la plus utilisée (à égalité : l'ordre d'avant)
+fn hot_before(c: ptr<C>, a: u64, b: u64) -> bool {
+    var ha: u64 = 0
+    if (vs_has(&c[0].hot[0], a)) {
+        ha = 1
+    }
+    var hb: u64 = 0
+    if (vs_has(&c[0].hot[0], b)) {
+        hb = 1
+    }
+    if (ha != hb) {
+        return ha == 1
+    }
+    return c[0].weight[a] > c[0].weight[b]
+}
+
 fn check_in_register(c: ptr<C>) {
     var p: ptr<P> = c[0].p
     var a: u64 = get(p, c[0].f, 6)
@@ -601,6 +666,11 @@ fn check_in_register(c: ptr<C>) {
         ir_names(c, loop_expects(p, a))
     }
     ir_walk(c, get(p, c[0].f, 5))
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (vs_has(&c[0].hot[0], v) && c[0].vreg[v] == NONE && c[0].valias[v] == 0) {
+            unsupported("@hot : une variable sans registre pour toute la fonction (une erreur pour Python)")
+        }
+    }
 }
 
 fn vindex(c: ptr<C>, name: u64) -> u64 {
@@ -9334,6 +9404,11 @@ fn fold_views(p: ptr<P>, f: u64, body: u64, a64: u64) -> u64 {
         if (d[0].n == 0) {
             return b
         }
+        for (var j: u64 = 0; j < d[0].n; j += 1) {
+            if (is_hot(p, f, d[0].name[j])) {   // une @hot veut son registre : pas une vue
+                d[0].refused[j] = 1
+            }
+        }
         d[0].calls = 0
         if (fd_calls(p, b, 1)) {
             d[0].calls = 1
@@ -14293,6 +14368,32 @@ fn needs_free(c: ptr<C>, v: u64) -> u64 {
 // registre, encore avec les paramètres hors de leurs registres d'arrivée ; la moins coûteuse
 fn allocate_all(c: ptr<C>) {
     allocate(c, 0)
+    if (!vs_empty(&c[0].hot[0])) {             // une @hot en mémoire, un registre à une autre : sans les paramètres
+        var hot_mem: u64 = 0
+        var other: u64 = 0
+        for (var v: u64 = 0; v < c[0].nv; v += 1) {
+            if (vs_has(&c[0].hot[0], v)) {
+                if (c[0].slot[v] != NONE && c[0].vreg[v] == NONE) {
+                    hot_mem = 1
+                }
+            } else if (c[0].vreg[v] != NONE && c[0].vglob[v] == NONE) {
+                other = 1
+            }
+        }
+        if (hot_mem == 1 && other == 1) {
+            allocate(c, 1)
+            var still: u64 = 0
+            for (var v: u64 = 0; v < c[0].nv; v += 1) {
+                if (vs_has(&c[0].hot[0], v) && c[0].slot[v] != NONE && c[0].vreg[v] == NONE) {
+                    still = 1
+                }
+            }
+            if (still == 1) {
+                allocate(c, 0)
+            }
+            return
+        }
+    }
     var most: u64 = 0
     var spilled: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -14367,8 +14468,8 @@ fn allocate(c: ptr<C>, free_params: u64) {
             if (c[0].vaddr[v] == 1) {
                 moved_out = 1                  // &x : copié dans sa case à l'entrée
             }
-            if (free_params == 1 || moved_out == 1) {
-                // un appel écrirait son registre (ou tous copiés à l'entrée) : placé comme une variable
+            if ((free_params == 1 && !vs_has(&c[0].hot[0], v)) || moved_out == 1) {
+                // un appel écrirait son registre (ou tous copiés à l'entrée, sauf @hot) : placé comme une variable
                 c[0].vmoved[v] = 1
                 c[0].vreg[v] = NONE
                 c[0].moves[c[0].nmoves] = v
@@ -14532,6 +14633,29 @@ fn raw_before(c: ptr<C>, raw: ptr<u64>, a: u64, b: u64) -> bool {
     return c[0].weight[a] > c[0].weight[b]
 }
 
+// allocate : les @hot d'abord (puis les plus utilisées, puis l'ordre des déclarations)
+fn hot_recolor(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>, pool: ptr<u64>) {
+    for (var i: u64 = 1; i < n; i += 1) {      // order : les variables dans l'ordre des déclarations
+        var x: u64 = order[i]
+        var j: u64 = i
+        while (j > 0 && order[j - 1] > x) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = x
+    }
+    for (var i: u64 = 1; i < n; i += 1) {
+        var x: u64 = order[i]
+        var j: u64 = i
+        while (j > 0 && hot_before(c, x, order[j - 1])) {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = x
+    }
+    color(c, order, n, kept, holders, pool, NPOOL)
+}
+
 fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>, pool: ptr<u64>) {
     var raw: [u64; 6]                          // allocate : raw passe d'abord (une fonction à instructions écrites)
     vs_zero(&raw[0])
@@ -14556,7 +14680,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
     var eligible: [u64; 384]
     var ne: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
-        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8 * c[0].wscale || vs_has(&raw[0], order[i]))) {
+        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8 * c[0].wscale || vs_has(&raw[0], order[i]) || vs_has(&c[0].hot[0], order[i]))) {
             eligible[ne] = order[i]
             ne += 1
         }
@@ -14572,6 +14696,40 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
         var none: [u64; 6]
         vs_zero(&none[0])
         color(c, &eligible[0], ne, 0, &none[0], &callee[0], 6)
+    }
+    var hot_left: u64 = 0                      // une @hot restée en mémoire : les @hot d'abord
+    for (var i: u64 = 0; i < n; i += 1) {
+        if (vs_has(&c[0].hot[0], order[i]) && c[0].vreg[order[i]] == NONE) {
+            hot_left = 1
+        }
+    }
+    if (hot_left == 1) {                       // puis to_callee : les @hot d'abord, puis celles d'une instruction écrite
+        hot_recolor(c, order, n, kept, holders, pool)
+        ne = 0
+        for (var pass: u64 = 0; pass < 4; pass += 1) {
+            for (var i: u64 = 0; i < n; i += 1) {
+                var v: u64 = order[i]
+                if (c[0].vreg[v] != NONE) {
+                    continue
+                }
+                var key: u64 = 0
+                if (!vs_has(&c[0].hot[0], v)) {
+                    key = 2
+                }
+                if (!vs_has(&raw[0], v)) {
+                    key += 1
+                }
+                if (key == pass && (c[0].calling == 1 || c[0].weight[v] >= 8 * c[0].wscale || vs_has(&raw[0], v) || vs_has(&c[0].hot[0], v))) {
+                    eligible[ne] = v
+                    ne += 1
+                }
+            }
+        }
+        if (ne > 0) {
+            var none2: [u64; 6]
+            vs_zero(&none2[0])
+            color(c, &eligible[0], ne, 0, &none2[0], &callee[0], 6)
+        }
     }
     // une copie d'une variable mise dans un registre callee-saved : ce registre, s'il est libre pour elle
     for (var i: u64 = 0; i < n; i += 1) {
@@ -25377,7 +25535,7 @@ fn plain_attrs(p: ptr<P>, a: u64) -> bool {
     if ((flags & F_SAFE_PTR) != 0) {
         flags = flags - F_SAFE_PTR
     }
-    if (get(p, a, 4) != NIL || flags != 0) {
+    if (flags != 0) {                          // @hot : hot_vars
         return 0
     }
     var more: u64 = get(p, a, 6)                // @align_loops, @same_as (same_as_all) : acceptés
@@ -28408,6 +28566,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].fvec = 0
     c[0].fint = 0
     c[0].vecpass = 0
+    vs_zero(&c[0].hot[0])
     if (!plain_attrs(p, get(p, f, 6)) || !vs_c_only(p, loop_expects(p, get(p, f, 6)))) {
         unsupported("une fonction avec des attributs")   // un @expect de fonction peut changer l'IR (in_register, scaling)
     }
@@ -28588,6 +28747,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         c[0].wscale = c[0].wscale * 64
     }
     usage(c, body, c[0].wscale)
+    hot_vars(c)
     if (m[0].a64 == 1) {
         a_function(c, w, shown)
         return
@@ -29593,7 +29753,7 @@ fn pf_declared_in(p: ptr<P>, f: u64, owner: u64, fd: u64) {
         var nk: u64 = get(p, k, 7)
         var kd: u64 = get(p, k, 0)
         var drop: u64 = 0
-        if (kd == N_VARDECL && get(p, k, 4) == NIL && !pf_pinned(p, k)) {
+        if (kd == N_VARDECL && get(p, k, 4) == NIL && !pf_pinned(p, k) && !is_hot(p, f, get(p, k, 2))) {
             if (pf_count(p, get(p, f, 5), 1, get(p, k, 2)) == 0) {
                 drop = 1
             }
@@ -37777,7 +37937,7 @@ fn a_fallback(c: ptr<C>, spare: u64) {
                 continue
             }
             var i: u64 = nr
-            while (i > 0 && c[0].weight[ranked[i - 1]] < c[0].weight[v]) {
+            while (i > 0 && hot_before(c, v, ranked[i - 1])) {
                 ranked[i] = ranked[i - 1]
                 i -= 1
             }
@@ -38058,11 +38218,11 @@ fn a_assign(c: ptr<C>, spare: u64) {
     } else {
         failed = a_color(c, order[0..c[0].nv])
     }
-    if (failed != 0) {                         // les plus utilisées d'abord
+    if (failed != 0) {                         // @hot, puis les plus utilisées d'abord
         for (var i: u64 = 1; i < c[0].nv; i += 1) {
             var x: u64 = order[i]
             var j: u64 = i
-            while (j > 0 && c[0].weight[order[j - 1]] < c[0].weight[x]) {
+            while (j > 0 && hot_before(c, x, order[j - 1])) {
                 order[j] = order[j - 1]
                 j -= 1
             }
