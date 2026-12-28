@@ -3457,7 +3457,10 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
         if (rd_compare(p, decls[0], get(p, more, 3), &cv[0])) {
             return rd_count(p, decls, r, a64, &cv[0])   // comptime._int_count
         }
-        return rd_narrow(p, decls, r)          // _narrow_count ; _count (flottants) : pas encore
+        if (a64 == 1 && rd_fcompare(p, decls[0], get(p, more, 3), &cv[0])) {
+            return rd_count(p, decls, r, a64, &cv[0])   // comptime._count, NEON
+        }
+        return rd_narrow(p, decls, r)          // _narrow_count ; _count x86 (vcmpps) : pas encore
     }
     if (!word_is(rk, "sum")) {
         return NONE                            // max, min
@@ -4413,6 +4416,64 @@ fn rd_narrow(p: ptr<P>, decls: ptr<u64>, r: u64) -> u64 {
     return out
 }
 
+// f32 / f64 : l'élément d'un tableau de flottants, NONE sinon
+fn rd_felement(p: ptr<P>, decls: u64, e: u64) -> u64 {
+    if (get(p, e, 0) != N_INDEX || get(p, e, 3) != NONE) {
+        return NONE
+    }
+    var el: u64 = ptr_elem(p, rd_kind(p, decls, get(p, e, 2)))
+    if (el == NONE) {
+        return NONE
+    }
+    var et: slice<u8> = text_of(p, el)
+    if (word_is(et, "f32") || word_is(et, "f64")) {
+        return el
+    }
+    return NONE
+}
+
+// comptime._count d'une comparaison de flottants : a[i] > b[i], a[i] > lim, 2.0 < a[i] (des
+// tableaux d'un seul type f32 / f64, lim de ce type) ; cv comme rd_compare, les côtés tels quels
+fn rd_fcompare(p: ptr<P>, decls: u64, e: u64, cv: ptr<u64>) -> bool {
+    if (get(p, e, 0) != N_BINOP) {
+        return 0
+    }
+    var ot: slice<u8> = text_of(p, get(p, e, 2))
+    if (!(word_is(ot, ">") || word_is(ot, "<") || word_is(ot, ">=") || word_is(ot, "<=") || word_is(ot, "==") || word_is(ot, "!="))) {
+        return 0
+    }
+    var el: u64 = NONE
+    for (var sd: u64 = 0; sd < 2; sd += 1) {
+        var fe: u64 = rd_felement(p, decls, get(p, e, 4 + sd))
+        if (fe != NONE) {
+            if (el != NONE && !same_text(p, el, fe)) {
+                return 0
+            }
+            el = fe
+        }
+    }
+    if (el == NONE) {
+        return 0
+    }
+    for (var sd: u64 = 0; sd < 2; sd += 1) {
+        var side: u64 = get(p, e, 4 + sd)
+        var kd: u64 = get(p, side, 0)
+        if (kd == N_NAME) {
+            var nk: u64 = rd_kind(p, decls, get(p, side, 2))
+            if (nk == NONE || !same_text(p, nk, el)) {
+                return 0
+            }
+        } else if (kd != N_FLOAT && kd != N_IMM && rd_felement(p, decls, side) == NONE) {
+            return 0
+        }
+    }
+    cv[0] = el
+    cv[1] = get(p, e, 4)
+    cv[2] = get(p, e, 2)
+    cv[3] = get(p, e, 5)
+    return 1
+}
+
 // u64 i64 u32 i32 : les éléments de INT_COUNT
 fn rd_count_kind(p: ptr<P>, k: u64) -> bool {
     if (k == NONE) {
@@ -4475,6 +4536,15 @@ fn rd_compare(p: ptr<P>, decls: u64, e: u64, cv: ptr<u64>) -> bool {
     return 0
 }
 
+// un littéral flottant d'une déclaration écrite par comptime, après comptime._literals chez Python :
+// gardé tel quel (var k.0ys: f64 = 0.0, pas 0) ; le champ 3 de N_FLOAT le note
+fn rd_kept(p: ptr<P>, e: u64) -> u64 {
+    if (e != NONE && get(p, e, 0) == N_FLOAT) {
+        set(p, e, 3, 1)
+    }
+    return e
+}
+
 // une copie d'un côté d'une comparaison décalée de k (rd_shift), NONE si _shift ne la traverse pas
 fn rd_cside(p: ptr<P>, e: u64, v: u64, k: u64) -> u64 {
     var n: u64 = rd_shift(p, e, v, k)
@@ -4516,6 +4586,20 @@ fn rd_count(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64, cv: ptr<u64>) -> u64 {
     if (word_is(kt, "i64") || word_is(kt, "i32")) {
         sgn = 1
     }
+    var flt: u64 = 0                           // des flottants (_count, NEON seulement ici)
+    if (word_is(kt, "f32") || word_is(kt, "f64")) {
+        flt = 1
+        if (word_is(kt, "f32")) {
+            narrow = 1
+        }
+        if (a64 == 0) {
+            return NONE                        // vcmpps, vmovmskps : pas encore
+        }
+    }
+    var xread: u64 = 0                         // la gauche lit un tableau (toujours pour les entiers)
+    if (get(p, elem, 0) == N_INDEX) {
+        xread = 1
+    }
     var unroll: u64 = 1
     var tail: u64 = 1
     var op: u64 = get(p, more, 2)
@@ -4533,8 +4617,13 @@ fn rd_count(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64, cv: ptr<u64>) -> u64 {
             } else {
                 return NONE
             }
+        } else if (flt == 1 && word_is(on, "via") && get(p, ov, 0) == N_NAME) {
+            var vv: slice<u8> = text_of(p, get(p, ov, 2))
+            if (!(word_is(vv, "lanes") || word_is(vv, "popcnt"))) {
+                return NONE                    // une erreur pour comptime
+            }                                  // NEON : les mêmes compteurs (pas de movmskps)
         } else {
-            return NONE                        // via, une erreur
+            return NONE                        // via d'un count entier : une erreur
         }
         op = get(p, op, 7)
     }
@@ -4567,6 +4656,12 @@ fn rd_count(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64, cv: ptr<u64>) -> u64 {
     }
     put_number(p, lanes)
     var vtype: u64 = since(p, vm)
+    var xtype: u64 = vtype                     // les éléments : f32x4 / f64x2 pour des flottants
+    if (flt == 1 && narrow == 1) {
+        xtype = word_ref(p, "f32x4")
+    } else if (flt == 1) {
+        xtype = word_ref(p, "f64x2")
+    }
     var stype: u64 = u64k
     if (narrow == 1) {
         stype = word_ref(p, "u32")
@@ -4645,17 +4740,33 @@ fn rd_count(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64, cv: ptr<u64>) -> u64 {
         x = rd_sub(p, target, "0x")
         y = rd_sub(p, target, "0y")
         out = append(p, out, node(p, N_VARDECL, ln, mk, vtype, NIL, 0, 0))
-        out = append(p, out, node(p, N_VARDECL, ln, x, vtype, NIL, 0, 0))
+        if (xread == 1) {
+            out = append(p, out, node(p, N_VARDECL, ln, x, xtype, NIL, 0, 0))
+        } else {
+            var xs: u64 = rd_sub(p, target, "0xs")
+            out = append(p, out, node(p, N_VARDECL, ln, xs, kind, rd_kept(p, rd_cside(p, elem, var_name, 0)), 0, 0))
+            var sx2: u64 = node(p, N_BUILTIN, 0, word_ref(p, "splat"), 0, rd_name(p, xs), 0, 0)
+            out = append(p, out, node(p, N_VARDECL, ln, x, xtype, sx2, 0, 0))
+            rd_decl(p, decls, xs, kind)
+        }
         if (oread == 1) {
-            out = append(p, out, node(p, N_VARDECL, ln, y, vtype, NIL, 0, 0))
+            out = append(p, out, node(p, N_VARDECL, ln, y, xtype, NIL, 0, 0))
         } else {
             var ys: u64 = rd_sub(p, target, "0ys")
-            out = append(p, out, node(p, N_VARDECL, ln, ys, kind, rd_cside(p, other, var_name, 0), 0, 0))
+            out = append(p, out, node(p, N_VARDECL, ln, ys, kind, rd_kept(p, rd_cside(p, other, var_name, 0)), 0, 0))
             var sy2: u64 = node(p, N_BUILTIN, 0, word_ref(p, "splat"), 0, rd_name(p, ys), 0, 0)
-            out = append(p, out, node(p, N_VARDECL, ln, y, vtype, sy2, 0, 0))
+            out = append(p, out, node(p, N_VARDECL, ln, y, xtype, sy2, 0, 0))
             rd_decl(p, decls, ys, kind)
         }
-        if (word_is(ot, "==") || word_is(ot, "!=")) {
+        if (flt == 1) {
+            if (word_is(ot, "==") || word_is(ot, "!=")) {
+                cmpn = "fcmeq"
+            } else if (word_is(ot, ">") || word_is(ot, "<")) {
+                cmpn = "fcmgt"
+            } else {
+                cmpn = "fcmge"
+            }
+        } else if (word_is(ot, "==") || word_is(ot, "!=")) {
             cmpn = "cmeq"
         } else if (word_is(ot, ">") || word_is(ot, "<")) {
             cmpn = "cmhi"
@@ -4672,8 +4783,8 @@ fn rd_count(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64, cv: ptr<u64>) -> u64 {
             swap = 1
         }
     }
-    rd_decl(p, decls, x, vtype)
-    rd_decl(p, decls, y, vtype)
+    rd_decl(p, decls, x, xtype)
+    rd_decl(p, decls, y, xtype)
     rd_decl(p, decls, mk, vtype)
     for (var k: u64 = 0; k < unroll; k += 1) {
         var vk: u64 = mark(p)
@@ -4686,11 +4797,13 @@ fn rd_count(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64, cv: ptr<u64>) -> u64 {
     }
     var lbody: u64 = NIL
     for (var k: u64 = 0; k < unroll; k += 1) {
-        var ck: u64 = rd_cside(p, elem, var_name, k * lanes)
-        if (ck == NONE) {
-            return NONE
+        if (xread == 1) {
+            var ck: u64 = rd_cside(p, elem, var_name, k * lanes)
+            if (ck == NONE) {
+                return NONE
+            }
+            lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, x), ck, 0))
         }
-        lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, x), ck, 0))
         if (flip == 1) {
             lbody = append(p, lbody, rd_instr(p, ln, "vpxor", x, x, bk))
         }
@@ -26648,7 +26761,7 @@ fn ls_expr(p: ptr<P>, ls: ptr<LS>, e: u64, chain: u64) {
                     zv = get(p, k, 5)
                 }
             }
-            if (zv != NIL && zv != NONE && get(p, zv, 0) == N_FLOAT) {
+            if (zv != NIL && zv != NONE && get(p, zv, 0) == N_FLOAT && get(p, zv, 3) == 0) {
                 var zt: slice<u8> = text_of(p, get(p, zv, 2))
                 if (word_is(zt, "0.0")) {
                     set(p, zv, 0, N_IMM)
