@@ -346,10 +346,10 @@ def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], ta
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
     runner = x86_ir
-    path = tmp_path / "f32.cl"  # a while under @vectorize (a vector of elements per test: not yet)
+    path = tmp_path / "f32.cl"  # a vector passed as a call argument (in its xmm / ymm: not yet)
     path.write_text(
-        "fn find(a: ptr<f32>, n: u64, x: f32) -> u64 {\n    var i: u64 = 0\n    @vectorize\n"
-        "    while (i < n && a[i] <= x) {\n        i += 1\n    }\n    return i\n}\n"
+        "fn keep(a: f32x8, p: ptr<f32>) {\n    p[0] = a\n}\n\n"
+        "fn use(p: ptr<f32>) {\n    var v: f32x8 = p[0]\n    keep(v, p)\n}\n"
     )
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3

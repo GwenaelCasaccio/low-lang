@@ -271,6 +271,7 @@ struct C {
     fret: u64               // 32, 64 : elle rend un f32, un f64 (xmm0)
     fidx: u64               // 1 : index_mem accepte un élément flottant
     fkind: u64              // le type flottant de l'instruction en cours (exprs.Lowerer.type)
+    fvec: u64               // sa largeur de vecteur (128, 256), 0 pour un scalaire
     vecpass: u64            // 1 : color place la classe vecteur
     vkind: [u64; 384]        // leur type (texte)
     valias: [u64; 384]       // var i: rax, p: rdi : son registre (x86_reg) | 1 << 24, 0 pour une variable typée
@@ -696,9 +697,9 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
         c[0].floats = 1                        // un f32, un f64 : un registre xmm
     } else if (fb != 0) {
         fb = fb                                // aarch64 : un f32, un f64 dans un registre v (s, d)
-    } else if (c[0].m[0].a64 == 1 && param == 0 && a64_is_vec(p, kind)) {
+    } else if (c[0].m[0].a64 == 1 && a64_is_vec(p, kind)) {
         fb = 128                               // u8x16, i32x4 : un registre v entier (lu, écrit seulement)
-    } else if (vb != 0 && c[0].m[0].a64 == 0 && param == 0) {
+    } else if (vb != 0 && c[0].m[0].a64 == 0) {   // un paramètre vecteur : son xmm / ymm (System V)
         c[0].floats = 1                        // f32x8, f32x4 : un registre ymm, xmm (lu, écrit seulement)
         fb = vb
         if (vb == 256) {
@@ -3618,14 +3619,486 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
     return out
 }
 
-fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64) -> u64 {
+// --- @vectorize while : une recherche, un vecteur d'éléments par test (comptime.vectorized_while,
+// vectorized_neon ; unroll = 1) ; vz : 0 i, 1 base, 2 other (NONE : une clé diffusée), 3 voies,
+// 4 type d'élément, 5 op (0 ==, 1 !=, 2 <, 3 <=, 4 >, 5 >=), 6 aarch64, 7 flottant, 8 ligne, 9 borne
+
+fn vw_name(p: ptr<P>, i: u64, sfx: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, i)
+    put_byte(p, '.')
+    put_str(p, sfx)
+    return since(p, m)
+}
+
+fn vw_var(p: ptr<P>, i: u64, sfx: slice<u8>) -> u64 {
+    var x: u64 = vw_name(p, i, sfx)
+    return rd_name(p, x)
+}
+
+fn vw_instr(p: ptr<P>, ln: u64, mn: slice<u8>, a: u64, b: u64, c3: u64, d: u64) -> u64 {
+    var ops: u64 = a
+    if (b != NONE) {
+        ops = append(p, ops, b)
+    }
+    if (c3 != NONE) {
+        ops = append(p, ops, c3)
+    }
+    if (d != NONE) {
+        ops = append(p, ops, d)
+    }
+    return node(p, N_INSTR, ln, word_ref(p, mn), 0, ops, 0, 0)
+}
+
+fn vw_assign(p: ptr<P>, ln: u64, target: u64, op: slice<u8>, v: u64) -> u64 {
+    return node(p, N_ASSIGN, ln, word_ref(p, op), 0, target, v, 0)
+}
+
+fn vw_load(p: ptr<P>, ln: u64, i: u64, to: u64, base: u64) -> u64 {
+    var at: u64 = node(p, N_INDEX, 0, base, NONE, rd_name(p, i), 0, 0)
+    return vw_assign(p, ln, to, "", at)
+}
+
+// la comparaison d'un vecteur mk avec la clé kk, les voies de sortie (ou celles qui continuent : mvn
+// ensuite, dans vw_end) : vcmpps / vpcmpeq ; cmeq, fcmgt...
+fn vw_cmp(p: ptr<P>, vz: ptr<u64>, mk: u64, kk: u64, lanes: u64) -> u64 {
+    var ln: u64 = vz[8]
+    var et: slice<u8> = text_of(p, vz[4])
+    var op: u64 = vz[5]
+    if (vz[6] == 0 && vz[7] == 1) {
+        var cm: slice<u8> = "vcmppd"
+        if (word_is(et, "f32")) {
+            cm = "vcmpps"
+        }
+        var preds: [u64; 6]
+        preds[0] = 4                           // EXIT_PREDICATE : les voies où la recherche s'arrête
+        preds[1] = 0
+        preds[2] = 5
+        preds[3] = 6
+        preds[4] = 10
+        preds[5] = 9
+        return vw_instr(p, ln, cm, rd_name(p, mk), rd_name(p, mk), rd_name(p, kk), imm(p, preds[op]))
+    }
+    if (vz[6] == 0) {
+        var ce: slice<u8> = "vpcmpeqb"
+        if (lanes == 8) {
+            ce = "vpcmpeqd"
+        } else if (lanes == 4) {
+            ce = "vpcmpeqq"
+        }
+        return vw_instr(p, ln, ce, rd_name(p, mk), rd_name(p, mk), rd_name(p, kk), NONE)
+    }
+    if (op >= 2) {                             // NEON_CONTINUE : les voies qui continuent
+        var nm: slice<u8> = "fcmge"
+        if (op == 2 || op == 4) {
+            nm = "fcmgt"
+        }
+        if (op <= 3) {
+            return vw_instr(p, ln, nm, rd_name(p, mk), rd_name(p, kk), rd_name(p, mk), NONE)
+        }
+        return vw_instr(p, ln, nm, rd_name(p, mk), rd_name(p, mk), rd_name(p, kk), NONE)
+    }
+    var em: slice<u8> = "cmeq"
+    if (vz[7] == 1) {
+        em = "fcmeq"
+    }
+    return vw_instr(p, ln, em, rd_name(p, mk), rd_name(p, mk), rd_name(p, kk), NONE)
+}
+
+// les voies marquées continuent (== sur des entiers ; aarch64 : aussi < <= > >=) : à inverser
+fn vw_turn(vz: ptr<u64>) -> bool {
+    if (vz[6] == 1) {
+        return vz[5] != 1
+    }
+    return vz[7] == 0 && vz[5] == 0
+}
+
+// le masque de mk dans i.b : vmovmskps (et xor de toutes les voies) ; [mvn], shrn, fmov
+fn vw_end(p: ptr<P>, vz: ptr<u64>, mk: u64, lanes: u64) -> u64 {
+    var ln: u64 = vz[8]
+    var et: slice<u8> = text_of(p, vz[4])
+    var bn: u64 = vw_name(p, vz[0], "b")
+    if (vz[6] == 0) {
+        var mv: slice<u8> = "vpmovmskb"
+        if (word_is(et, "f32") || lanes == 8) {
+            mv = "vmovmskps"
+        } else if (word_is(et, "f64") || lanes == 4) {
+            mv = "vmovmskpd"
+        }
+        var out: u64 = vw_instr(p, ln, mv, rd_name(p, bn), rd_name(p, mk), NONE, NONE)
+        if (vw_turn(vz)) {                     // vpcmpeq marque les voies égales : sortie sur les autres
+            out = append(p, out, vw_assign(p, ln, rd_name(p, bn), "^", imm(p, (1 << lanes) - 1)))
+        }
+        return out
+    }
+    var out2: u64 = NIL
+    if (vw_turn(vz)) {
+        out2 = vw_instr(p, ln, "mvn", rd_name(p, mk), rd_name(p, mk), NONE, NONE)
+    }
+    var sh: u64 = 4
+    if (lanes == 4) {
+        sh = 16
+    } else if (lanes == 2) {
+        sh = 32
+    }
+    out2 = append(p, out2, vw_instr(p, ln, "shrn", rd_name(p, mk), rd_name(p, mk), imm(p, sh), NONE))
+    out2 = append(p, out2, vw_instr(p, ln, "fmov", rd_name(p, bn), rd_name(p, mk), NONE, NONE))
+    return out2
+}
+
+// le test d'un vecteur : i.m = a[i] ; la comparaison ; le masque dans i.b ; i += voies (half : les
+// 16 octets de _half_vector, i.hm, i.hk)
+fn vw_body(p: ptr<P>, vz: ptr<u64>, half: u64) -> u64 {
+    var i: u64 = vz[0]
+    var ln: u64 = vz[8]
+    var lanes: u64 = vz[3]
+    var ms: slice<u8> = "m"
+    var ks: slice<u8> = "k"
+    if (half == 1) {
+        lanes = 16
+        ms = "hm"
+        ks = "hk"
+    }
+    var mk: u64 = vw_name(p, i, ms)
+    var kk: u64 = vw_name(p, i, ks)
+    var out: u64 = vw_load(p, ln, i, rd_name(p, mk), vz[1])
+    if (vz[2] != NONE) {
+        out = append(p, out, vw_load(p, ln, i, rd_name(p, kk), vz[2]))
+    }
+    out = append(p, out, vw_cmp(p, vz, mk, kk, lanes))
+    out = append(p, out, vw_end(p, vz, mk, lanes))
+    out = append(p, out, vw_assign(p, ln, rd_name(p, i), "+", imm(p, lanes)))
+    return out
+}
+
+// _wide : unroll = U, U vecteurs comparés par test, leurs masques fusionnés dans i.m (and des voies
+// qui continuent, or des voies de sortie), un test ; arrêté : retour au début des U (vz[10] : U)
+fn vw_wide(p: ptr<P>, vz: ptr<u64>, vt: u64, w: u64) -> u64 {
+    var i: u64 = vz[0]
+    var ln: u64 = vz[8]
+    var lanes: u64 = vz[3]
+    var unroll: u64 = vz[10]
+    var step: u64 = lanes * unroll
+    var mk0: u64 = vw_name(p, i, "m")
+    var kk: u64 = vw_name(p, i, "k")
+    var merge: slice<u8> = "vpor"
+    if (vz[6] == 1) {
+        merge = "orr"
+    }
+    if (vw_turn(vz)) {
+        merge = "vpand"
+        if (vz[6] == 1) {
+            merge = "and"
+        }
+    }
+    var decls: u64 = NIL
+    var body: u64 = NIL
+    for (var v: u64 = 0; v < unroll; v += 1) {
+        var mk: u64 = mk0
+        var at: u64 = rd_name(p, i)
+        if (v > 0) {
+            var mm: u64 = mark(p)
+            put_ref(p, i)
+            put_str(p, ".m")
+            put_number(p, v)
+            mk = since(p, mm)
+            decls = append(p, decls, node(p, N_VARDECL, ln, mk, vt, NIL, 0, 0))
+            at = node(p, N_BINOP, 0, word_ref(p, "+"), 0, rd_name(p, i), imm(p, v * lanes), 0)
+        }
+        body = append(p, body, vw_assign(p, ln, rd_name(p, mk), "", node(p, N_INDEX, 0, vz[1], NONE, at, 0, 0)))
+        if (vz[2] != NONE) {
+            body = append(p, body, vw_assign(p, ln, rd_name(p, kk), "", node(p, N_INDEX, 0, vz[2], NONE, clone(p, at), 0, 0)))
+        }
+        body = append(p, body, vw_cmp(p, vz, mk, kk, lanes))
+        if (v > 0) {
+            body = append(p, body, vw_instr(p, ln, merge, rd_name(p, mk0), rd_name(p, mk0), rd_name(p, mk), NONE))
+        }
+    }
+    body = append(p, body, vw_end(p, vz, mk0, lanes))
+    body = append(p, body, vw_assign(p, ln, rd_name(p, i), "+", imm(p, step)))
+    var bn: u64 = vw_name(p, i, "b")
+    var gc: u64 = cond(p, rd_name(p, bn), "==", imm(p, 0), ln)
+    var go_on: u64 = node(p, N_BOOLOP, 0, word_ref(p, "&&"), 0, gc, vw_fits(p, vz, step), 0)
+    var rm: u64 = mark(p)
+    put_str(p, "@vectorize, ")
+    put_number(p, unroll)
+    put_str(p, " × ")
+    put_number(p, lanes)
+    put_str(p, " par test")
+    var role: u64 = since(p, rm)
+    var loop: u64 = node(p, N_LOOP, ln, role, step << 8, go_on, body, NIL)
+    move_expects(p, w, loop)
+    var back: u64 = vw_assign(p, ln, rd_name(p, i), "-", imm(p, step))
+    back = append(p, back, vw_assign(p, ln, rd_name(p, bn), "", imm(p, 0)))
+    set(p, loop, 7, node(p, N_IF, ln, 0, 0, cond(p, rd_name(p, bn), "!=", imm(p, 0), ln), back, NIL))
+    return append(p, decls, node(p, N_IF, ln, 0, 0, vw_fits(p, vz, step), loop, NIL))
+}
+
+// i + voies <= n
+fn vw_fits(p: ptr<P>, vz: ptr<u64>, lanes: u64) -> u64 {
+    var sum: u64 = node(p, N_BINOP, 0, word_ref(p, "+"), 0, rd_name(p, vz[0]), imm(p, lanes), 0)
+    return cond(p, sum, "<=", clone(p, vz[9]), vz[8])
+}
+
+// _last_vector : rien trouvé, la fin par un vecteur de plus, celui qui finit à n
+fn vw_last(p: ptr<P>, vz: ptr<u64>, half: u64) -> u64 {
+    var ln: u64 = vz[8]
+    var lanes: u64 = vz[3]
+    if (half == 1) {
+        lanes = 16
+    }
+    var c1: u64 = cond(p, vw_var(p, vz[0], "b"), "==", imm(p, 0), ln)
+    var c2: u64 = cond(p, rd_name(p, vz[0]), "<", clone(p, vz[9]), ln)
+    var left: u64 = node(p, N_BOOLOP, 0, word_ref(p, "&&"), 0, c1, c2, 0)
+    var back: u64 = vw_assign(p, ln, rd_name(p, vz[0]), "", clone(p, vz[9]))
+    back = append(p, back, vw_assign(p, ln, rd_name(p, vz[0]), "-", imm(p, lanes)))
+    back = append(p, back, vw_body(p, vz, half))
+    return node(p, N_IF, ln, 0, 0, left, back, NIL)
+}
+
+// trouvé : la voie, depuis le début du vecteur (tzcnt ; rbit, clz, >> sur aarch64)
+fn vw_found(p: ptr<P>, vz: ptr<u64>, half: u64) -> u64 {
+    var ln: u64 = vz[8]
+    var i: u64 = vz[0]
+    var lanes: u64 = vz[3]
+    if (half == 1) {
+        lanes = 16
+    }
+    var out: u64 = NIL
+    if (vz[6] == 0) {
+        out = vw_instr(p, ln, "tzcnt", vw_var(p, i, "b"), vw_var(p, i, "b"), NONE, NONE)
+    } else {
+        out = vw_instr(p, ln, "rbit", vw_var(p, i, "b"), vw_var(p, i, "b"), NONE, NONE)
+        out = append(p, out, vw_instr(p, ln, "clz", vw_var(p, i, "b"), vw_var(p, i, "b"), NONE, NONE))
+        var sh: u64 = 2
+        if (lanes == 4) {
+            sh = 4
+        } else if (lanes == 2) {
+            sh = 5
+        }
+        out = append(p, out, vw_assign(p, ln, vw_var(p, i, "b"), ">>", imm(p, sh)))
+    }
+    out = append(p, out, vw_assign(p, ln, rd_name(p, i), "-", imm(p, lanes)))
+    out = append(p, out, vw_assign(p, ln, rd_name(p, i), "+", vw_var(p, i, "b")))
+    if (half == 1) {
+        out = append(p, out, vw_assign(p, ln, vw_var(p, i, "b"), "", imm(p, 0)))
+    }
+    return out
+}
+
+fn vw_splat(p: ptr<P>, vz: ptr<u64>, key: u64) -> u64 {
+    if (vz[2] != NONE) {
+        return NIL
+    }
+    return node(p, N_BUILTIN, 0, word_ref(p, "splat"), 0, clone(p, key), 0, 0)
+}
+
+// le while w déplié pour la cible, ou NONE (laissé : refusé s'il est atteint ; une erreur pour comptime)
+fn vw_expand(p: ptr<P>, decls: ptr<u64>, w: u64, a64: u64) -> u64 {
+    var ln: u64 = get(p, w, 1)
+    var wc: u64 = get(p, w, 4)
+    var body: u64 = get(p, w, 5)
+    if (get(p, w, 3) < 1 || !is_kind(p, wc, N_BOOLOP) || !op_is(p, wc, "&&")) {
+        return NONE
+    }
+    var c1: u64 = get(p, wc, 4)
+    var c2: u64 = get(p, wc, 5)
+    if (!is_kind(p, c1, N_COND) || !op_is(p, c1, "<") || !is_kind(p, get(p, c1, 4), N_NAME) || !is_kind(p, c2, N_COND)) {
+        return NONE
+    }
+    var i: u64 = get(p, get(p, c1, 4), 2)
+    var ax: u64 = get(p, c2, 4)
+    if (!is_kind(p, ax, N_INDEX) || get(p, ax, 3) != NONE || !is_kind(p, get(p, ax, 4), N_NAME) || !same_text(p, get(p, get(p, ax, 4), 2), i)) {
+        return NONE
+    }
+    if (body == NIL || get(p, body, 7) != NIL || !is_kind(p, body, N_ASSIGN) || !op_is(p, body, "+")) {
+        return NONE
+    }
+    var bt: u64 = get(p, body, 4)
+    var bv: u64 = get(p, body, 5)
+    if (!is_kind(p, bt, N_NAME) || !same_text(p, get(p, bt, 2), i) || !is_kind(p, bv, N_IMM) || get(p, bv, 2) != 1 || get(p, bv, 3) != 0) {
+        return NONE
+    }
+    var ik: u64 = rd_kind(p, decls[0], i)
+    if (ik == NONE) {
+        return NONE
+    }
+    var ikt: slice<u8> = text_of(p, ik)
+    if (!word_is(ikt, "u64") && !word_is(ikt, "i64")) {
+        return NONE
+    }
+    var bk: u64 = rd_kind(p, decls[0], get(p, ax, 2))
+    if (bk == NONE) {
+        return NONE
+    }
+    var bkt: slice<u8> = text_of(p, bk)
+    if (bkt.len < 6 || !word_is(bkt[0..4], "ptr<") || bkt[bkt.len - 1] != '>') {
+        return NONE
+    }
+    var et: slice<u8> = bkt[4..bkt.len - 1]
+    var ot: slice<u8> = text_of(p, get(p, c2, 2))
+    var opc: u64 = NONE
+    var ops: slice<u8> = "==!=< <=> >="
+    for (var k: u64 = 0; k < 6; k += 1) {
+        var o2: slice<u8> = ops[2 * k..2 * k + 2]
+        if (o2[1] == ' ') {
+            o2 = o2[0..1]
+        }
+        if (word_is(ot, o2)) {
+            opc = k
+        }
+    }
+    if (opc == NONE) {
+        return NONE
+    }
+    var flt: u64 = 0
+    var lanes: u64 = 0
+    var vtype: slice<u8> = ""
+    if (word_is(et, "f32") || word_is(et, "f64")) {
+        flt = 1
+        lanes = 8
+        vtype = "f32x8"
+        if (word_is(et, "f64")) {
+            lanes = 4
+            vtype = "f64x4"
+        }
+    } else if (opc >= 2) {
+        return NONE
+    } else if (word_is(et, "i32") || word_is(et, "u32")) {
+        lanes = 8
+        vtype = "i32x8"
+    } else if (word_is(et, "i64") || word_is(et, "u64")) {
+        lanes = 4
+        vtype = "i64x4"
+    } else if (word_is(et, "u8") || word_is(et, "i8")) {
+        lanes = 32
+        vtype = "u8x32"
+    } else {
+        return NONE
+    }
+    var key: u64 = get(p, c2, 5)
+    var other: u64 = NONE
+    if (is_kind(p, key, N_INDEX) && get(p, key, 3) == NONE && is_kind(p, get(p, key, 4), N_NAME) && same_text(p, get(p, get(p, key, 4), 2), i)) {
+        var okd: u64 = rd_kind(p, decls[0], get(p, key, 2))
+        if (okd == NONE) {
+            return NONE
+        }
+        var okt: slice<u8> = text_of(p, okd)
+        if (okt.len != bkt.len || !word_is(okt, bkt)) {
+            return NONE                        // pas les éléments de base : une erreur pour comptime
+        }
+        other = get(p, key, 2)
+    }
+    if (a64 == 1) {                            // vectorized_neon : 128 bits
+        if (word_is(et, "f32")) {
+            lanes = 4
+            vtype = "f32x4"
+        } else if (word_is(et, "f64")) {
+            lanes = 2
+            vtype = "f64x2"
+        } else if (word_is(et, "u8") || word_is(et, "i8")) {
+            lanes = 16
+            vtype = "u8x16"
+        } else if (word_is(et, "i64") || word_is(et, "u64")) {
+            lanes = 2
+            vtype = "i64x2"
+        } else {
+            lanes = 4
+            vtype = "i32x4"
+        }
+    }
+    var out: u64 = node(p, N_MODE, ln, word_ref(p, "OverflowMode"), word_ref(p, "wrap"), 0, 0, 0)
+    if (other == NONE && is_kind(p, key, N_IMM) && flt == 0) {   // s[i] == 32 : la constante dans une variable
+        var ck: slice<u8> = "u64"
+        if (lanes == 32 || lanes == 16) {
+            ck = "u8"
+        } else if (lanes == 8 || (lanes == 4 && a64 == 1)) {
+            ck = "u32"
+        }
+        out = append(p, out, node(p, N_VARDECL, ln, vw_name(p, i, "c"), word_ref(p, ck), clone(p, key), 0, 0))
+        key = vw_var(p, i, "c")
+    }
+    if (other == NONE && is_kind(p, key, N_IMM) && flt == 1) {   // a[i] != 0 sur des flottants : 0.0
+        if (get(p, key, 2) >= 1000000000000000) {
+            return NONE
+        }
+        var fm: u64 = mark(p)
+        if (get(p, key, 3) != 0) {
+            put_byte(p, '-')
+        }
+        put_number(p, get(p, key, 2))
+        put_str(p, ".0")
+        key = node(p, N_FLOAT, 0, since(p, fm), 0, 0, 0, 0)
+    }
+    var vz: [u64; 12]
+    vz[10] = get(p, w, 3)
+    vz[0] = i
+    vz[1] = get(p, ax, 2)
+    vz[2] = other
+    vz[3] = lanes
+    vz[4] = word_ref(p, et)
+    vz[5] = opc
+    vz[6] = a64
+    vz[7] = flt
+    vz[8] = ln
+    vz[9] = get(p, c1, 5)
+    var vt: u64 = word_ref(p, vtype)
+    out = append(p, out, node(p, N_VARDECL, ln, vw_name(p, i, "k"), vt, vw_splat(p, &vz[0], key), 0, 0))
+    out = append(p, out, node(p, N_VARDECL, ln, vw_name(p, i, "m"), vt, NIL, 0, 0))
+    var bkind: slice<u8> = "u64"
+    if (lanes == 32) {
+        bkind = "u32"                          // 32 bits : xor edx, -1
+    }
+    out = append(p, out, node(p, N_VARDECL, ln, vw_name(p, i, "b"), word_ref(p, bkind), imm(p, 0), 0, 0))
+    var b1: u64 = vw_var(p, i, "b")
+    var gc: u64 = cond(p, b1, "==", imm(p, 0), ln)
+    var go_on: u64 = node(p, N_BOOLOP, 0, word_ref(p, "&&"), 0, gc, vw_fits(p, &vz[0], lanes), 0)
+    var rm: u64 = mark(p)
+    put_str(p, "@vectorize, ")
+    put_number(p, lanes)
+    put_byte(p, ' ')
+    put_str(p, et)
+    put_str(p, " par test")
+    var role: u64 = since(p, rm)
+    var main: u64 = node(p, N_LOOP, ln, role, lanes << 8, go_on, vw_body(p, &vz[0], 0), NIL)
+    if (vz[10] == 1) {
+        move_expects(p, w, main)
+        set(p, main, 7, vw_last(p, &vz[0], 0))
+    } else {                                   // _wide, puis un vecteur par test, puis le dernier
+        var mi: u64 = node(p, N_IF, ln, 0, 0, vw_fits(p, &vz[0], lanes), main, NIL)
+        set(p, mi, 7, vw_last(p, &vz[0], 0))
+        main = append(p, vw_wide(p, &vz[0], vt, w), mi)
+    }
+    var short: u64 = NIL
+    if (lanes == 32) {                         // _half_vector : 16 à 31 octets, un xmm
+        var hk: u64 = node(p, N_VARDECL, ln, vw_name(p, i, "hk"), word_ref(p, "u8x16"), vw_splat(p, &vz[0], key), 0, 0)
+        hk = append(p, hk, node(p, N_VARDECL, ln, vw_name(p, i, "hm"), word_ref(p, "u8x16"), NIL, 0, 0))
+        hk = append(p, hk, vw_body(p, &vz[0], 1))
+        hk = append(p, hk, vw_last(p, &vz[0], 1))
+        var hb: u64 = vw_var(p, i, "b")
+        hk = append(p, hk, node(p, N_IF, ln, 0, 0, cond(p, hb, "!=", imm(p, 0), ln), vw_found(p, &vz[0], 1), NIL))
+        short = node(p, N_IF, ln, 0, 0, vw_fits(p, &vz[0], 16), hk, NIL)
+    }
+    out = append(p, out, node(p, N_IF, ln, 0, 0, vw_fits(p, &vz[0], lanes), main, short))
+    var fb: u64 = vw_var(p, i, "b")
+    out = append(p, out, node(p, N_IF, ln, 0, 0, cond(p, fb, "!=", imm(p, 0), ln), vw_found(p, &vz[0], 0), NIL))
+    var rest: u64 = node(p, N_LOOP, ln, word_ref(p, "@vectorize, reste"), 1 << 8, wc, body, NIL)
+    out = append(p, out, node(p, N_IF, ln, 0, 0, clone(p, wc), rest, NIL))
+    out = append(p, out, node(p, N_MODE, ln, word_ref(p, "OverflowMode"), word_ref(p, "end"), 0, 0, 0))
+    rd_decl(p, decls, vw_name(p, i, "k"), vt)
+    rd_decl(p, decls, vw_name(p, i, "m"), vt)
+    rd_decl(p, decls, vw_name(p, i, "b"), word_ref(p, bkind))
+    return out
+}
+
+fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
     var out: u64 = NIL
     var k: u64 = head
     while (k != NIL && k != NONE) {
         var next: u64 = get(p, k, 7)
         var kd: u64 = get(p, k, 0)
         set(p, k, 7, NIL)
-        if (kd == N_FOREACH) {
+        if (kd == N_FOREACH && (a64 & 2) == 0) {
             var fe: u64 = fe_expand(p, decls, k)
             if (fe != NONE) {
                 out = append(p, out, fe)
@@ -3633,7 +4106,15 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64) -> u64 {
                 continue
             }
         }
-        if (kd == N_RED) {
+        if (kd == N_WHILE && get(p, k, 2) == 1) {
+            var vw: u64 = vw_expand(p, decls, k, a64 & 1)
+            if (vw != NONE) {
+                out = append(p, out, vw)
+                k = next
+                continue
+            }
+        }
+        if (kd == N_RED && (a64 & 2) == 0) {
             var red: u64 = rd_expand(p, decls, k)
             if (red != NONE) {
                 out = append(p, out, red)
@@ -3650,7 +4131,7 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64) -> u64 {
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> (fd + 8)) & 1) != 0) {
-                set(p, k, fd, rd_list(p, decls, get(p, k, fd)))
+                set(p, k, fd, rd_list(p, decls, get(p, k, fd), a64))
             }
         }
         out = append(p, out, k)
@@ -3663,7 +4144,7 @@ fn rd_any(p: ptr<P>, e: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_RED || kd == N_FOREACH) {
+        if (kd == N_RED || kd == N_FOREACH || (kd == N_WHILE && get(p, k, 2) == 1)) {
             return 1
         }
         var rr: u64 = gen_roles(kd)
@@ -3701,7 +4182,36 @@ fn reductions_all(p: ptr<P>, l: ptr<L>) {
             rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
             fp = get(p, fp, 7)
         }
-        set(p, f, 5, rd_list(p, &decls, get(p, f, 5)))
+        set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64))
+    }
+}
+
+// les @vectorize while des instances (compare__u8 de std.mem) : dépliés avec les types concrets ;
+// late = 1 : après slices.rewrite, ceux qui restent (une recherche dans une slice : a_ptr, a_len,
+// comme Python qui récrit les slices avant comptime)
+fn vectorize_insts(p: ptr<P>, l: ptr<L>, late: u64) {
+    var fl: ptr<Vec<u64>> = &l[0].insts
+    if (late == 1) {
+        fl = &l[0].fns
+    }
+    for (var j: u64 = 0; j < fl[0].len; j += 1) {
+        var f: u64 = vget(fl, j)
+        var twice: u64 = 0
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(fl, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1 || !rd_any(p, get(p, f, 5), 1)) {
+            continue
+        }
+        var decls: u64 = NIL
+        var fp: u64 = get(p, f, 4)
+        while (fp != NIL) {
+            rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
+            fp = get(p, fp, 7)
+        }
+        set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64 | 2))
     }
 }
 
@@ -11370,7 +11880,7 @@ fn reads(c: ptr<C>, e: u64, out: ptr<u64>) {
         reads(c, get(p, e, 5), out)
         return
     }
-    if (kd == N_NOT || kd == N_CONVERT || kd == N_REF) {
+    if (kd == N_NOT || kd == N_CONVERT || kd == N_REF || kd == N_BUILTIN) {
         reads(c, get(p, e, 4), out)
         return
     }
@@ -14132,6 +14642,13 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ')')
         return
     }
+    if (kd == N_BUILTIN) {                     // str(Call) : hsum(acc), splat(a)
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '(')
+        put_expr(p, get(p, e, 4))
+        put_byte(p, ')')
+        return
+    }
     if (kd == N_CONVERT) {
         put_ref(p, get(p, e, 2))
         put_byte(p, '(')
@@ -14232,7 +14749,12 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ')')
         return
     }
-    unsupported("une expression hors du premier jalon (put_expr)")
+    var km: u64 = mark(p)                      // le genre du nœud, pour le message
+    put_str(p, "une expression hors du premier jalon (put_expr, nœud ")
+    put_number(p, kd)
+    put_byte(p, ')')
+    var kt: slice<u8> = text_of(p, since(p, km))
+    unsupported(kt)
 }
 
 // str(stmt) : x = v, x += v, return v
@@ -18207,13 +18729,54 @@ fn vec_bits(p: ptr<P>, kind: u64) -> u64 {
         return 0
     }
     var kt: slice<u8> = text_of(p, kind)
-    if (word_is(kt, "f32x8")) {
+    if (word_is(kt, "f32x8") || word_is(kt, "f64x4") || word_is(kt, "i32x8") || word_is(kt, "i64x4") || word_is(kt, "u8x32")) {
         return 256
     }
-    if (word_is(kt, "f32x4")) {
+    if (word_is(kt, "f32x4") || word_is(kt, "f64x2") || word_is(kt, "i32x4") || word_is(kt, "i64x2") || word_is(kt, "u8x16")) {
         return 128
     }
     return 0
+}
+
+// l'élément d'un vecteur entier : 8 (u8x32, u8x16), 32 (i32x8, i32x4), 64 (i64x4, i64x2), 0 sinon
+fn ivec_elem(p: ptr<P>, kind: u64) -> u64 {
+    if (vec_bits(p, kind) == 0) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (kt[0] == 'f') {
+        return 0
+    }
+    if (kt[1] == '8') {
+        return 8
+    }
+    if (kt[1] == '6') {
+        return 64
+    }
+    return 32
+}
+
+// l'élément d'un vecteur flottant : 32 (f32x8, f32x4), 64 (f64x4, f64x2), 0 sinon
+fn vec_elem(p: ptr<P>, kind: u64) -> u64 {
+    if (vec_bits(p, kind) == 0) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (kt[0] != 'f') {
+        return 0                               // un vecteur entier
+    }
+    if (kt[1] == '6') {
+        return 64
+    }
+    return 32
+}
+
+// la largeur des registres de l'instruction en cours : celle du vecteur, xmm pour un scalaire
+fn fw(c: ptr<C>) -> u64 {
+    if (c[0].fvec != 0) {
+        return c[0].fvec
+    }
+    return 128
 }
 
 // aarch64 : un vecteur NEON de 128 bits à éléments entiers (u8x16, i32x4), lu et écrit seulement ;
@@ -18226,10 +18789,25 @@ fn a64_vec_lane(p: ptr<P>, kind: u64) -> slice<u8> {
     if (word_is(kt, "u8x16")) {
         return kt[0..2]
     }
-    if (word_is(kt, "i32x4")) {
+    if (word_is(kt, "i32x4") || word_is(kt, "f32x4") || word_is(kt, "f64x2") || word_is(kt, "i64x2")) {
         return kt[0..3]
     }
     return ""
+}
+
+// les voies d'un vecteur NEON pour une instruction : .4s (f32x4, i32x4), .2d (f64x2, i64x2), .16b (u8x16)
+fn a_any_lk(p: ptr<P>, kind: u64) -> u64 {
+    var lane: slice<u8> = a64_vec_lane(p, kind)
+    if (lane.len == 0) {
+        return 0
+    }
+    if (lane[1] == '8') {
+        return AV_16B
+    }
+    if (lane[1] == '6') {
+        return AV_2D
+    }
+    return AV_4S
 }
 
 fn a64_is_vec(p: ptr<P>, kind: u64) -> bool {
@@ -18262,7 +18840,8 @@ fn v_var(c: ptr<C>, e: u64) -> u64 {
     return v
 }
 
-// var v: f32x8 = p[i], v = p[i], p[i] = v : une instruction vecteur de ce port
+// une instruction vecteur : une variable vecteur écrite, ou p[i] = e avec un vecteur parmi les
+// feuilles de e (exprs.Lowerer.assign : le type de l'instruction)
 fn v_stmt(c: ptr<C>, st: u64) -> bool {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, st, 0)
@@ -18271,53 +18850,180 @@ fn v_stmt(c: ptr<C>, st: u64) -> bool {
         return v != NONE && c[0].vflt[v] >= 128
     }
     if (kd == N_ASSIGN) {
-        return v_var(c, get(p, st, 4)) != NONE || v_var(c, get(p, st, 5)) != NONE
+        var tg: u64 = get(p, st, 4)
+        if (v_var(c, tg) != NONE) {
+            return 1
+        }
+        return is_kind(p, tg, N_INDEX) && v_leaf(c, get(p, st, 5)) != NONE
     }
     return 0
 }
 
-// exprs.Lowerer.assign d'un vecteur : vmovups v, [mem] ; vmovups [mem], v
+// exprs.Lowerer.assign d'un vecteur : gen_vec dans son registre ; store : vmovups [mem], reg
+// un vecteur entier : lu, écrit, splat d'une variable (vmovd + vpbroadcastd ; exprs.Lowerer.splat)
+fn lower_ivec(c: ptr<C>, st: u64, target: u64, value: u64, tv: u64) {
+    var p: ptr<P> = c[0].p
+    var kind: u64 = c[0].vkind[tv]
+    var ib: u64 = ivec_elem(p, kind)
+    c[0].fkind = 32
+    if (ib == 64) {
+        c[0].fkind = 64                        // suffix : pd pour i64
+    }
+    c[0].fvec = vec_bits(p, kind)
+    var aop: u64 = 0
+    if (get(p, st, 0) == N_ASSIGN) {
+        var at: slice<u8> = text_of(p, get(p, st, 2))
+        aop = at.len
+    }
+    if (c[0].vreg[tv] == NONE || aop > 0) {
+        unsupported("un vecteur entier d'une autre forme (en mémoire, op=)")
+    }
+    var tn: u64 = v_var(c, target)
+    var vn: u64 = v_var(c, value)
+    if (tn != NONE && !same_text(p, c[0].vkind[tn], kind)) {
+        unsupported("un vecteur entier d'un autre type (une erreur pour check)")
+    }
+    if (vn != NONE && !same_text(p, c[0].vkind[vn], kind)) {
+        unsupported("un vecteur entier d'un autre type (une erreur pour check)")
+    }
+    var vview: bool = 0                        // une vue repliée (views.fold) : u64@&G[8]
+    if (is_view(p, value) || is_gview(p, value)) {
+        vview = 1
+    }
+    var tview: bool = 0
+    if (is_view(p, target) || is_gview(p, target)) {
+        tview = 1
+    }
+    if (is_kind(p, target, N_NAME) && is_kind(p, value, N_INDEX) && (vview || get(p, value, 3) == NONE)) {
+        if (!vview && int_bits(p, index_elem(c, value)) != ib) {
+            unsupported("un vecteur entier lu dans un tableau d'un autre type (une erreur pour check)")
+        }
+        var src: u64 = f_indexed(c, value)
+        emit2(c, f_mov_mem(c), reg_op(p, reg_of(c, target), fw(c)), f_operand(c, src))
+        return
+    }
+    if (is_kind(p, target, N_INDEX) && (tview || get(p, target, 3) == NONE) && vn != NONE && c[0].vreg[vn] != NONE) {
+        if (!tview && int_bits(p, index_elem(c, target)) != ib) {
+            unsupported("un vecteur entier écrit dans un tableau d'un autre type (une erreur pour check)")
+        }
+        var dst: u64 = f_indexed(c, target)
+        emit2(c, f_mov_mem(c), f_operand(c, dst), reg_op(p, reg_of(c, value), fw(c)))
+        return
+    }
+    if (is_kind(p, target, N_NAME) && vn != NONE && c[0].vreg[vn] != NONE) {   // une copie : vmovaps
+        if (c[0].vreg[vn] != c[0].vreg[tv]) {
+            f_mov(c, c[0].vreg[tv], c[0].vreg[vn])
+        }
+        return
+    }
+    if (is_kind(p, target, N_NAME) && is_kind(p, value, N_BUILTIN) && op_is(p, value, "splat")) {
+        var arg: u64 = get(p, value, 4)
+        var av: u64 = NONE
+        if (is_kind(p, arg, N_NAME)) {
+            av = vindex(c, get(p, arg, 2))
+        }
+        if (av == NONE || c[0].vreg[av] == NONE || c[0].vreg[av] >= 16 || c[0].vflt[av] != 0) {
+            unsupported("splat d'autre chose qu'une variable entière en registre")
+        }
+        var aw: u64 = int_bits(p, c[0].vkind[av])
+        var ptrk: u64 = ptr_elem(p, c[0].vkind[av])
+        var ok: u64 = 0
+        if (ib == 32 && aw == 32 && c[0].fvec == 256) {
+            ok = 1
+        } else if (ib == 64 && aw == 64 && ptrk == NONE) {
+            ok = 1
+        } else if (ib == 8 && aw == 8) {
+            ok = 1
+        }
+        if (ok == 0) {
+            unsupported("splat d'un entier d'une autre largeur (une erreur pour check)")
+        }
+        var t: u64 = reg_of(c, target)
+        var mv: slice<u8> = "vmovd"
+        var sw: u64 = 32
+        var bc: slice<u8> = "vpbroadcastd"
+        if (ib == 64) {
+            mv = "vmovq"
+            sw = 64
+            bc = "vpbroadcastq"
+        } else if (ib == 8) {
+            bc = "vpbroadcastb"
+        }
+        emit2(c, mv, reg_op(p, t, 128), reg_op(p, c[0].vreg[av], sw))
+        emit2(c, bc, reg_op(p, t, fw(c)), reg_op(p, t, 128))
+        return
+    }
+    refuse_in(c, "un vecteur entier d'une autre forme (calcul : pas encore)", c[0].vname[tv])
+}
+
 fn lower_vec(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, st, 0)
     c[0].out = NIL
     c[0].line = get(p, st, 1)
-    c[0].origin = stmt_text(p, st)
     c[0].nmem = 0
-    c[0].fkind = 32
     var target: u64 = NONE
     var value: u64 = NIL
+    var op: u64 = word_ref(p, "")
+    var tv: u64 = NONE
     if (kd == N_VARDECL) {
-        var dv: u64 = vindex(c, get(p, st, 2))
-        c[0].owner[c[0].vreg[dv]] = dv         // declare : le vecteur prend son registre
+        tv = vindex(c, get(p, st, 2))
+        if (c[0].vreg[tv] != NONE) {
+            c[0].owner[c[0].vreg[tv]] = tv     // declare : le vecteur prend son registre
+        }
         value = get(p, st, 4)
         if (value == NIL) {
             return NIL
         }
         target = node(p, N_NAME, get(p, st, 1), get(p, st, 2), 0, 0, 0, 0)
     } else {
-        var op: slice<u8> = text_of(p, get(p, st, 2))
-        if (op.len != 0) {
-            unsupported("un calcul sur des vecteurs (pas encore)")
-        }
+        op = get(p, st, 2)
         target = get(p, st, 4)
         value = get(p, st, 5)
         focus(c, target)
         focus(c, value)
+        tv = v_var(c, target)
+        if (tv == NONE) {
+            tv = v_leaf(c, value)
+        }
     }
-    var tv: u64 = v_var(c, target)
-    var sv: u64 = v_var(c, value)
-    if (tv != NONE && is_kind(p, value, N_INDEX)) {
-        var mo: u64 = operand(c, f_indexed(c, value))
-        set(p, mo, 4, 0)
-        emit2(c, "vmovups", reg_op(p, c[0].vreg[tv], c[0].vflt[tv]), mo)
-    } else if (sv != NONE && is_kind(p, target, N_INDEX)) {
-        var md: u64 = operand(c, f_indexed(c, target))
-        set(p, md, 4, 0)
-        emit2(c, "vmovups", md, reg_op(p, c[0].vreg[sv], c[0].vflt[sv]))
+    c[0].origin = stmt_text(p, st)
+    var kind: u64 = c[0].vkind[tv]
+    if (ivec_elem(p, kind) != 0) {
+        lower_ivec(c, st, target, value, tv)
+        c[0].fvec = 0
+        release_index_temps(c)
+        return c[0].out
+    }
+    c[0].fkind = vec_elem(p, kind)
+    c[0].fvec = vec_bits(p, kind)
+    var ot: slice<u8> = text_of(p, op)
+    if (c[0].fkind == 0 || c[0].vreg[tv] == NONE) {
+        unsupported("un vecteur d'une autre forme (entier, en mémoire : pas encore)")
+    }
+    if (word_is(ot, "copy") || (ot.len > 0 && !(word_is(ot, "+") || word_is(ot, "-") || word_is(ot, "*") || word_is(ot, "/") || word_is(ot, "&") || word_is(ot, "|") || word_is(ot, "^")))) {
+        unsupported("une affectation vecteur d'une autre forme")
+    }
+    if (!v_ok(c, value, kind) || (is_kind(p, target, N_INDEX) && !v_ok(c, target, kind))) {
+        unsupported("un calcul vecteur d'une autre forme (types mêlés, appel, constante)")
+    }
+    var tg: u64 = f_indexed(c, target)
+    var val: u64 = f_indexed(c, value)
+    var e: u64 = val
+    if (ot.len > 0) {
+        e = node(p, N_BINOP, 0, op, 0, tg, val, 0)
+    }
+    if (is_kind(p, target, N_NAME)) {
+        gen_f(c, e, reg_of(c, target))
+    } else if (ot.len == 0 && is_kind(p, val, N_NAME)) {
+        emit2(c, f_mov_mem(c), f_operand(c, tg), reg_op(p, reg_of(c, val), fw(c)))
     } else {
-        unsupported("un vecteur d'une autre forme (calcul, copie, constante : pas encore)")
+        var tmp: u64 = ftemp(c)
+        gen_f(c, e, tmp)
+        emit2(c, f_mov_mem(c), f_operand(c, tg), reg_op(p, tmp, fw(c)))
+        release(c, tmp)
     }
+    c[0].fvec = 0
     release_index_temps(c)
     if (c[0].short == 1) {
         c[0].short = 0
@@ -18461,6 +19167,9 @@ fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
     if (kd == N_IMM) {
         return f_imm_ok(p, e)
     }
+    if (kd == N_BUILTIN) {
+        return v_horizontal_ok(c, e, t)
+    }
     if (kd == N_CONVERT) {
         var a: u64 = get(p, e, 4)
         var aft: u64 = f_type(c, a)
@@ -18496,10 +19205,14 @@ fn f_const(c: ptr<C>, e: u64) -> u64 {
     var m: ptr<M> = c[0].m
     var t: u64 = c[0].fkind
     var rep: u64 = get(p, e, 2)
+    var lanes: u64 = 1                         // un vecteur : la valeur dans chaque voie
+    if (c[0].fvec != 0) {
+        lanes = c[0].fvec / t
+    }
     var name: u64 = NONE
     var q: u64 = m[0].lcs
     while (q != NIL) {
-        if (get(p, q, 2) == t && same_text(p, get(p, q, 3), rep)) {
+        if (get(p, q, 2) == t && get(p, q, 5) == lanes && same_text(p, get(p, q, 3), rep)) {
             name = get(p, q, 4)
             break
         }
@@ -18511,13 +19224,16 @@ fn f_const(c: ptr<C>, e: u64) -> u64 {
         put_number(p, m[0].nlc)
         name = since(p, mk)
         m[0].nlc += 1
-        var lc: u64 = node(p, N_PAIR, c[0].line, t, rep, name, 0, 0)
+        var lc: u64 = node(p, N_PAIR, c[0].line, t, rep, name, lanes, 0)
         set(p, lc, 7, NIL)                     // node ne pose pas le lien
         m[0].lcs = append(p, m[0].lcs, lc)
     }
     var size: u64 = 1
     if (t == 32) {
         size = 3
+    }
+    if (lanes > 1) {
+        size = 0                               // un vecteur : sans taille
     }
     return node(p, O_MEM, 0, G_RIP, name, size, NONE, 0)
 }
@@ -18529,11 +19245,18 @@ fn dump_pool(p: ptr<P>, m: ptr<M>, w: ptr<Writer>) {
         write_str(w, "(Global ")
         quoted_ref(p, w, get(p, q, 4))
         if (get(p, q, 2) == 32) {
-            write_str(w, " \"f32\" 1 [")
+            write_str(w, " \"f32\" ")
         } else {
-            write_str(w, " \"f64\" 1 [")
+            write_str(w, " \"f64\" ")
         }
-        quoted_ref(p, w, get(p, q, 3))
+        write_u64(w, get(p, q, 5))
+        write_str(w, " [")
+        for (var k: u64 = 0; k < get(p, q, 5); k += 1) {
+            if (k > 0) {
+                write_byte(w, ' ')
+            }
+            quoted_ref(p, w, get(p, q, 3))
+        }
         write_str(w, "] 1 ")
         write_u64(w, get(p, q, 1))
         write_str(w, ")\n")
@@ -18591,6 +19314,9 @@ fn f_indexed(c: ptr<C>, e: u64) -> u64 {
         var r: u64 = f_indexed(c, get(p, e, 5))
         return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), l, r, get(p, e, 6))
     }
+    if (kd == N_BUILTIN) {                     // splat(x) d'un x en mémoire : sa case
+        return node(p, N_BUILTIN, get(p, e, 1), get(p, e, 2), get(p, e, 3), f_indexed(c, get(p, e, 4)), 0, 0)
+    }
     return e
 }
 
@@ -18624,7 +19350,11 @@ fn f_operand(c: ptr<C>, e: u64) -> u64 {
     if (is_kind(c[0].p, e, I_SLOT)) {
         return f_slot_op(c, get(c[0].p, e, 2))
     }
-    return operand(c, e)
+    var o: u64 = operand(c, e)
+    if (c[0].fvec != 0 && get(c[0].p, o, 0) == O_MEM) {
+        set(c[0].p, o, 4, 0)                   // un vecteur : [rdi + rax*4] sans taille
+    }
+    return o
 }
 
 // les registres que e lit (bits ; xmm k : le bit XR + k)
@@ -18640,7 +19370,7 @@ fn f_reads(c: ptr<C>, e: u64) -> u64 {
     if (kd == N_BINOP) {
         return f_reads(c, get(p, e, 4)) | f_reads(c, get(p, e, 5))
     }
-    if (kd == N_CONVERT) {
+    if (kd == N_CONVERT || kd == N_BUILTIN) {
         return f_reads(c, get(p, e, 4))
     }
     if (kd == I_MEM) {
@@ -18650,6 +19380,12 @@ fn f_reads(c: ptr<C>, e: u64) -> u64 {
 }
 
 fn f_suffix(c: ptr<C>) -> slice<u8> {
+    if (c[0].fvec != 0 && c[0].fkind == 32) {
+        return "ps"
+    }
+    if (c[0].fvec != 0) {
+        return "pd"
+    }
     if (c[0].fkind == 32) {
         return "ss"
     }
@@ -18688,17 +19424,179 @@ fn ftemp(c: ptr<C>) -> u64 {
 fn f_mov(c: ptr<C>, t: u64, r: u64) {
     var p: ptr<P> = c[0].p
     if (c[0].fkind == 32) {
-        emit2(c, "vmovaps", reg_op(p, t, 128), reg_op(p, r, 128))
+        emit2(c, "vmovaps", reg_op(p, t, fw(c)), reg_op(p, r, fw(c)))
     } else {
-        emit2(c, "vmovapd", reg_op(p, t, 128), reg_op(p, r, 128))
+        emit2(c, "vmovapd", reg_op(p, t, fw(c)), reg_op(p, r, fw(c)))
     }
 }
 
 fn f_mov_mem(c: ptr<C>) -> slice<u8> {
+    if (c[0].fvec != 0 && c[0].fkind == 32) {
+        return "vmovups"                       // un vecteur : mov_mem, vmovu + suffix
+    }
+    if (c[0].fvec != 0) {
+        return "vmovupd"
+    }
     if (c[0].fkind == 32) {
         return "vmovss"
     }
     return "vmovsd"
+}
+
+// exprs.Lowerer.splat : vbroadcastss t, xmm(x) (ou sa case en mémoire)
+fn v_splat(c: ptr<C>, e: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var arg: u64 = get(p, e, 4)
+    var mn: slice<u8> = "vbroadcastss"
+    if (c[0].fkind == 64) {
+        mn = "vbroadcastsd"
+    }
+    if (is_kind(p, arg, N_NAME)) {
+        emit2(c, mn, reg_op(p, t, fw(c)), reg_op(p, reg_of(c, arg), 128))
+    } else if (is_kind(p, arg, I_SLOT)) {
+        var o: u64 = f_slot_op(c, get(p, arg, 2))
+        emit2(c, mn, reg_op(p, t, fw(c)), o)
+    } else {                                   // un élément : dword [pa + r*4]
+        var vec: u64 = c[0].fvec
+        c[0].fvec = 0
+        var mo: u64 = f_operand(c, arg)
+        c[0].fvec = vec
+        emit2(c, mn, reg_op(p, t, fw(c)), mo)
+    }
+}
+
+// exprs.Lowerer.horizontal : hsum (hmax, hmin) des voies d'un vecteur dans la voie 0 de t
+fn v_horizontal(c: ptr<C>, e: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var nm: slice<u8> = text_of(p, get(p, e, 2))
+    var op: slice<u8> = "add"
+    if (word_is(nm, "hmax")) {
+        op = "max"
+    } else if (word_is(nm, "hmin")) {
+        op = "min"
+    }
+    var av: u64 = vindex(c, get(p, get(p, e, 4), 2))
+    var acc: u64 = c[0].vreg[av]
+    var f64: u64 = 0
+    if (c[0].fkind == 64) {
+        f64 = 1
+    }
+    var pm: u64 = mark(p)
+    put_str(p, "v")
+    put_str(p, op)
+    if (f64 == 1) {
+        put_str(p, "pd")
+    } else {
+        put_str(p, "ps")
+    }
+    var packed: u64 = since(p, pm)
+    var sm: u64 = mark(p)
+    put_str(p, "v")
+    put_str(p, op)
+    if (f64 == 1) {
+        put_str(p, "sd")
+    } else {
+        put_str(p, "ss")
+    }
+    var single: u64 = since(p, sm)
+    var src: u64 = acc
+    if (c[0].vflt[av] == 256) {
+        emit3(c, "vextractf128", reg_op(p, t, 128), reg_op(p, acc, 256), imm_op(p, 1, 0))
+        var pk: slice<u8> = text_of(p, packed)
+        emit3(c, pk, reg_op(p, t, 128), reg_op(p, t, 128), reg_op(p, acc, 128))
+        src = t
+    }
+    var tmp: u64 = ftemp(c)
+    var sg: slice<u8> = text_of(p, single)
+    if (f64 == 1) {
+        emit3(c, "vunpckhpd", reg_op(p, tmp, 128), reg_op(p, src, 128), reg_op(p, src, 128))
+        emit3(c, sg, reg_op(p, t, 128), reg_op(p, src, 128), reg_op(p, tmp, 128))
+    } else {
+        var pk2: slice<u8> = text_of(p, packed)
+        emit3(c, "vmovhlps", reg_op(p, tmp, 128), reg_op(p, src, 128), reg_op(p, src, 128))
+        emit3(c, pk2, reg_op(p, t, 128), reg_op(p, src, 128), reg_op(p, tmp, 128))
+        emit2(c, "vmovshdup", reg_op(p, tmp, 128), reg_op(p, t, 128))
+        emit3(c, sg, reg_op(p, t, 128), reg_op(p, t, 128), reg_op(p, tmp, 128))
+    }
+    release(c, tmp)
+}
+
+// le vecteur de type kind (vec_bits) que e calcule tout entier : ce qui est porté
+fn v_ok(c: ptr<C>, e: u64, kind: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    var eb: u64 = vec_elem(p, kind)
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, e, 2))
+        return v != NONE && c[0].vreg[v] != NONE && c[0].valias[v] == 0 && same_text(p, c[0].vkind[v], kind)
+    }
+    if (kd == N_INDEX && (is_view(p, e) || is_gview(p, e))) {
+        return !f_mentions(c, get(p, e, 4))    // ptr<f32>(src)[i] : la vue repliée (views.fold)
+    }
+    if (kd == N_INDEX) {
+        return get(p, e, 3) == NONE && f_type(c, e) == eb && !f_mentions(c, get(p, e, 4))
+    }
+    if (kd == N_IMM) {
+        return get(p, e, 2) == 0
+    }
+    if (kd == N_FLOAT) {
+        return f_ok(c, e, eb)                  // 0.5 : la valeur dans chaque voie (.LCk)
+    }
+    if (kd == N_BINOP) {
+        var o: slice<u8> = text_of(p, get(p, e, 2))
+        if (!(word_is(o, "+") || word_is(o, "-") || word_is(o, "*") || word_is(o, "/") || word_is(o, "&") || word_is(o, "|") || word_is(o, "^") || word_is(o, "max") || word_is(o, "min"))) {
+            return 0
+        }
+        return v_ok(c, get(p, e, 4), kind) && v_ok(c, get(p, e, 5), kind)
+    }
+    if (kd == N_BUILTIN && op_is(p, e, "splat")) {
+        var a: u64 = get(p, e, 4)
+        if (eb == 64 && vec_bits(p, kind) == 128) {
+            return 0                           // splat f64 vers f64x2 : une erreur pour Python
+        }
+        if (is_kind(p, a, N_INDEX)) {          // splat(pa[r]) : le port de chargement le recopie
+            return get(p, a, 3) == NONE && f_type(c, a) == eb && !f_mentions(c, get(p, a, 4))
+        }
+        if (!is_kind(p, a, N_NAME)) {
+            return 0
+        }
+        var av: u64 = vindex(c, get(p, a, 2))
+        if (eb == 64 && vec_bits(p, kind) == 128) {
+            return 0                           // splat f64 vers f64x2 : une erreur pour Python
+        }
+        return av != NONE && c[0].vflt[av] == eb && c[0].valias[av] == 0 && (c[0].vreg[av] != NONE || c[0].slot[av] != NONE)
+    }
+    return 0
+}
+
+// hsum(v), hmax(v), hmin(v) : un vecteur de t en registre
+fn v_horizontal_ok(c: ptr<C>, e: u64, t: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (!is_kind(p, e, N_BUILTIN) || !(op_is(p, e, "hsum") || op_is(p, e, "hmax") || op_is(p, e, "hmin"))) {
+        return 0
+    }
+    var a: u64 = get(p, e, 4)
+    if (!is_kind(p, a, N_NAME)) {
+        return 0
+    }
+    var av: u64 = vindex(c, get(p, a, 2))
+    return av != NONE && c[0].vreg[av] != NONE && c[0].valias[av] == 0 && vec_elem(p, c[0].vkind[av]) == t
+}
+
+// le premier vecteur parmi les feuilles de e (exprs._leaves : noms et BinOp) ; NONE sinon
+fn v_leaf(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (is_kind(p, e, N_NAME)) {
+        return v_var(c, e)
+    }
+    if (is_kind(p, e, N_BINOP)) {
+        var l: u64 = v_leaf(c, get(p, e, 4))
+        if (l != NONE) {
+            return l
+        }
+        return v_leaf(c, get(p, e, 5))
+    }
+    return NONE
 }
 
 // exprs.Lowerer.gen_vec, les scalaires : e (déjà indexed) dans le registre xmm t
@@ -18708,7 +19606,7 @@ fn gen_f(c: ptr<C>, e: u64, t: u64) {
     if (kd == N_BINOP) {
         f_binop(c, e, t)
     } else if (kd == N_IMM) {
-        emit3(c, "vxorps", reg_op(p, t, 128), reg_op(p, t, 128), reg_op(p, t, 128))   // le zéro
+        emit3(c, "vxorps", reg_op(p, t, fw(c)), reg_op(p, t, fw(c)), reg_op(p, t, fw(c)))   // le zéro
     } else if (kd == N_NAME) {
         var r: u64 = reg_of(c, e)
         if (r != t) {
@@ -18716,7 +19614,11 @@ fn gen_f(c: ptr<C>, e: u64, t: u64) {
         }
     } else if (kd == I_MEM || kd == N_FLOAT || kd == I_SLOT) {
         var mm: slice<u8> = f_mov_mem(c)
-        emit2(c, mm, reg_op(p, t, 128), f_operand(c, e))
+        emit2(c, mm, reg_op(p, t, fw(c)), f_operand(c, e))
+    } else if (kd == N_BUILTIN && op_is(p, e, "splat")) {
+        v_splat(c, e, t)
+    } else if (kd == N_BUILTIN) {
+        v_horizontal(c, e, t)
     } else if (kd == N_CONVERT && float_bits(p, get(p, e, 3)) != 0) {
         var to: u64 = c[0].fkind                // convert_float : gen_vec dans t, puis vcvtss2sd / vcvtsd2ss
         var from: u64 = float_bits(p, get(p, e, 3))   // la source, notée par f_indexed
@@ -18765,7 +19667,7 @@ fn gen_f(c: ptr<C>, e: u64, t: u64) {
 fn f_source(c: ptr<C>, e: u64, memory: u64, temps: ptr<u64>, nt: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
     if (is_kind(p, e, N_NAME)) {
-        return reg_op(p, reg_of(c, e), 128)
+        return reg_op(p, reg_of(c, e), fw(c))
     }
     if (memory == 1 && f_is_mem(p, e)) {
         return f_operand(c, e)
@@ -18774,7 +19676,7 @@ fn f_source(c: ptr<C>, e: u64, memory: u64, temps: ptr<u64>, nt: ptr<u64>) -> u6
     temps[nt[0]] = tmp
     nt[0] += 1
     gen_f(c, e, tmp)
-    return reg_op(p, tmp, 128)
+    return reg_op(p, tmp, fw(c))
 }
 
 fn f_release(c: ptr<C>, temps: ptr<u64>, nt: u64) {
@@ -18798,7 +19700,7 @@ fn f_binop(c: ptr<C>, e: u64, t: u64) {
             return
         }
     }
-    if ((word_is(o, "+") || word_is(o, "*")) && !is_kind(p, lhs, N_NAME) && is_kind(p, rhs, N_NAME)) {
+    if ((word_is(o, "+") || word_is(o, "*") || word_is(o, "&") || word_is(o, "|") || word_is(o, "^")) && !is_kind(p, lhs, N_NAME) && is_kind(p, rhs, N_NAME)) {
         var sw: u64 = lhs                      // la case mémoire en dernier : elle se plie dans l'instruction
         lhs = rhs
         rhs = sw
@@ -18807,27 +19709,44 @@ fn f_binop(c: ptr<C>, e: u64, t: u64) {
     var nt: u64 = 0
     var a: u64 = NIL
     if (is_kind(p, lhs, N_NAME)) {
-        a = reg_op(p, reg_of(c, lhs), 128)
+        a = reg_op(p, reg_of(c, lhs), fw(c))
     } else if ((f_reads(c, rhs) & (1 << t)) == 0) {
         gen_f(c, lhs, t)
-        a = reg_op(p, t, 128)
+        a = reg_op(p, t, fw(c))
     } else {
         a = f_source(c, lhs, 0, &temps[0], &nt)
     }
     var b: u64 = f_source(c, rhs, 1, &temps[0], &nt)
     var mk: u64 = mark(p)
+    if (c[0].fvec != 0 && (word_is(o, "&") || word_is(o, "|") || word_is(o, "^"))) {
+        if (word_is(o, "&")) {                 // VEC_BITWISE : la forme ps, quel que soit l'élément
+            put_str(p, "vandps")
+        } else if (word_is(o, "|")) {
+            put_str(p, "vorps")
+        } else {
+            put_str(p, "vxorps")
+        }
+        var bm: slice<u8> = text_of(p, since(p, mk))
+        emit3(c, bm, reg_op(p, t, fw(c)), a, b)
+        f_release(c, &temps[0], nt)
+        return
+    }
     if (word_is(o, "+")) {
         put_str(p, "vadd")
     } else if (word_is(o, "-")) {
         put_str(p, "vsub")
     } else if (word_is(o, "*")) {
         put_str(p, "vmul")
+    } else if (word_is(o, "max")) {
+        put_str(p, "vmax")
+    } else if (word_is(o, "min")) {
+        put_str(p, "vmin")
     } else {
         put_str(p, "vdiv")
     }
     put_str(p, f_suffix(c))
     var mn: slice<u8> = text_of(p, since(p, mk))
-    emit3(c, mn, reg_op(p, t, 128), a, b)
+    emit3(c, mn, reg_op(p, t, fw(c)), a, b)
     f_release(c, &temps[0], nt)
 }
 
@@ -18858,11 +19777,11 @@ fn f_fma(c: ptr<C>, prod: u64, add: u64, t: u64) {
     if (dest == 0) {
         gen_f(c, add, t)
     }
-    var mn: slice<u8> = "vfmadd231sd"
-    if (c[0].fkind == 32) {
-        mn = "vfmadd231ss"
-    }
-    emit3(c, mn, reg_op(p, t, 128), a, b)
+    var fm: u64 = mark(p)
+    put_str(p, "vfmadd231")
+    put_str(p, f_suffix(c))
+    var mn: slice<u8> = text_of(p, since(p, fm))
+    emit3(c, mn, reg_op(p, t, fw(c)), a, b)
     f_release(c, &temps[0], nt)
 }
 
@@ -20481,6 +21400,9 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
             unsupported("un appel avec trop d'arguments")
         }
         var place: u64 = NONE                  // exprs.arg_locations : entiers et flottants à part
+        if (v_var(c, a) != NONE || (kernel == 0 && np + ns < m[0].nparams[g] && vec_bits(p, param_kind(p, m, get(p, call, 2), np + ns)) != 0)) {
+            unsupported("un vecteur en argument (pas encore)")
+        }
         if (kernel == 0 && vari == 0) {
             place = arg_place(p, m, g, np + ns)
         } else if (vari == 1) {                // _variadic_params : après ..., le type de l'argument lui-même
@@ -23183,7 +24105,11 @@ fn quoted_ref(p: ptr<P>, w: ptr<Writer>, r: u64) {
 fn quoted_reg(w: ptr<Writer>, r: u64, bits: u64) {
     if (r >= AQ && r < AQ + 32) {              // aarch64 : q<k> (d<k>, s<k> : 65, 33 bits)
         var qn: slice<u8> = a64_reg(r, bits)
-        quoted_str(w, qn)
+        var ql: slice<u8> = a64_lanes(bits)
+        write_byte(w, '"')
+        write_str(w, qn)
+        write_str(w, ql)
+        write_byte(w, '"')
         return
     }
     if (r >= 16 && r < 48) {
@@ -25182,10 +26108,14 @@ fn ends(p: ptr<P>, head: u64) -> bool {
     var last: u64 = NIL                        // la dernière avant les fins de mode (sema._ends)
     var k: u64 = head
     while (k != NIL) {
-        if (get(p, k, 0) != N_MODE) {
+        if (get(p, k, 0) != N_MODE && get(p, k, 0) != N_OPTMODE) {
             last = k
         }
         k = get(p, k, 7)
+    }
+    if (last != NIL && get(p, last, 0) == N_INSTR) {   // ret, jmp écrits à la main
+        var mt: slice<u8> = text_of(p, get(p, last, 2))
+        return word_is(mt, "ret") || word_is(mt, "jmp")
     }
     return last != NIL && (get(p, last, 0) == N_RETURN || endless(p, last))
 }
@@ -25873,7 +26803,11 @@ fn raw_name(c: ptr<C>, name: u64) -> u64 {
         if (c[0].vreg[v] == NONE || c[0].vreg[v] < XR) {
             unsupported("une variable flottante d'une instruction écrite en mémoire (une erreur pour sema)")
         }
-        return (128 << 8) | c[0].vreg[v]
+        var fbits: u64 = 128
+        if (c[0].vflt[v] > 128) {
+            fbits = c[0].vflt[v]               // un vecteur : ymm
+        }
+        return (fbits << 8) | c[0].vreg[v]
     }
     if (v != NONE && c[0].mixed == 1) {        // sema.resolve_reg : le registre que l'allocateur lui donne
         if (c[0].vreg[v] >= 16) {
@@ -26696,6 +27630,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].fret = 0
     c[0].fidx = 0
     c[0].fkind = 64
+    c[0].fvec = 0
     c[0].vecpass = 0
     if (!plain_attrs(p, get(p, f, 6)) || !vs_c_only(p, loop_expects(p, get(p, f, 6)))) {
         unsupported("une fonction avec des attributs")   // un @expect de fonction peut changer l'IR (in_register, scaling)
@@ -26973,10 +27908,15 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
             write_byte(w, ' ')
             if (pass == 0 && c[0].valias[v] != 0) {   // p: rdi : le registre nommé
                 quoted_reg(w, c[0].vreg[v], (c[0].valias[v] >> 8) & 0xFFF)
+            } else if (pass == 0 && c[0].vflt[v] == 256) {
+                quoted_reg(w, c[0].vreg[v], 256)   // un vecteur de 256 bits : ymm
             } else if (pass == 0) {
                 var rn: slice<u8> = reg64(c[0].vreg[v])
                 quoted_str(w, rn)
             } else {
+                if (c[0].vflt[v] >= 128) {
+                    unsupported("un paramètre vecteur en mémoire (pas encore)")
+                }
                 if (c[0].vflt[v] == 32) {
                     write_str(w, "\"dword [rsp")
                 } else {
@@ -31516,6 +32456,31 @@ const A_X17 = 81
 const A_T = 0x10000     // une valeur (_Val) : son registre, | A_T si c'est un temporaire à rendre
 const AQ = 128          // aarch64 : q<k> (un vecteur entier dans v<k>) est le registre AQ + k
 
+// les voies nommées après v<k> : .4s (2), .2d (3), .16b (4), .2s (5), .s[0] (6), .d[0] (7), .8b (8),
+// .8h (9), .4h (10)
+const AV_4S = 2
+const AV_2D = 3
+const AV_16B = 4
+const AV_2S = 5
+const AV_S0 = 6
+const AV_D0 = 7
+const AV_8B = 8
+const AV_8H = 9
+const AV_4H = 10
+
+fn a64_lanes(bits: u64) -> slice<u8> {
+    var t: slice<u8> = ".4s  .2d  .16b .2s  .s[0].d[0].8b  .8h  .4h  "
+    if (bits < 2 || bits > 10) {
+        return ""
+    }
+    var k: u64 = (bits - 2) * 5
+    var n: u64 = 5
+    while (n > 0 && t[k + n - 1] == ' ') {
+        n -= 1
+    }
+    return t[k..k + n]
+}
+
 fn a64_reg(r: u64, bits: u64) -> slice<u8> {
     if (r >= AQ && r < AQ + 32) {
         var qs: slice<u8> = "q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10q11q12q13q14q15q16q17q18q19q20q21q22q23q24q25q26q27q28q29q30q31"
@@ -31523,7 +32488,7 @@ fn a64_reg(r: u64, bits: u64) -> slice<u8> {
             qs = "d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10d11d12d13d14d15d16d17d18d19d20d21d22d23d24d25d26d27d28d29d30d31"
         } else if (bits == 33) {
             qs = "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10s11s12s13s14s15s16s17s18s19s20s21s22s23s24s25s26s27s28s29s30s31"
-        } else if (bits == 1) {
+        } else if (bits >= 1 && bits <= 10) {  // v<k>, et ses voies (a64_lanes)
             qs = "v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10v11v12v13v14v15v16v17v18v19v20v21v22v23v24v25v26v27v28v29v30v31"
         }
         var kq: u64 = (r - AQ) * 3
@@ -31556,6 +32521,8 @@ fn a_put_operand(p: ptr<P>, o: u64) {
         } else {
             var shown: slice<u8> = a64_reg(r, get(p, o, 3))
             put_str(p, shown)
+            var lanes: slice<u8> = a64_lanes(get(p, o, 3))
+            put_str(p, lanes)
         }
     } else if (kd == O_IMM) {
         put_byte(p, '#')
@@ -32010,6 +32977,10 @@ fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
             mn = "fmul"
         } else if (word_is(o, "/")) {
             mn = "fdiv"
+        } else if (word_is(o, "max")) {
+            mn = "fmaxnm"
+        } else if (word_is(o, "min")) {
+            mn = "fminnm"
         } else if (!word_is(o, "+")) {
             unsupported("aarch64 : une opération flottante d'une autre forme (pas encore)")
         }
@@ -32068,6 +33039,9 @@ fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
         }
         a_emit2(c, imn, reg_op(p, io, view), a_reg(c, ia & 0xFFFF))
         return a_val(io, dest)
+    }
+    if (kd == N_BUILTIN && (op_is(p, e, "hsum") || op_is(p, e, "hmax") || op_is(p, e, "hmin"))) {
+        return a_vhorizontal(c, e, fb, dest)
     }
     if (kd == N_FNCALL) {                      // le résultat dans d0 : fmov d16, d0 (même vers d0)
         if (il_mode(p, e) == 3) {
@@ -34172,7 +35146,13 @@ fn a_vec_lanes(c: ptr<C>, idx: u64, v: u64) {
     var lane: slice<u8> = a64_vec_lane(p, c[0].vkind[v])
     var elem: u64 = index_elem(c, idx)
     var et: slice<u8> = text_of(p, elem)
-    if (!word_is(et, lane)) {
+    var lb: u64 = 8                            // i8 dans u8x16, u32 dans i32x4 : les mêmes octets
+    if (lane[1] == '3') {
+        lb = 32
+    } else if (lane[1] == '6') {
+        lb = 64
+    }
+    if (!word_is(et, lane) && int_bits(p, elem) != lb) {
         refuse_in(c, "un vecteur lu ou écrit dans un tableau d'un autre type", c[0].vname[v])
     }
 }
@@ -34198,6 +35178,343 @@ fn a_vec_store(c: ptr<C>, idx: u64, v: u64) {
     var held: [u64; 4]
     var at: u64 = a_address(c, idx, &held[0], 16)
     a_emit2(c, "str", a_reg(c, c[0].vreg[v]), at)
+    a_release(c, held[0])
+    a_release(c, held[1])
+    a_release(c, held[2])
+    a_release(c, held[3])
+}
+
+// --- aarch64 : les vecteurs flottants f32x4, f64x2 (aarch64.vec_value) ---
+
+// les voies d'un vecteur flottant : AV_4S (f32x4), AV_2D (f64x2), 0 sinon
+fn a_vlk(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE || kind == NIL) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (word_is(kt, "f32x4")) {
+        return AV_4S
+    }
+    if (word_is(kt, "f64x2")) {
+        return AV_2D
+    }
+    return 0
+}
+
+// la variable vecteur flottant que nomme e, ou NONE
+fn a_fvec_name(c: ptr<C>, e: u64) -> u64 {
+    var v: u64 = a_vec_name(c, e)
+    if (v == NONE || a_vlk(c[0].p, c[0].vkind[v]) == 0) {
+        return NONE
+    }
+    return v
+}
+
+// e lit un vecteur flottant (ses feuilles, l'argument d'un splat)
+fn a_vleaf(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || e == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        return a_fvec_name(c, e) != NONE
+    }
+    if (kd == N_BINOP) {
+        return a_vleaf(c, get(p, e, 4)) || a_vleaf(c, get(p, e, 5))
+    }
+    return 0
+}
+
+// aarch64.type_of, pour un vecteur : son type, NONE sinon (un splat, un littéral : None)
+fn a_vtype(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        return a_type(c, e)
+    }
+    if (kd == N_INDEX) {
+        return a_type(c, e)
+    }
+    if (kd == N_BINOP) {
+        if (is_cmp(p, e) || op_is(p, e, "select")) {
+            return NONE
+        }
+        var a: u64 = a_vtype(c, get(p, e, 4))
+        if (a == NONE) {
+            return a_vtype(c, get(p, e, 5))
+        }
+        return a
+    }
+    return NONE
+}
+
+// a[i] comme vecteur : des éléments du vecteur (lanes_of)
+fn a_vlanes(c: ptr<C>, idx: u64, kind: u64) {
+    var p: ptr<P> = c[0].p
+    if (get(p, idx, 3) != NONE) {
+        unsupported("aarch64 : un champ lu comme vecteur")
+    }
+    var fx: u64 = c[0].fidx
+    c[0].fidx = 1
+    var elem: u64 = index_elem(c, idx)
+    c[0].fidx = fx
+    var et: slice<u8> = text_of(p, elem)
+    var kt: slice<u8> = text_of(p, kind)
+    if (!word_is(et, kt[0..3])) {
+        unsupported("aarch64 : un vecteur lu ou écrit dans un tableau d'un autre type")
+    }
+}
+
+fn a_vmov(c: ptr<C>, dest: u64, src: u64) {
+    var p: ptr<P> = c[0].p
+    a_emit2(c, "mov", reg_op(p, dest, AV_16B), reg_op(p, src & 0xFFFF, AV_16B))
+}
+
+// splat : un scalaire dans chaque voie, dup v16.4s, v17.s[0]
+fn a_vsplat(c: ptr<C>, arg: u64, lk: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var eb: u64 = 32
+    var lane: u64 = AV_S0
+    if (lk == AV_2D) {
+        eb = 64
+        lane = AV_D0
+    }
+    if (!is_kind(p, arg, N_FLOAT)) {
+        var at: u64 = a_type(c, arg)
+        if (at == NONE || float_bits(p, at) != eb) {
+            unsupported("aarch64 : splat d'un autre scalaire")
+        }
+    }
+    var a: u64 = a_fvalue(c, arg, eb, NONE)
+    a_release(c, a)
+    var out: u64 = a_fdest(c, dest)
+    a_emit2(c, "dup", reg_op(p, out, lk), reg_op(p, a & 0xFFFF, lane))
+    return a_val(out, dest)
+}
+
+// c + a * b : fmla, qui ajoute à sa destination (aarch64.fma)
+fn a_vfma(c: ptr<C>, prod: u64, add: u64, kind: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var lk: u64 = a_vlk(p, kind)
+    var a: u64 = a_vvalue(c, get(p, prod, 4), kind, NONE)
+    var b: u64 = a_vvalue(c, get(p, prod, 5), kind, NONE)
+    var out: u64 = NONE
+    var av: u64 = a_fvec_name(c, add)
+    if (dest != NONE && av != NONE && c[0].vreg[av] == dest) {
+        out = dest                             // v = v + a * b : en place
+    } else if (dest != NONE && dest != (a & 0xFFFF) && dest != (b & 0xFFFF)) {
+        out = dest
+        a_vvalue(c, add, kind, out)
+    } else {
+        out = a_ftemp(c)
+        a_vvalue(c, add, kind, out)
+    }
+    a_emit3(c, "fmla", reg_op(p, out, lk), reg_op(p, a & 0xFFFF, lk), reg_op(p, b & 0xFFFF, lk))
+    a_release(c, a)
+    a_release(c, b)
+    if (dest != NONE && out != dest) {
+        a_vmov(c, dest, out)
+        a_release(c, out | A_T)
+        return dest
+    }
+    return a_val(out, dest)
+}
+
+fn a_vvalue(c: ptr<C>, e: u64, kind: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var lk: u64 = a_vlk(p, kind)
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = a_fvec_name(c, e)
+        if (v == NONE || !same_text(p, c[0].vkind[v], kind)) {
+            refuse_in(c, "aarch64 : un vecteur d'un autre type (une erreur pour check)", get(p, e, 2))
+        }
+        var home: u64 = c[0].vreg[v]
+        if (home == NONE) {
+            unsupported("aarch64 : un vecteur en mémoire")
+        }
+        if (dest != NONE && dest != home) {
+            a_vmov(c, dest, home)
+            return dest
+        }
+        return home
+    }
+    var zero: u64 = 0
+    if (kd == N_IMM && get(p, e, 2) == 0 && get(p, e, 3) == 0) {
+        zero = 1
+    }
+    if (kd == N_FLOAT) {
+        var ft: slice<u8> = text_of(p, get(p, e, 2))
+        if (float_text_short(ft) && f64_bits_of(ft) == 0) {
+            zero = 1                           // -0.0 : pas tous les bits à zéro
+        }
+    }
+    if (zero == 1) {
+        var zr: u64 = a_fdest(c, dest)
+        a_emit2(c, "movi", reg_op(p, zr, AV_2D), a_imm(c, 0))
+        return a_val(zr, dest)
+    }
+    if (kd == N_BINOP && op_is(p, e, "+")) {
+        if (is_kind(p, get(p, e, 5), N_BINOP) && op_is(p, get(p, e, 5), "*")) {
+            return a_vfma(c, get(p, e, 5), get(p, e, 4), kind, dest)
+        }
+        if (is_kind(p, get(p, e, 4), N_BINOP) && op_is(p, get(p, e, 4), "*")) {
+            return a_vfma(c, get(p, e, 4), get(p, e, 5), kind, dest)
+        }
+    }
+    if (kd == N_BINOP) {
+        var o: slice<u8> = text_of(p, get(p, e, 2))
+        var mn: slice<u8> = "fadd"
+        var names: u64 = lk
+        if (word_is(o, "-")) {
+            mn = "fsub"
+        } else if (word_is(o, "*")) {
+            mn = "fmul"
+        } else if (word_is(o, "/")) {
+            mn = "fdiv"
+        } else if (word_is(o, "max")) {
+            mn = "fmaxnm"
+        } else if (word_is(o, "min")) {
+            mn = "fminnm"
+        } else if (word_is(o, "&")) {
+            mn = "and"
+            names = AV_16B
+        } else if (word_is(o, "|")) {
+            mn = "orr"
+            names = AV_16B
+        } else if (word_is(o, "^")) {
+            mn = "eor"
+            names = AV_16B
+        } else if (!word_is(o, "+")) {
+            unsupported("aarch64 : une opération vecteur d'une autre forme")
+        }
+        var lhs: u64 = get(p, e, 4)
+        var rhs: u64 = get(p, e, 5)
+        var a: u64 = NONE
+        var b: u64 = NONE
+        if (a_need(c, rhs) > a_need(c, lhs)) {
+            b = a_vvalue(c, rhs, kind, NONE)
+            a = a_vvalue(c, lhs, kind, NONE)
+        } else {
+            a = a_vvalue(c, lhs, kind, NONE)
+            b = a_vvalue(c, rhs, kind, NONE)
+        }
+        a_release(c, a)
+        a_release(c, b)
+        var out: u64 = a_fdest(c, dest)
+        a_emit3(c, mn, reg_op(p, out, names), reg_op(p, a & 0xFFFF, names), reg_op(p, b & 0xFFFF, names))
+        return a_val(out, dest)
+    }
+    if (kd == N_FLOAT) {                       // une constante dans chaque voie
+        return a_vsplat(c, e, lk, dest)
+    }
+    if (kd == N_INDEX) {                       // ldr q16, [x9] (aarch64.load_vec)
+        a_vlanes(c, e, kind)
+        var r: u64 = a_fdest(c, dest)
+        var held: [u64; 4]
+        c[0].fidx = 1
+        var at: u64 = a_address(c, e, &held[0], 16)
+        c[0].fidx = 0
+        a_emit2(c, "ldr", a_reg(c, r), at)
+        a_release(c, held[0])
+        a_release(c, held[1])
+        a_release(c, held[2])
+        a_release(c, held[3])
+        return a_val(r, dest)
+    }
+    if (kd == N_BUILTIN && op_is(p, e, "splat")) {
+        return a_vsplat(c, get(p, e, 4), lk, dest)
+    }
+    unsupported("aarch64 : une expression vecteur d'une autre forme")
+    return NONE
+}
+
+// à travers les voies, vers un scalaire : faddp (deux fois), fmaxnmv / fminnmv ; f64x2 : faddp d16, v17.2d
+fn a_vhorizontal(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var arg: u64 = get(p, e, 4)
+    var vt: u64 = a_vtype(c, arg)
+    var lk: u64 = a_vlk(p, vt)
+    if (lk == 0) {
+        unsupported("aarch64 : hsum d'autre chose qu'un vecteur flottant")
+    }
+    var eb: u64 = 32
+    if (lk == AV_2D) {
+        eb = 64
+    }
+    if (eb != fb) {
+        unsupported("aarch64 : hsum d'un vecteur d'un autre type")
+    }
+    var v: u64 = a_vvalue(c, arg, vt, NONE)
+    a_release(c, v)
+    var out: u64 = a_fdest(c, dest)
+    var vr: u64 = v & 0xFFFF
+    if (lk == AV_4S && op_is(p, e, "hsum")) {
+        a_emit3(c, "faddp", reg_op(p, out, AV_4S), reg_op(p, vr, AV_4S), reg_op(p, vr, AV_4S))
+        a_emit2(c, "faddp", reg_op(p, out, 33), reg_op(p, out, AV_2S))
+    } else if (lk == AV_4S) {
+        var mv: slice<u8> = "fminnmv"
+        if (op_is(p, e, "hmax")) {
+            mv = "fmaxnmv"
+        }
+        a_emit2(c, mv, reg_op(p, out, 33), reg_op(p, vr, AV_4S))
+    } else {
+        var mp: slice<u8> = "faddp"
+        if (op_is(p, e, "hmax")) {
+            mp = "fmaxnmp"
+        } else if (op_is(p, e, "hmin")) {
+            mp = "fminnmp"
+        }
+        a_emit2(c, mp, reg_op(p, out, 65), reg_op(p, vr, AV_2D))
+    }
+    return a_val(out, dest)
+}
+
+// v = e, v op= e : calculé dans le registre de v (aarch64.store)
+fn a_vassign(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, st, 0)
+    var v: u64 = NONE
+    var e: u64 = NIL
+    if (kd == N_VARDECL) {
+        v = vindex(c, get(p, st, 2))
+        e = get(p, st, 4)
+    } else {
+        v = a_fvec_name(c, get(p, st, 4))
+        e = get(p, st, 5)
+        var ot: slice<u8> = text_of(p, get(p, st, 2))
+        if (ot.len > 0) {
+            if (!(word_is(ot, "+") || word_is(ot, "-") || word_is(ot, "*") || word_is(ot, "/") || word_is(ot, "&") || word_is(ot, "|") || word_is(ot, "^"))) {
+                unsupported("aarch64 : une affectation vecteur d'une autre forme")
+            }
+            e = node(p, N_BINOP, 0, get(p, st, 2), 0, get(p, st, 4), e, 0)
+        }
+    }
+    if (c[0].vreg[v] == NONE) {
+        unsupported("aarch64 : un vecteur en mémoire")
+    }
+    a_vvalue(c, e, c[0].vkind[v], c[0].vreg[v])
+}
+
+// a[i] = e, e un vecteur flottant : 16 octets depuis a[i] (str q16)
+fn a_vstore_index(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var idx: u64 = get(p, st, 4)
+    var e: u64 = get(p, st, 5)
+    var ot: slice<u8> = text_of(p, get(p, st, 2))
+    var vt: u64 = a_vtype(c, e)
+    if (ot.len > 0 || a_vlk(p, vt) == 0) {
+        unsupported("aarch64 : un rangement vecteur d'une autre forme (une erreur pour check)")
+    }
+    a_vlanes(c, idx, vt)
+    var vv: u64 = a_vvalue(c, e, vt, NONE)
+    var held: [u64; 4]
+    c[0].fidx = 1
+    var at: u64 = a_address(c, idx, &held[0], 16)
+    c[0].fidx = 0
+    a_emit2(c, "str", a_reg(c, vv & 0xFFFF), at)
+    a_release(c, vv)
     a_release(c, held[0])
     a_release(c, held[1])
     a_release(c, held[2])
@@ -34558,10 +35875,18 @@ fn a_statement(c: ptr<C>, st: u64) {
         if (get(p, st, 4) != NIL) {
             unsupported("un tableau local avec une valeur")
         }
+    } else if (kd == N_VARDECL && c[0].vflt[vindex(c, get(p, st, 2))] >= 128 && is_kind(p, get(p, st, 4), N_BUILTIN) && op_is(p, get(p, st, 4), "splat") && a_vlk(p, get(p, st, 3)) == 0) {
+        a_isplat(c, vindex(c, get(p, st, 2)), get(p, st, 4))
     } else if (kd == N_VARDECL && c[0].vflt[vindex(c, get(p, st, 2))] >= 128) {
-        if (get(p, st, 4) != NIL) {
+        if (get(p, st, 4) != NIL && a_vlk(p, get(p, st, 3)) != 0) {
+            a_vassign(c, st)
+        } else if (get(p, st, 4) != NIL) {
             a_vec_load(c, vindex(c, get(p, st, 2)), get(p, st, 4))
         }
+    } else if (kd == N_ASSIGN && a_fvec_name(c, get(p, st, 4)) != NONE) {
+        a_vassign(c, st)
+    } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_INDEX) && a_vleaf(c, get(p, st, 5))) {
+        a_vstore_index(c, st)
     } else if (kd == N_VARDECL) {
         if (get(p, st, 4) != NIL) {
             a_store(c, vindex(c, get(p, st, 2)), get(p, st, 4))
@@ -34727,12 +36052,97 @@ fn a_fmov_op(c: ptr<C>, r: u64, v: u64, narrow: u64) -> u64 {
     return a_view(c[0].p, r, narrow)
 }
 
+// aarch64.raw : mvn, shrn, cmeq / fcmgt..., and / orr sur des vecteurs en registres (vectorized_neon)
+fn a_raw_vec(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var mn: slice<u8> = text_of(p, get(p, st, 2))
+    var regs: [u64; 3]
+    var lk: u64 = 0
+    var n: u64 = 0
+    var o: u64 = get(p, st, 4)
+    var imm_v: u64 = NONE
+    while (o != NIL) {
+        if (n == 2 && word_is(mn, "shrn")) {
+            if (!is_kind(p, o, N_IMM)) {
+                unsupported("aarch64 : shrn d, a, #k (une erreur pour aarch64.raw)")
+            }
+            imm_v = get(p, o, 2)
+        } else {
+            if (n >= 3 || !is_kind(p, o, N_NAME)) {
+                unsupported("aarch64 : une instruction vecteur écrite d'une autre forme")
+            }
+            var v: u64 = vindex(c, get(p, o, 2))
+            if (v == NONE || c[0].vreg[v] == NONE || c[0].vflt[v] < 128) {
+                unsupported("aarch64 : un opérande hors d'un registre vecteur (une erreur pour aarch64.raw)")
+            }
+            regs[n] = c[0].vreg[v]
+            if (n == 0) {
+                lk = a_any_lk(p, c[0].vkind[v])
+            }
+        }
+        n += 1
+        o = get(p, o, 7)
+    }
+    if (lk == 0) {
+        unsupported("aarch64 : une instruction vecteur écrite d'une autre forme")
+    }
+    if (word_is(mn, "mvn")) {
+        if (n != 2) {
+            unsupported("aarch64 : mvn d, a")
+        }
+        a_emit2(c, "mvn", reg_op(p, regs[0], AV_16B), reg_op(p, regs[1], AV_16B))
+        return
+    }
+    if (n != 3) {
+        unsupported("aarch64 : une instruction vecteur écrite à trois opérandes")
+    }
+    if (word_is(mn, "shrn")) {                 // _NARROW : chaque voie réduite de moitié
+        var wide: u64 = AV_8H
+        var narrow: u64 = AV_8B
+        if (lk == AV_4S) {
+            wide = AV_4S
+            narrow = AV_4H
+        } else if (lk == AV_2D) {
+            wide = AV_2D
+            narrow = AV_2S
+        }
+        a_emit3(c, "shrn", reg_op(p, regs[0], narrow), reg_op(p, regs[1], wide), a_imm(c, imm_v))
+        return
+    }
+    if (word_is(mn, "and") || word_is(mn, "orr")) {
+        lk = AV_16B
+    }
+    a_emit3(c, mn, reg_op(p, regs[0], lk), reg_op(p, regs[1], lk), reg_op(p, regs[2], lk))
+}
+
+// v = splat(x), v un vecteur entier : dup v.16b, w (x : 64 bits pour i64x2)
+fn a_isplat(c: ptr<C>, v: u64, e: u64) {
+    var p: ptr<P> = c[0].p
+    var arg: u64 = get(p, e, 4)
+    var at: u64 = a_type(c, arg)
+    if (at == NONE || float_bits(p, at) != 0 || c[0].vreg[v] == NONE || int_bits(p, at) == 0) {
+        unsupported("aarch64 : splat d'autre chose qu'un entier (une erreur pour aarch64)")
+    }
+    var lk: u64 = a_any_lk(p, c[0].vkind[v])
+    var a: u64 = a_value(c, arg, at, NONE)
+    a_release(c, a)
+    if (lk == AV_2D) {
+        a_emit2(c, "dup", reg_op(p, c[0].vreg[v], lk), a_reg(c, a & 0xFFFF))
+    } else {
+        a_emit2(c, "dup", reg_op(p, c[0].vreg[v], lk), reg_op(p, a & 0xFFFF, 32))
+    }
+}
+
 // aarch64.raw_spilled : rbit / clz / rev sur des variables entières ; celles du cadre chargées avant
 // dans un temporaire (pas le premier opérande, seulement écrit), le premier rangé après
 fn a_raw_spilled(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var mn: slice<u8> = text_of(p, get(p, st, 2))
     var fm: bool = word_is(mn, "fmov")         // fmov x <- d, ou retour (les 64 bits bas d'un vecteur)
+    if (word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge")) {
+        a_raw_vec(c, st)
+        return
+    }
     if (!(word_is(mn, "rbit") || word_is(mn, "clz") || word_is(mn, "rev") || fm)) {
         unsupported("aarch64 : une instruction écrite autre que rbit, clz, rev, fmov (pas encore)")
     }
@@ -35854,6 +37264,13 @@ fn a_attempt(c: ptr<C>, spare: u64) {
             continue
         }
         var src: u64 = c[0].aarr[v]
+        if (c[0].vflt[v] >= 128) {             // un vecteur : mov v31.16b, v0.16b
+            if (c[0].vreg[v] == NONE) {
+                unsupported("aarch64 : un paramètre vecteur en mémoire (pas encore)")
+            }
+            a_emit2(c, "mov", reg_op(p, c[0].vreg[v], AV_16B), reg_op(p, src, AV_16B))
+            continue
+        }
         if (c[0].vflt[v] != 0) {               // v0 -> son registre (fmov d31, d0), ou sa case
             var fv: u64 = c[0].vflt[v] + 1
             if (c[0].vreg[v] != NONE) {
@@ -40949,6 +42366,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
     reductions_all(&p, &ld)                   // comptime.reduction : s = sum(i in lo..hi) e
     generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
+    vectorize_insts(&p, &ld, 0)                // comptime.vectorized_while dans les instances
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
@@ -40956,6 +42374,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     sstack_all(&p, &ld)                        // sstacks.rewrite : sstack { }, une marque et un defer
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
     slices_all(&p, &ld)                        // slices.rewrite : chaque slice<T> en (s_ptr, s_len)
+    vectorize_insts(&p, &ld, 1)                // @vectorize dans une slice : sur a_ptr, a_len
     strings_all(&p, &ld, km)                   // comptime._literals : les .LstrN
     instantiate_all(&p, &ld, km)
     pointers_all(&p, &ld)                      // pointers.check : après generics.instantiate, avant unsafes.mark
