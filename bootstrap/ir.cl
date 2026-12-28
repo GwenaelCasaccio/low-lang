@@ -410,6 +410,8 @@ struct C {
     astep: [u64; 32]
     acopy: [u64; 384]        // par variable : la source de sa dernière copie, ou NONE (exprs._copies)
     aarr: [u64; 384]         // par paramètre : son registre d'arrivée (x0...)
+    vspill: [u64; 384]       // aarch64 : un vecteur vivant à travers un appel, sa case de 16 octets (x29 + k) ; NONE
+    apos: u64               // aarch64 : la position de l'instruction abaissée (homes.across)
     aints: [u64; 16]        // homes.Pools.ints, dans l'ordre
     naints: u64
 }
@@ -14005,7 +14007,8 @@ fn instr_whole(c: ptr<C>, k: u64) -> u64 {
         }
         o = get(p, o, 7)
     }
-    if (int_bits(p, c[0].vkind[v]) < 32) {
+    var vk: u64 = c[0].vkind[v]                // un flottant, un vecteur (RegClass.VEC) : écrit entier
+    if (int_bits(p, vk) < 32 && float_bits(p, vk) == 0 && vec_bits(p, vk) == 0 && ivec_elem(p, vk) == 0) {
         return NONE
     }
     return v
@@ -30159,11 +30162,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     if (p[0].fn_sized > 0 && p[0].known_ifs > 0) {
         unsupported("un if décidé par une taille (exprs._decided)")
     }
-    if (raw_fn(p, f, body)) {                  // écrite : ni types, ni hoisting
-        set(p, f, 5, body)
-        m[0].x[0].sraw[j] = 1
-        return
-    }
+    var raw: bool = raw_fn(p, f, body)         // écrite : pas de types ; conditions.hoist passe partout
     var hs: H
     hs.n = 0
     hs.m = m
@@ -30182,6 +30181,11 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     }
     kinds_collect(p, &hs, body)
     body = hoist_block(p, &hs, body)
+    if (raw) {
+        set(p, f, 5, body)
+        m[0].x[0].sraw[j] = 1
+        return
+    }
     calls_checked(p, body)
     set(p, f, 5, body)
     m[0].x[0].sraw[j] = 0                       // la suite après inline.py (prepare_views)
@@ -35805,6 +35809,9 @@ fn a_still_read(c: ptr<C>, args: u64, from: u64, r: u64) -> bool {
 fn a_call(c: ptr<C>, call: u64) {
     var p: ptr<P> = c[0].p
     a_forget(c, NONE)
+    if (c[0].atail == 0) {
+        a_vec_spill(c, "str")
+    }
     var g: u64 = fn_index(c[0].m, p, get(p, call, 2))
     if (g == NONE) {                           // syscall, ou une fonction inconnue (l'erreur de Python)
         unsupported("un appel d'une fonction hors du module")
@@ -35911,6 +35918,10 @@ fn a_call(c: ptr<C>, call: u64) {
         put_str(p, "  [appel système : le noyau, que le simulateur ne voit pas]")
         set(p, sv, 5, since(p, sm))
         c[0].out = append(p, c[0].out, sv)
+        if (c[0].atail == 0) {
+            a_forget(c, NONE)
+            a_vec_spill(c, "ldr")
+        }
         return
     }
     if (is_via(c[0].m, g) && c[0].atail == 0) {   // par une variable : blr, l'adresse dans un registre
@@ -35926,6 +35937,7 @@ fn a_call(c: ptr<C>, call: u64) {
         var ht: u64 = a_value(c, hn, c[0].m[0].x[0].u64_kind, hd)
         a_emit(c, "blr", a_reg(c, ht & 0xFFFF))
         a_forget(c, NONE)
+        a_vec_spill(c, "ldr")
         return
     }
     var lab: u64 = a_lab(c, get(p, call, 2))
@@ -35939,6 +35951,7 @@ fn a_call(c: ptr<C>, call: u64) {
     }
     a_emit(c, "bl", lab)
     a_forget(c, NONE)                          // une adresse gardée par les arguments : x9-x15, écrits par l'appel (#792)
+    a_vec_spill(c, "ldr")
 }
 
 fn a_mnemonic(c: ptr<C>, op: u64) -> slice<u8> {
@@ -38039,6 +38052,7 @@ fn a_statement(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, st, 0)
     c[0].line = get(p, st, 1)
+    c[0].apos = vget(&c[0].pos, st)
     // les adresses gardées ne survivent qu'aux affectations d'autres variables
     if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_NAME)) {
         a_forget(c, get(p, get(p, st, 4), 2))
@@ -39026,6 +39040,38 @@ fn a_choices(c: ptr<C>, v: u64, out: slice<u64>) -> u64 {
     return n
 }
 
+// vivante à travers l'appel de la position at (homes.across[v] le contient)
+fn a_across_at(c: ptr<C>, v: u64, at: u64) -> bool {
+    if (at == NONE) {
+        return 0
+    }
+    var s: slice<u64> = vec_slice(u64, &c[0].calls)
+    for (var j: u64 = 0; j < s.len; j += 2) {
+        if (s[j] == at && pv_has(&c[0].came, at, v) && pv_has(&c[0].goes, at, v)) {
+            return 1
+        }
+    }
+    var lt: slice<u64> = vec_slice(u64, &c[0].vlate)
+    for (var j: u64 = 0; j < lt.len; j += 2) {
+        if (lt[j] == at && lt[j + 1] == v) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// aarch64.call : les vecteurs vivants à travers cet appel attendent dans le cadre (str q avant,
+// ldr q après) ; v16-v31 ne survivent pas, v8-v15 seulement leur moitié basse
+fn a_vec_spill(c: ptr<C>, mn: slice<u8>) {
+    var p: ptr<P> = c[0].p
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vspill[v] != NONE && c[0].vreg[v] != NONE && a_across_at(c, v, c[0].apos)) {
+            var slot: u64 = node(p, O_MEM, 0, A_FP, c[0].vspill[v], 0, NONE, 1)
+            a_emit2(c, mn, reg_op(p, c[0].vreg[v], 128), slot)
+        }
+    }
+}
+
 // vivante avant et après un appel (par le flot)
 fn a_across(c: ptr<C>, v: u64) -> bool {
     if (c[0].nolive == 1) {
@@ -39188,8 +39234,8 @@ fn a_color_vectors(c: ptr<C>) {
         if (c[0].vflt[v] < 128) {
             continue
         }
-        if ((c[0].nolive == 1 && calls.len > 0) || (c[0].nolive == 0 && a_across(c, v))) {
-            refuse_in(c, "aarch64 : un vecteur vivant à travers un appel (vec_spill : pas encore)", c[0].vname[v])
+        if (c[0].nolive == 1 && calls.len > 0) {
+            refuse_in(c, "aarch64 : un vecteur dans une fonction sans durées de vie qui appelle (vec_spill : pas encore)", c[0].vname[v])
         }
         var busy: u64 = 0
         for (var o: u64 = 0; o < c[0].nv; o += 1) {
@@ -39477,6 +39523,14 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         c[0].lat[la] = end
         var lsz: u64 = c[0].lesz[la]
         end += lsz * c[0].lcount[la]
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {   // vec_spill : un vecteur vivant à travers un appel, 16 octets alignés
+        c[0].vspill[v] = NONE
+        if (c[0].vflt[v] >= 128 && c[0].vreg[v] != NONE && c[0].nolive == 0 && a_across(c, v)) {
+            end = (end + 15) / 16 * 16
+            c[0].vspill[v] = end
+            end += 16
+        }
     }
     var frame: u64 = (end + 15) / 16 * 16
     if (end == 16 && c[0].calling == 0) {      // une feuille sans rien dans le cadre : pas de cadre
