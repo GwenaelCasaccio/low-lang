@@ -200,6 +200,9 @@ struct MX {
     posv: Vec<u64>          // C.pos et C.loop_end de toutes les fonctions : un seul tampon, pas un
     endv: Vec<u64>          // par fonction de la taille de tous les nœuds ; NONE hors de ptouch
     ptouch: Vec<u64>        // les nœuds écrits par la fonction en cours : remis à NONE à la suivante
+    vias: u64               // fnptrs : les appels indirects (l.vias), leur fonction synthétique en d
+    vbase: u64              // la première de ces fonctions (après les externs)
+    u64_kind: u64           // le texte u64 (l'adresse d'un appel indirect, chargée dans r11)
 }
 
 struct M {
@@ -368,6 +371,7 @@ struct C {
     regional: [u64; 9]      // ... là où il le faut : le k-ième refusé là où plus de k temporaires
     nregional: u64
     calls: Vec<u64>         // (position, fonction appelée) de chaque appel
+    vlate: Vec<u64>         // (position, variable) : l'adresse d'un appel indirect, lue après ses arguments (homes._needed_after)
     ccalls: Vec<u64>        // x86-64 : (position, fonction, instruction) des appels d'un bloc @cold (live.cold_calls)
     colddepth: u64          // visit : la profondeur des blocs @cold autour de l'instruction
     csaves: u64             // _cold_saves : N_PAIR (instruction, liste N_PAIR (variable, registre, déplacement))
@@ -410,6 +414,12 @@ struct C {
 const POOL_BITS = 0xFC7          // rax rcx rdx rsi rdi r8 r9 r10 r11
 
 fn fn_index(m: ptr<M>, p: ptr<P>, name: u64) -> u64 {
+    if (m[0].x[0].vias != NIL) {
+        var vg: u64 = via_index(p, m, name)
+        if (vg != NONE) {
+            return vg
+        }
+    }
     for (var j: u64 = 0; j < m[0].ne; j += 1) {
         if (same_text(p, get(p, m[0].fnode[j], 2), name)) {
             return j
@@ -2816,6 +2826,300 @@ fn generic_fn(p: ptr<P>, f: u64) -> bool {
         prm = get(p, prm, 7)
     }
     return 0
+}
+
+// comptime for v in lo..hi step s { } (comptime._block) : le corps recopié une fois par valeur, avant
+// toute autre passe ; dans chaque copie, v devient son nombre et acc#v#0 se colle (comptime._name :
+// acc#r#q -> acc1_3). Les comptime N = v des blocs englobants servent aux bornes (p.clets, rendu)
+fn cf_number(p: ptr<P>, e: u64) -> u64 {
+    var v: u64 = fold_consts(p, e)
+    if (get(p, v, 0) != N_IMM || get(p, v, 3) != 0) {
+        unsupported("comptime for : une borne qui n'est pas un nombre positif connu")
+    }
+    return get(p, v, 2)
+}
+
+// la valeur de la constante nommée t[a..b] (p.clets), ou NONE
+fn cf_lookup(p: ptr<P>, r: u64) -> u64 {
+    var lc: u64 = p[0].clets
+    while (lc != NIL) {
+        if (same_text(p, get(p, lc, 2), r)) {
+            return get(p, lc, 3)
+        }
+        lc = get(p, lc, 7)
+    }
+    return NONE
+}
+
+// comptime._name : acc#k -> acc2, acc#r#q -> acc1_3, acc#r#0 -> acc1_0
+fn cf_paste(p: ptr<P>, r: u64) -> u64 {
+    var t: slice<u8> = text_of(p, r)
+    var first: u64 = NONE
+    for (var i: u64 = 0; i < t.len && first == NONE; i += 1) {
+        if (t[i] == '#') {
+            first = i
+        }
+    }
+    if (first == NONE) {
+        return r
+    }
+    var start: u64 = r >> 24
+    var len: u64 = r & 0xFFFFFF
+    var vals: [u64; 8]                         // les nombres d'abord (lus sans écrire de texte)
+    var negs: [u64; 8]
+    var lits: [u64; 8]                         // NONE : une constante ; sinon le texte du chiffre
+    var n: u64 = 0
+    var i: u64 = first + 1
+    while (i <= len) {
+        var j: u64 = i
+        var tt: slice<u8> = text_of(p, r)
+        while (j < len && tt[j] != '#') {
+            j += 1
+        }
+        if (n == 8 || j == i) {
+            unsupported("comptime for : un nom collé d'une autre forme")
+        }
+        var piece: u64 = text_ref(start + i, j - i)
+        var ps: slice<u8> = text_of(p, piece)
+        var digits: u64 = 1
+        for (var q: u64 = 0; q < ps.len; q += 1) {
+            if (ps[q] < '0' || ps[q] > '9') {
+                digits = 0
+            }
+        }
+        lits[n] = NONE
+        if (digits == 1) {
+            lits[n] = piece
+        } else {
+            var v: u64 = cf_lookup(p, piece)
+            if (v == NONE) {
+                unsupported("comptime for : un nom collé à autre chose qu'une constante comptime (une erreur pour comptime)")
+            }
+            vals[n] = get(p, v, 2)
+            negs[n] = get(p, v, 3)
+        }
+        n += 1
+        i = j + 1
+    }
+    var m: u64 = mark(p)
+    put_ref(p, text_ref(start, first))
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (k > 0) {
+            put_byte(p, '_')
+        }
+        if (lits[k] != NONE) {
+            put_ref(p, lits[k])
+        } else if (negs[k] != 0) {
+            put_byte(p, '-')
+            put_number(p, 0 - vals[k])
+        } else {
+            put_number(p, vals[k])
+        }
+    }
+    return since(p, m)
+}
+
+// une valeur de comptime faite de nombres, de noms et d'opérations seulement
+fn cf_simple(p: ptr<P>, e: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM || kd == N_NAME) {
+        return 1
+    }
+    if (kd == N_BINOP) {
+        return cf_simple(p, get(p, e, 4)) && cf_simple(p, get(p, e, 5))
+    }
+    return 0
+}
+
+fn cf_has_hash(p: ptr<P>, r: u64) -> bool {
+    var t: slice<u8> = text_of(p, r)
+    for (var i: u64 = 0; i < t.len; i += 1) {
+        if (t[i] == '#') {
+            return 1
+        }
+    }
+    return 0
+}
+
+// un nœud d'une copie (vars : les variables des comptime for qui l'entourent, N_PAIR a nom, b nombre)
+fn cf_node(p: ptr<P>, l: ptr<L>, k: u64, vars: u64) {
+    var kd: u64 = get(p, k, 0)
+    if (vars != NIL && kd == N_NAME) {
+        var vk: u64 = vars
+        while (vk != NIL) {
+            if (same_text(p, get(p, vk, 2), get(p, k, 2))) {
+                set(p, k, 0, N_IMM)            // une copie : changée sur place
+                set(p, k, 2, get(p, vk, 3))
+                set(p, k, 3, 0)
+                set(p, k, 4, 0)
+                set(p, k, 5, 0)
+                set(p, k, 6, 0)
+                return
+            }
+            vk = get(p, vk, 4)
+        }
+    }
+    if (vars != NIL && (kd == N_NAME || kd == N_VARDECL || kd == N_INDEX || kd == N_LABEL)) {
+        set(p, k, 2, cf_paste(p, get(p, k, 2)))
+    }
+    if (vars != NIL && kd == N_MTERM && get(p, k, 2) != NONE) {
+        var vk2: u64 = vars
+        while (vk2 != NIL) {
+            if (same_text(p, get(p, vk2, 2), get(p, k, 2))) {
+                unsupported("comptime for : la variable dans une adresse écrite [v*8]")
+            }
+            vk2 = get(p, vk2, 4)
+        }
+        if (cf_has_hash(p, get(p, k, 2))) {
+            unsupported("comptime for : un nom collé dans une adresse écrite")
+        }
+    }
+    if (kd == N_GOTO) {
+        var gl: u64 = get(p, k, 5)
+        while (gl != NIL) {
+            if (cf_has_hash(p, get(p, gl, 2))) {
+                unsupported("comptime for : une étiquette collée dans un goto")
+            }
+            gl = get(p, gl, 7)
+        }
+    }
+    if (kd == N_CFOR && get(p, k, 3) == NIL && extra_of(p, k) != NIL) {
+        unsupported("comptime for f in fields(T) (fieldloops)")
+    }
+    var rr: u64 = gen_roles(kd)
+    if (rr == NONE) {
+        unsupported("comptime for : une instruction pas encore portée dans le corps")
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            var kid: u64 = get(p, k, fd)
+            if (kid != NIL && kid != NONE) {
+                cf_node(p, l, kid, vars)
+            }
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            set(p, k, fd, cf_list(p, l, get(p, k, fd), vars))
+        }
+    }
+}
+
+fn cf_list(p: ptr<P>, l: ptr<L>, head: u64, vars: u64) -> u64 {
+    var scope: u64 = p[0].clets
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var next: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_CFOR) {
+            set(p, k, 7, NIL)
+            if (get(p, k, 3) == NIL && extra_of(p, k) != NIL) {
+                unsupported("comptime for f in fields(T) (fieldloops)")
+            }
+            var name: u64 = get(p, k, 2)
+            if (cf_lookup(p, name) != NONE) {
+                unsupported("comptime for : une variable qui masque une constante comptime (une erreur pour comptime)")
+            }
+            var lo: u64 = cf_number(p, get(p, k, 4))
+            var hi: u64 = cf_number(p, get(p, k, 5))
+            var by: u64 = 1
+            if (get(p, k, 3) != NIL) {
+                by = cf_number(p, get(p, k, 3))
+            }
+            if (by == 0) {
+                unsupported("comptime for : step 0 (une erreur pour comptime)")
+            }
+            var copies: u64 = 0
+            if (hi > lo) {
+                var span: u64 = hi - lo + by - 1
+                copies = span / by
+            }
+            if (copies > 256) {
+                unsupported("comptime for : plus de 256 copies (une erreur pour comptime)")
+            }
+            for (var c: u64 = 0; c < copies; c += 1) {
+                var v: u64 = lo + c * by
+                var pv: u64 = node(p, N_PAIR, 0, name, imm_node(p, v, 0), 0, 0, 0)
+                set(p, pv, 7, p[0].clets)
+                var keep: u64 = p[0].clets
+                p[0].clets = pv
+                var nv: u64 = node(p, N_PAIR, 0, name, v, vars, 0, 0)
+                var bad: u64 = l[0].gbad
+                l[0].gbad = 0
+                var copy: u64 = gen_copy(p, l, get(p, k, 6), 1)
+                if (l[0].gbad == 1) {
+                    unsupported("comptime for : une instruction pas encore copiée dans le corps")
+                }
+                l[0].gbad = bad
+                var cb: u64 = copy
+                while (cb != NIL) {
+                    if (get(p, cb, 0) == N_CLET) {
+                        unsupported("comptime for : un comptime local dans le corps (une erreur pour comptime)")
+                    }
+                    cb = get(p, cb, 7)
+                }
+                out = append(p, out, cf_list(p, l, copy, nv))
+                p[0].clets = keep
+            }
+            k = next
+            continue
+        }
+        if (kd == N_CLET && cf_simple(p, get(p, k, 4))) {   // size_of : laissé à front_block
+            var cv: u64 = clet_value(p, k)
+            var clt: u64 = node(p, N_PAIR, 0, get(p, k, 2), cv, 0, 0, 0)
+            set(p, clt, 7, p[0].clets)
+            p[0].clets = clt
+        }
+        set(p, k, 7, NIL)
+        cf_node(p, l, k, vars)
+        out = append(p, out, k)
+        k = next
+    }
+    p[0].clets = scope
+    return out
+}
+
+fn cf_any(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_CFOR) {
+            return 1
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && cf_any(p, get(p, k, fd), 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && cf_any(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn cfor_all(p: ptr<P>, l: ptr<L>) {
+    var saved: u64 = p[0].clets
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(&l[0].fns, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1 || generic_fn(p, f) || !cf_any(p, get(p, f, 5), 1)) {
+            continue
+        }
+        p[0].clets = NIL
+        set(p, f, 5, cf_list(p, l, get(p, f, 5), NIL))
+    }
+    p[0].clets = saved
 }
 
 // comptime.decide : avant toute autre passe (parser.expand_module) ; sur l.fns, tous les modules
@@ -6439,7 +6743,7 @@ fn defer_all(p: ptr<P>, l: ptr<L>) {
 // ptr<T>, T un nombre (views._scalar)
 fn scalar_ptr(p: ptr<P>, kind: u64) -> bool {
     var el: u64 = ptr_elem(p, kind)
-    if (el == NONE) {
+    if (el == NONE || fp_kind(p, el)) {        // ptr<fn(...)> : des adresses, pas des nombres (exprs.TYPES)
         return 0
     }
     if (int_bits(p, el) != 0) {
@@ -9537,6 +9841,13 @@ fn kinds_collect(p: ptr<P>, h: ptr<H>, head: u64) {
 }
 
 fn fn_node(p: ptr<P>, m: ptr<M>, name: u64) -> u64 {
+    var vg: u64 = NONE
+    if (m[0].x[0].vias != NIL) {
+        vg = via_index(p, m, name)
+    }
+    if (vg != NONE) {
+        return m[0].fnode[vg]
+    }
     for (var j: u64 = 0; j < m[0].ne; j += 1) {
         if (same_text(p, get(p, m[0].fnode[j], 2), name)) {
             return m[0].fnode[j]
@@ -10468,6 +10779,12 @@ fn reads(c: ptr<C>, e: u64, out: ptr<u64>) {
         reads(c, get(p, e, 4), out)
         return
     }
+    if (kd == N_FNCALL && is_via(c[0].m, fn_index(c[0].m, p, get(p, e, 2)))) {
+        var hv: u64 = vindex(c, get(p, e, 2))  // un appel indirect lit la variable de l'adresse
+        if (hv != NONE) {
+            vs_put(out, hv)
+        }
+    }
     if (kd == N_FNCALL || kd == N_VALUES) {
         var a: u64 = get(p, e, 4)
         while (a != NIL) {
@@ -10589,6 +10906,18 @@ fn visit(c: ptr<C>, head: u64) {
         } else if (call != NIL) {              // sema : live.calls, live.callees
             vec_push_or_exit(u64, &c[0].calls, &p[0].heap, at)
             vec_push_or_exit(u64, &c[0].calls, &p[0].heap, fn_index(c[0].m, p, get(p, call, 2)))
+            var lg: u64 = fn_index(c[0].m, p, get(p, call, 2))
+            var lnx: u64 = get(p, k, 7)        // exprs.dead_end_calls : return h(x), h(x) puis return
+            var ldead: u64 = 0
+            if (kd == N_RETURN) {
+                ldead = 1
+            } else if (kd == N_CALLSTMT && lnx != NIL && get(p, lnx, 0) == N_RETURN && get(p, lnx, 4) == NIL) {
+                ldead = 1
+            }
+            if (is_via(c[0].m, lg) && ldead == 0 && vindex(c, get(p, call, 2)) != NONE) {
+                vec_push_or_exit(u64, &c[0].vlate, &p[0].heap, at)
+                vec_push_or_exit(u64, &c[0].vlate, &p[0].heap, vindex(c, get(p, call, 2)))
+            }
             if (il_mode(p, call) == 3) {
                 c[0].tails += 1
             }
@@ -19612,6 +19941,29 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     for (var j: u64 = 0; j < ns && c[0].short == 0; j += 1) {   // les arguments de pile d'abord
         stack_arg(c, get(p, call, 2), 6 + j, sa[j])
     }
+    // un appel indirect : l'adresse dans son registre si aucun argument ne l'écrase, sinon par r11
+    var target: u64 = NONE
+    if (is_via(m, g)) {
+        var fv: u64 = vindex(c, get(p, call, 2))
+        if (fv == NONE) {
+            unsupported("un appel indirect par une globale")
+        }
+        var dests: u64 = 1                     // rax compris
+        for (var j: u64 = 0; j < np; j += 1) {
+            dests = dests | (1 << ga[0].pd[j])
+        }
+        if (c[0].slot[fv] == NONE && c[0].vreg[fv] != NONE && c[0].vreg[fv] < XR && (dests & (1 << c[0].vreg[fv])) == 0) {
+            target = c[0].vreg[fv]
+        } else {
+            var fa: u64 = node(p, N_NAME, c[0].line, get(p, call, 2), 0, 0, 0, 0)
+            pa[np] = fa
+            ga[0].pd[np] = 11
+            pfl[np] = 0
+            ga[0].pr[np] = reg_reads(c, fa)
+            np += 1
+            target = 11
+        }
+    }
     ga[0].np = np
     ga[0].nd = 0
     ga[0].loaded = 0
@@ -19711,7 +20063,18 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         }
         var cmn: u64 = word_ref(p, "call")
         var rcode: u64 = 0                     // avant mark : ret_kind_at écrit des textes
-        if (g < m[0].n) {
+        if (target != NONE) {
+            var vm: u64 = mark(p)
+            put_str(p, "call ")
+            put_ref(p, get(p, call, 2))
+            var vtext: u64 = since(p, vm)
+            var vo: u64 = mark(p)
+            put_ref(p, stmt_origin)
+            put_str(p, "  [appel indirect]")
+            var vorigin: u64 = since(p, vo)
+            var vi: u64 = node(p, I_INSTR, c[0].line, cmn, vtext, reg_op(p, target, 64), vorigin, P_NONE)
+            c[0].out = append(p, c[0].out, vi)
+        } else if (g < m[0].n) {
             rcode = res_code(p, get(p, m[0].fnode[g], 3))
         }
         var mk: u64 = mark(p)
@@ -19724,8 +20087,10 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (g >= m[0].n && g != m[0].cloneg) {   // cl_clone3 : du programme, pas de la libc (x86)
             set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
         }
-        var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, stmt_origin, P_NONE)
-        c[0].out = append(p, c[0].out, ci)
+        if (target == NONE) {
+            var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, stmt_origin, P_NONE)
+            c[0].out = append(p, c[0].out, ci)
+        }
     }
     c[0].temps = c[0].temps & (ga[0].loaded ^ 0xFFFFFFFFFFFFFFFF)
     release_index_temps(c)                     // avant le résultat (le finally de lower_call)
@@ -19843,6 +20208,9 @@ fn arg_typed(c: ptr<C>, fname: u64, k: u64, a: u64, d: u64) {
         } else {
             kind = c[0].vkind[vindex(c, get(p, a, 2))]
         }
+    }
+    if (is_via(c[0].m, ag) && k == c[0].m[0].nparams[ag]) {
+        kind = c[0].m[0].x[0].u64_kind         // l'adresse d'un appel indirect, vers r11
     }
     var fb: u64 = float_bits(p, kind)
     if (fb != 0) {                             // un flottant : gen_vec dans xmm d
@@ -25788,6 +26156,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     globals_used(c, body)
     vec_init(u64, &c[0].calls)
+    vec_init(u64, &c[0].vlate)
     vec_init(u64, &c[0].ccalls)
     c[0].colddepth = 0
     c[0].csaves = NIL
@@ -30476,7 +30845,9 @@ fn written_in(c: ptr<C>, head: u64, pushed: ptr<u64>, popped: ptr<u64>) -> u64 {
             out = out | written_in(c, get(p, k, 4), pushed, popped)
         } else if (instr_kind(p, k)) {
             var o: u64 = get(p, k, 4)
-            if (mnemonic_is(p, k, "call") || is_tail(p, k)) {   // return tail g(x) : ce que g écrit
+            if (mnemonic_is(p, k, "call") && get(p, o, 0) == O_REG) {   // call r11 : inconnue, tous les caller-saved
+                out = out | written(c, NONE)
+            } else if (mnemonic_is(p, k, "call") || is_tail(p, k)) {   // return tail g(x) : ce que g écrit
                 out = out | written(c, fn_index(c[0].m, p, get(p, o, 2)))
             } else if (mnemonic_is(p, k, "div") || mnemonic_is(p, k, "idiv") || mnemonic_is(p, k, "mul")) {
                 out = out | (1 << R_AX) | (1 << R_DX)   // rdx:rax, implicites
@@ -31871,6 +32242,21 @@ fn a_call(c: ptr<C>, call: u64) {
         put_str(p, "  [appel système : le noyau, que le simulateur ne voit pas]")
         set(p, sv, 5, since(p, sm))
         c[0].out = append(p, c[0].out, sv)
+        return
+    }
+    if (is_via(c[0].m, g) && c[0].atail == 0) {   // par une variable : blr, l'adresse dans un registre
+        var hv: u64 = vindex(c, get(p, call, 2))
+        if (hv == NONE) {
+            unsupported("un appel indirect par une globale")
+        }
+        var hd: u64 = AR + 16                  // en mémoire : chargée dans x16
+        if (c[0].vreg[hv] != NONE) {
+            hd = NONE
+        }
+        var hn: u64 = node(p, N_NAME, c[0].line, get(p, call, 2), 0, 0, 0, 0)
+        var ht: u64 = a_value(c, hn, c[0].m[0].x[0].u64_kind, hd)
+        a_emit(c, "blr", a_reg(c, ht & 0xFFFF))
+        a_forget(c, NONE)
         return
     }
     var lab: u64 = a_lab(c, get(p, call, 2))
@@ -34375,6 +34761,12 @@ fn a_across(c: ptr<C>, v: u64) -> bool {
             return 1
         }
     }
+    var lt: slice<u64> = vec_slice(u64, &c[0].vlate)
+    for (var j: u64 = 0; j < lt.len; j += 2) {
+        if (lt[j + 1] == v) {
+            return 1                           // homes._needed_after : l'adresse d'un appel indirect, lue après ses arguments
+        }
+    }
     return 0
 }
 
@@ -35103,6 +35495,7 @@ struct L {
     gnum: u64                                  // generics : les names qui sont des nombres (comptime k: u64), un bit chacun
     gkm: u64                                   // la vue du fichier (generics : ses fonctions)
     gorig: u64                                 // la générique dont gen_sub récrit la copie (one_value)
+    vias: u64                                  // fnptrs : les appels indirects (N_PAIR a nom neuf, b type, d indice)
 }
 
 fn has_text(p: ptr<P>, v: ptr<Vec<u64>>, r: u64) -> bool {
@@ -39234,6 +39627,218 @@ fn af_any(p: ptr<P>, l: ptr<L>) -> bool {
     return 0
 }
 
+// fnptrs.rewrite : h(x), h une variable fn(...) (paramètre, déclaration, globale) qui ne cède pas
+// à une fonction du même nom, est un appel indirect. Son nom devient un texte neuf (le même
+// texte) : fn_index le reconnaît par son identité (l.vias : N_PAIR a nom, b type, d indice dans M)
+fn fp_kind(p: ptr<P>, k: u64) -> bool {
+    if (k == NONE || k == NIL) {
+        return 0
+    }
+    var s: slice<u8> = text_of(p, k)
+    return s.len > 3 && s[0] == 'f' && s[1] == 'n' && s[2] == '('
+}
+
+// le type de name dans names (N_PAIR a nom, b type), ou NONE
+fn fp_lookup(p: ptr<P>, names: u64, name: u64) -> u64 {
+    var k: u64 = names
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), name)) {
+            return get(p, k, 3)
+        }
+        k = get(p, k, 4)
+    }
+    return NONE
+}
+
+// les déclarations de head (et de ses blocs) : (nom, type) devant names
+fn fp_decls(p: ptr<P>, e: u64, chain: u64, names: u64) -> u64 {
+    var out: u64 = names
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            out = node(p, N_PAIR, 0, get(p, k, 2), get(p, k, 3), out, 0, 0)
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                out = fp_decls(p, get(p, k, fd), 0, out)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                out = fp_decls(p, get(p, k, fd), 1, out)
+            }
+        }
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+fn fp_function_named(p: ptr<P>, l: ptr<L>, name: u64) -> bool {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].fns, j), 2), name)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn fp_walk(p: ptr<P>, l: ptr<L>, e: u64, chain: u64, loc: u64, gk: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL) {
+            var name: u64 = get(p, k, 2)
+            var kind: u64 = fp_lookup(p, loc, name)
+            var local: u64 = 1
+            if (kind == NONE) {
+                kind = fp_lookup(p, gk, name)
+                local = 0
+            }
+            // un paramètre ou une variable cache une fonction du même nom (std.work : f, #204)
+            if (fp_kind(p, kind) && (local == 1 || !fp_function_named(p, l, name))) {
+                var nm: u64 = mark(p)
+                put_ref(p, name)
+                var fresh: u64 = since(p, nm)
+                set(p, k, 2, fresh)
+                l[0].vias = node(p, N_PAIR, 0, fresh, kind, l[0].vias, NONE, 0)
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                fp_walk(p, l, get(p, k, fd), 0, loc, gk)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                fp_walk(p, l, get(p, k, fd), 1, loc, gk)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn fnptrs_all(p: ptr<P>, l: ptr<L>) {
+    l[0].vias = NIL
+    var gk: u64 = NIL
+    for (var j: u64 = 0; j < l[0].gls.len; j += 1) {
+        var g: u64 = vget(&l[0].gls, j)
+        gk = node(p, N_PAIR, 0, get(p, g, 2), get(p, g, 3), gk, 0, 0)
+    }
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0                     // la même fonction deux fois dans l.fns : récrite une fois
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(&l[0].fns, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1) {
+            continue
+        }
+        var loc: u64 = NIL
+        var pr: u64 = get(p, f, 4)
+        while (pr != NIL) {
+            loc = node(p, N_PAIR, 0, get(p, pr, 2), get(p, pr, 3), loc, 0, 0)
+            pr = get(p, pr, 7)
+        }
+        loc = fp_decls(p, get(p, f, 5), 1, loc)
+        fp_walk(p, l, get(p, f, 5), 1, loc, gk)
+    }
+}
+
+// exprs.fn_signature + indirect_signature : la fonction appelée par h(x), h de type
+// fn(u64,ptr<u8>)->u64 (écrit ainsi par le parser) : un extern sans corps, ses paramètres arg1...
+fn fp_function(p: ptr<P>, name: u64, kind: u64) -> u64 {
+    var s: slice<u8> = text_of(p, kind)
+    var base: u64 = kind >> 24
+    var depth: u64 = 0
+    var end: u64 = NONE
+    for (var i: u64 = 0; i < s.len && end == NONE; i += 1) {
+        if (s[i] == '(' || s[i] == '<') {
+            depth += 1
+        }
+        if (s[i] == ')' || s[i] == '>') {
+            depth -= 1
+        }
+        if (s[i] == ')' && depth == 0) {
+            end = i
+        }
+    }
+    if (end == NONE) {
+        unsupported("un type fn(...) mal formé")
+    }
+    var ret: u64 = NONE
+    if (end + 3 <= s.len && s[end + 1] == '-' && s[end + 2] == '>') {
+        ret = text_ref(base + end + 3, s.len - end - 3)
+    } else if (end + 1 != s.len) {
+        unsupported("un type fn(...) mal formé")
+    }
+    var starts: [u64; 16]
+    var ends: [u64; 16]
+    var n: u64 = 0
+    depth = 0
+    var start: u64 = 3
+    for (var i: u64 = 3; i < end; i += 1) {
+        if (s[i] == '(' || s[i] == '<') {
+            depth += 1
+        }
+        if (s[i] == ')' || s[i] == '>') {
+            depth -= 1
+        }
+        if (s[i] == ',' && depth == 0) {
+            if (n == 15) {
+                unsupported("un type fn(...) de plus de 15 paramètres")
+            }
+            starts[n] = start
+            ends[n] = i
+            n += 1
+            start = i + 1
+        }
+    }
+    if (end > 3) {
+        starts[n] = start
+        ends[n] = end
+        n += 1
+    }
+    var prms: u64 = NIL
+    var j: u64 = n
+    while (j > 0) {
+        j -= 1
+        var pk: u64 = text_ref(base + starts[j], ends[j] - starts[j])
+        var pn: u64 = word_ref(p, "arg")
+        var pnode: u64 = node(p, N_PARAM, 0, pn, pk, 0, 0, 0)
+        set(p, pnode, 7, prms)
+        prms = pnode
+    }
+    var attr: u64 = node(p, N_FATTR, 0, NIL, NIL, NIL, F_EXTERN, node(p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
+    return node(p, N_FUNCTION, 0, name, ret, prms, NIL, attr)
+}
+
+// h(x) : la fonction synthétique de son appel (un indice de M), NONE pour un appel direct
+fn via_index(p: ptr<P>, m: ptr<M>, name: u64) -> u64 {
+    var k: u64 = m[0].x[0].vias
+    while (k != NIL) {
+        if (get(p, k, 2) == name) {
+            return get(p, k, 5)
+        }
+        k = get(p, k, 4)
+    }
+    return NONE
+}
+
+fn is_via(m: ptr<M>, g: u64) -> bool {
+    return g != NONE && g >= m[0].x[0].vbase && g < FMAX
+}
+
 fn arrayfields_all(p: ptr<P>, l: ptr<L>) {
     if (!af_any(p, l)) {
         return
@@ -39664,6 +40269,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     vec_init(u64, &ld.fns)
+    ld.vias = NIL
     vec_init(u64, &ld.fmod)
     vec_init(u64, &ld.gls)
     vec_init(u64, &ld.gmod)
@@ -39713,6 +40319,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.path = slice(name, len)                  // les erreurs des passes : celles du fichier
     p.src = slice(src, u64(n))
     p.tk = main_tk
+    cfor_all(&p, &ld)                          // comptime for : le corps recopié, avant toute autre passe
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
     generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
@@ -39729,6 +40336,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     retype_all(&p, &ld)
     regunions_all(&p, &ld)                     // regunions.rewrite : Option, Result en registres
     arrayfields_all(&p, &ld)                   // arrayfields.rewrite : r[0].data[i] un seul accès
+    fnptrs_all(&p, &ld)                        // fnptrs.rewrite : h(x) par une variable fn(...)
     structvars_all(&p, &ld)                    // structvars.by_value : var it: Item -> [Item; 1]
     same_as_all(&p, &ld)                       // sema.check_same_as
     p.path = slice(name, len)
@@ -39813,6 +40421,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &mx.posv)
     vec_init(u64, &mx.endv)
     vec_init(u64, &mx.ptouch)
+    mx.vias = NIL
+    mx.vbase = FMAX
+    mx.u64_kind = word_ref(&p, "u64")
     for (var j: u64 = 0; j < FMAX; j += 1) {
         mx.finst[j] = NONE
     }
@@ -39846,6 +40457,19 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         prepare_extern(&p, m, m[0].ne, cfn)
         m[0].ne += 1
     }
+    mx.vbase = m[0].ne                         // fnptrs : la fonction de chaque appel indirect, après les externs
+    var vk: u64 = ld.vias
+    var vn: u64 = m[0].ne
+    while (vk != NIL) {
+        if (vn >= FMAX) {
+            unsupported("trop d'appels indirects")
+        }
+        set(&p, vk, 5, vn)
+        prepare_extern(&p, m, vn, fp_function(&p, get(&p, vk, 2), get(&p, vk, 3)))
+        vn += 1
+        vk = get(&p, vk, 4)
+    }
+    mx.vias = ld.vias
     m[0].a64 = 0
     if (p.target != NONE) {
         var tt: slice<u8> = text_of(&p, p.target)
