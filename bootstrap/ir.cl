@@ -6140,11 +6140,18 @@ fn rd_consts(p: ptr<P>, e: u64, clets: u64) {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_RED) {
+        var fx: u64 = NIL                      // for i in lo..hi, unroll = U : ses options à part (put_extra)
+        if (kd == N_FOREACH) {
+            fx = extra_of(p, k)
+        }
+        if (kd == N_RED || (fx != NIL && fx != NONE)) {
             var more: u64 = get(p, k, 6)
             var out: u64 = NIL
             var changed: u64 = 0
-            var op: u64 = get(p, more, 2)
+            var op: u64 = fx
+            if (kd == N_RED) {
+                op = get(p, more, 2)
+            }
             while (op != NIL) {
                 var ov: u64 = get(p, op, 3)
                 var on: slice<u8> = text_of(p, get(p, op, 2))
@@ -6162,8 +6169,10 @@ fn rd_consts(p: ptr<P>, e: u64, clets: u64) {
                 out = append(p, out, node(p, N_PAIR, get(p, op, 1), get(p, op, 2), ov, get(p, op, 4), get(p, op, 5), get(p, op, 6)))
                 op = get(p, op, 7)
             }
-            if (changed == 1) {
+            if (changed == 1 && kd == N_RED) {
                 set(p, more, 2, out)
+            } else if (changed == 1) {
+                put_extra(p, k, out)           // devant l'ancienne : extra_of trouve celle-ci
             }
         }
         var rr: u64 = gen_roles(kd)
@@ -6232,6 +6241,7 @@ fn vectorize_insts(p: ptr<P>, l: ptr<L>, late: u64) {
             rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
             fp = get(p, fp, 7)
         }
+        rd_consts(p, get(p, f, 5), get(p, f, 5))   // unroll = U de l'instance (comptime U = 2 en tête)
         RD_OVBITS = 0
         set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64 | 2))
     }

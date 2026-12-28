@@ -26,3 +26,11 @@ fn exact(c: ptr<u8>, a: ptr<u8>) {
         c[q] ^= a[q]
     }
 }
+
+// unroll = U, U a comptime constant at the head of the function: its value
+fn named(c: ptr<u8>, a: ptr<u8>, n: u64) {
+    comptime U = 2
+    for i in 0..n, unroll = U {
+        c[i] = a[i] + 3
+    }
+}
