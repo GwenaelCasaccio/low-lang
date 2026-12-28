@@ -7780,6 +7780,572 @@ fn sl_signed_uses(p: ptr<P>, f: u64) -> bool {
     return 0
 }
 
+// --- regunions d'une Option<slice<T>> : chez Python, regunions.rewrite passe avant slices.rewrite (dans
+// comptime.expand) ; ici slices passe avant les instances. Cette union-là (une niche : deux variantes,
+// une seule porte une slice) est donc réécrite avant slices, comme regunions l'écrit : la variable o
+// devient la slice o.Some, d'adresse 0 pour None ; o.tag == Option.None : o.Some.ptr == 0 ;
+// return Option.None : return slice(0, 0) ; la fonction rend slice<T>. Une autre forme (match, ?, un
+// paramètre, une union lue en entier) : la fonction n'est pas touchée (refusée plus loin).
+
+struct RL {
+    env: u64                // N_PAIR (nom, union) : les variables de l'union
+    rets: u64               // N_PAIR (nom de fonction, union) : celles qui en rendent une
+    bad: u64                // N_PAIR (nom de fonction) : celles laissées telles quelles
+    ret: u64                // l'union rendue par la fonction, ou NONE
+    nok: u64                // 1 : une forme pas encore portée
+    line: u64
+    dry: u64                // 1 : vérifier seulement
+    count: u64              // try1, try2 : les temporaires de return f(a) (regunions.fresh)
+    temps: u64              // 1 : un temporaire pris
+    risky: u64              // 1 : un ? ou un p[i] = v : d'autres temporaires chez Python (même compteur)
+}
+
+// l'enum des variantes de prefix : prefix#tag
+fn rl_tags(p: ptr<P>, l: ptr<L>, prefix: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, prefix)
+    put_str(p, "#tag")
+    var tn: u64 = since(p, m)
+    for (var j: u64 = 0; j < l[0].ens.len; j += 1) {
+        var en: u64 = vget(&l[0].ens, j)
+        if (same_text(p, get(p, en, 2), tn)) {
+            return en
+        }
+    }
+    return NONE
+}
+
+// U<slice<T>>, U une union générique d'une variante slice et d'une vide : N_PAIR (préfixe, pleine, vide, slice<T>)
+fn rl_kind(p: ptr<P>, l: ptr<L>, k: u64) -> u64 {
+    if (k == NONE || k == NIL) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, k)
+    var lt: u64 = NONE
+    for (var j: u64 = 0; j < t.len && lt == NONE; j += 1) {
+        if (t[j] == '<') {
+            lt = j
+        }
+    }
+    if (lt == NONE || lt == 0 || t[t.len - 1] != '>' || t.len < lt + 9) {
+        return NONE
+    }
+    var inner: slice<u8> = t[lt + 1..t.len - 1]
+    if (!word_is(inner[0..6], "slice<")) {
+        return NONE
+    }
+    var prefix: u64 = word_ref(p, t[0..lt])
+    for (var j: u64 = 0; j < l[0].gen.len; j += 1) {
+        var st: u64 = vget(&l[0].gen, j)       // les génériques : leurs instances viennent après slices
+        if (get(p, st, 3) != 1 || get(p, st, 5) == NIL || !same_text(p, get(p, st, 2), prefix)) {
+            continue
+        }
+        var params: u64 = get(p, st, 5)
+        var pay: u64 = get(p, get(p, st, 4), 7)
+        if (get(p, params, 7) != NIL || pay == NIL || get(p, pay, 7) != NIL) {
+            return NONE
+        }
+        if (!same_text(p, get(p, pay, 3), get(p, params, 2))) {
+            return NONE
+        }
+        var en: u64 = rl_tags(p, l, prefix)
+        if (en == NONE) {
+            return NONE
+        }
+        var v0: u64 = get(p, en, 4)
+        if (v0 == NIL || get(p, v0, 7) == NIL || get(p, get(p, v0, 7), 7) != NIL) {
+            return NONE
+        }
+        var empty: u64 = get(p, v0, 2)
+        if (same_text(p, empty, get(p, pay, 2))) {
+            empty = get(p, get(p, v0, 7), 2)
+        }
+        return node(p, N_PAIR, 0, prefix, get(p, pay, 2), empty, word_ref(p, inner), 0)
+    }
+    return NONE
+}
+
+fn rl_same(p: ptr<P>, a: u64, b: u64) -> bool {
+    return same_text(p, get(p, a, 2), get(p, b, 2)) && same_text(p, get(p, a, 5), get(p, b, 5))
+}
+
+fn rl_find(p: ptr<P>, list: u64, name: u64) -> u64 {
+    var q: u64 = list
+    while (q != NIL) {
+        if (same_text(p, get(p, q, 2), name)) {
+            return q
+        }
+        q = get(p, q, 4)
+    }
+    return NONE
+}
+
+// prefix.X : X, ou NONE
+fn rl_variant(p: ptr<P>, n: u64, prefix: u64) -> u64 {
+    var t: slice<u8> = text_of(p, n)
+    var a: slice<u8> = text_of(p, prefix)
+    if (t.len <= a.len + 1 || !word_is(t[0..a.len], a) || t[a.len] != '.') {
+        return NONE
+    }
+    return word_ref(p, t[a.len + 1..t.len])
+}
+
+// x.rest d'une variable x de l'union : (l'union, rest) ; NONE sinon
+fn rl_dotted(p: ptr<P>, rl: ptr<RL>, n: u64, rest: ptr<u64>) -> u64 {
+    var t: slice<u8> = text_of(p, n)
+    var dot: u64 = NONE
+    for (var j: u64 = 0; j < t.len && dot == NONE; j += 1) {
+        if (t[j] == '.') {
+            dot = j
+        }
+    }
+    if (dot == NONE) {
+        rest[0] = NONE
+        var whole: u64 = rl_find(p, rl[0].env, n)
+        if (whole == NONE) {
+            return NONE
+        }
+        return get(p, whole, 3)
+    }
+    var q: u64 = rl_find(p, rl[0].env, word_ref(p, t[0..dot]))
+    if (q == NONE) {
+        return NONE
+    }
+    rest[0] = word_ref(p, t[dot + 1..t.len])
+    return get(p, q, 3)
+}
+
+fn rl_slice_none(p: ptr<P>) -> u64 {
+    var a0: u64 = imm_node(p, 0, 0)
+    set(p, a0, 7, imm_node(p, 0, 0))
+    return node(p, N_FNCALL, 0, word_ref(p, "slice"), 0, a0, 0, 0)
+}
+
+// une valeur de l'union u : la slice qui la porte ; nok sinon
+fn rl_value(p: ptr<P>, l: ptr<L>, rl: ptr<RL>, u: u64, v: u64) -> u64 {
+    var kd: u64 = get(p, v, 0)
+    if (kd == N_NAME) {
+        var vr: u64 = rl_variant(p, get(p, v, 2), get(p, u, 2))
+        if (vr != NONE) {
+            if (!same_text(p, vr, get(p, u, 4))) {
+                rl[0].nok = 1                  // Option.Some sans valeur, ou une variante inconnue
+                return v
+            }
+            if (rl[0].dry == 1) {
+                return v
+            }
+            return rl_slice_none(p)
+        }
+        var rest: [u64; 1]
+        var q: u64 = rl_dotted(p, rl, get(p, v, 2), &rest[0])
+        if (q == NONE || rest[0] != NONE || !rl_same(p, q, u)) {
+            rl[0].nok = 1
+            return v
+        }
+        if (rl[0].dry == 1) {
+            return v
+        }
+        var full: slice<u8> = text_of(p, get(p, u, 3))
+        return ru_named(p, ru_part(p, get(p, v, 2), full))
+    }
+    if (kd == N_FNCALL) {
+        var vr2: u64 = rl_variant(p, get(p, v, 2), get(p, u, 2))
+        var args: u64 = get(p, v, 4)
+        if (vr2 != NONE) {
+            if (!same_text(p, vr2, get(p, u, 3)) || args == NIL || get(p, args, 7) != NIL) {
+                rl[0].nok = 1
+                return v
+            }
+            return rl_expr(p, l, rl, args)
+        }
+        var callee: u64 = rl_find(p, rl[0].rets, get(p, v, 2))
+        if (callee == NONE || !rl_same(p, get(p, callee, 3), u) || rl_find(p, rl[0].bad, get(p, v, 2)) != NONE) {
+            rl[0].nok = 1
+            return v
+        }
+        set(p, v, 4, rl_chain(p, l, rl, args))
+        return v
+    }
+    rl[0].nok = 1
+    return v
+}
+
+// return f(a) d'une fonction qui rend l'union, sans tail : par un temporaire
+fn rl_call_back(p: ptr<P>, rl: ptr<RL>, v: u64) -> bool {
+    if (get(p, v, 0) != N_FNCALL || rl_find(p, rl[0].rets, get(p, v, 2)) == NONE) {
+        return 0
+    }
+    var md: u64 = get(p, v, 3)
+    if (md != 0 && md != NONE) {
+        var mtext: slice<u8> = text_of(p, md)
+        if (word_is(mtext, "tail")) {
+            return 0
+        }
+    }
+    return 1
+}
+
+fn rl_chain(p: ptr<P>, l: ptr<L>, rl: ptr<RL>, head: u64) -> u64 {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        rl_expr(p, l, rl, k)
+        k = get(p, k, 7)
+    }
+    return head
+}
+
+// une expression : x.tag == U.X d'une niche réécrit ; ce qui lit l'union autrement : nok
+fn rl_expr(p: ptr<P>, l: ptr<L>, rl: ptr<RL>, e: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return e
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_COND || kd == N_BINOP) {
+        var op: slice<u8> = text_of(p, get(p, e, 2))
+        if (word_is(op, "==") || word_is(op, "!=")) {
+            for (var side: u64 = 0; side < 2; side += 1) {
+                var tg: u64 = get(p, e, 4 + side)
+                var other: u64 = get(p, e, 5 - side)
+                if (get(p, tg, 0) != N_NAME || get(p, other, 0) != N_NAME) {
+                    continue
+                }
+                var rest: [u64; 1]
+                var u: u64 = rl_dotted(p, rl, get(p, tg, 2), &rest[0])
+                if (u == NONE || rest[0] == NONE) {
+                    continue
+                }
+                var rtag: slice<u8> = text_of(p, rest[0])
+                if (!word_is(rtag, "tag")) {
+                    continue
+                }
+                var vr: u64 = rl_variant(p, get(p, other, 2), get(p, u, 2))
+                if (vr == NONE) {
+                    rl[0].nok = 1
+                    return e
+                }
+                if (rl[0].dry == 1) {
+                    return e
+                }
+                var tt: slice<u8> = text_of(p, get(p, tg, 2))
+                var pm: u64 = mark(p)
+                put_str(p, tt[0..tt.len - 3])          // "r." de r.tag
+                put_ref(p, get(p, u, 3))
+                put_str(p, ".ptr")
+                var pay: u64 = since(p, pm)
+                var nop: u64 = get(p, e, 2)
+                if (!same_text(p, vr, get(p, u, 4))) {
+                    if (word_is(op, "==")) {
+                        nop = word_ref(p, "!=")
+                    } else {
+                        nop = word_ref(p, "==")
+                    }
+                }
+                var keep: u64 = get(p, e, 7)
+                var made: u64 = NIL
+                if (kd == N_COND) {
+                    made = node(p, N_COND, rl[0].line, nop, 0, ru_named(p, pay), imm_node(p, 0, 0), 0)
+                } else {
+                    made = node(p, N_BINOP, 0, nop, 0, ru_named(p, pay), imm_node(p, 0, 0), 0)
+                }
+                for (var fd: u64 = 0; fd < 7; fd += 1) {
+                    set(p, e, fd, get(p, made, fd))
+                }
+                set(p, e, 7, keep)
+                return e
+            }
+        }
+    }
+    if (kd == N_NAME) {
+        var rest2: [u64; 1]
+        var u2: u64 = rl_dotted(p, rl, get(p, e, 2), &rest2[0])
+        if (u2 != NONE) {
+            if (rest2[0] == NONE) {
+                rl[0].nok = 1                  // l'union lue en entier
+            } else {
+                var rt: slice<u8> = text_of(p, rest2[0])
+                var head: u64 = rt.len
+                for (var j: u64 = 0; j < rt.len && head == rt.len; j += 1) {
+                    if (rt[j] == '.') {
+                        head = j
+                    }
+                }
+                var fullv: slice<u8> = text_of(p, get(p, u2, 3))
+                if (!word_is(rt[0..head], fullv)) {
+                    rl[0].nok = 1              // x.tag seul, x.None
+                }
+            }
+        }
+        return e
+    }
+    if (kd == N_TRY || (kd == N_ASSIGN && get(p, get(p, e, 4), 0) == N_INDEX)) {
+        rl[0].risky = 1
+    }
+    if (kd == N_FNCALL && rl_find(p, rl[0].rets, get(p, e, 2)) != NONE) {
+        rl[0].nok = 1                          // un appel qui rend l'union, ailleurs qu'en valeur
+        return e
+    }
+    if (kd == N_VARDECL && rl_kind(p, l, get(p, e, 3)) != NONE) {
+        rl[0].nok = 1
+        return e
+    }
+    var rr: u64 = sc_roles(p, e)
+    if (rr == NONE) {
+        rl[0].nok = 1
+        return e
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            rl_expr(p, l, rl, get(p, e, fd))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            if (kd == N_FNCALL || kd == N_VALUES || kd == N_ATOMIC || kd == N_INSTR || kd == N_MEM || kd == N_ITER || (kd == N_ARM && fd == 4)) {
+                rl_chain(p, l, rl, get(p, e, fd))
+            } else {
+                set(p, e, fd, rl_block(p, l, rl, get(p, e, fd)))
+            }
+        }
+    }
+    return e
+}
+
+fn rl_block(p: ptr<P>, l: ptr<L>, rl: ptr<RL>, head: u64) -> u64 {
+    if (rl[0].dry == 1) {
+        var k: u64 = head
+        while (k != NIL && k != NONE) {
+            rl_stmt(p, l, rl, k)
+            k = get(p, k, 7)
+        }
+        return head
+    }
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL && st != NONE) {
+        var nxt: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        var got: u64 = rl_stmt(p, l, rl, st)
+        if (got != NIL) {
+            out = append(p, out, got)
+        }
+        st = nxt
+    }
+    return out
+}
+
+// regunions._Function.stmt, pour cette union
+fn rl_stmt(p: ptr<P>, l: ptr<L>, rl: ptr<RL>, st: u64) -> u64 {
+    var kd: u64 = get(p, st, 0)
+    var line: u64 = get(p, st, 1)
+    rl[0].line = line
+    if (kd == N_VARDECL) {
+        var u: u64 = rl_kind(p, l, get(p, st, 3))
+        if (u != NONE) {
+            var init: u64 = get(p, st, 4)
+            var val: u64 = NIL
+            if (init != NIL) {
+                val = rl_value(p, l, rl, u, init)
+            }
+            if (rl[0].dry == 1) {
+                return st
+            }
+            var fv: slice<u8> = text_of(p, get(p, u, 3))
+            var dn: u64 = ru_part(p, get(p, st, 2), fv)
+            var decl: u64 = node(p, N_VARDECL, line, dn, get(p, u, 5), NIL, 0, 0)
+            if (init == NIL) {
+                return decl
+            }
+            return append(p, decl, ru_assign_node(p, ru_named(p, dn), val, line))
+        }
+    }
+    if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_NAME) {
+        var rest: [u64; 1]
+        var u2: u64 = rl_dotted(p, rl, get(p, get(p, st, 4), 2), &rest[0])
+        if (u2 != NONE && rest[0] == NONE) {
+            var at: slice<u8> = text_of(p, get(p, st, 2))
+            if (at.len != 0) {
+                rl[0].nok = 1
+                return st
+            }
+            var val2: u64 = rl_value(p, l, rl, u2, get(p, st, 5))
+            if (rl[0].dry == 1) {
+                return st
+            }
+            var fv2: slice<u8> = text_of(p, get(p, u2, 3))
+            var tn: u64 = ru_part(p, get(p, get(p, st, 4), 2), fv2)
+            return ru_assign_node(p, ru_named(p, tn), val2, line)
+        }
+    }
+    if (kd == N_RETURN && rl[0].ret != NONE && get(p, st, 4) != NIL && rl_call_back(p, rl, get(p, st, 4))) {
+        rl[0].temps = 1                        // return f(a) : reçu, puis rendu (regunions.return_)
+        rl[0].count += 1
+        var call: u64 = rl_value(p, l, rl, rl[0].ret, get(p, st, 4))
+        if (rl[0].dry == 1) {
+            return st
+        }
+        var tm: u64 = mark(p)
+        put_str(p, "try")
+        put_number(p, rl[0].count)
+        var tmp: u64 = since(p, tm)
+        var fv3: slice<u8> = text_of(p, get(p, rl[0].ret, 3))
+        var dn3: u64 = ru_part(p, tmp, fv3)
+        var decl3: u64 = node(p, N_VARDECL, line, dn3, get(p, rl[0].ret, 5), NIL, 0, 0)
+        decl3 = append(p, decl3, ru_assign_node(p, ru_named(p, dn3), call, line))
+        set(p, st, 4, ru_named(p, dn3))
+        return append(p, decl3, st)
+    }
+    if (kd == N_RETURN && rl[0].ret != NONE && get(p, st, 4) != NIL) {
+        var val3: u64 = rl_value(p, l, rl, rl[0].ret, get(p, st, 4))
+        if (rl[0].dry == 0) {
+            set(p, val3, 7, NIL)
+            set(p, st, 4, val3)
+        }
+        return st
+    }
+    if (kd == N_MATCH || kd == N_TRY) {
+        rl_expr(p, l, rl, get(p, st, 4))       // match (o.tag) d'une niche, f(x)? : pas encore
+    }
+    rl_expr(p, l, rl, st)
+    return st
+}
+
+// toutes les variables de l'union déclarées dans e
+fn rl_decls(p: ptr<P>, l: ptr<L>, rl: ptr<RL>, e: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var u: u64 = rl_kind(p, l, get(p, k, 3))
+            if (u != NONE) {
+                rl[0].env = node(p, N_PAIR, 0, get(p, k, 2), u, rl[0].env, 0, 0)
+            }
+        }
+        var rr: u64 = sc_roles(p, k)
+        if (rr != NONE) {
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0 || ((rr >> (fd + 8)) & 1) != 0) {
+                    rl_decls(p, l, rl, get(p, k, fd))
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// 1 : f nomme l'union quelque part (rendue, déclarée, ou un appel qui la rend)
+fn rl_touches(p: ptr<P>, l: ptr<L>, rl: ptr<RL>, e: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL && rl_find(p, rl[0].rets, get(p, k, 2)) != NONE) {
+            return 1
+        }
+        if (kd == N_VARDECL && rl_kind(p, l, get(p, k, 3)) != NONE) {
+            return 1
+        }
+        var rr: u64 = sc_roles(p, k)
+        if (rr != NONE) {
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0 && rl_touches(p, l, rl, get(p, k, fd))) {
+                    return 1
+                }
+                if (((rr >> (fd + 8)) & 1) != 0 && rl_touches(p, l, rl, get(p, k, fd))) {
+                    return 1
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn rl_function(p: ptr<P>, l: ptr<L>, rl: ptr<RL>, f: u64, dry: u64) -> u64 {
+    rl[0].env = NIL
+    rl[0].nok = 0
+    rl[0].dry = dry
+    rl[0].ret = rl_kind(p, l, get(p, f, 3))
+    rl[0].count = 0
+    rl[0].temps = 0
+    rl[0].risky = 0
+    var pr: u64 = get(p, f, 4)
+    while (pr != NIL) {
+        if (rl_kind(p, l, get(p, pr, 3)) != NONE) {
+            rl[0].nok = 1                      // un paramètre de l'union : pas encore
+        }
+        pr = get(p, pr, 7)
+    }
+    rl_decls(p, l, rl, get(p, f, 5))
+    var body: u64 = rl_block(p, l, rl, get(p, f, 5))
+    if (rl[0].temps == 1 && rl[0].risky == 1) {
+        rl[0].nok = 1                          // try1 : le compteur de Python compte aussi les autres
+    }
+    if (dry == 0) {
+        set(p, f, 5, body)
+        if (rl[0].ret != NONE) {
+            set(p, f, 3, get(p, rl[0].ret, 5))
+        }
+    }
+    return rl[0].nok
+}
+
+fn rlslices_all(p: ptr<P>, l: ptr<L>) {
+    var rl: RL
+    rl.rets = NIL
+    rl.bad = NIL
+    rl.env = NIL
+    var any: u64 = 0
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var u: u64 = rl_kind(p, l, get(p, f, 3))
+        if (u != NONE) {
+            rl.rets = node(p, N_PAIR, 0, get(p, f, 2), u, rl.rets, 0, 0)
+            any = 1
+        }
+    }
+    var tv: Vec<u64>
+    vec_init(u64, &tv)
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var touch: u64 = 0
+        if (!generic_fn(p, f)) {
+            if (rl_kind(p, l, get(p, f, 3)) != NONE || rl_touches(p, l, &rl, get(p, f, 5))) {
+                touch = 1
+            }
+            var pr: u64 = get(p, f, 4)
+            while (pr != NIL) {
+                if (rl_kind(p, l, get(p, pr, 3)) != NONE) {
+                    touch = 1
+                }
+                pr = get(p, pr, 7)
+            }
+        }
+        vec_push_or_exit(u64, &tv, &p[0].heap, touch)
+        if (touch == 1) {
+            any = 1
+        }
+    }
+    if (any == 0) {
+        return
+    }
+    var changed: u64 = 1
+    while (changed == 1) {                     // une fonction laissée : celles qui l'appellent aussi
+        changed = 0
+        for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+            var f: u64 = vget(&l[0].fns, j)
+            if (vget(&tv, j) != 1) {
+                continue
+            }
+            if (rl_function(p, l, &rl, f, 1) == 1) {
+                vput(&tv, j, 2)
+                rl.bad = node(p, N_PAIR, 0, get(p, f, 2), 0, rl.bad, 0, 0)
+                changed = 1
+            }
+        }
+    }
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        if (vget(&tv, j) == 1) {
+            rl_function(p, l, &rl, vget(&l[0].fns, j), 0)
+        }
+    }
+}
+
 fn slices_all(p: ptr<P>, l: ptr<L>) {
     var uses: u64 = 0
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
@@ -44909,6 +45475,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     sstack_all(&p, &ld)                        // sstacks.rewrite : sstack { }, une marque et un defer
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
+    rlslices_all(&p, &ld)                      // regunions d'une Option<slice<T>> : avant slices, comme chez Python
     slices_all(&p, &ld)                        // slices.rewrite : chaque slice<T> en (s_ptr, s_len)
     vectorize_insts(&p, &ld, 1)                // @vectorize dans une slice : sur a_ptr, a_len
     sched_expects(&p, &ld)                     // comptime._replace_expects : ceux d'un schedule
