@@ -141,6 +141,7 @@ fn reg_name(r: u64, bits: u64) -> slice<u8> {
 
 const R_AX = 0
 const R_SP = 4
+const R_BP = 5
 const R_CX = 1
 const R_DX = 2
 const R_SI = 6
@@ -287,6 +288,9 @@ struct C {
     whole: u64              // 1 : l'adresse d'une struct entière (@copy a[i] = b[j]), sans champ ni taille
     coldb: u64              // @cold : les blocs froids, mis après le code de la fonction (IR)
     coldn: u64              // leurs (étiquette, étiquette de fin) : cold=[...]
+    ovbits: u64             // overflow(check) : la pile des modes, bit 0 le courant (ov_mode)
+    trapped: u64            // 1 : un saut vers le piège .Lf_overflow (fn.trap_used)
+    dyn: u64                // #373 : les octets des tableaux `on stack @max` au plus (exprs.stack_allocs), 0 sans
     wscale: u64             // usage : 64^(profondeur @cold) par occurrence hors de tout bloc froid
     ndg: u64                // les avertissements de la fonction : ligne, message (texte)
     dgl: [u64; 64]
@@ -2575,6 +2579,18 @@ fn bl_cond(p: ptr<P>, l: ptr<L>, names: u64, c: u64) {
     bl_none(p, l, names, rhs)
 }
 
+// r, o = add_overflow(a, b) (sub_overflow, mul_overflow) : deux noms, sans opérateur
+fn bl_overflow(p: ptr<P>, st: u64) -> bool {
+    var tg: u64 = get(p, st, 4)
+    var v: u64 = get(p, st, 5)
+    var op: slice<u8> = text_of(p, get(p, st, 2))
+    if (op.len != 0 || get(p, tg, 0) != N_VALUES || get(p, v, 0) != N_BINOP) {
+        return 0
+    }
+    var vo: slice<u8> = text_of(p, get(p, v, 2))
+    return word_is(vo, "add_overflow") || word_is(vo, "sub_overflow") || word_is(vo, "mul_overflow")
+}
+
 fn bl_block(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, head: u64) {
     var k: u64 = head
     while (k != NIL) {
@@ -2595,6 +2611,16 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
             }
         } else {
             bl_none(p, l, names, get(p, st, 4))
+        }
+        return
+    }
+    if (kd == N_ASSIGN && bl_overflow(p, st)) {
+        var ov: u64 = get(p, st, 5)            // r, o = add_overflow(a, b) : o un bool, les opérandes non
+        bl_none(p, l, names, get(p, ov, 4))
+        bl_none(p, l, names, get(p, ov, 5))
+        var r0: u64 = get(p, get(p, st, 4), 4)
+        if (r0 != NIL) {
+            bl_none(p, l, names, r0)
         }
         return
     }
@@ -6034,6 +6060,30 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
                 continue
             }
         }
+        if (kd == N_MODE) {
+            var rmt: slice<u8> = text_of(p, get(p, k, 3))
+            if (word_is(rmt, "end")) {
+                RD_OVBITS = RD_OVBITS >> 1
+            } else if (word_is(rmt, "check")) {
+                RD_OVBITS = (RD_OVBITS << 1) | 1
+            } else {
+                RD_OVBITS = RD_OVBITS << 1
+            }
+        }
+        if (kd == N_RED && (RD_OVBITS & 1) == 1) {
+            var crk: slice<u8> = text_of(p, get(p, get(p, k, 6), 4))
+            var ctk: u64 = rd_kind(p, decls[0], get(p, k, 2))
+            var cint: u64 = 1
+            if (ctk != NONE) {
+                var ctt: slice<u8> = text_of(p, ctk)
+                if (word_is(ctt, "f32") || word_is(ctt, "f64") || ptr_elem(p, ctk) != NONE || word_is(ctt, "ptr") || word_is(ctt, "bool")) {
+                    cint = 0
+                }
+            }
+            if (word_is(crk, "sum") && cint == 1) {
+                unsupported("une somme entière sous overflow(check) (comptime._checked_sum, pas encore)")
+            }
+        }
         if (kd == N_RED && (a64 & 2) == 0) {
             var red: u64 = rd_expand(p, decls, k, a64 & 1)
             if (red != NONE) {
@@ -6090,11 +6140,18 @@ fn rd_consts(p: ptr<P>, e: u64, clets: u64) {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_RED) {
+        var fx: u64 = NIL                      // for i in lo..hi, unroll = U : ses options à part (put_extra)
+        if (kd == N_FOREACH) {
+            fx = extra_of(p, k)
+        }
+        if (kd == N_RED || (fx != NIL && fx != NONE)) {
             var more: u64 = get(p, k, 6)
             var out: u64 = NIL
             var changed: u64 = 0
-            var op: u64 = get(p, more, 2)
+            var op: u64 = fx
+            if (kd == N_RED) {
+                op = get(p, more, 2)
+            }
             while (op != NIL) {
                 var ov: u64 = get(p, op, 3)
                 var on: slice<u8> = text_of(p, get(p, op, 2))
@@ -6112,8 +6169,10 @@ fn rd_consts(p: ptr<P>, e: u64, clets: u64) {
                 out = append(p, out, node(p, N_PAIR, get(p, op, 1), get(p, op, 2), ov, get(p, op, 4), get(p, op, 5), get(p, op, 6)))
                 op = get(p, op, 7)
             }
-            if (changed == 1) {
+            if (changed == 1 && kd == N_RED) {
                 set(p, more, 2, out)
+            } else if (changed == 1) {
+                put_extra(p, k, out)           // devant l'ancienne : extra_of trouve celle-ci
             }
         }
         var rr: u64 = gen_roles(kd)
@@ -6141,15 +6200,20 @@ fn reductions_all(p: ptr<P>, l: ptr<L>) {
         if (twice == 1 || generic_fn(p, f) || !rd_any(p, get(p, f, 5), 1)) {
             continue
         }
-        rd_consts(p, get(p, f, 5), get(p, f, 5))
-        var decls: u64 = NIL
-        var fp: u64 = get(p, f, 4)
-        while (fp != NIL) {
-            rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
-            fp = get(p, fp, 7)
-        }
-        set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64))
+        rd_one(p, l, f)
     }
+}
+
+fn rd_one(p: ptr<P>, l: ptr<L>, f: u64) {
+    rd_consts(p, get(p, f, 5), get(p, f, 5))
+    var decls: u64 = NIL
+    var fp: u64 = get(p, f, 4)
+    while (fp != NIL) {
+        rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
+        fp = get(p, fp, 7)
+    }
+    RD_OVBITS = 0
+    set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64))
 }
 
 // les @vectorize while des instances (compare__u8 de std.mem) : dépliés avec les types concrets ;
@@ -6177,6 +6241,8 @@ fn vectorize_insts(p: ptr<P>, l: ptr<L>, late: u64) {
             rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
             fp = get(p, fp, 7)
         }
+        rd_consts(p, get(p, f, 5), get(p, f, 5))   // unroll = U de l'instance (comptime U = 2 en tête)
+        RD_OVBITS = 0
         set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64 | 2))
     }
 }
@@ -10665,6 +10731,902 @@ fn th_block(p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
 }
 
 // sur l.fns : tous les modules (p ne tient que le dernier lu)
+// --- parallel.rewrite (#201) : parallel for, un scope de spawns et une fonction par boucle ---------
+
+struct PL {
+    names: [u64; 256]       // les noms lus ou écrits par le corps (parallel._names), sans doublon
+    nn: u64
+    decl: [u64; 512]        // nom, type de chaque var (parallel._declared : la première l'emporte)
+    nd: u64
+}
+
+fn pl_add(p: ptr<P>, q: ptr<PL>, name: u64) {
+    for (var k: u64 = 0; k < q[0].nn; k += 1) {
+        if (same_text(p, q[0].names[k], name)) {
+            return
+        }
+    }
+    if (q[0].nn == 256) {
+        unsupported("parallel for : plus de 256 noms dans le corps (pas encore)")
+    }
+    q[0].names[q[0].nn] = name
+    q[0].nn += 1
+}
+
+// parallel._names : chaque Name, la base de chaque Index et de chaque Range
+fn pl_names(p: ptr<P>, q: ptr<PL>, head: u64, chain: u64) {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME || kd == N_INDEX || kd == N_RANGE) {
+            pl_add(p, q, get(p, k, 2))
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                pl_names(p, q, get(p, k, fd), 0)
+            }
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                pl_names(p, q, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn pl_declare(p: ptr<P>, q: ptr<PL>, name: u64, kind: u64) {
+    for (var k: u64 = 0; k < q[0].nd; k += 1) {
+        if (same_text(p, q[0].decl[2 * k], name)) {
+            return
+        }
+    }
+    if (q[0].nd == 256) {
+        unsupported("parallel for : plus de 256 variables dans la fonction (pas encore)")
+    }
+    q[0].decl[2 * q[0].nd] = name
+    q[0].decl[2 * q[0].nd + 1] = kind
+    q[0].nd += 1
+}
+
+// parallel._declared : chaque var, à toute profondeur
+fn pl_declared(p: ptr<P>, q: ptr<PL>, head: u64, chain: u64) {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            pl_declare(p, q, get(p, k, 2), get(p, k, 3))
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                pl_declared(p, q, get(p, k, fd), 0)
+            }
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                pl_declared(p, q, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn pl_kind(p: ptr<P>, q: ptr<PL>, name: u64) -> u64 {
+    for (var k: u64 = 0; k < q[0].nd; k += 1) {
+        if (same_text(p, q[0].decl[2 * k], name)) {
+            return q[0].decl[2 * k + 1]
+        }
+    }
+    return NONE
+}
+
+// a < b, octet par octet (sorted() de Python sur des str ASCII)
+fn pl_less(p: ptr<P>, a: u64, b: u64) -> bool {
+    var x: slice<u8> = text_of(p, a)
+    var y: slice<u8> = text_of(p, b)
+    var k: u64 = 0
+    while (k < x.len && k < y.len) {
+        if (x[k] != y[k]) {
+            return x[k] < y[k]
+        }
+        k += 1
+    }
+    return x.len < y.len
+}
+
+fn pl_name(p: ptr<P>, t: u64) -> u64 {
+    return node(p, N_NAME, 0, t, 0, 0, 0, 0)
+}
+
+// parallel._w : args[k]
+fn pl_w(p: ptr<P>, args: u64, k: u64) -> u64 {
+    return node(p, N_INDEX, 0, args, NONE, imm(p, k), 0, 0)
+}
+
+fn pl_decl(p: ptr<P>, name: u64, kind: slice<u8>, init: u64, ln: u64) -> u64 {
+    return node(p, N_VARDECL, ln, name, word_ref(p, kind), init, 0, 0)
+}
+
+fn pl_set(p: ptr<P>, name: u64, v: u64, ln: u64) -> u64 {
+    return node(p, N_ASSIGN, ln, word_ref(p, ""), 0, pl_name(p, name), v, 0)
+}
+
+// bin_ : name = a op b
+fn pl_bin(p: ptr<P>, name: u64, op: slice<u8>, a: u64, b: u64, ln: u64) -> u64 {
+    var v: u64 = node(p, N_BINOP, 0, word_ref(p, op), 0, a, b, 0)
+    return pl_set(p, name, v, ln)
+}
+
+// _min : if (name > bound) { name = bound }
+fn pl_min(p: ptr<P>, name: u64, bound: u64, ln: u64) -> u64 {
+    var c: u64 = cond(p, pl_name(p, name), ">", pl_name(p, bound), ln)
+    return node(p, N_IF, ln, NIL, 0, c, pl_set(p, name, pl_name(p, bound), ln), NIL)
+}
+
+// _for : for (var v: u64 = lo; v < hi; v += 1) { body }
+fn pl_for(p: ptr<P>, v: u64, lo: u64, hi: u64, body: u64, ln: u64) -> u64 {
+    var init: u64 = pl_decl(p, v, "u64", lo, ln)
+    var c: u64 = cond(p, pl_name(p, v), "<", hi, ln)
+    var step: u64 = node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, pl_name(p, v), imm(p, 1), 0)
+    return node(p, N_FOR, ln, init, 0, c, step, body)
+}
+
+fn pl_conv(p: ptr<P>, kind: slice<u8>, v: u64) -> u64 {
+    return node(p, N_CONVERT, 0, word_ref(p, kind), 0, v, 0, 0)
+}
+
+// la dernière ligne du corps (parallel.loop_end)
+fn pl_end(p: ptr<P>, loop: u64, body: u64) -> u64 {
+    var end: u64 = get(p, loop, 1)
+    var k: u64 = body
+    var any: u64 = 0
+    while (k != NIL) {
+        if (any == 0 || get(p, k, 1) > end) {
+            end = get(p, k, 1)
+        }
+        any = 1
+        k = get(p, k, 7)
+    }
+    return end
+}
+
+fn pl_opt(p: ptr<P>, opts: u64, name: slice<u8>) -> u64 {
+    var o: u64 = opts
+    while (o != NIL) {
+        var on: slice<u8> = text_of(p, get(p, o, 2))
+        if (word_is(on, name)) {
+            return get(p, o, 3)
+        }
+        o = get(p, o, 7)
+    }
+    return NONE
+}
+
+// le parcours de chaque thread : a = lo + s, b = lo + e, puis la boucle sur a..b
+fn pl_run(p: ptr<P>, t: ptr<u64>, var_name: u64, body: u64, ln: u64) -> u64 {
+    var run: u64 = pl_bin(p, t[5], "+", pl_name(p, t[0]), pl_name(p, t[3]), ln)
+    run = append(p, run, pl_bin(p, t[6], "+", pl_name(p, t[0]), pl_name(p, t[4]), ln))
+    return append(p, run, pl_for(p, var_name, pl_name(p, t[5]), pl_name(p, t[6]), body, ln))
+}
+
+// parallel._Rewriter.parallel : la fonction __parL_f, puis ce qui remplace la boucle chez f
+fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u64 {
+    var ln: u64 = get(p, st, 1)
+    var opts: u64 = get(p, st, 4)
+    var loop: u64 = get(p, st, 5)
+    var o: u64 = opts
+    while (o != NIL) {
+        var on: slice<u8> = text_of(p, get(p, o, 2))
+        if (!word_is(on, "threads") && !word_is(on, "split") && !word_is(on, "id") && !word_is(on, "stack")) {
+            unsupported("parallel : une option inconnue (une erreur pour parallel)")
+        }
+        o = get(p, o, 7)
+    }
+    var threads: u64 = pl_opt(p, opts, "threads")
+    if (threads == NONE) {
+        unsupported("parallel : sans threads (une erreur pour parallel)")
+    }
+    var split: u64 = pl_opt(p, opts, "split")
+    var sk: u64 = 0                            // 0 static, 1 dynamic, 2 guided
+    var chunk: u64 = NIL
+    if (split != NONE) {
+        var spt: slice<u8> = text_of(p, get(p, split, 2))
+        if (is_kind(p, split, N_NAME) && word_is(spt, "static")) {
+            sk = 0
+        } else if (is_kind(p, split, N_FNCALL) && (word_is(spt, "dynamic") || word_is(spt, "guided")) && get(p, split, 4) != NIL && get(p, get(p, split, 4), 7) == NIL) {
+            sk = 1
+            if (word_is(spt, "guided")) {
+                sk = 2
+            }
+            chunk = get(p, split, 4)
+        } else {
+            unsupported("parallel : un split d'une autre forme (une erreur pour parallel)")
+        }
+    }
+    var ident: u64 = pl_opt(p, opts, "id")
+    if (ident != NONE && !is_kind(p, ident, N_NAME)) {
+        unsupported("parallel : id d'une autre forme (une erreur pour parallel)")
+    }
+    var lk: u64 = get(p, loop, 0)
+    var var_name: u64 = NONE
+    var first: u64 = NIL
+    var last: u64 = NIL
+    var body: u64 = NIL
+    if (lk == N_FOR) {                         // parallel._counted
+        var init: u64 = get(p, loop, 2)
+        var c: u64 = get(p, loop, 4)
+        var step: u64 = get(p, loop, 5)
+        if (init == NIL || get(p, init, 0) != N_VARDECL || get(p, init, 4) == NIL) {
+            unsupported("parallel for : une autre boucle (une erreur pour parallel)")
+        }
+        var ik: slice<u8> = text_of(p, get(p, init, 3))
+        if (!word_is(ik, "u64")) {
+            unsupported("parallel for : une autre boucle (une erreur pour parallel)")
+        }
+        var_name = get(p, init, 2)
+        if (c == NIL || get(p, c, 0) != N_COND || !is_kind(p, get(p, c, 4), N_NAME) || !same_text(p, get(p, get(p, c, 4), 2), var_name)) {
+            unsupported("parallel for : une autre condition (une erreur pour parallel)")
+        }
+        var cop: slice<u8> = text_of(p, get(p, c, 2))
+        if (!word_is(cop, "<")) {
+            unsupported("parallel for : une autre condition (une erreur pour parallel)")
+        }
+        if (step == NIL || get(p, step, 0) != N_ASSIGN || !is_kind(p, get(p, step, 4), N_NAME) || !same_text(p, get(p, get(p, step, 4), 2), var_name)) {
+            unsupported("parallel for : un autre pas (une erreur pour parallel)")
+        }
+        var sop: slice<u8> = text_of(p, get(p, step, 2))
+        var sv: u64 = get(p, step, 5)
+        if ((!word_is(sop, "+") && !word_is(sop, "+=")) || !is_kind(p, sv, N_IMM) || get(p, sv, 2) != 1) {
+            unsupported("parallel for : un autre pas (une erreur pour parallel)")
+        }
+        first = get(p, init, 4)
+        last = get(p, c, 5)
+        body = get(p, loop, 6)
+    } else if (lk == N_FOREACH && get(p, loop, 3) == NIL) {
+        var_name = get(p, loop, 2)             // for i in lo..hi : une boucle comptée dans chaque thread
+        first = get(p, loop, 4)
+        last = get(p, loop, 5)
+        body = get(p, loop, 6)
+    } else {
+        unsupported("parallel for sur des tranches (zip, enumerate : pas encore)")
+    }
+    var qs: PL                                 // les noms du corps ; les var de f, lues avant toute récriture
+    var q: ptr<PL> = &qs
+    q[0].nn = 0
+    q[0].nd = dq[0].nd
+    for (var dk: u64 = 0; dk < 2 * dq[0].nd; dk += 1) {
+        q[0].decl[dk] = dq[0].decl[dk]
+    }
+    var inner: PL
+    inner.nn = 0
+    inner.nd = 0
+    pl_declared(p, &inner, body, 1)
+    pl_names(p, q, body, 1)
+    var caps: [u64; 64]                        // captured : triés par nom
+    var nc: u64 = 0
+    for (var k: u64 = 0; k < q[0].nn; k += 1) {
+        var nm: u64 = q[0].names[k]
+        if (pl_kind(p, &inner, nm) != NONE || same_text(p, nm, var_name)) {
+            continue
+        }
+        if (ident != NONE && same_text(p, nm, get(p, ident, 2))) {
+            continue
+        }
+        if (pl_kind(p, q, nm) == NONE) {
+            continue
+        }
+        if (nc == 64) {
+            unsupported("parallel for : plus de 64 variables prises (pas encore)")
+        }
+        var j: u64 = nc
+        while (j > 0 && pl_less(p, nm, caps[j - 1])) {
+            caps[j] = caps[j - 1]
+            j -= 1
+        }
+        caps[j] = nm
+        nc += 1
+    }
+    for (var k: u64 = 0; k < nc; k += 1) {
+        var ck: u64 = pl_kind(p, q, caps[k])
+        if (!th_integer(p, ck) && !kt_starts(p, ck, "ptr<")) {
+            unsupported("parallel for : une variable prise ni entier ni pointeur (bool, slice : pas encore)")
+        }
+    }
+    if (pl_has_bounds(p, get(p, f, 5))) {
+        unsupported("parallel for sous bounds(check) (pas encore)")
+    }
+    var args: u64 = th_name(p, "par", ln, "_args")
+    var tid: u64 = th_name(p, "par", ln, "_t")
+    if (ident != NONE) {
+        tid = get(p, ident, 2)
+    }
+    var mn: u64 = mark(p)
+    put_str(p, "__par")
+    put_number(p, ln)
+    put_byte(p, '_')
+    put_ref(p, get(p, f, 2))
+    var fname: u64 = since(p, mn)
+    var t: [u64; 8]                            // lo hi n next s e a b
+    t[0] = th_name(p, "par", ln, "_lo")
+    t[1] = th_name(p, "par", ln, "_hi")
+    t[2] = th_name(p, "par", ln, "_n")
+    t[7] = th_name(p, "par", ln, "_next")
+    t[3] = th_name(p, "par", ln, "_s")
+    t[4] = th_name(p, "par", ln, "_e")
+    t[5] = th_name(p, "par", ln, "_a")
+    t[6] = th_name(p, "par", ln, "_b")
+    var len_n: u64 = th_name(p, "par", ln, "_len")
+    var head: u64 = pl_decl(p, t[0], "u64", pl_w(p, args, 0), ln)
+    head = append(p, head, pl_decl(p, t[1], "u64", pl_w(p, args, 1), ln))
+    head = append(p, head, pl_decl(p, t[2], "u64", pl_w(p, args, 2), ln))
+    head = append(p, head, pl_decl(p, t[7], "ptr<u64>", pl_conv(p, "ptr<u64>", pl_w(p, args, 3)), ln))
+    for (var k: u64 = 0; k < nc; k += 1) {
+        var ck: u64 = pl_kind(p, q, caps[k])
+        var word: u64 = pl_w(p, args, 4 + k)
+        var ckt: slice<u8> = text_of(p, ck)
+        if (!word_is(ckt, "u64")) {
+            word = node(p, N_CONVERT, 0, ck, 0, word, 0, 0)
+        }
+        head = append(p, head, node(p, N_VARDECL, ln, caps[k], ck, word, 0, 0))
+    }
+    var work: u64 = NIL
+    for (var k: u64 = 3; k < 7; k += 1) {
+        work = append(p, work, pl_decl(p, t[k], "u64", imm(p, 0), ln))
+    }
+    var diff: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, pl_name(p, t[1]), pl_name(p, t[0]), 0)
+    work = append(p, work, pl_decl(p, len_n, "u64", diff, ln))
+    if (sk == 0) {
+        var per: u64 = th_name(p, "par", ln, "_per")
+        var sum0: u64 = node(p, N_BINOP, 0, word_ref(p, "+"), 0, pl_name(p, len_n), pl_name(p, t[2]), 0)
+        work = append(p, work, pl_decl(p, per, "u64", sum0, ln))
+        work = append(p, work, pl_bin(p, per, "-", pl_name(p, per), imm(p, 1), ln))
+        work = append(p, work, pl_bin(p, per, "/", pl_name(p, per), pl_name(p, t[2]), ln))
+        work = append(p, work, pl_bin(p, t[3], "*", pl_name(p, tid), pl_name(p, per), ln))
+        work = append(p, work, pl_min(p, t[3], len_n, ln))
+        work = append(p, work, pl_bin(p, t[4], "+", pl_name(p, t[3]), pl_name(p, per), ln))
+        work = append(p, work, pl_min(p, t[4], len_n, ln))
+        work = append(p, work, pl_run(p, &t[0], var_name, body, ln))
+    } else {
+        var cn: u64 = th_name(p, "par", ln, "_c")
+        work = append(p, work, pl_decl(p, cn, "u64", clone(p, chunk), ln))
+        if (sk == 1) {
+            var w1: u64 = pl_take(p, t[3], t[7], cn, ln)
+            var c1: u64 = cond(p, pl_name(p, t[3]), "<", pl_name(p, len_n), ln)
+            var wb: u64 = pl_bin(p, t[4], "+", pl_name(p, t[3]), pl_name(p, cn), ln)
+            wb = append(p, wb, pl_min(p, t[4], len_n, ln))
+            wb = append(p, wb, pl_run(p, &t[0], var_name, body, ln))
+            wb = append(p, wb, pl_take(p, t[3], t[7], cn, ln))
+            work = append(p, work, w1)
+            work = append(p, work, node(p, N_WHILE, ln, 0, 0, c1, wb, 0))
+        } else {                               // guided : (ce qui reste) / 2T, au moins C, pris par un cas
+            var got: u64 = th_name(p, "par", ln, "_got")
+            var size: u64 = th_name(p, "par", ln, "_size")
+            var twice: u64 = th_name(p, "par", ln, "_twice")
+            work = append(p, work, pl_decl(p, size, "u64", imm(p, 0), ln))
+            var dbl: u64 = node(p, N_BINOP, 0, word_ref(p, "*"), 0, pl_name(p, t[2]), imm(p, 2), 0)
+            work = append(p, work, pl_decl(p, twice, "u64", dbl, ln))
+            work = append(p, work, pl_decl(p, got, "bool", imm(p, 0), ln))
+            work = append(p, work, pl_load(p, t[3], t[7], ln))
+            var c2: u64 = cond(p, pl_name(p, t[3]), "<", pl_name(p, len_n), ln)
+            var gb: u64 = pl_bin(p, size, "-", pl_name(p, len_n), pl_name(p, t[3]), ln)
+            gb = append(p, gb, pl_bin(p, size, "/", pl_name(p, size), pl_name(p, twice), ln))
+            var small: u64 = cond(p, pl_name(p, size), "<", pl_name(p, cn), ln)
+            gb = append(p, gb, node(p, N_IF, ln, NIL, 0, small, pl_set(p, size, pl_name(p, cn), ln), NIL))
+            gb = append(p, gb, pl_bin(p, t[4], "+", pl_name(p, t[3]), pl_name(p, size), ln))
+            gb = append(p, gb, pl_min(p, t[4], len_n, ln))
+            var cargs: u64 = append(p, pl_w(p, t[7], 0), pl_name(p, t[3]))
+            cargs = append(p, cargs, pl_name(p, t[4]))
+            gb = append(p, gb, pl_set(p, got, atomic(p, "cas", cargs, "relaxed", ""), ln))
+            var won: u64 = cond(p, pl_name(p, got), "!=", imm(p, 0), ln)
+            gb = append(p, gb, node(p, N_IF, ln, NIL, 0, won, pl_run(p, &t[0], var_name, body, ln), NIL))
+            gb = append(p, gb, pl_load(p, t[3], t[7], ln))
+            work = append(p, work, node(p, N_WHILE, ln, 0, 0, c2, gb, 0))
+        }
+    }
+    var tp: u64 = node(p, N_PARAM, ln, tid, word_ref(p, "u64"), 0, 0, 0)
+    set(p, tp, 7, node(p, N_PARAM, ln, args, word_ref(p, "ptr<u64>"), 0, 0, 0))
+    var attrs: u64 = node(p, N_FATTR, 0, NIL, NIL, NIL, 0, node(p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
+    var w: u64 = node(p, N_FUNCTION, ln, fname, NONE, tp, append(p, head, work), attrs)
+    vec_push_or_exit(u64, &l[0].fns, &p[0].heap, w)
+    vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, vget(&l[0].fmod, at))
+    // chez f : les mots, puis scope { for k in 0..T { spawn __parL_f(k, &args[0]) } }
+    var words: u64 = 4 + nc
+    var mw: u64 = mark(p)
+    put_str(p, "[u64; ")
+    put_number(p, words)
+    put_byte(p, ']')
+    var wk: u64 = since(p, mw)
+    var cells: u64 = th_name(p, "par", ln, "_cells")
+    var out: u64 = node(p, N_VARDECL, ln, args, wk, NIL, 0, 0)
+    out = append(p, out, pl_decl(p, cells, "[u64; 16]", NIL, ln))
+    out = append(p, out, pl_store(p, args, 0, pl_conv(p, "u64", first), ln))
+    out = append(p, out, pl_store(p, args, 1, pl_conv(p, "u64", last), ln))
+    out = append(p, out, pl_store(p, args, 2, pl_conv(p, "u64", clone(p, threads)), ln))
+    out = append(p, out, pl_store(p, cells, 8, imm(p, 0), ln))
+    var cell8: u64 = node(p, N_REF, 0, 0, 0, pl_w(p, cells, 8), 0, 0)
+    out = append(p, out, pl_store(p, args, 3, pl_conv(p, "u64", cell8), ln))
+    for (var k: u64 = 0; k < nc; k += 1) {
+        out = append(p, out, pl_store(p, args, 4 + k, pl_conv(p, "u64", pl_name(p, caps[k])), ln))
+    }
+    var kn: u64 = th_name(p, "par", ln, "_k")
+    var sargs: u64 = pl_name(p, kn)
+    set(p, sargs, 7, node(p, N_REF, 0, 0, 0, pl_w(p, args, 0), 0, 0))
+    var scall: u64 = node(p, N_FNCALL, 0, fname, 0, sargs, 0, 0)
+    var stk: u64 = pl_opt(p, opts, "stack")
+    if (stk == NONE) {
+        stk = imm(p, 65536)
+    } else {
+        stk = clone(p, stk)
+    }
+    var sopts: u64 = node(p, N_PAIR, 0, word_ref(p, "stack"), stk, 0, 0, 0)
+    var spn: u64 = node(p, N_SPAWN, ln, 0, 0, scall, sopts, 0)
+    var each: u64 = pl_for(p, kn, imm(p, 0), clone(p, threads), spn, ln)
+    out = append(p, out, node(p, N_SCOPE, ln, 0, 0, each, pl_end(p, loop, body), 0))
+    var yes: u64 = cond(p, imm(p, 1), "==", imm(p, 1), ln)
+    return node(p, N_IF, ln, NIL, 4, yes, out, NIL)
+}
+
+// take : s = atomic_add(next[0], c) relaxed
+fn pl_take(p: ptr<P>, s: u64, cell: u64, cn: u64, ln: u64) -> u64 {
+    var a: u64 = pl_w(p, cell, 0)
+    set(p, a, 7, pl_name(p, cn))
+    return pl_set(p, s, atomic(p, "atomic_add", a, "relaxed", ""), ln)
+}
+
+// load : s = atomic_load(next[0]) relaxed
+fn pl_load(p: ptr<P>, s: u64, cell: u64, ln: u64) -> u64 {
+    return pl_set(p, s, atomic(p, "atomic_load", pl_w(p, cell, 0), "relaxed", ""), ln)
+}
+
+// args[k] = v
+fn pl_store(p: ptr<P>, args: u64, k: u64, v: u64, ln: u64) -> u64 {
+    return node(p, N_ASSIGN, ln, word_ref(p, ""), 0, pl_w(p, args, k), v, 0)
+}
+
+// un N_MODE BoundsMode quelque part dans le corps
+fn pl_has_bounds(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_MODE) {
+            var mt: slice<u8> = text_of(p, get(p, k, 2))
+            if (word_is(mt, "BoundsMode")) {
+                return 1
+            }
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && pl_has_bounds(p, get(p, k, fd))) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// comptime.map_nodes(body, s.Parallel, one) : chaque parallel for, dans tous les blocs
+fn pl_block(p: ptr<P>, l: ptr<L>, f: u64, at: u64, head: u64, dq: ptr<PL>) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (get(p, k, 0) == N_PARALLEL) {
+            k = pl_parallel(p, l, f, at, k, dq)
+        } else {
+            var rr: u64 = gen_roles(get(p, k, 0))
+            if (rr == NONE) {
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0 && get(p, k, fd) != NIL && get(p, k, fd) != NONE) {
+                    set(p, k, fd, pl_block(p, l, f, at, get(p, k, fd), dq))
+                }
+            }
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
+}
+
+fn parallel_all(p: ptr<P>, l: ptr<L>) {
+    var fs0: slice<u64> = vec_slice(u64, &l[0].fns)
+    var nf: u64 = fs0.len                      // les __parL_f s'ajoutent au bout
+    for (var j: u64 = 0; j < nf; j += 1) {
+        var fj: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0
+        for (var q: u64 = 0; q < j; q += 1) {
+            if (vget(&l[0].fns, q) == fj) {
+                twice = 1
+            }
+        }
+        var par: u64 = 0
+        if (twice == 0 && th_has(p, get(p, fj, 5), N_PARALLEL)) {
+            par = 1
+        }
+        var red: u64 = 0
+        if (twice == 0 && rl_any(p, get(p, fj, 5))) {
+            red = 1
+        }
+        if (par == 0 && red == 0) {
+            continue
+        }
+        var dq: PL                             // parallel : declared, lu sur le corps d'origine de f
+        dq.nn = 0
+        dq.nd = 0
+        var pr: u64 = get(p, fj, 4)
+        while (pr != NIL) {
+            pl_declare(p, &dq, get(p, pr, 2), get(p, pr, 3))
+            pr = get(p, pr, 7)
+        }
+        pl_declared(p, &dq, get(p, fj, 5), 1)
+        if (par == 1) {
+            set(p, fj, 5, pl_block(p, l, fj, j, get(p, fj, 5), &dq))
+        }
+        if (red == 1) {                        // puis les réductions threads = T
+            set(p, fj, 5, rl_block_all(p, l, fj, j, get(p, fj, 5), &dq))
+        }
+    }
+    var fs1: slice<u64> = vec_slice(u64, &l[0].fns)
+    for (var i: u64 = 0; i < l[0].nm; i += 1) {   // la vue fusionnée finissait au bout : les __parL_f en sont
+        if (l[0].f1[i] == nf) {
+            l[0].f1[i] = fs1.len
+        }
+    }
+}
+
+// "redL_" + x
+fn rl_n(p: ptr<P>, ln: u64, x: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "red")
+    put_number(p, ln)
+    put_byte(p, '_')
+    put_str(p, x)
+    return since(p, m)
+}
+
+fn rl_ref(p: ptr<P>, ln: u64, x: slice<u8>) -> u64 {
+    return pl_name(p, rl_n(p, ln, x))
+}
+
+fn rl_bin(p: ptr<P>, ln: u64, x: slice<u8>, op: slice<u8>, a: u64, b: u64) -> u64 {
+    return pl_bin(p, rl_n(p, ln, x), op, a, b, ln)
+}
+
+fn rl_decl(p: ptr<P>, ln: u64, x: slice<u8>, init: u64) -> u64 {
+    return pl_decl(p, rl_n(p, ln, x), "u64", init, ln)
+}
+
+fn rl_op(p: ptr<P>, op: slice<u8>, a: u64, b: u64) -> u64 {
+    return node(p, N_BINOP, 0, word_ref(p, op), 0, a, b, 0)
+}
+
+// _min(tag_x, tag_len)
+fn rl_min(p: ptr<P>, ln: u64, x: slice<u8>) -> u64 {
+    return pl_min(p, rl_n(p, ln, x), rl_n(p, ln, "len"), ln)
+}
+
+// _Reducer.reduce.block : le bloc a..b du thread t (lo, hi, n déjà lus)
+fn rl_range(p: ptr<P>, ln: u64, tv: u64) -> u64 {
+    var out: u64 = rl_decl(p, ln, "len", rl_op(p, "-", rl_ref(p, ln, "hi"), rl_ref(p, ln, "lo")))
+    out = append(p, out, rl_decl(p, ln, "per", rl_op(p, "+", rl_ref(p, ln, "len"), rl_ref(p, ln, "n"))))
+    out = append(p, out, rl_bin(p, ln, "per", "-", rl_ref(p, ln, "per"), imm(p, 1)))
+    out = append(p, out, rl_bin(p, ln, "per", "/", rl_ref(p, ln, "per"), rl_ref(p, ln, "n")))
+    out = append(p, out, rl_decl(p, ln, "s", rl_op(p, "*", tv, rl_ref(p, ln, "per"))))
+    out = append(p, out, rl_min(p, ln, "s"))
+    out = append(p, out, rl_decl(p, ln, "e", rl_op(p, "+", rl_ref(p, ln, "s"), rl_ref(p, ln, "per"))))
+    out = append(p, out, rl_min(p, ln, "e"))
+    out = append(p, out, rl_decl(p, ln, "a", rl_op(p, "+", rl_ref(p, ln, "lo"), rl_ref(p, ln, "s"))))
+    return append(p, out, rl_decl(p, ln, "b", rl_op(p, "+", rl_ref(p, ln, "lo"), rl_ref(p, ln, "e"))))
+}
+
+fn rl_zero(p: ptr<P>, kind: u64) -> u64 {
+    if (float_bits(p, kind) != 0) {
+        return node(p, N_FLOAT, 0, word_ref(p, "0.0"), 0, 0, 0, 0)
+    }
+    return imm(p, 0)
+}
+
+// tag_parts[i]
+fn rl_part(p: ptr<P>, ln: u64, i: u64) -> u64 {
+    return node(p, N_INDEX, 0, rl_n(p, ln, "parts"), NONE, i, 0, 0)
+}
+
+// _combine : x = x + y (sum, count), le plus grand (max) ou le plus petit (min)
+fn rl_combine(p: ptr<P>, ln: u64, rk: slice<u8>) -> u64 {
+    var x: u64 = rl_n(p, ln, "x")
+    if (word_is(rk, "sum") || word_is(rk, "count")) {
+        return pl_bin(p, x, "+", pl_name(p, x), rl_ref(p, ln, "y"), ln)
+    }
+    var op: slice<u8> = "<"
+    if (word_is(rk, "max")) {
+        op = ">"
+    }
+    var c: u64 = cond(p, rl_ref(p, ln, "y"), op, pl_name(p, x), ln)
+    return node(p, N_IF, ln, NIL, 0, c, pl_set(p, x, rl_ref(p, ln, "y"), ln), NIL)
+}
+
+// parallel._Reducer.reduce : s = sum(i in lo..hi, threads = T) e -> T blocs, un arbre par paires
+fn pl_reduce(p: ptr<P>, l: ptr<L>, f: u64, at: u64, red: u64, dq: ptr<PL>) -> u64 {
+    var ln: u64 = get(p, red, 1)
+    var more: u64 = get(p, red, 6)
+    var opts: u64 = get(p, more, 2)
+    var tv: u64 = pl_opt(p, opts, "threads")
+    if (!is_kind(p, tv, N_IMM) || get(p, tv, 2) < 2 || get(p, tv, 2) > 64) {
+        unsupported("threads = ... d'une réduction : un nombre de 2 à 64 (une erreur pour parallel)")
+    }
+    var threads: u64 = get(p, tv, 2)
+    if (get(p, more, 5) != NIL) {
+        unsupported("une réduction sur un itérateur, threads = T (une erreur pour parallel)")
+    }
+    var rk: slice<u8> = text_of(p, get(p, more, 4))
+    if (!word_is(rk, "sum") && !word_is(rk, "count") && !word_is(rk, "max") && !word_is(rk, "min")) {
+        unsupported("une réduction d'une autre sorte, threads = T (pas encore)")
+    }
+    var qs: PL                                 // les noms du corps ; les var de f, lues avant toute récriture
+    var q: ptr<PL> = &qs
+    q[0].nn = 0
+    q[0].nd = dq[0].nd
+    for (var dk: u64 = 0; dk < 2 * dq[0].nd; dk += 1) {
+        q[0].decl[dk] = dq[0].decl[dk]
+    }
+    var target: u64 = get(p, red, 2)
+    var kind: u64 = pl_kind(p, q, target)
+    if (kind == NONE || (!th_integer(p, kind) && float_bits(p, kind) == 0)) {
+        unsupported("la cible d'une réduction, threads = T, ni entier ni flottant (une erreur pour parallel)")
+    }
+    var esz: u64 = es_bytes(p, kind)
+    var stride: u64 = 64 / esz
+    var ivar: u64 = get(p, red, 3)
+    var body: u64 = get(p, more, 3)
+    pl_names(p, q, body, 0)
+    var caps: [u64; 64]
+    var nc: u64 = 0
+    for (var k: u64 = 0; k < q[0].nn; k += 1) {
+        var nm: u64 = q[0].names[k]
+        if (same_text(p, nm, ivar) || pl_kind(p, q, nm) == NONE) {
+            continue
+        }
+        if (nc == 64) {
+            unsupported("une réduction, threads = T : plus de 64 variables prises (pas encore)")
+        }
+        var j: u64 = nc
+        while (j > 0 && pl_less(p, nm, caps[j - 1])) {
+            caps[j] = caps[j - 1]
+            j -= 1
+        }
+        caps[j] = nm
+        nc += 1
+    }
+    for (var k: u64 = 0; k < nc; k += 1) {
+        var ck: u64 = pl_kind(p, q, caps[k])
+        if (!th_integer(p, ck) && !kt_starts(p, ck, "ptr<")) {
+            unsupported("une réduction, threads = T : une variable prise ni entier ni pointeur (bool : pas encore)")
+        }
+    }
+    var mk: u64 = mark(p)
+    put_str(p, "ptr<")
+    put_ref(p, kind)
+    put_byte(p, '>')
+    var pk: u64 = since(p, mk)
+    var args: u64 = rl_n(p, ln, "args")
+    var tid: u64 = rl_n(p, ln, "t")
+    var mn: u64 = mark(p)
+    put_str(p, "__red")
+    put_number(p, ln)
+    put_byte(p, '_')
+    put_ref(p, get(p, f, 2))
+    var fname: u64 = since(p, mn)
+    // la fonction du thread
+    var head: u64 = rl_decl(p, ln, "lo", pl_w(p, args, 0))
+    head = append(p, head, rl_decl(p, ln, "hi", pl_w(p, args, 1)))
+    head = append(p, head, rl_decl(p, ln, "n", pl_w(p, args, 2)))
+    var pconv: u64 = node(p, N_CONVERT, 0, pk, 0, pl_w(p, args, 3), 0, 0)
+    head = append(p, head, node(p, N_VARDECL, ln, rl_n(p, ln, "parts"), pk, pconv, 0, 0))
+    var rebased: u64 = NIL
+    for (var k: u64 = 0; k < nc; k += 1) {
+        var ck: u64 = pl_kind(p, q, caps[k])
+        var word: u64 = pl_w(p, args, 4 + k)
+        if (kt_starts(p, ck, "ptr<")) {        // depuis le premier élément du bloc : la boucle va de 0 à b - a
+            var wn: u64 = th_name(p, "_w", k, "")
+            var mw: u64 = mark(p)
+            put_str(p, "red")
+            put_number(p, ln)
+            put_ref(p, wn)
+            var wname: u64 = since(p, mw)
+            head = append(p, head, node(p, N_VARDECL, ln, wname, ck, node(p, N_CONVERT, 0, ck, 0, word, 0, 0), 0, 0))
+            var first_el: u64 = node(p, N_INDEX, 0, wname, NONE, rl_ref(p, ln, "a"), 0, 0)
+            rebased = append(p, rebased, node(p, N_VARDECL, ln, caps[k], ck, node(p, N_REF, 0, 0, 0, first_el, 0, 0), 0, 0))
+        } else {
+            var ckt: slice<u8> = text_of(p, ck)
+            if (!word_is(ckt, "u64")) {
+                word = node(p, N_CONVERT, 0, ck, 0, word, 0, 0)
+            }
+            head = append(p, head, node(p, N_VARDECL, ln, caps[k], ck, word, 0, 0))
+        }
+    }
+    var acc: u64 = rl_n(p, ln, "acc")
+    var lo0: u64 = get(p, red, 4)              // l'appelant garde lo, hi ; la réduction du thread : 0..cnt
+    var hi0: u64 = get(p, red, 5)
+    var kept: u64 = NIL
+    var o: u64 = opts
+    while (o != NIL) {
+        var on: slice<u8> = text_of(p, get(p, o, 2))
+        if (!word_is(on, "threads")) {
+            kept = append(p, kept, node(p, N_PAIR, 0, get(p, o, 2), get(p, o, 3), 0, 0, 0))
+        }
+        o = get(p, o, 7)
+    }
+    set(p, more, 2, kept)
+    set(p, red, 2, acc)
+    set(p, red, 4, imm(p, 0))
+    set(p, red, 5, rl_ref(p, ln, "cnt"))
+    set(p, red, 7, NIL)
+    var work: u64 = append(p, rl_range(p, ln, pl_name(p, tid)), rebased)
+    work = append(p, work, rl_decl(p, ln, "cnt", rl_op(p, "-", rl_ref(p, ln, "b"), rl_ref(p, ln, "a"))))
+    work = append(p, work, node(p, N_VARDECL, ln, acc, kind, rl_zero(p, kind), 0, 0))
+    work = append(p, work, rl_decl(p, ln, "slot", rl_op(p, "*", pl_name(p, tid), imm(p, stride))))
+    var st: u64 = node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rl_part(p, ln, rl_ref(p, ln, "slot")), pl_name(p, acc), 0)
+    var some: u64 = cond(p, rl_ref(p, ln, "a"), "<", rl_ref(p, ln, "b"), ln)
+    work = append(p, work, node(p, N_IF, ln, NIL, 0, some, append(p, red, st), NIL))
+    var tp: u64 = node(p, N_PARAM, ln, tid, word_ref(p, "u64"), 0, 0, 0)
+    set(p, tp, 7, node(p, N_PARAM, ln, args, word_ref(p, "ptr<u64>"), 0, 0, 0))
+    var attrs: u64 = node(p, N_FATTR, 0, NIL, NIL, NIL, 0, node(p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
+    var w: u64 = node(p, N_FUNCTION, ln, fname, NONE, tp, append(p, head, work), attrs)
+    vec_push_or_exit(u64, &l[0].fns, &p[0].heap, w)
+    vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, vget(&l[0].fmod, at))
+    rd_one(p, l, w)                            // comptime.reduction, plus tard chez Python : la réduction du bloc
+    // chez l'appelant
+    var mw2: u64 = mark(p)
+    put_str(p, "[u64; ")
+    put_number(p, 4 + nc)
+    put_byte(p, ']')
+    var wk: u64 = since(p, mw2)
+    var mc: u64 = mark(p)
+    put_str(p, "[u64; ")
+    put_number(p, (threads + 1) * 8)
+    put_byte(p, ']')
+    var ck2: u64 = since(p, mc)
+    var cells: u64 = rl_n(p, ln, "cells")
+    var out: u64 = node(p, N_VARDECL, ln, args, wk, NIL, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, cells, ck2, NIL, 0, 0))
+    out = append(p, out, pl_store(p, args, 0, pl_conv(p, "u64", lo0), ln))
+    out = append(p, out, pl_store(p, args, 1, pl_conv(p, "u64", hi0), ln))
+    out = append(p, out, pl_store(p, args, 2, imm(p, threads), ln))
+    var c0: u64 = node(p, N_REF, 0, 0, 0, pl_w(p, cells, 0), 0, 0)
+    out = append(p, out, rl_decl(p, ln, "base", pl_conv(p, "u64", c0)))
+    out = append(p, out, rl_bin(p, ln, "base", "+", rl_ref(p, ln, "base"), imm(p, 63)))
+    out = append(p, out, rl_bin(p, ln, "base", ">>", rl_ref(p, ln, "base"), imm(p, 6)))
+    out = append(p, out, rl_bin(p, ln, "base", "<<", rl_ref(p, ln, "base"), imm(p, 6)))
+    out = append(p, out, pl_store(p, args, 3, rl_ref(p, ln, "base"), ln))
+    for (var k: u64 = 0; k < nc; k += 1) {
+        out = append(p, out, pl_store(p, args, 4 + k, pl_conv(p, "u64", pl_name(p, caps[k])), ln))
+    }
+    var kn: u64 = rl_n(p, ln, "k")
+    var sargs: u64 = pl_name(p, kn)
+    set(p, sargs, 7, node(p, N_REF, 0, 0, 0, pl_w(p, args, 0), 0, 0))
+    var scall: u64 = node(p, N_FNCALL, 0, fname, 0, sargs, 0, 0)
+    var sopts: u64 = node(p, N_PAIR, 0, word_ref(p, "stack"), imm(p, 65536), 0, 0, 0)
+    var spn: u64 = node(p, N_SPAWN, ln, 0, 0, scall, sopts, 0)
+    var zeroed: u64 = rl_decl(p, ln, "z", rl_op(p, "*", pl_name(p, kn), imm(p, 8)))
+    var zc: u64 = node(p, N_INDEX, 0, cells, NONE, rl_ref(p, ln, "z"), 0, 0)
+    zeroed = append(p, zeroed, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, zc, imm(p, 0), 0))
+    zeroed = append(p, zeroed, spn)
+    var each: u64 = pl_for(p, kn, imm(p, 0), imm(p, threads), zeroed, ln)
+    out = append(p, out, node(p, N_SCOPE, ln, 0, 0, each, ln, 0))
+    out = append(p, out, rl_decl(p, ln, "lo", clone(p, lo0)))
+    out = append(p, out, rl_decl(p, ln, "hi", clone(p, hi0)))
+    out = append(p, out, rl_decl(p, ln, "n", imm(p, threads)))
+    out = append(p, out, rl_range(p, ln, imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "m", imm(p, 0)))
+    var mb: u64 = rl_bin(p, ln, "m", "+", rl_ref(p, ln, "len"), rl_ref(p, ln, "per"))
+    mb = append(p, mb, rl_bin(p, ln, "m", "-", rl_ref(p, ln, "m"), imm(p, 1)))
+    mb = append(p, mb, rl_bin(p, ln, "m", "/", rl_ref(p, ln, "m"), rl_ref(p, ln, "per")))
+    var nz: u64 = cond(p, rl_ref(p, ln, "per"), "!=", imm(p, 0), ln)
+    out = append(p, out, node(p, N_IF, ln, NIL, 0, nz, mb, NIL))
+    var pconv2: u64 = node(p, N_CONVERT, 0, pk, 0, pl_w(p, args, 3), 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, rl_n(p, ln, "parts"), pk, pconv2, 0, 0))
+    out = append(p, out, rl_decl(p, ln, "step", imm(p, 1)))
+    out = append(p, out, rl_decl(p, ln, "i", imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "j", imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "p", imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "q", imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "twice", imm(p, 0)))
+    out = append(p, out, node(p, N_VARDECL, ln, rl_n(p, ln, "x"), kind, rl_zero(p, kind), 0, 0))
+    out = append(p, out, node(p, N_VARDECL, ln, rl_n(p, ln, "y"), kind, rl_zero(p, kind), 0, 0))
+    var inner: u64 = rl_bin(p, ln, "p", "*", rl_ref(p, ln, "i"), imm(p, stride))
+    inner = append(p, inner, rl_bin(p, ln, "q", "*", rl_ref(p, ln, "j"), imm(p, stride)))
+    inner = append(p, inner, pl_set(p, rl_n(p, ln, "x"), rl_part(p, ln, rl_ref(p, ln, "p")), ln))
+    inner = append(p, inner, pl_set(p, rl_n(p, ln, "y"), rl_part(p, ln, rl_ref(p, ln, "q")), ln))
+    inner = append(p, inner, rl_combine(p, ln, rk))
+    inner = append(p, inner, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rl_part(p, ln, rl_ref(p, ln, "p")), rl_ref(p, ln, "x"), 0))
+    inner = append(p, inner, rl_bin(p, ln, "i", "+", rl_ref(p, ln, "i"), rl_ref(p, ln, "twice")))
+    inner = append(p, inner, rl_bin(p, ln, "j", "+", rl_ref(p, ln, "i"), rl_ref(p, ln, "step")))
+    var outer: u64 = pl_set(p, rl_n(p, ln, "i"), imm(p, 0), ln)
+    outer = append(p, outer, rl_bin(p, ln, "twice", "*", rl_ref(p, ln, "step"), imm(p, 2)))
+    outer = append(p, outer, rl_bin(p, ln, "j", "+", rl_ref(p, ln, "i"), rl_ref(p, ln, "step")))
+    var cj: u64 = cond(p, rl_ref(p, ln, "j"), "<", rl_ref(p, ln, "m"), ln)
+    outer = append(p, outer, node(p, N_WHILE, ln, 0, 0, cj, inner, 0))
+    outer = append(p, outer, rl_bin(p, ln, "step", "*", rl_ref(p, ln, "step"), imm(p, 2)))
+    var cs: u64 = cond(p, rl_ref(p, ln, "step"), "<", rl_ref(p, ln, "m"), ln)
+    out = append(p, out, node(p, N_WHILE, ln, 0, 0, cs, outer, 0))
+    out = append(p, out, pl_set(p, target, rl_zero(p, kind), ln))
+    var cm: u64 = cond(p, rl_ref(p, ln, "m"), "!=", imm(p, 0), ln)
+    out = append(p, out, node(p, N_IF, ln, NIL, 0, cm, pl_set(p, target, rl_part(p, ln, imm(p, 0)), ln), NIL))
+    var yes: u64 = cond(p, imm(p, 1), "==", imm(p, 1), ln)
+    return node(p, N_IF, ln, NIL, 4, yes, out, NIL)
+}
+
+// une réduction avec threads = T
+fn rl_threaded(p: ptr<P>, k: u64) -> bool {
+    if (get(p, k, 0) != N_RED) {
+        return 0
+    }
+    var more: u64 = get(p, k, 6)
+    return more != NIL && pl_opt(p, get(p, more, 2), "threads") != NONE
+}
+
+// comptime.map_nodes(body, s.Reduction, reduce) : après les parallel for, comme Python
+fn rl_block_all(p: ptr<P>, l: ptr<L>, f: u64, at: u64, head: u64, dq: ptr<PL>) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (rl_threaded(p, k)) {
+            k = pl_reduce(p, l, f, at, k, dq)
+        } else {
+            var rr: u64 = gen_roles(get(p, k, 0))
+            if (rr == NONE) {
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0 && get(p, k, fd) != NIL && get(p, k, fd) != NONE) {
+                    set(p, k, fd, rl_block_all(p, l, f, at, get(p, k, fd), dq))
+                }
+            }
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
+}
+
+fn rl_any(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        if (rl_threaded(p, k)) {
+            return 1
+        }
+        var rr: u64 = gen_roles(get(p, k, 0))
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && rl_any(p, get(p, k, fd))) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
 fn threads_all(p: ptr<P>, l: ptr<L>) {
     var ts: slice<u64> = vec_slice(u64, &l[0].tst)   // un test n'est pas abaissé, mais ses parallel for
     for (var j: u64 = 0; j < ts.len; j += 1) {        // font des fonctions (parallel.rewrite)
@@ -11685,7 +12647,7 @@ fn fd_calls(p: ptr<P>, e: u64, chain: u64) -> bool {
 fn wrap_mode(p: ptr<P>, k: u64) {
     var wt: slice<u8> = text_of(p, get(p, k, 2))
     var mt: slice<u8> = text_of(p, get(p, k, 3))
-    if (!word_is(wt, "OverflowMode") || (!word_is(mt, "wrap") && !word_is(mt, "end"))) {
+    if (!word_is(wt, "OverflowMode") || (!word_is(mt, "wrap") && !word_is(mt, "end") && !word_is(mt, "check"))) {
         unsupported("un mode overflow(check) ou bounds(...)")
     }
 }
@@ -13183,6 +14145,12 @@ fn is_div(p: ptr<P>, e: u64) -> bool {
     return word_is(op, "/") || word_is(op, "%") || word_is(op, "mulhi")   // syntax.DIVLIKE
 }
 
+// syntax.OVERFLOW : add_overflow, sub_overflow, mul_overflow
+fn is_overflow_op(p: ptr<P>, op: u64) -> bool {
+    var t: slice<u8> = text_of(p, op)
+    return word_is(t, "add_overflow") || word_is(t, "sub_overflow") || word_is(t, "mul_overflow")
+}
+
 fn is_mulhi(p: ptr<P>, op: u64) -> bool {
     var t: slice<u8> = text_of(p, op)
     return word_is(t, "mulhi")
@@ -13317,6 +14285,7 @@ struct H {
     kk: [u64; 1024]
     nk: u64
     ret: u64                // le type rendu par la fonction, ou NONE
+    ovbits: u64             // overflow(check) : la pile des modes (conditions modes, ov_mode)
 }
 
 // --- les types des expressions (conditions.Kinds) ----------------------------------------------
@@ -14168,7 +15137,7 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
     if (kd == N_BINOP) {
         var l: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, want, pre)
         var r: u64 = hoist_expr(p, h, get(p, e, 5), line, 0, want, pre)
-        if (is_div(p, e) && top == 0 && float_bits(p, kind_of(p, h, e)) == 0) {   // une division dans une expression : seule, avant
+        if ((is_div(p, e) || hs_checked_mul(p, h, e)) && top == 0 && float_bits(p, kind_of(p, h, e)) == 0) {   // une division dans une expression : seule, avant
             var kind: u64 = kind_of(p, h, e)
             if (kind == NONE) {
                 kind = word_ref(p, "u64")
@@ -14418,6 +15387,19 @@ fn compared_side(p: ptr<P>, h: ptr<H>, side: u64, other: u64, left_of_two: u64, 
     return hoisted_name(p, h, side, held, NONE, line, pre)
 }
 
+// overflow(check) : un produit u64 de deux variables est un mul (rdx:rax), seul comme une division
+fn hs_checked_mul(p: ptr<P>, h: ptr<H>, e: u64) -> bool {
+    if ((h[0].ovbits & 1) == 0 || !op_is(p, e, "*") || is_kind(p, get(p, e, 4), N_IMM) || is_kind(p, get(p, e, 5), N_IMM)) {
+        return 0
+    }
+    var k: u64 = kind_of(p, h, e)
+    if (k == NONE) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, k)
+    return word_is(kt, "u64")
+}
+
 // un côté de comparaison : ses appels et divisions avant, côté par côté (split)
 fn split(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
     var kd: u64 = get(p, e, 0)
@@ -14582,6 +15564,16 @@ fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
         var nxt: u64 = get(p, k, 7)
         set(p, k, 7, NIL)
         var kd: u64 = get(p, k, 0)
+        if (kd == N_MODE) {
+            var hmt: slice<u8> = text_of(p, get(p, k, 3))
+            if (word_is(hmt, "end")) {
+                h[0].ovbits = h[0].ovbits >> 1
+            } else if (word_is(hmt, "check")) {
+                h[0].ovbits = (h[0].ovbits << 1) | 1
+            } else {
+                h[0].ovbits = h[0].ovbits << 1
+            }
+        }
         var line: u64 = get(p, k, 1)
         var pre: u64 = NIL
         if (kd == N_ASSIGN) {
@@ -14982,6 +15974,9 @@ fn visit(c: ptr<C>, head: u64) {
         pos_put(c, k, at)
         grow(c, at)
         var kd: u64 = get(p, k, 0)
+        if (kd == N_MODE) {
+            ov_mode(c, k)
+        }
         var call: u64 = call_of(p, k)
         if (call != NIL && c[0].colddepth > 0 && c[0].m[0].a64 == 0) {   // live.cold_calls (x86-64)
             vec_push_or_exit(u64, &c[0].ccalls, &p[0].heap, at)
@@ -15011,6 +16006,12 @@ fn visit(c: ptr<C>, head: u64) {
         }
         if (div_of(p, k) != NIL && !(c[0].floats == 1 && f_target(c, k) && !glob_int_div(c, k))) {   // une division flottante : vdivsd
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)
+        } else if (c[0].m[0].a64 == 0 && ov_product(c, k) == 2) {
+            unsupported("overflow(check) : un produit rangé dans un élément ou une globale, peut-être u64 (ir.cl)")
+        } else if (c[0].m[0].a64 == 0 && ov_product(c, k) == 1) {
+            vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)   // overflow(check) : x = a * b sur des u64, mul
+        } else if (bl_overflow(p, k) && op_is(p, get(p, k, 5), "mul_overflow")) {
+            vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)   // mul_overflow : mul, rdx:rax (int_divisions)
         } else if (cas_of(p, k)) {             // lock cmpxchg : rax seul (taken_at), le bit 62
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at | (1 << 62))
         }
@@ -17021,16 +18022,24 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
         }
     }
     var callee: [u64; 6]
+    var ncallee: u64 = 6
     callee[0] = 3                              // rbx rbp r12 r13 r14 r15
     callee[1] = 5
     callee[2] = 12
     callee[3] = 13
     callee[4] = 14
     callee[5] = 15
+    if (c[0].dyn != 0) {                       // #373 : rbp tient le cadre
+        callee[1] = 12
+        callee[2] = 13
+        callee[3] = 14
+        callee[4] = 15
+        ncallee = 5
+    }
     if (ne > 0) {
         var none: [u64; 6]
         vs_zero(&none[0])
-        color(c, &eligible[0], ne, 0, &none[0], &callee[0], 6)
+        color(c, &eligible[0], ne, 0, &none[0], &callee[0], ncallee)
     }
     var hot_left: u64 = 0                      // une @hot restée en mémoire : les @hot d'abord
     for (var i: u64 = 0; i < n; i += 1) {
@@ -17063,7 +18072,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
         if (ne > 0) {
             var none2: [u64; 6]
             vs_zero(&none2[0])
-            color(c, &eligible[0], ne, 0, &none2[0], &callee[0], 6)
+            color(c, &eligible[0], ne, 0, &none2[0], &callee[0], ncallee)
         }
     }
     // une copie d'une variable mise dans un registre callee-saved : ce registre, s'il est libre pour elle
@@ -17286,6 +18295,9 @@ fn place_memory(c: ptr<C>) {
             c[0].saved = c[0].saved | (1 << c[0].vreg[v])
         }
     }
+    if (c[0].dyn != 0) {
+        c[0].saved = c[0].saved | (1 << R_BP)
+    }
     for (var a: u64 = 0; a < c[0].nla; a += 1) {   // les tableaux locaux : après les cases, alignés
         var esz: u64 = c[0].lesz[a]
         var asz: u64 = esz * c[0].lcount[a]
@@ -17301,7 +18313,7 @@ fn place_memory(c: ptr<C>) {
     // au-delà de la red zone, des variables en mémoire et un appel (syscall compris), ou des appels
     // typés : un cadre, rsp aligné sur 16 aux appels (exprs.allocate : frame)
     // (callees(f) : tout appel, return tail compris)
-    if (end > 128 || c[0].aligned == 1 || (end > 0 && (c[0].calling == 1 || c[0].tails > 0))) {
+    if (end > 128 || c[0].aligned == 1 || (end > 0 && (c[0].calling == 1 || c[0].tails > 0)) || c[0].dyn != 0) {
         var pushed: u64 = 0
         for (var k: u64 = 0; k < 6; k += 1) {
             if ((c[0].saved & (1 << callee_reg(k))) != 0) {
@@ -17311,7 +18323,7 @@ fn place_memory(c: ptr<C>) {
         var total: u64 = c[0].outgoing + end
         c[0].frame = total + (8 - (total + pushed) % 16) % 16
     }
-    if (c[0].outgoing > 0 && c[0].frame == 0) {
+    if (c[0].outgoing > 0 && c[0].frame == 0 && c[0].dyn == 0) {
         unsupported("des arguments de pile sans cadre")
     }
     if (c[0].outgoing > 0 && c[0].csaves != NIL) {
@@ -17319,7 +18331,7 @@ fn place_memory(c: ptr<C>) {
     }
     for (var a: u64 = 0; a < c[0].nla; a += 1) {
         c[0].lat[a] += c[0].outgoing           // au-dessus des arguments de pile (0 sans eux)
-        if (c[0].frame == 0) {                 // la red zone : sous rsp
+        if (c[0].frame == 0 && c[0].dyn == 0) {   // la red zone : sous rsp
             c[0].lat[a] = 0 - (c[0].lat[a] + (c[0].lesz[a]) * c[0].lcount[a])
         }
     }
@@ -17337,9 +18349,9 @@ fn place_memory(c: ptr<C>) {
         if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
             c[0].slot[v] += c[0].outgoing
         }
-        if (c[0].slot[v] != NONE && c[0].frame == 0 && c[0].vflt[v] != 0) {
+        if (c[0].slot[v] != NONE && c[0].frame == 0 && c[0].dyn == 0 && c[0].vflt[v] != 0) {
             c[0].slot[v] = 0 - (c[0].slot[v] + 16)
-        } else if (c[0].slot[v] != NONE && c[0].frame == 0) {
+        } else if (c[0].slot[v] != NONE && c[0].frame == 0 && c[0].dyn == 0) {
             c[0].slot[v] = 0 - (c[0].slot[v] + 8)   // [rsp - 8], [rsp - 16]...
         }
         if (c[0].vglob[v] != NONE) {
@@ -17645,8 +18657,9 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ')')
         return
     }
-    if (kd == N_BINOP && is_mulhi(p, get(p, e, 2))) {   // str(s.BinOp) : une fonction, mulhi(a, b)
-        put_str(p, "mulhi(")
+    if (kd == N_BINOP && (is_mulhi(p, get(p, e, 2)) || is_overflow_op(p, get(p, e, 2)))) {   // str(s.BinOp) : une fonction, mulhi(a, b)
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '(')
         put_expr(p, get(p, e, 4))
         put_str(p, ", ")
         put_expr(p, get(p, e, 5))
@@ -18535,12 +19548,28 @@ fn x_normalize(c: ptr<C>, ty: u64, t: u64, force: u64) {
     if (w == 32 && !x_signed(p, ty)) {
         var wrote: u64 = 0                     // la dernière instruction a écrit t sur 32 bits
         if (force == 0 && c[0].out != NIL) {
-            var last: u64 = c[0].out
-            while (get(p, last, 7) != NIL) {
-                last = get(p, last, 7)
+            var trap: u64 = NIL                // un saut vers le piège après l'opération : regardé au-delà
+            if (c[0].trapped == 1) {
+                trap = ov_label(c)
             }
-            var o: u64 = get(p, last, 4)
-            if (get(p, last, 0) == I_INSTR && o != NIL && get(p, o, 0) == O_REG && get(p, o, 2) == t && get(p, o, 3) == 32) {
+            var last: u64 = NIL
+            var it: u64 = c[0].out
+            while (it != NIL) {
+                var io: u64 = get(p, it, 4)
+                var jumps: u64 = 0
+                if (trap != NIL && get(p, it, 0) == I_INSTR && io != NIL && get(p, io, 0) == O_LABEL && same_text(p, get(p, io, 2), trap)) {
+                    jumps = 1
+                }
+                if (jumps == 0) {
+                    last = it
+                }
+                it = get(p, it, 7)
+            }
+            var o: u64 = NIL
+            if (last != NIL) {
+                o = get(p, last, 4)
+            }
+            if (last != NIL && get(p, last, 0) == I_INSTR && o != NIL && get(p, o, 0) == O_REG && get(p, o, 2) == t && get(p, o, 3) == 32) {
                 var mn: slice<u8> = text_of(p, get(p, last, 2))
                 if (!word_is(mn, "cmp") && !word_is(mn, "test") && !word_is(mn, "div") && !word_is(mn, "idiv") && !word_is(mn, "mul")) {
                     wrote = 1                  // isa.semantics(...).dest_written
@@ -19953,7 +20982,7 @@ fn x_turn(c: ptr<C>, e: u64, t: u64) -> bool {
     var p: ptr<P> = c[0].p
     var ty: u64 = c[0].xty
     var width: u64 = int_bits(p, ty)
-    if (x_signed(p, ty) || (width != 32 && width != 64) || !op_is(p, e, "|")) {
+    if (x_signed(p, ty) || (width != 32 && width != 64) || !op_is(p, e, "|") || x_checks(c, "-")) {
         return 0
     }
     var k: u64 = NIL
@@ -20034,6 +21063,7 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
             rhs = x
         } else if (is_kind(p, lhs, N_NAME) && reg_of(c, lhs) == t && precedence(op) >= 1 && !word_is(op, "<<") && !word_is(op, ">>") && !word_is(op, "*")) {
             int_apply(c, get(p, e, 2), t, rhs)   // x = x op (... x ...) : la droite à part, puis op sur x
+            x_trap_on(c, get(p, e, 2))
             return
         } else {
             var tmp: u64 = temp(c)
@@ -20043,7 +21073,11 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
             return
         }
     }
-    if (word_is(op, "*")) {
+    if (word_is(op, "*") && x_checks(c, op) && !sgn) {
+        x_checked_umul(c, lhs, rhs, t)
+        return
+    }
+    if (word_is(op, "*") && !x_checks(c, op)) {
         var k: u64 = log2_of(p, rhs)
         var other: u64 = lhs
         if (is_kind(p, lhs, N_IMM)) {
@@ -20114,6 +21148,7 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
         return
     }
     int_apply(c, get(p, e, 2), t, rhs)
+    x_trap_on(c, get(p, e, 2))
 }
 
 // le suffixe de cmov/set d'une comparaison qui tient (SETCC), ou qui ne tient pas (KEEP)
@@ -23530,6 +24565,13 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
         x_struct_copy(c, target, value)
         return c[0].out
     }
+    var ovp: u64 = ov_product(c, st)
+    if (ovp == 2) {
+        unsupported("overflow(check) : un produit u64 rangé dans un élément ou une globale (ir.cl)")
+    }
+    if (ovp == 1) {
+        return x_checked_product(c, target, op, value)
+    }
     if (is_kind(p, target, N_INDEX)) {
         lower_store(c, target, op, value)
         return c[0].out
@@ -23584,6 +24626,7 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
         }
         if (direct == 1) {
             emit2(c, m, mem, operand(c, rhs))
+            x_trap_on(c, op)
             return c[0].out
         }
         var tmp: u64 = temp(c)
@@ -23989,6 +25032,27 @@ fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
         emit(c, "pause", NIL)
         return
     }
+    if (word_is(fname, "stack_alloc")) {
+        x_stack_alloc(c, result, get(p, e, 4))
+        return
+    }
+    if (word_is(fname, "stack_save")) {
+        x_stack_mark(c, 1, result)
+        return
+    }
+    if (word_is(fname, "stack_probe")) {       // #375 : une page sous la pile touchée, dans l'ordre
+        c[0].xty = word_ref(p, "u64")
+        var at: u64 = unspill(c, get(p, e, 4))
+        if (!is_kind(p, at, N_NAME)) {
+            unsupported("stack_probe : l'adresse en mémoire (une erreur pour exprs)")
+        }
+        raw2(c, "mov", mem_op(p, reg_of(c, at), NONE, 1, 0, 1), imm_op(p, 0, 0))
+        return
+    }
+    if (word_is(fname, "stack_restore")) {
+        x_stack_mark(c, 0, get(p, e, 4))
+        return
+    }
     var known: u64 = 0
     if (word_is(fname, "atomic_load") || word_is(fname, "atomic_store") || word_is(fname, "atomic_add") || word_is(fname, "atomic_swap") || word_is(fname, "cas")) {
         known = 1
@@ -24181,6 +25245,890 @@ fn held_low(c: ptr<C>, value: u64, width: u64) -> u64 {
 
 // q = a / b, r = a % b (exprs.Lowerer.divide) : par 2^k un décalage ou un and ; par une autre
 // constante une multiplication par un nombre magique ; sinon div, le dividende dans rdx:rax
+// --- overflow(check) (sema fn.overflow, exprs.trap_on_overflow, aarch64.checking) --------------
+// la pile des modes : bit 0 le mode courant (1 : check), un bit de plus par mode ouvert ; dans
+// visit (int_divisions : un produit u64 vérifié prend rdx:rax) puis dans l'abaissement
+fn ov_mode(c: ptr<C>, k: u64) {
+    var p: ptr<P> = c[0].p
+    var mt: slice<u8> = text_of(p, get(p, k, 3))
+    if (word_is(mt, "end")) {
+        c[0].ovbits = c[0].ovbits >> 1
+    } else if (word_is(mt, "check")) {
+        c[0].ovbits = (c[0].ovbits << 1) | 1
+    } else {
+        c[0].ovbits = c[0].ovbits << 1
+    }
+}
+
+// un entier qui déborde : ni un pointeur, ni un bool, ni un flottant
+fn ov_int(c: ptr<C>, ty: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (ty == NONE || int_bits(p, ty) == 0 || float_bits(p, ty) != 0 || ptr_elem(p, ty) != NONE) {
+        return 0
+    }
+    var tt: slice<u8> = text_of(p, ty)
+    return !word_is(tt, "bool") && !word_is(tt, "ptr")
+}
+
+// .Lf_overflow : le piège, après le code de la fonction
+fn ov_label(c: ptr<C>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: u64 = mark(p)
+    put_str(p, ".L")
+    put_ref(p, c[0].fname)
+    put_str(p, "_overflow")
+    return since(p, m)
+}
+
+// x = a * b, x *= b, var x: u64 = a * b vérifiés, sans constante (exprs._u64_product) :
+// 0 non, 1 une variable u64 (mul, rdx:rax), 2 ailleurs (un élément, une globale : refusé)
+fn ov_product(c: ptr<C>, k: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if ((c[0].ovbits & 1) == 0) {
+        return 0
+    }
+    var kd: u64 = get(p, k, 0)
+    var target: u64 = NIL
+    var value: u64 = NIL
+    var o: slice<u8> = ""
+    var name: u64 = NIL
+    if (kd == N_VARDECL) {
+        value = get(p, k, 4)
+        name = get(p, k, 2)
+    } else if (kd == N_ASSIGN) {
+        target = get(p, k, 4)
+        value = get(p, k, 5)
+        o = text_of(p, get(p, k, 2))
+        if (is_kind(p, target, N_NAME)) {
+            name = get(p, target, 2)
+        }
+    } else {
+        return 0
+    }
+    if (value == NIL) {
+        return 0
+    }
+    var pa: u64 = NIL
+    var pb: u64 = NIL
+    if (word_is(o, "*")) {
+        pa = target
+        pb = value
+    } else if (o.len == 0 && is_kind(p, value, N_BINOP) && op_is(p, value, "*")) {
+        pa = get(p, value, 4)
+        pb = get(p, value, 5)
+    }
+    if (pa == NIL || is_kind(p, pa, N_IMM) || is_kind(p, pb, N_IMM)) {
+        return 0
+    }
+    if (name == NIL && is_kind(p, target, N_INDEX)) {   // p[i] = a * b : _written_kind, l'élément
+        var bv: u64 = vindex(c, get(p, target, 2))
+        if (bv == NONE || c[0].vglob[bv] != NONE) {
+            return 2                           // une globale, un tableau local : pas décidé ici
+        }
+        var el: u64 = ptr_elem(p, c[0].vkind[bv])
+        if (el == NONE) {
+            return 2
+        }
+        var elt: slice<u8> = text_of(p, el)
+        if (word_is(elt, "u64")) {
+            return 2
+        }
+        if (int_bits(p, el) != 0 || float_bits(p, el) != 0) {
+            return 0
+        }
+        return 2                               // une struct : le type du champ
+    }
+    if (name == NIL) {
+        return 2
+    }
+    var v: u64 = vindex(c, name)
+    if (v == NONE || c[0].vglob[v] != NONE) {
+        return 2
+    }
+    var vt: slice<u8> = text_of(p, c[0].vkind[v])
+    if (word_is(vt, "u64")) {
+        return 1
+    }
+    return 0
+}
+
+// une opération + - * entière vérifiée ici (exprs.checks)
+fn x_checks(c: ptr<C>, op: slice<u8>) -> bool {
+    if ((c[0].ovbits & 1) == 0) {
+        return 0
+    }
+    if (!word_is(op, "+") && !word_is(op, "-") && !word_is(op, "*")) {
+        return 0
+    }
+    return ov_int(c, c[0].xty)
+}
+
+// jo / jc / ja / jne <débordement> (exprs.jump_to_trap)
+fn x_trap_jump(c: ptr<C>, jcc: slice<u8>) {
+    var p: ptr<P> = c[0].p
+    var lab: u64 = ov_label(c)
+    var m: u64 = mark(p)
+    put_str(p, jcc)
+    put_str(p, " <débordement>")
+    var tx: u64 = since(p, m)
+    var mn: u64 = word_ref(p, jcc)
+    var ops: u64 = node(p, O_LABEL, 0, lab, 0, 0, 0, 0)
+    c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, mn, tx, ops, c[0].origin, P_NONE))
+    c[0].trapped = 1
+}
+
+// après un + - * entier vérifié : jo (signé), jc (non signé) vers le piège (trap_on_overflow)
+fn x_trap_on(c: ptr<C>, op: u64) {
+    var o: slice<u8> = text_of(c[0].p, op)
+    if (!x_checks(c, o)) {
+        return
+    }
+    if (int_bits(c[0].p, c[0].xty) < 32) {
+        unsupported("overflow(check) sur un entier de 8 ou 16 bits (une erreur pour exprs)")
+    }
+    if (x_signed(c[0].p, c[0].xty)) {
+        x_trap_jump(c, "jo")
+    } else {
+        x_trap_jump(c, "jc")
+    }
+}
+
+// un produit non signé vérifié (checked_unsigned_mul) : imul ne laisse pas de flag pour lui. Par
+// une constante c, la borne testée avant (cmp t, max / c ; ja) ; u32 par u32, le produit exact
+// sur 64 bits, dont la moitié haute doit être nulle. u64 par u64 : mul (lower_assign_body).
+fn x_checked_umul(c: ptr<C>, lhs: u64, rhs: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var a: u64 = lhs
+    var b: u64 = rhs
+    if (is_kind(p, a, N_IMM)) {
+        a = rhs
+        b = lhs
+    }
+    var bits: u64 = int_bits(p, c[0].xty)
+    if (bits < 32) {
+        unsupported("overflow(check) sur un entier de 8 ou 16 bits (une erreur pour exprs)")
+    }
+    var mask: u64 = 0xFFFFFFFFFFFFFFFF
+    if (bits < 64) {
+        mask = (1 << bits) - 1
+    }
+    gen_int(c, a, t)
+    if (is_kind(p, b, N_IMM)) {
+        var cv: u64 = get(p, b, 2) & mask
+        if (cv > 1) {
+            var bound: u64 = mask / cv
+            if (bound < (1 << 31) || (bits == 32 && bound < (1 << 32))) {
+                emit2(c, "cmp", reg_op(p, t, 64), imm_op(p, bound, 0))
+            } else {
+                var tmp: u64 = temp(c)
+                emit2(c, "mov", reg_op(p, tmp, 64), imm_op(p, bound, 0))
+                emit2(c, "cmp", reg_op(p, t, 64), reg_op(p, tmp, 64))
+                release(c, tmp)
+            }
+            x_trap_jump(c, "ja")
+        }
+        int_apply(c, word_ref(p, "*"), t, b)
+        return
+    }
+    if (bits == 64) {
+        unsupported("overflow(check) : un produit u64 de deux variables dans une expression (une erreur pour exprs)")
+    }
+    var w: u64 = c[0].w32                      // u32 : gardé étendu de zéros, le produit 64 bits est exact
+    c[0].w32 = 0
+    int_apply(c, word_ref(p, "*"), t, b)
+    var tmp2: u64 = temp(c)
+    emit2(c, "mov", reg_op(p, tmp2, 64), reg_op(p, t, 64))
+    emit2(c, "shr", reg_op(p, tmp2, 64), imm_op(p, 32, 0))
+    release(c, tmp2)
+    c[0].w32 = w
+    x_trap_jump(c, "jne")
+}
+
+// x = a * b vérifié, u64 : mul (rdx:rax), puis jc (exprs.u64_product, unsigned_mul_overflow)
+fn x_checked_product(c: ptr<C>, target: u64, op: u64, value: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var o: slice<u8> = text_of(p, op)
+    var a: u64 = target
+    var b: u64 = value
+    if (o.len == 0) {
+        a = get(p, value, 4)
+        b = get(p, value, 5)
+    }
+    if (!is_kind(p, a, N_NAME) || !is_kind(p, b, N_NAME)) {
+        unsupported("overflow(check) : un produit u64 vérifié d'autre chose que deux variables (ir.cl)")
+    }
+    c[0].xty = c[0].vkind[var_of(c, target)]
+    x_check(c, a, c[0].xty)
+    x_check(c, b, c[0].xty)
+    x_umul_overflow(c, target, unspill(c, a), unspill(c, b))
+    x_trap_jump(c, "jc")
+    return c[0].out
+}
+
+// --- les tableaux `on stack @max(N)` (#373) : exprs.stack_allocs, stack_alloc ; stack { } (#374) ---
+
+// ELEM_SIZE.get(T, 8)
+fn es_bytes(p: ptr<P>, el: u64) -> u64 {
+    if (el == NONE) {
+        return 8
+    }
+    var tt: slice<u8> = text_of(p, el)
+    if (word_is(tt, "u8") || word_is(tt, "i8") || word_is(tt, "bool")) {
+        return 1
+    }
+    if (word_is(tt, "u16") || word_is(tt, "i16")) {
+        return 2
+    }
+    if (word_is(tt, "u32") || word_is(tt, "i32") || word_is(tt, "f32")) {
+        return 4
+    }
+    return 8
+}
+
+// buf = stack_alloc(n, N) : l'affectation, ou NIL
+fn sa_alloc_of(p: ptr<P>, k: u64) -> u64 {
+    if (get(p, k, 0) != N_ASSIGN) {
+        return NIL
+    }
+    var v: u64 = get(p, k, 5)
+    if (v == NIL || get(p, v, 0) != N_ATOMIC || !is_kind(p, get(p, k, 4), N_NAME)) {
+        return NIL
+    }
+    var an: slice<u8> = text_of(p, get(p, v, 2))
+    if (!word_is(an, "stack_alloc")) {
+        return NIL
+    }
+    return v
+}
+
+// le type déclaré de name (var name: T), dans tout le corps ; NONE sinon
+fn sa_decl(p: ptr<P>, head: u64, name: u64) -> u64 {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), name)) {
+            return get(p, k, 3)
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                var got: u64 = sa_decl(p, get(p, k, fd), name)
+                if (got != NONE) {
+                    return got
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return NONE
+}
+
+// les octets que prennent au plus les tableaux de la fonction : N éléments, 63 pour l'alignement
+fn sa_total(p: ptr<P>, root: u64, head: u64) -> u64 {
+    var total: u64 = 0
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var sal: u64 = sa_alloc_of(p, k)
+        if (sal != NIL) {
+            var most: u64 = get(p, get(p, sal, 4), 7)
+            var mv: u64 = 0
+            if (most != NIL && is_kind(p, most, N_IMM)) {
+                mv = get(p, most, 2)
+            }
+            var dk: u64 = sa_decl(p, root, get(p, get(p, k, 4), 2))
+            var size: u64 = 8
+            if (dk != NONE) {
+                size = es_bytes(p, ptr_elem(p, dk))
+            }
+            total += mv * size + 63
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                total += sa_total(p, root, get(p, k, fd))
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return total
+}
+
+// "cadre dynamique (tableaux sur la pile, N o au plus) : " + why
+fn dyn_origin(c: ptr<C>, why: slice<u8>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: u64 = mark(p)
+    put_str(p, "cadre dynamique (tableaux sur la pile, ")
+    put_number(p, c[0].dyn)
+    put_str(p, " o au plus) : ")
+    put_str(p, why)
+    return since(p, m)
+}
+
+// buf = stack_alloc(n, N) sur x86 (exprs.stack_alloc) : n > N au piège, sub rsp, n * size_of(T),
+// and rsp, -64, buf = rsp
+fn x_stack_alloc(c: ptr<C>, result: u64, args: u64) {
+    var p: ptr<P> = c[0].p
+    if (result == NIL) {
+        unsupported("stack_alloc sans variable (une erreur pour exprs)")
+    }
+    var count: u64 = args
+    var most: u64 = get(p, args, 7)
+    var rv: u64 = var_of(c, result)
+    var el: u64 = ptr_elem(p, c[0].vkind[rv])
+    if (el == NONE || most == NIL || !is_kind(p, most, N_IMM)) {
+        unsupported("stack_alloc d'une autre forme (une erreur pour exprs)")
+    }
+    var size: u64 = es_bytes(p, el)
+    var mv: u64 = get(p, most, 2)
+    c[0].xty = word_ref(p, "u64")
+    var home: u64 = unspill(c, result)
+    var dest: u64 = NONE
+    if (is_kind(p, home, N_NAME)) {
+        dest = reg_of(c, home)
+    } else {
+        dest = temp(c)
+    }
+    if (is_kind(p, count, N_IMM)) {
+        var cv: u64 = get(p, count, 2)
+        if (cv > mv) {
+            unsupported("plus d'éléments que @max (une erreur pour exprs)")
+        }
+        raw2(c, "sub", reg_op(p, R_SP, 64), imm_op(p, (cv * size + 63) / 64 * 64, 0))
+    } else {
+        var n: u64 = unspill(c, count)
+        if (!is_kind(p, n, N_NAME)) {
+            unsupported("stack_alloc : le nombre d'éléments en mémoire (une erreur pour exprs)")
+        }
+        var src: u64 = reg_of(c, n)
+        if (mv >= (1 << 31)) {
+            unsupported("@max plus grand qu'un imm32 (pas encore)")
+        }
+        raw2(c, "cmp", reg_op(p, src, 64), imm_op(p, mv, 0))
+        x_trap_jump(c, "ja")                   // plus que @max : la pile irait plus loin que compté
+        raw2(c, "mov", reg_op(p, dest, 64), reg_op(p, src, 64))
+        if (size > 1) {
+            var w: u64 = c[0].w32
+            c[0].w32 = 0
+            emit3(c, "imul", reg_op(p, dest, 64), reg_op(p, dest, 64), imm_op(p, size, 0))
+            c[0].w32 = w
+        }
+        raw2(c, "sub", reg_op(p, R_SP, 64), reg_op(p, dest, 64))
+    }
+    raw2(c, "and", reg_op(p, R_SP, 64), imm_op(p, 0 - 64, 1))
+    raw2(c, "mov", reg_op(p, dest, 64), reg_op(p, R_SP, 64))
+    if (!is_kind(p, home, N_NAME)) {
+        finish_reg(c, result, dest, 0)
+        release(c, dest)
+    }
+}
+
+// stack { } : mov r, rsp à l'entrée (stack_save), mov rsp, r à chaque sortie (stack_restore)
+fn x_stack_mark(c: ptr<C>, save: u64, name: u64) {
+    var p: ptr<P> = c[0].p
+    if (name == NIL || !is_kind(p, name, N_NAME)) {
+        unsupported("stack_save / stack_restore d'une autre forme (une erreur pour exprs)")
+    }
+    c[0].xty = word_ref(p, "u64")
+    var mk: u64 = unspill(c, name)
+    if (!is_kind(p, mk, N_NAME)) {
+        unsupported("stack { } : la marque de la pile en mémoire (pas encore)")
+    }
+    var op: u64 = reg_op(p, reg_of(c, mk), 64)
+    if (save == 1) {
+        raw2(c, "mov", op, reg_op(p, R_SP, 64))
+    } else {
+        raw2(c, "mov", reg_op(p, R_SP, 64), op)
+    }
+}
+
+// "[rsp" -> "[rbp" dans un texte
+fn dyn_text(p: ptr<P>, t: u64) -> u64 {
+    var s: slice<u8> = text_of(p, t)
+    var m: u64 = mark(p)
+    var j: u64 = 0
+    while (j < s.len) {
+        if (j + 4 <= s.len && s[j] == '[' && s[j + 1] == 'r' && s[j + 2] == 's' && s[j + 3] == 'p') {
+            put_str(p, "[rbp")
+            j += 4
+        } else {
+            put_byte(p, s[j])
+            j += 1
+        }
+    }
+    return since(p, m)
+}
+
+// le cadre adressé depuis rbp, les arguments de pile sortants depuis rsp ; mov rsp, rbp avant chaque
+// ret ou return tail (sema._with_frame_pointer)
+fn dyn_walk(c: ptr<C>, head: u64, origin: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (get(p, k, 0) == I_LOOP) {
+            set(p, k, 4, dyn_walk(c, get(p, k, 4), origin))
+        } else if (get(p, k, 0) == I_INSTR) {
+            if (is_ret(p, k) || is_tail(p, k)) {
+                var ops: u64 = reg_op(p, R_SP, 64)
+                set(p, ops, 7, reg_op(p, R_BP, 64))
+                out = append(p, out, node(p, I_INSTR, get(p, k, 1), word_ref(p, "mov"), word_ref(p, "mov rsp, rbp"), ops, origin, P_NONE))
+            }
+            var changed: u64 = 0
+            var left: u64 = 0
+            var o: u64 = get(p, k, 4)
+            while (o != NIL) {
+                if (get(p, o, 0) == O_MEM && get(p, o, 2) == R_SP) {
+                    var d: u64 = get(p, o, 3)
+                    if ((d >> 63) == 0 && d >= c[0].outgoing) {
+                        set(p, o, 2, R_BP)
+                        changed = 1
+                    } else {
+                        left = 1
+                    }
+                }
+                o = get(p, o, 7)
+            }
+            if (changed == 1 && left == 0) {
+                set(p, k, 3, dyn_text(p, get(p, k, 3)))
+            }
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
+}
+
+fn with_frame_pointer(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var origin: u64 = dyn_origin(c, "rbp tient le cadre")
+    var rest: u64 = dyn_walk(c, body, origin)
+    var ops: u64 = reg_op(p, R_BP, 64)
+    set(p, ops, 7, reg_op(p, R_SP, 64))
+    var first: u64 = node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, "mov"), word_ref(p, "mov rbp, rsp"), ops, origin, P_NONE)
+    return append(p, first, rest)
+}
+
+// --- probes.insert (#375) : un tableau `on stack @max(N)` qui pourrait sauter la garde est sondé ---
+
+const STACK_GUARD = 1048576                    // target.stack_guard : 1 Mio sous une pile
+
+// les stack_alloc du corps, à toute profondeur
+fn sa_count(p: ptr<P>, head: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (sa_alloc_of(p, k) != NIL) {
+            n += 1
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                n += sa_count(p, get(p, k, fd))
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+// un nom de l'arène : "_probe" + k + suffixe
+fn pr_name(p: ptr<P>, k: u64, left: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "_probe")
+    put_number(p, k)
+    if (left == 1) {
+        put_str(p, "_left")
+    }
+    return since(p, m)
+}
+
+fn pr_ref(p: ptr<P>, k: u64, left: u64) -> u64 {
+    var nm: u64 = pr_name(p, k, left)
+    return node(p, N_NAME, 0, nm, 0, 0, 0, 0)
+}
+
+// les sondes avant un tableau (probes._probe) : n pris au plus @max, ses pages touchées du haut vers
+// le bas, écrites comme le parseur écrit un while : un if, puis un do-while
+fn pr_probe(p: ptr<P>, st: u64, k: u64, size: u64) -> u64 {
+    var ln: u64 = get(p, st, 1)
+    var sal: u64 = sa_alloc_of(p, st)
+    var count: u64 = get(p, sal, 4)
+    var most: u64 = get(p, count, 7)
+    var out: u64 = node(p, N_VARDECL, ln, pr_name(p, k, 0), word_ref(p, "u64"), NIL, 0, 0)
+    var saved: u64 = atomic(p, "stack_save", NIL, "seq_cst", "")
+    out = append(p, out, assign(p, pr_ref(p, k, 0), "", saved, ln))
+    if (is_kind(p, count, N_IMM)) {
+        var cv: u64 = get(p, count, 2)
+        if (is_kind(p, most, N_IMM) && get(p, most, 2) < cv) {
+            cv = get(p, most, 2)
+        }
+        out = append(p, out, node(p, N_VARDECL, ln, pr_name(p, k, 1), word_ref(p, "u64"), imm(p, cv * size), 0, 0))
+    } else {
+        out = append(p, out, node(p, N_VARDECL, ln, pr_name(p, k, 1), word_ref(p, "u64"), clone(p, count), 0, 0))
+        var big: u64 = cond(p, pr_ref(p, k, 1), ">", clone(p, most), ln)
+        var cap: u64 = assign(p, pr_ref(p, k, 1), "", clone(p, most), ln)
+        out = append(p, out, node(p, N_IF, ln, NIL, 0, big, cap, NIL))
+        var nb: u64 = node(p, N_BINOP, 0, word_ref(p, "*"), 0, pr_ref(p, k, 1), imm(p, size), 0)
+        out = append(p, out, assign(p, pr_ref(p, k, 1), "", nb, ln))
+    }
+    var body: u64 = assign(p, pr_ref(p, k, 0), "-", imm(p, 4096), ln)
+    body = append(p, body, assign(p, pr_ref(p, k, 1), "-", imm(p, 4096), ln))
+    var touch: u64 = atomic(p, "stack_probe", pr_ref(p, k, 0), "seq_cst", "")
+    body = append(p, body, effect(p, touch, ln))
+    var t1: u64 = cond(p, pr_ref(p, k, 1), ">", imm(p, 4096), ln)
+    var t2: u64 = cond(p, pr_ref(p, k, 1), ">", imm(p, 4096), ln)
+    var lp: u64 = node(p, N_LOOP, ln, word_ref(p, ""), 0, t2, body, 0)
+    return append(p, out, node(p, N_IF, ln, NIL, 0, t1, lp, NIL))
+}
+
+// les stack_alloc dans l'ordre de probes._allocs (une pile : la dernière instruction d'abord, le
+// dernier champ d'abord, else avant then) : ord[k - 1] est l'affectation de _probek
+fn pr_order(p: ptr<P>, root: u64, k: u64, ord: ptr<u64>, n: ptr<u64>) {
+    if (k == NIL || k == NONE) {
+        return
+    }
+    pr_order(p, root, get(p, k, 7), ord, n)
+    if (sa_alloc_of(p, k) != NIL) {
+        if (n[0] < 64) {
+            ord[n[0]] = k
+            var dk: u64 = sa_decl(p, root, get(p, get(p, k, 4), 2))
+            ord[64 + n[0]] = 8                 // la taille de l'élément, lue avant toute récriture
+            if (dk != NONE) {
+                ord[64 + n[0]] = es_bytes(p, ptr_elem(p, dk))
+            }
+        }
+        n[0] += 1
+        return
+    }
+    var rr: u64 = gen_roles(get(p, k, 0))
+    if (rr == NONE) {
+        rr = 0
+    }
+    var fd: u64 = 6
+    while (fd >= 2) {
+        if (((rr >> (fd + 8)) & 1) != 0) {
+            pr_order(p, root, get(p, k, fd), ord, n)
+        }
+        fd -= 1
+    }
+}
+
+// chaque bloc : les sondes avant chacun de ses tableaux (probes._blocks)
+fn pr_block(p: ptr<P>, root: u64, head: u64, ord: ptr<u64>, n: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (sa_alloc_of(p, k) != NIL) {
+            var id: u64 = 0
+            var size: u64 = 8
+            for (var q: u64 = 0; q < n; q += 1) {
+                if (ord[q] == k) {
+                    id = q + 1
+                    size = ord[64 + q]
+                }
+            }
+            out = append(p, out, pr_probe(p, k, id, size))
+        } else {
+            var rr: u64 = gen_roles(get(p, k, 0))
+            if (rr == NONE) {
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0 && get(p, k, fd) != NIL && get(p, k, fd) != NONE) {
+                    set(p, k, fd, pr_block(p, root, get(p, k, fd), ord, n))
+                }
+            }
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
+}
+
+fn probes_all(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0                     // la même fonction deux fois dans l.fns : récrite une fois
+        for (var q: u64 = 0; q < j; q += 1) {
+            if (vget(&l[0].fns, q) == f) {
+                twice = 1
+            }
+        }
+        var body: u64 = get(p, f, 5)
+        if (twice == 1 || sa_total(p, body, body) < STACK_GUARD) {
+            continue
+        }
+        var ord: [u64; 128]                    // les affectations, puis la taille de leur élément
+        var n: u64 = 0
+        pr_order(p, body, body, &ord[0], &n)
+        if (n > 64) {
+            continue                           // lower_function refuse
+        }
+        set(p, f, 5, pr_block(p, body, body, &ord[0], n))
+    }
+}
+
+// le corps porte ses sondes (probes_all) : stack_probe quelque part
+fn sa_probed(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            var v: u64 = get(p, k, 5)
+            if (v != NIL && get(p, v, 0) == N_ATOMIC) {
+                var an: slice<u8> = text_of(p, get(p, v, 2))
+                if (word_is(an, "stack_probe")) {
+                    return 1
+                }
+            }
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && sa_probed(p, get(p, k, fd))) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// --- r, o = add_overflow(a, b) : x86 (exprs.Lowerer.overflow) ----------------------------------
+// l'opération comme r = a + b la ferait (add, sub, imul ; * non signé : mul, rdx:rax), puis le
+// flag qu'elle laisse : seto (signé), setc (non signé). 8 et 16 bits : calculé sur 64 bits, le
+// résultat étendu depuis sa largeur, comparé (setne).
+
+// o = le flag (overflow_flag) : setcc dans son octet bas, mis à zéro avant l'opération, sinon
+// étendu après (movzx)
+fn x_overflow_flag(c: ptr<C>, setcc: slice<u8>, o: u64, zeroed: u64) {
+    var p: ptr<P> = c[0].p
+    var home: u64 = unspill(c, o)
+    var dest: u64 = NONE
+    if (is_kind(p, home, N_NAME)) {
+        dest = reg_of(c, home)
+    } else {
+        dest = temp(c)
+    }
+    var low: u64 = reg_op(p, dest, 8)
+    if (zeroed == 0) {
+        set(p, low, 4, 1)                      // fn.defined.add : setcc garde le reste, movzx le jette
+    }
+    raw1(c, setcc, low)
+    if (zeroed == 0) {
+        raw2(c, "movzx", reg_op(p, dest, 32), reg_op(p, dest, 8))
+    }
+    if (!is_kind(p, home, N_NAME)) {
+        var hm: u64 = operand(c, home)
+        set(p, hm, 4, 1)
+        raw2(c, "mov", hm, reg_op(p, dest, 64))
+        release(c, dest)
+    }
+}
+
+// mul : rdx:rax = rax * b, CF (et OF) quand rdx, la moitié haute, n'est pas nul
+fn x_umul_overflow(c: ptr<C>, r: u64, a: u64, b: u64) {
+    var p: ptr<P> = c[0].p
+    var busy: u64 = ((1 << R_AX) | (1 << R_DX)) & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
+    c[0].temps = c[0].temps | busy
+    var tmp: u64 = NONE
+    var x: u64 = a
+    var y: u64 = b
+    if (is_kind(p, y, N_NAME) && (reg_of(c, y) == R_AX || reg_of(c, y) == R_DX)) {
+        if (is_kind(p, x, N_NAME) && reg_of(c, x) != R_AX && reg_of(c, x) != R_DX) {
+            x = b                              // commutatif : mul lit l'autre en place
+            y = a
+        } else {
+            unsupported("un opérande de mul_overflow dans rax ou rdx, que mul écrit (une erreur pour exprs)")
+        }
+    }
+    if (int_bits(p, c[0].xty) == 32) {
+        c[0].w32 = 1
+    }
+    gen_int(c, x, R_AX)
+    var d: u64 = NIL
+    if (is_kind(p, y, N_NAME)) {
+        d = reg_op(p, reg_of(c, y), 64)
+    } else if (is_kind(p, y, N_IMM)) {
+        tmp = temp(c)
+        gen_int(c, y, tmp)
+        d = reg_op(p, tmp, 64)
+    } else {
+        d = operand(c, y)
+        set(p, d, 4, 1)                        // qword, dword sous w32 (emit)
+    }
+    set(p, d, 7, NIL)
+    emit(c, "mul", d)
+    c[0].w32 = 0
+    if (c[0].short == 0) {
+        finish_reg(c, r, R_AX, 0)              // mov : les flags restent
+    }
+    if (tmp != NONE) {
+        release(c, tmp)
+    }
+    c[0].temps = c[0].temps & (busy ^ 0xFFFFFFFFFFFFFFFF)
+}
+
+fn lower_overflow(c: ptr<C>, st: u64) -> u64 {
+    var got: u64 = lower_overflow_in(c, st)
+    if (c[0].short == 1) {
+        c[0].short = 0
+        return NIL
+    }
+    release_index_temps(c)
+    return got
+}
+
+fn lower_overflow_in(c: ptr<C>, st: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    c[0].out = NIL
+    c[0].line = get(p, st, 1)
+    c[0].origin = stmt_text(p, st)
+    c[0].nmem = 0
+    var e: u64 = get(p, st, 5)
+    narrow_pre(c, e)
+    var items: u64 = get(p, get(p, st, 4), 4)
+    if (items == NIL || get(p, items, 7) == NIL || get(p, get(p, items, 7), 7) != NIL) {
+        unsupported("add_overflow : deux variables reçoivent le résultat et le débordement (une erreur pour exprs)")
+    }
+    var r: u64 = items
+    var o: u64 = get(p, items, 7)
+    if (!is_kind(p, r, N_NAME) || !is_kind(p, o, N_NAME)) {
+        unsupported("add_overflow : deux variables reçoivent le résultat et le débordement (une erreur pour exprs)")
+    }
+    var ty: u64 = c[0].vkind[var_of(c, r)]
+    var oty: u64 = c[0].vkind[var_of(c, o)]
+    var tt: slice<u8> = text_of(p, ty)
+    var ot: slice<u8> = text_of(p, oty)
+    if (int_bits(p, ty) == 0 || ptr_elem(p, ty) != NONE || word_is(tt, "bool") || word_is(tt, "ptr")) {
+        unsupported("add_overflow porte sur des entiers (une erreur pour exprs)")
+    }
+    if (!word_is(ot, "bool")) {
+        unsupported("add_overflow : le débordement va dans un bool (une erreur pour exprs)")
+    }
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    if (!(is_kind(p, lhs, N_NAME) || is_kind(p, lhs, N_IMM)) || !(is_kind(p, rhs, N_NAME) || is_kind(p, rhs, N_IMM))) {
+        unsupported("add_overflow porte sur des variables ou des constantes (une erreur pour exprs)")
+    }
+    c[0].xty = ty
+    x_check(c, lhs, ty)
+    x_check(c, rhs, ty)
+    var fname: slice<u8> = text_of(p, get(p, e, 2))
+    var op: u64 = word_ref(p, "+")
+    if (word_is(fname, "sub_overflow")) {
+        op = word_ref(p, "-")
+    } else if (word_is(fname, "mul_overflow")) {
+        op = word_ref(p, "*")
+    }
+    var sgn: bool = x_signed(p, ty)
+    var width: u64 = int_bits(p, ty)
+    var a: u64 = unspill(c, lhs)
+    var b: u64 = unspill(c, rhs)
+    var umul: u64 = 0
+    if (word_is(fname, "mul_overflow") && !sgn) {
+        umul = 1
+    }
+    var home: u64 = unspill(c, r)
+    var o_home: u64 = unspill(c, o)
+    var zeroed: u64 = NONE                     // o mis à zéro avant (xor : sans dépendance sur l'ancien)
+    if (is_kind(p, o_home, N_NAME)) {
+        var oc: u64 = reg_of(c, o_home)
+        var taken: u64 = cell_regs(c, e)
+        if (is_kind(p, home, N_NAME)) {
+            taken = taken | (1 << reg_of(c, home))
+        }
+        if (((taken >> oc) & 1) == 0 && !(umul == 1 && (oc == R_AX || oc == R_DX))) {
+            zeroed = oc
+            raw2(c, "xor", reg_op(p, oc, 32), reg_op(p, oc, 32))
+            c[0].temps = c[0].temps | (1 << oc)    // aucun temporaire de l'opération dedans
+        }
+    }
+    var zflag: u64 = 0
+    if (zeroed != NONE) {
+        zflag = 1
+    }
+    var bin: u64 = node(p, N_BINOP, 0, op, 0, a, b, 0)
+    if (width < 32) {                          // exact sur 64 bits : débordé s'il n'est pas ses bits bas, étendus
+        var exact: u64 = temp(c)
+        int_binop(c, bin, exact)
+        var dest: u64 = NONE
+        if (is_kind(p, home, N_NAME)) {
+            dest = reg_of(c, home)
+        } else {
+            dest = temp(c)
+        }
+        if (sgn) {
+            raw2(c, "movsx", reg_op(p, dest, 64), reg_op(p, exact, width))
+        } else {
+            raw2(c, "movzx", reg_op(p, dest, 32), reg_op(p, exact, width))
+        }
+        raw2(c, "cmp", reg_op(p, dest, 64), reg_op(p, exact, 64))
+        release(c, exact)
+        if (zeroed != NONE) {
+            c[0].temps = c[0].temps & ((1 << zeroed) ^ 0xFFFFFFFFFFFFFFFF)
+        }
+        x_overflow_flag(c, "setne", o, zflag)
+        if (!is_kind(p, home, N_NAME)) {
+            finish_reg(c, r, dest, 0)
+            release(c, dest)
+        }
+        return c[0].out
+    }
+    if (umul == 1) {
+        x_umul_overflow(c, r, a, b)
+        if (zeroed != NONE) {
+            c[0].temps = c[0].temps & ((1 << zeroed) ^ 0xFFFFFFFFFFFFFFFF)
+        }
+        x_overflow_flag(c, "setc", o, zflag)
+        return c[0].out
+    }
+    var dest2: u64 = NONE
+    if (is_kind(p, home, N_NAME)) {
+        dest2 = reg_of(c, home)
+    } else {
+        dest2 = temp(c)
+    }
+    if (width == 32) {
+        c[0].w32 = 1
+    }
+    int_binop(c, bin, dest2)
+    c[0].w32 = 0
+    if (zeroed != NONE) {
+        c[0].temps = c[0].temps & ((1 << zeroed) ^ 0xFFFFFFFFFFFFFFFF)
+    }
+    if (sgn) {
+        x_overflow_flag(c, "seto", o, zflag)
+    } else {
+        x_overflow_flag(c, "setc", o, zflag)
+    }
+    if (sgn && width == 32) {
+        x_normalize(c, ty, dest2, 1)
+    }
+    if (!is_kind(p, home, N_NAME)) {
+        finish_reg(c, r, dest2, 0)
+        release(c, dest2)
+    }
+    return c[0].out
+}
+
 fn lower_divide(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> u64 {
     var got: u64 = lower_divide_in(c, st, target, op, a, b)
     release_index_temps(c)                     // a[i] = x / d : son adresse (le finally de Lowerer)
@@ -25344,7 +27292,9 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
     } else if (kd == N_ASSIGN) {
         focus(c, get(p, k, 4))
         focus(c, get(p, k, 5))
-        if (call_of(p, k) != NIL && is_kind(p, get(p, k, 4), N_VALUES)) {
+        if (bl_overflow(p, k)) {
+            got = lower_overflow(c, k)         // r, o = add_overflow(a, b)
+        } else if (call_of(p, k) != NIL && is_kind(p, get(p, k, 4), N_VALUES)) {
             got = lower_call(c, k, get(p, k, 5), NONE)
             if (got != NIL) {
                 got = x_receive(c, k, get(p, k, 5), get(p, k, 4), got)
@@ -25395,7 +27345,8 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
     } else if (kd == N_LOOP) {
         got = lower_loop(c, k)
     } else if (kd == N_MODE) {
-        got = NIL                              // overflow(wrap) { } : le mode par défaut, aucune instruction
+        ov_mode(c, k)                          // overflow(check) { }, @overflow(check) : aucune instruction
+        got = NIL
     } else {
         got = lower_break(c, k)
     }
@@ -27242,6 +29193,10 @@ fn through(p: ptr<P>, from: u64, d: u64, s: u64) -> u64 {
             return NIL
         }
         if (atomic_marked(p, k)) {             // folds._plain : ni atomic ni consume
+            return NIL
+        }
+        var tsem: u64 = bf_sem(text_of(p, get(p, k, 2)))
+        if (tsem != NONE && (tsem & 0x80) != 0) {   // isa.CONTROL : jo <débordement> aussi
             return NIL
         }
         var rd: u64 = reads_of(p, k)
@@ -29293,6 +31248,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
     return out
 }
 
+global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
 global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
 global SF_LINE: u64 = 0
@@ -29423,9 +31379,15 @@ fn save_instr(c: ptr<C>, m: slice<u8>, r: u64) -> u64 {
     var text: u64 = since(p, mt)
     var mo: u64 = mark(p)
     put_str(p, rn)
-    put_str(p, " est callee-saved (ABI System V), pris par '")
-    put_ref(p, c[0].vname[who])
-    put_str(p, "': sauvegardé à l'entrée")
+    if (who != NONE) {
+        put_str(p, " est callee-saved (ABI System V), pris par '")
+        put_ref(p, c[0].vname[who])
+        put_str(p, "': sauvegardé à l'entrée")
+    } else if (r == R_BP) {
+        put_str(p, " est callee-saved (ABI System V), pris par le cadre dynamique: sauvegardé à l'entrée")
+    } else {
+        put_str(p, " est callee-saved (ABI System V), pris: sauvegardé à l'entrée")
+    }
     var origin: u64 = since(p, mo)
     return node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, m), text, reg_op(p, r, 64), origin, P_NONE)
 }
@@ -29839,6 +31801,8 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     c[0].nsl = 0
     c[0].coldb = NIL                           // une nouvelle tentative : ses blocs froids à elle
     c[0].coldn = NIL
+    c[0].ovbits = 0
+    c[0].trapped = 0
     var ir: u64 = lower_block(c, body)
     if (!ends(p, body)) {
         if (c[0].has_ret == 1) {
@@ -29857,6 +31821,10 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     }
     if (c[0].coldb != NIL) {                   // @cold : après le code de la fonction
         ir = append(p, ir, c[0].coldb)
+    }
+    if (c[0].trapped == 1) {                   // un piège par fonction, après son code : ud2 (SIGILL)
+        ir = append(p, ir, ir_label(c, ov_label(c)))
+        ir = append(p, ir, node(p, I_INSTR, get(p, f, 1), word_ref(p, "ud2"), word_ref(p, "ud2"), NIL, word_ref(p, "débordement : arrêt du programme (SIGILL)"), P_NONE))
     }
     if (c[0].uses_ymm == 1) {                  // @copy d'une struct de 32 octets ou plus (sema._with_vzeroupper)
         ir = with_vzeroupper(c, ir)
@@ -30362,6 +32330,8 @@ fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
     c[0].nsl = 0
     c[0].coldb = NIL                           // une nouvelle tentative : ses blocs froids à elle
     c[0].coldn = NIL
+    c[0].ovbits = 0
+    c[0].trapped = 0
     var ir: u64 = lower_block(c, body)
     var last: u64 = last_of(p, body)
     var ended: u64 = 0
@@ -30388,6 +32358,10 @@ fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
     }
     if (c[0].coldb != NIL) {                   // @cold : après le code de la fonction
         ir = append(p, ir, c[0].coldb)
+    }
+    if (c[0].trapped == 1) {                   // un piège par fonction, après son code : ud2 (SIGILL)
+        ir = append(p, ir, ir_label(c, ov_label(c)))
+        ir = append(p, ir, node(p, I_INSTR, get(p, f, 1), word_ref(p, "ud2"), word_ref(p, "ud2"), NIL, word_ref(p, "débordement : arrêt du programme (SIGILL)"), P_NONE))
     }
     if (c[0].uses_ymm == 1) {
         ir = with_vzeroupper(c, ir)
@@ -30880,6 +32854,10 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].nla = 0
     c[0].caddr = constant_addresses(p, get(p, f, 5))
     c[0].fname = get(p, f, 2)
+    c[0].dyn = sa_total(p, get(p, f, 5), get(p, f, 5))
+    if (c[0].dyn >= STACK_GUARD && !sa_probed(p, get(p, f, 5))) {
+        unsupported("des tableaux sur la pile plus grands que la garde, plus de 64 (probes.py, pas encore)")
+    }
     c[0].debug = debug
     c[0].raw = 0
     c[0].profile = NIL
@@ -31009,7 +32987,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             touch1(c, 0, v, 1)
         }
     }
+    c[0].ovbits = 0
     visit(c, body)
+    c[0].ovbits = 0
     var cl: slice<u64> = vec_slice(u64, &c[0].calls)
     c[0].calling = 0
     c[0].aligned = 0
@@ -31121,6 +33101,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     ir = one_multiplication(p, ir)             // products.one_multiplication, avant folds.fold_copies
     ir = fold_copies(p, ir)
     ir = bool_flags(c, ir, 0)
+    if (c[0].dyn != 0) {
+        ir = with_frame_pointer(c, ir)
+    }
     if (c[0].frame != 0) {
         ir = with_frame(c, ir)
     }
@@ -31324,15 +33307,24 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
         write_byte(w, ')')
         sk += 1
     }
+    write_byte(w, ']')
+    if (c[0].dyn != 0) {
+        write_byte(w, ' ')
+        write_u64(w, c[0].dyn)
+    }
     if (pos == 1) {
-        write_str(w, "]) ")
+        write_str(w, ") ")
     } else {
-        write_str(w, "]) body=")
+        write_str(w, ") body=")
     }
     dump_nodes(p, w, ir)
     dump_tables(c, w)
     fn_loop_align(p, w, m[0].fnode[me])
     dump_cold(c, w)
+    if (c[0].dyn != 0) {
+        write_str(w, " stack_arrays=")
+        write_u64(w, c[0].dyn)
+    }
     fn_module(p, w, m[0].fmod[me])
     fn_instance(p, w, m[0].x[0].finst[me])
     write_str(w, ")\n")
@@ -31377,6 +33369,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     hs.n = 0
     hs.m = m
     hs.nk = 0
+    hs.ovbits = 0
     hs.ret = get(p, f, 3)
     var pk: u64 = get(p, f, 4)
     while (pk != NIL) {
@@ -37232,6 +39225,63 @@ fn a_rotation(c: ptr<C>, lhs: u64, rhs: u64, width: u64, count: ptr<u64>) -> u64
     return x
 }
 
+// un + - * entier vérifié ici (aarch64.checking) : les refus de x86
+fn a_checking(c: ptr<C>, o: slice<u8>, t: u64) -> bool {
+    if ((c[0].ovbits & 1) == 0) {
+        return 0
+    }
+    if (!word_is(o, "+") && !word_is(o, "-") && !word_is(o, "*")) {
+        return 0
+    }
+    if (!ov_int(c, t)) {
+        return 0
+    }
+    if (a_bits(c, t) < 32) {
+        unsupported("overflow(check) sur un entier de 8 ou 16 bits (une erreur pour aarch64)")
+    }
+    return 1
+}
+
+// b.cc vers le piège de la fonction (brk, après son épilogue)
+fn a_trap(c: ptr<C>, cc: slice<u8>) {
+    var p: ptr<P> = c[0].p
+    var lab: u64 = ov_label(c)
+    var m: u64 = mark(p)
+    put_str(p, "b.")
+    put_str(p, cc)
+    var mn: slice<u8> = text_of(p, since(p, m))
+    a_emit(c, mn, a_lab(c, lab))
+    c[0].trapped = 1
+}
+
+// cbnz x16, .Lf_overflow : un test et un saut, sans flags (trap_if_nonzero ; l'étiquette d'abord)
+fn a_trap_nonzero(c: ptr<C>, r: u64) {
+    var p: ptr<P> = c[0].p
+    var lab: u64 = ov_label(c)
+    var lop: u64 = a_lab(c, lab)
+    var rop: u64 = a_reg(c, r)
+    var m: u64 = mark(p)
+    put_str(p, "cbnz ")
+    a_put_operand(p, rop)
+    put_str(p, ", ")
+    put_ref(p, lab)
+    var tx: u64 = since(p, m)
+    set(p, lop, 7, rop)
+    c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, "cbnz"), tx, lop, c[0].origin, P_NONE))
+    c[0].trapped = 1
+}
+
+// _TRAP_CC : vs (signé), hs (une retenue), lo (un emprunt)
+fn a_trap_cc(o: slice<u8>, sgn: bool) -> slice<u8> {
+    if (sgn) {
+        return "vs"
+    }
+    if (word_is(o, "+")) {
+        return "hs"
+    }
+    return "lo"
+}
+
 fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var o: slice<u8> = text_of(p, op)
@@ -37241,7 +39291,12 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
     if ((word_is(o, "<<") || word_is(o, ">>")) && width < 64) {
         narrow = 1
     }
-    if (word_is(o, "*")) {                     // x * 2^k : lsl
+    var checked: bool = a_checking(c, o, t)
+    var cview: u64 = narrow                    // vérifié : les flags de la largeur du type
+    if (checked && width == 32) {
+        cview = 1
+    }
+    if (word_is(o, "*") && !checked) {         // x * 2^k : lsl
         var k: u64 = log2_of(p, rhs)
         if (k > 0 && k < width) {
             return a_binop(c, word_ref(p, "<<"), lhs, imm_node(p, k, 0), t, dest)
@@ -37358,7 +39413,15 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
         if (word_is(o, ">>") && sgn) {
             mn = "asr"
         }
-        a_emit3(c, mn, a_view(p, out4, narrow), a_view(p, sa & 0xFFFF, narrow), a_imm(c, amount))
+        if (checked && word_is(o, "+")) {
+            mn = "adds"
+        } else if (checked) {
+            mn = "subs"
+        }
+        a_emit3(c, mn, a_view(p, out4, cview), a_view(p, sa & 0xFFFF, cview), a_imm(c, amount))
+        if (checked) {
+            a_trap(c, a_trap_cc(o, sgn))
+        }
         if (narrow == 1) {
             a_normalize(c, out4, t)
         }
@@ -37416,6 +39479,33 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
             hmn = "smulh"
         }
         a_emit3(c, hmn, a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+    } else if (checked && !word_is(o, "*")) {
+        var cmn: slice<u8> = "subs"
+        if (word_is(o, "+")) {
+            cmn = "adds"
+        }
+        a_emit3(c, cmn, a_view(p, out5, cview), a_view(p, ra, cview), a_view(p, rb, cview))
+        a_trap(c, a_trap_cc(o, sgn))
+    } else if (checked && !sgn) {              // pas de flag : la moitié haute doit être nulle
+        if (width == 64) {
+            a_emit3(c, "umulh", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
+            a_emit3(c, "mul", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+        } else {                               // u32, gardé étendu de zéros : le produit 64 bits est exact
+            a_emit3(c, "mul", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+            a_emit3(c, "lsr", a_reg(c, A_X16), a_reg(c, out5), a_imm(c, 32))
+        }
+        a_trap_nonzero(c, A_X16)
+    } else if (checked && width == 64) {       // la moitié haute doit être le signe de la basse
+        a_emit3(c, "smulh", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
+        a_emit3(c, "mul", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+        a_emit3(c, "asr", a_reg(c, A_X17), a_reg(c, out5), a_imm(c, 63))
+        a_emit2(c, "cmp", a_reg(c, A_X16), a_reg(c, A_X17))
+        a_trap(c, "ne")
+    } else if (checked) {                      // i32, gardé étendu de son signe : le produit 64 bits est exact
+        a_emit3(c, "mul", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+        a_emit2(c, "sxtw", a_reg(c, A_X16), reg_op(p, out5, 32))
+        a_emit2(c, "cmp", a_reg(c, out5), a_reg(c, A_X16))
+        a_trap(c, "ne")
     } else {
         var mn2: slice<u8> = a_mnemonic(c, op)
         a_emit3(c, mn2, a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
@@ -39081,6 +41171,24 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
         a_emit(c, "yield", NIL)
         return
     }
+    if (word_is(fname, "stack_alloc")) {
+        a_stack_alloc(c, result, get(p, e, 4))
+        return
+    }
+    if (word_is(fname, "stack_save")) {
+        a_stack_mark(c, 1, result, NIL)
+        return
+    }
+    if (word_is(fname, "stack_probe")) {       // #375 : une page sous la pile touchée, dans l'ordre
+        var pv: u64 = a_value(c, get(p, e, 4), word_ref(p, "u64"), NONE)
+        a_emit2(c, "str", a_reg(c, A_ZR), a_mem(c, pv & 0xFFFF, 0, 0))
+        a_release(c, pv)
+        return
+    }
+    if (word_is(fname, "stack_restore")) {
+        a_stack_mark(c, 0, NIL, get(p, e, 4))
+        return
+    }
     var mn: slice<u8> = a_ordered(fname, ord)
     if (mn.len == 0) {
         unsupported("cette opération atomique, ou cet ordre (cas, rc_inc, rc_dec, stack_*)")
@@ -39233,6 +41341,231 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
 }
 
 // la variable v reçoit le registre r (aarch64.store d'un _InReg) : mov, ou par un temporaire vers sa place
+// r, o = add_overflow(a, b) (aarch64.overflow) : adds / subs écrivent les flags, puis cset vs
+// (signé), hs (une retenue), lo (un emprunt). Un produit : sa moitié haute (smulh / umulh ;
+// smull / umull en 32 bits), comparée. 8 et 16 bits : exact sur 64 bits, comparé à lui-même étendu.
+fn a_overflow(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var e: u64 = get(p, st, 5)
+    var items: u64 = get(p, get(p, st, 4), 4)
+    if (items == NIL || get(p, items, 7) == NIL || get(p, get(p, items, 7), 7) != NIL) {
+        unsupported("add_overflow : deux variables reçoivent le résultat et le débordement (une erreur pour aarch64)")
+    }
+    var r: u64 = items
+    var o: u64 = get(p, items, 7)
+    if (!is_kind(p, r, N_NAME) || !is_kind(p, o, N_NAME) || !a_local(c, r) || !a_local(c, o)) {
+        unsupported("add_overflow : deux variables reçoivent le résultat et le débordement (une erreur pour aarch64)")
+    }
+    var rv: u64 = vindex(c, get(p, r, 2))
+    var ov: u64 = vindex(c, get(p, o, 2))
+    var t: u64 = c[0].vkind[rv]
+    var tt: slice<u8> = text_of(p, t)
+    var ot: slice<u8> = text_of(p, c[0].vkind[ov])
+    if (c[0].vflt[rv] != 0 || int_bits(p, t) == 0 || ptr_elem(p, t) != NONE || word_is(tt, "bool") || word_is(tt, "ptr")) {
+        unsupported("add_overflow porte sur des entiers (une erreur pour aarch64)")
+    }
+    if (!word_is(ot, "bool")) {
+        unsupported("add_overflow : le débordement va dans un bool (une erreur pour aarch64)")
+    }
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    if (!(is_kind(p, lhs, N_NAME) || is_kind(p, lhs, N_IMM)) || !(is_kind(p, rhs, N_NAME) || is_kind(p, rhs, N_IMM))) {
+        unsupported("add_overflow porte sur des variables ou des constantes (ir.cl)")
+    }
+    var fname: slice<u8> = text_of(p, get(p, e, 2))
+    var prod: u64 = 0
+    var sub: u64 = 0
+    if (word_is(fname, "mul_overflow")) {
+        prod = 1
+    } else if (word_is(fname, "sub_overflow")) {
+        sub = 1
+    }
+    var sgn: bool = a_signed(c, t)
+    var width: u64 = a_bits(c, t)
+    var a: u64 = a_value(c, lhs, t, NONE)
+    var b: u64 = a_value(c, rhs, t, NONE)
+    var ra: u64 = a & 0xFFFF
+    var rb: u64 = b & 0xFFFF
+    var r_home: u64 = c[0].vreg[rv]
+    var o_home: u64 = c[0].vreg[ov]
+    var out: u64 = NONE
+    if (r_home != NONE && (prod == 0 || (r_home != ra && r_home != rb))) {
+        out = r_home                           // droit dans son registre ; un produit lit ses opérandes deux fois
+    } else {
+        out = a_temp(c)
+    }
+    var flag: u64 = o_home
+    if (o_home == NONE) {
+        flag = a_temp(c)
+    }
+    var vw: u64 = 64
+    if (width == 32) {
+        vw = 32
+    }
+    var opa: u64 = reg_op(p, ra, vw)
+    var opb: u64 = reg_op(p, rb, vw)
+    if (width < 32) {
+        var mn: slice<u8> = "add"
+        if (sub == 1) {
+            mn = "sub"
+        } else if (prod == 1) {
+            mn = "mul"
+        }
+        a_emit3(c, mn, a_reg(c, A_X16), opa, opb)
+        if (sgn) {
+            var sx: slice<u8> = "sxth"
+            if (width == 8) {
+                sx = "sxtb"
+            }
+            a_emit2(c, sx, a_reg(c, out), reg_op(p, A_X16, 32))
+        } else {
+            var ux: slice<u8> = "uxth"
+            if (width == 8) {
+                ux = "uxtb"
+            }
+            a_emit2(c, ux, reg_op(p, out, 32), reg_op(p, A_X16, 32))
+        }
+        a_emit2(c, "cmp", a_reg(c, out), a_reg(c, A_X16))
+        a_emit2(c, "cset", reg_op(p, flag, 32), a_lab(c, word_ref(p, "ne")))
+    } else if (prod == 0) {
+        var an: slice<u8> = "adds"
+        if (sub == 1) {
+            an = "subs"
+        }
+        a_emit3(c, an, reg_op(p, out, vw), opa, opb)
+        var cc: slice<u8> = "vs"
+        if (!sgn && sub == 0) {
+            cc = "hs"
+        } else if (!sgn) {
+            cc = "lo"
+        }
+        a_emit2(c, "cset", reg_op(p, flag, 32), a_lab(c, word_ref(p, cc)))
+        if (sgn) {
+            a_normalize(c, out, t)
+        }
+    } else if (width == 64) {
+        a_emit3(c, "mul", a_reg(c, out), opa, opb)
+        var hn: slice<u8> = "umulh"
+        if (sgn) {
+            hn = "smulh"
+        }
+        a_emit3(c, hn, a_reg(c, flag), opa, opb)
+        if (sgn) {
+            a_emit3(c, "asr", a_reg(c, A_X16), a_reg(c, out), a_imm(c, 63))
+            a_emit2(c, "cmp", a_reg(c, flag), a_reg(c, A_X16))
+        } else {
+            a_emit2(c, "cmp", a_reg(c, flag), a_imm(c, 0))
+        }
+        a_emit2(c, "cset", reg_op(p, flag, 32), a_lab(c, word_ref(p, "ne")))
+    } else {                                   // le produit 64 bits de deux 32 bits : il tient s'il est sa moitié basse, étendue
+        if (sgn) {
+            a_emit3(c, "smull", a_reg(c, out), opa, opb)
+            a_emit2(c, "sxtw", a_reg(c, A_X16), reg_op(p, out, 32))
+        } else {
+            a_emit3(c, "umull", a_reg(c, out), opa, opb)
+            a_emit2(c, "mov", reg_op(p, A_X16, 32), reg_op(p, out, 32))
+        }
+        a_emit2(c, "cmp", a_reg(c, out), a_reg(c, A_X16))
+        a_emit2(c, "cset", reg_op(p, flag, 32), a_lab(c, word_ref(p, "ne")))
+        a_emit2(c, "mov", a_reg(c, out), a_reg(c, A_X16))
+    }
+    a_release(c, a)
+    a_release(c, b)
+    if (out != r_home) {
+        a_ovf_put(c, rv, out)
+    }
+    if (flag != o_home) {
+        a_ovf_put(c, ov, flag)
+    }
+}
+
+// store(name, _InReg(reg)) : dans son registre, ou un temporaire et str ; reg rendu
+fn a_ovf_put(c: ptr<C>, v: u64, reg: u64) {
+    var home: u64 = c[0].vreg[v]
+    if (home != NONE) {
+        a_emit2(c, "mov", a_reg(c, home), a_reg(c, reg))
+    } else {
+        var tr: u64 = a_temp(c)
+        a_emit2(c, "mov", a_reg(c, tr), a_reg(c, reg))
+        a_emit2(c, "str", a_reg(c, tr), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+        a_release(c, tr | A_T)
+    }
+    a_release(c, reg | A_T)
+}
+
+// buf = stack_alloc(n, N) sur aarch64 (aarch64.stack_alloc) : n > N au piège (b.hi), sub sp, sp,
+// n * size_of(T), le début aligné sur 64 par x16 (and ne lit pas sp), buf = sp
+fn a_stack_alloc(c: ptr<C>, result: u64, args: u64) {
+    var p: ptr<P> = c[0].p
+    if (result == NIL) {
+        unsupported("stack_alloc sans variable (une erreur pour aarch64)")
+    }
+    var count: u64 = args
+    var most: u64 = get(p, args, 7)
+    var rv: u64 = vindex(c, get(p, result, 2))
+    if (rv == NONE) {
+        unsupported("stack_alloc d'une autre forme (une erreur pour aarch64)")
+    }
+    var el: u64 = ptr_elem(p, c[0].vkind[rv])
+    if (el == NONE || most == NIL || !is_kind(p, most, N_IMM)) {
+        unsupported("stack_alloc d'une autre forme (une erreur pour aarch64)")
+    }
+    var size: u64 = es_bytes(p, el)
+    var mv: u64 = get(p, most, 2)
+    if (is_kind(p, count, N_IMM)) {
+        var cv: u64 = get(p, count, 2)
+        if (cv > mv) {
+            unsupported("plus d'éléments que @max (une erreur pour aarch64)")
+        }
+        a_constant(c, cv * size, A_X16)
+    } else {
+        var n: u64 = a_value(c, count, word_ref(p, "u64"), NONE)
+        a_constant(c, mv, A_X16)
+        a_emit2(c, "cmp", a_reg(c, n & 0xFFFF), a_reg(c, A_X16))
+        a_trap(c, "hi")                        // plus que @max : la pile irait plus loin que compté
+        if ((size & (size - 1)) == 0) {
+            var k: u64 = 0
+            while ((size >> k) != 1) {
+                k += 1
+            }
+            a_emit3(c, "lsl", a_reg(c, A_X16), a_reg(c, n & 0xFFFF), a_imm(c, k))
+        } else {
+            a_constant(c, size, A_X16)
+            a_emit3(c, "mul", a_reg(c, A_X16), a_reg(c, n & 0xFFFF), a_reg(c, A_X16))
+        }
+        a_release(c, n)
+    }
+    a_emit3(c, "sub", a_reg(c, A_SP), a_reg(c, A_SP), a_reg(c, A_X16))
+    a_emit2(c, "mov", a_reg(c, A_X16), a_reg(c, A_SP))
+    a_emit3(c, "and", a_reg(c, A_X16), a_reg(c, A_X16), imm_op(p, 0 - 64, 1))
+    a_emit2(c, "mov", a_reg(c, A_SP), a_reg(c, A_X16))
+    a_store_reg(c, rv, A_X16)
+}
+
+// stack { } sur aarch64 : mov xN, sp à l'entrée, mov sp, xN à chaque sortie
+fn a_stack_mark(c: ptr<C>, save: u64, result: u64, args: u64) {
+    var p: ptr<P> = c[0].p
+    if (save == 1) {
+        if (result == NIL) {
+            unsupported("stack_save sans variable (une erreur pour aarch64)")
+        }
+        var v: u64 = vindex(c, get(p, result, 2))
+        if (v == NONE) {
+            unsupported("stack_save d'une autre forme (une erreur pour aarch64)")
+        }
+        if (c[0].vreg[v] != NONE) {
+            a_emit2(c, "mov", a_reg(c, c[0].vreg[v]), a_reg(c, A_SP))
+        } else {
+            a_emit2(c, "mov", a_reg(c, A_X16), a_reg(c, A_SP))
+            a_store_reg(c, v, A_X16)
+        }
+        return
+    }
+    var sv: u64 = a_value(c, args, word_ref(p, "u64"), NONE)
+    a_emit2(c, "mov", a_reg(c, A_SP), a_reg(c, sv & 0xFFFF))
+    a_release(c, sv)
+}
+
 fn a_store_reg(c: ptr<C>, v: u64, r: u64) {
     if (c[0].vglob[v] != NONE) {
         unsupported("le résultat d'une opération atomique dans une globale")
@@ -39274,6 +41607,9 @@ fn a_statement(c: ptr<C>, st: u64) {
     } else {
         c[0].origin = a_stmt_text(p, st)
     }
+    if (kd == N_MODE) {
+        ov_mode(c, st)                         // overflow(check) { } (aarch64 modes)
+    }
     if (kd == N_VARDECL && arr_index(c, get(p, st, 2)) != NONE) {
         if (get(p, st, 4) != NIL) {
             unsupported("un tableau local avec une valeur")
@@ -39302,6 +41638,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_vassign(c, st)                       // un vecteur entier calculé, v op= e
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_INDEX) && a_vec_name(c, get(p, st, 5)) != NONE && plain_assign(p, st)) {
         a_vec_store(c, get(p, st, 4), a_vec_name(c, get(p, st, 5)))
+    } else if (kd == N_ASSIGN && bl_overflow(p, st)) {
+        a_overflow(c, st)                      // r, o = add_overflow(a, b)
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && is_kind(p, get(p, st, 5), N_FNCALL)) {
         a_receive(c, get(p, st, 4), get(p, st, 5))
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 5), N_ATOMIC)) {
@@ -40743,7 +43081,7 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         }
     }
     var frame: u64 = (end + 15) / 16 * 16
-    if (end == 16 && c[0].calling == 0) {      // une feuille sans rien dans le cadre : pas de cadre
+    if (end == 16 && c[0].calling == 0 && c[0].dyn == 0) {   // une feuille sans rien dans le cadre : pas de cadre
         frame = 0
     }
     c[0].aframe = frame
@@ -40796,10 +43134,17 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     }
     c[0].coldb = NIL
     c[0].coldn = NIL
+    c[0].ovbits = 0
+    c[0].trapped = 0
     a_block(c, get(p, f, 5))
     a_place(c, label_ret(c))
     c[0].line = get(p, f, 1)
     c[0].origin = word_ref(p, "")
+    if (c[0].dyn != 0) {                       // les tableaux rendus : sp là où le prologue l'a laissé
+        c[0].origin = dyn_origin(c, "sp revient à x29")
+        a_emit2(c, "mov", a_reg(c, A_SP), a_reg(c, A_FP))
+        c[0].origin = word_ref(p, "")
+    }
     a_saves(c, "ldp", "ldr")
     if (frame != 0 && frame <= 504) {
         a_emit4(c, "ldp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0, 0), a_imm(c, frame))
@@ -40815,6 +43160,12 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         c[0].out = a_tail_epilogues(c, c[0].out, frame)
     }
     c[0].out = bool_flags(c, c[0].out, 1)
+    if (c[0].trapped == 1) {                   // le piège : brk (SIGTRAP)
+        c[0].line = get(p, f, 1)
+        c[0].origin = word_ref(p, "")
+        a_place(c, ov_label(c))
+        a_emit(c, "brk", a_imm(c, 1))
+    }
 }
 
 // return tail g(x) sur aarch64 (aarch64.tail_call) : les refus de lower_tail
@@ -40964,6 +43315,10 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     dump_nodes(p, w, c[0].out)
     dump_tables(c, w)
     dump_cold(c, w)
+    if (c[0].dyn != 0) {
+        write_str(w, " stack_arrays=")
+        write_u64(w, c[0].dyn)
+    }
     fn_module(p, w, c[0].m[0].fmod[c[0].me])
     fn_instance(p, w, c[0].m[0].x[0].finst[c[0].me])
     write_str(w, ")\n")
@@ -46116,6 +48471,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
+    parallel_all(&p, &ld)                      // parallel.rewrite : parallel for, avant threads
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     sstack_all(&p, &ld)                        // sstacks.rewrite : sstack { }, une marque et un defer
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
@@ -46129,6 +48485,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
     regunions_all(&p, &ld)                     // regunions.rewrite : Option, Result en registres
+    probes_all(&p, &ld)                        // probes.insert : au-delà de la garde, sondé (#375)
     arrayfields_all(&p, &ld)                   // arrayfields.rewrite : r[0].data[i] un seul accès
     fnptrs_all(&p, &ld)                        // fnptrs.rewrite : h(x) par une variable fn(...)
     structvars_all(&p, &ld)                    // structvars.by_value : var it: Item -> [Item; 1]
