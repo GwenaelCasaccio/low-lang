@@ -141,6 +141,7 @@ fn reg_name(r: u64, bits: u64) -> slice<u8> {
 
 const R_AX = 0
 const R_SP = 4
+const R_BP = 5
 const R_CX = 1
 const R_DX = 2
 const R_SI = 6
@@ -289,6 +290,7 @@ struct C {
     coldn: u64              // leurs (étiquette, étiquette de fin) : cold=[...]
     ovbits: u64             // overflow(check) : la pile des modes, bit 0 le courant (ov_mode)
     trapped: u64            // 1 : un saut vers le piège .Lf_overflow (fn.trap_used)
+    dyn: u64                // #373 : les octets des tableaux `on stack @max` au plus (exprs.stack_allocs), 0 sans
     wscale: u64             // usage : 64^(profondeur @cold) par occurrence hors de tout bloc froid
     ndg: u64                // les avertissements de la fonction : ligne, message (texte)
     dgl: [u64; 64]
@@ -17110,16 +17112,24 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
         }
     }
     var callee: [u64; 6]
+    var ncallee: u64 = 6
     callee[0] = 3                              // rbx rbp r12 r13 r14 r15
     callee[1] = 5
     callee[2] = 12
     callee[3] = 13
     callee[4] = 14
     callee[5] = 15
+    if (c[0].dyn != 0) {                       // #373 : rbp tient le cadre
+        callee[1] = 12
+        callee[2] = 13
+        callee[3] = 14
+        callee[4] = 15
+        ncallee = 5
+    }
     if (ne > 0) {
         var none: [u64; 6]
         vs_zero(&none[0])
-        color(c, &eligible[0], ne, 0, &none[0], &callee[0], 6)
+        color(c, &eligible[0], ne, 0, &none[0], &callee[0], ncallee)
     }
     var hot_left: u64 = 0                      // une @hot restée en mémoire : les @hot d'abord
     for (var i: u64 = 0; i < n; i += 1) {
@@ -17152,7 +17162,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
         if (ne > 0) {
             var none2: [u64; 6]
             vs_zero(&none2[0])
-            color(c, &eligible[0], ne, 0, &none2[0], &callee[0], 6)
+            color(c, &eligible[0], ne, 0, &none2[0], &callee[0], ncallee)
         }
     }
     // une copie d'une variable mise dans un registre callee-saved : ce registre, s'il est libre pour elle
@@ -17375,6 +17385,9 @@ fn place_memory(c: ptr<C>) {
             c[0].saved = c[0].saved | (1 << c[0].vreg[v])
         }
     }
+    if (c[0].dyn != 0) {
+        c[0].saved = c[0].saved | (1 << R_BP)
+    }
     for (var a: u64 = 0; a < c[0].nla; a += 1) {   // les tableaux locaux : après les cases, alignés
         var esz: u64 = c[0].lesz[a]
         var asz: u64 = esz * c[0].lcount[a]
@@ -17390,7 +17403,7 @@ fn place_memory(c: ptr<C>) {
     // au-delà de la red zone, des variables en mémoire et un appel (syscall compris), ou des appels
     // typés : un cadre, rsp aligné sur 16 aux appels (exprs.allocate : frame)
     // (callees(f) : tout appel, return tail compris)
-    if (end > 128 || c[0].aligned == 1 || (end > 0 && (c[0].calling == 1 || c[0].tails > 0))) {
+    if (end > 128 || c[0].aligned == 1 || (end > 0 && (c[0].calling == 1 || c[0].tails > 0)) || c[0].dyn != 0) {
         var pushed: u64 = 0
         for (var k: u64 = 0; k < 6; k += 1) {
             if ((c[0].saved & (1 << callee_reg(k))) != 0) {
@@ -17400,7 +17413,7 @@ fn place_memory(c: ptr<C>) {
         var total: u64 = c[0].outgoing + end
         c[0].frame = total + (8 - (total + pushed) % 16) % 16
     }
-    if (c[0].outgoing > 0 && c[0].frame == 0) {
+    if (c[0].outgoing > 0 && c[0].frame == 0 && c[0].dyn == 0) {
         unsupported("des arguments de pile sans cadre")
     }
     if (c[0].outgoing > 0 && c[0].csaves != NIL) {
@@ -17408,7 +17421,7 @@ fn place_memory(c: ptr<C>) {
     }
     for (var a: u64 = 0; a < c[0].nla; a += 1) {
         c[0].lat[a] += c[0].outgoing           // au-dessus des arguments de pile (0 sans eux)
-        if (c[0].frame == 0) {                 // la red zone : sous rsp
+        if (c[0].frame == 0 && c[0].dyn == 0) {   // la red zone : sous rsp
             c[0].lat[a] = 0 - (c[0].lat[a] + (c[0].lesz[a]) * c[0].lcount[a])
         }
     }
@@ -17426,9 +17439,9 @@ fn place_memory(c: ptr<C>) {
         if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
             c[0].slot[v] += c[0].outgoing
         }
-        if (c[0].slot[v] != NONE && c[0].frame == 0 && c[0].vflt[v] != 0) {
+        if (c[0].slot[v] != NONE && c[0].frame == 0 && c[0].dyn == 0 && c[0].vflt[v] != 0) {
             c[0].slot[v] = 0 - (c[0].slot[v] + 16)
-        } else if (c[0].slot[v] != NONE && c[0].frame == 0) {
+        } else if (c[0].slot[v] != NONE && c[0].frame == 0 && c[0].dyn == 0) {
             c[0].slot[v] = 0 - (c[0].slot[v] + 8)   // [rsp - 8], [rsp - 16]...
         }
         if (c[0].vglob[v] != NONE) {
@@ -24109,6 +24122,18 @@ fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
         emit(c, "pause", NIL)
         return
     }
+    if (word_is(fname, "stack_alloc")) {
+        x_stack_alloc(c, result, get(p, e, 4))
+        return
+    }
+    if (word_is(fname, "stack_save")) {
+        x_stack_mark(c, 1, result)
+        return
+    }
+    if (word_is(fname, "stack_restore")) {
+        x_stack_mark(c, 0, get(p, e, 4))
+        return
+    }
     var known: u64 = 0
     if (word_is(fname, "atomic_load") || word_is(fname, "atomic_store") || word_is(fname, "atomic_add") || word_is(fname, "atomic_swap") || word_is(fname, "cas")) {
         known = 1
@@ -24519,6 +24544,258 @@ fn x_checked_product(c: ptr<C>, target: u64, op: u64, value: u64) -> u64 {
     x_umul_overflow(c, target, unspill(c, a), unspill(c, b))
     x_trap_jump(c, "jc")
     return c[0].out
+}
+
+// --- les tableaux `on stack @max(N)` (#373) : exprs.stack_allocs, stack_alloc ; stack { } (#374) ---
+
+// ELEM_SIZE.get(T, 8)
+fn es_bytes(p: ptr<P>, el: u64) -> u64 {
+    if (el == NONE) {
+        return 8
+    }
+    var tt: slice<u8> = text_of(p, el)
+    if (word_is(tt, "u8") || word_is(tt, "i8") || word_is(tt, "bool")) {
+        return 1
+    }
+    if (word_is(tt, "u16") || word_is(tt, "i16")) {
+        return 2
+    }
+    if (word_is(tt, "u32") || word_is(tt, "i32") || word_is(tt, "f32")) {
+        return 4
+    }
+    return 8
+}
+
+// buf = stack_alloc(n, N) : l'affectation, ou NIL
+fn sa_alloc_of(p: ptr<P>, k: u64) -> u64 {
+    if (get(p, k, 0) != N_ASSIGN) {
+        return NIL
+    }
+    var v: u64 = get(p, k, 5)
+    if (v == NIL || get(p, v, 0) != N_ATOMIC || !is_kind(p, get(p, k, 4), N_NAME)) {
+        return NIL
+    }
+    var an: slice<u8> = text_of(p, get(p, v, 2))
+    if (!word_is(an, "stack_alloc")) {
+        return NIL
+    }
+    return v
+}
+
+// le type déclaré de name (var name: T), dans tout le corps ; NONE sinon
+fn sa_decl(p: ptr<P>, head: u64, name: u64) -> u64 {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), name)) {
+            return get(p, k, 3)
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                var got: u64 = sa_decl(p, get(p, k, fd), name)
+                if (got != NONE) {
+                    return got
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return NONE
+}
+
+// les octets que prennent au plus les tableaux de la fonction : N éléments, 63 pour l'alignement
+fn sa_total(p: ptr<P>, root: u64, head: u64) -> u64 {
+    var total: u64 = 0
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var sal: u64 = sa_alloc_of(p, k)
+        if (sal != NIL) {
+            var most: u64 = get(p, get(p, sal, 4), 7)
+            var mv: u64 = 0
+            if (most != NIL && is_kind(p, most, N_IMM)) {
+                mv = get(p, most, 2)
+            }
+            var dk: u64 = sa_decl(p, root, get(p, get(p, k, 4), 2))
+            var size: u64 = 8
+            if (dk != NONE) {
+                size = es_bytes(p, ptr_elem(p, dk))
+            }
+            total += mv * size + 63
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                total += sa_total(p, root, get(p, k, fd))
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return total
+}
+
+// "cadre dynamique (tableaux sur la pile, N o au plus) : " + why
+fn dyn_origin(c: ptr<C>, why: slice<u8>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: u64 = mark(p)
+    put_str(p, "cadre dynamique (tableaux sur la pile, ")
+    put_number(p, c[0].dyn)
+    put_str(p, " o au plus) : ")
+    put_str(p, why)
+    return since(p, m)
+}
+
+// buf = stack_alloc(n, N) sur x86 (exprs.stack_alloc) : n > N au piège, sub rsp, n * size_of(T),
+// and rsp, -64, buf = rsp
+fn x_stack_alloc(c: ptr<C>, result: u64, args: u64) {
+    var p: ptr<P> = c[0].p
+    if (result == NIL) {
+        unsupported("stack_alloc sans variable (une erreur pour exprs)")
+    }
+    var count: u64 = args
+    var most: u64 = get(p, args, 7)
+    var rv: u64 = var_of(c, result)
+    var el: u64 = ptr_elem(p, c[0].vkind[rv])
+    if (el == NONE || most == NIL || !is_kind(p, most, N_IMM)) {
+        unsupported("stack_alloc d'une autre forme (une erreur pour exprs)")
+    }
+    var size: u64 = es_bytes(p, el)
+    var mv: u64 = get(p, most, 2)
+    c[0].xty = word_ref(p, "u64")
+    var home: u64 = unspill(c, result)
+    var dest: u64 = NONE
+    if (is_kind(p, home, N_NAME)) {
+        dest = reg_of(c, home)
+    } else {
+        dest = temp(c)
+    }
+    if (is_kind(p, count, N_IMM)) {
+        var cv: u64 = get(p, count, 2)
+        if (cv > mv) {
+            unsupported("plus d'éléments que @max (une erreur pour exprs)")
+        }
+        raw2(c, "sub", reg_op(p, R_SP, 64), imm_op(p, (cv * size + 63) / 64 * 64, 0))
+    } else {
+        var n: u64 = unspill(c, count)
+        if (!is_kind(p, n, N_NAME)) {
+            unsupported("stack_alloc : le nombre d'éléments en mémoire (une erreur pour exprs)")
+        }
+        var src: u64 = reg_of(c, n)
+        if (mv >= (1 << 31)) {
+            unsupported("@max plus grand qu'un imm32 (pas encore)")
+        }
+        raw2(c, "cmp", reg_op(p, src, 64), imm_op(p, mv, 0))
+        x_trap_jump(c, "ja")                   // plus que @max : la pile irait plus loin que compté
+        raw2(c, "mov", reg_op(p, dest, 64), reg_op(p, src, 64))
+        if (size > 1) {
+            var w: u64 = c[0].w32
+            c[0].w32 = 0
+            emit3(c, "imul", reg_op(p, dest, 64), reg_op(p, dest, 64), imm_op(p, size, 0))
+            c[0].w32 = w
+        }
+        raw2(c, "sub", reg_op(p, R_SP, 64), reg_op(p, dest, 64))
+    }
+    raw2(c, "and", reg_op(p, R_SP, 64), imm_op(p, 0 - 64, 1))
+    raw2(c, "mov", reg_op(p, dest, 64), reg_op(p, R_SP, 64))
+    if (!is_kind(p, home, N_NAME)) {
+        finish_reg(c, result, dest, 0)
+        release(c, dest)
+    }
+}
+
+// stack { } : mov r, rsp à l'entrée (stack_save), mov rsp, r à chaque sortie (stack_restore)
+fn x_stack_mark(c: ptr<C>, save: u64, name: u64) {
+    var p: ptr<P> = c[0].p
+    if (name == NIL || !is_kind(p, name, N_NAME)) {
+        unsupported("stack_save / stack_restore d'une autre forme (une erreur pour exprs)")
+    }
+    c[0].xty = word_ref(p, "u64")
+    var mk: u64 = unspill(c, name)
+    if (!is_kind(p, mk, N_NAME)) {
+        unsupported("stack { } : la marque de la pile en mémoire (pas encore)")
+    }
+    var op: u64 = reg_op(p, reg_of(c, mk), 64)
+    if (save == 1) {
+        raw2(c, "mov", op, reg_op(p, R_SP, 64))
+    } else {
+        raw2(c, "mov", reg_op(p, R_SP, 64), op)
+    }
+}
+
+// "[rsp" -> "[rbp" dans un texte
+fn dyn_text(p: ptr<P>, t: u64) -> u64 {
+    var s: slice<u8> = text_of(p, t)
+    var m: u64 = mark(p)
+    var j: u64 = 0
+    while (j < s.len) {
+        if (j + 4 <= s.len && s[j] == '[' && s[j + 1] == 'r' && s[j + 2] == 's' && s[j + 3] == 'p') {
+            put_str(p, "[rbp")
+            j += 4
+        } else {
+            put_byte(p, s[j])
+            j += 1
+        }
+    }
+    return since(p, m)
+}
+
+// le cadre adressé depuis rbp, les arguments de pile sortants depuis rsp ; mov rsp, rbp avant chaque
+// ret ou return tail (sema._with_frame_pointer)
+fn dyn_walk(c: ptr<C>, head: u64, origin: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (get(p, k, 0) == I_LOOP) {
+            set(p, k, 4, dyn_walk(c, get(p, k, 4), origin))
+        } else if (get(p, k, 0) == I_INSTR) {
+            if (is_ret(p, k) || is_tail(p, k)) {
+                var ops: u64 = reg_op(p, R_SP, 64)
+                set(p, ops, 7, reg_op(p, R_BP, 64))
+                out = append(p, out, node(p, I_INSTR, get(p, k, 1), word_ref(p, "mov"), word_ref(p, "mov rsp, rbp"), ops, origin, P_NONE))
+            }
+            var changed: u64 = 0
+            var left: u64 = 0
+            var o: u64 = get(p, k, 4)
+            while (o != NIL) {
+                if (get(p, o, 0) == O_MEM && get(p, o, 2) == R_SP) {
+                    var d: u64 = get(p, o, 3)
+                    if ((d >> 63) == 0 && d >= c[0].outgoing) {
+                        set(p, o, 2, R_BP)
+                        changed = 1
+                    } else {
+                        left = 1
+                    }
+                }
+                o = get(p, o, 7)
+            }
+            if (changed == 1 && left == 0) {
+                set(p, k, 3, dyn_text(p, get(p, k, 3)))
+            }
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
+}
+
+fn with_frame_pointer(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var origin: u64 = dyn_origin(c, "rbp tient le cadre")
+    var rest: u64 = dyn_walk(c, body, origin)
+    var ops: u64 = reg_op(p, R_BP, 64)
+    set(p, ops, 7, reg_op(p, R_SP, 64))
+    var first: u64 = node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, "mov"), word_ref(p, "mov rbp, rsp"), ops, origin, P_NONE)
+    return append(p, first, rest)
 }
 
 // --- r, o = add_overflow(a, b) : x86 (exprs.Lowerer.overflow) ----------------------------------
@@ -29989,9 +30266,15 @@ fn save_instr(c: ptr<C>, m: slice<u8>, r: u64) -> u64 {
     var text: u64 = since(p, mt)
     var mo: u64 = mark(p)
     put_str(p, rn)
-    put_str(p, " est callee-saved (ABI System V), pris par '")
-    put_ref(p, c[0].vname[who])
-    put_str(p, "': sauvegardé à l'entrée")
+    if (who != NONE) {
+        put_str(p, " est callee-saved (ABI System V), pris par '")
+        put_ref(p, c[0].vname[who])
+        put_str(p, "': sauvegardé à l'entrée")
+    } else if (r == R_BP) {
+        put_str(p, " est callee-saved (ABI System V), pris par le cadre dynamique: sauvegardé à l'entrée")
+    } else {
+        put_str(p, " est callee-saved (ABI System V), pris: sauvegardé à l'entrée")
+    }
     var origin: u64 = since(p, mo)
     return node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, m), text, reg_op(p, r, 64), origin, P_NONE)
 }
@@ -31458,6 +31741,10 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].nla = 0
     c[0].caddr = constant_addresses(p, get(p, f, 5))
     c[0].fname = get(p, f, 2)
+    c[0].dyn = sa_total(p, get(p, f, 5), get(p, f, 5))
+    if (c[0].dyn >= (1 << 20)) {
+        unsupported("des tableaux sur la pile plus grands que la garde : sondés (probes.py, pas encore)")
+    }
     c[0].debug = debug
     c[0].raw = 0
     c[0].profile = NIL
@@ -31701,6 +31988,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     ir = one_multiplication(p, ir)             // products.one_multiplication, avant folds.fold_copies
     ir = fold_copies(p, ir)
     ir = bool_flags(c, ir, 0)
+    if (c[0].dyn != 0) {
+        ir = with_frame_pointer(c, ir)
+    }
     if (c[0].frame != 0) {
         ir = with_frame(c, ir)
     }
@@ -31904,15 +32194,24 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
         write_byte(w, ')')
         sk += 1
     }
+    write_byte(w, ']')
+    if (c[0].dyn != 0) {
+        write_byte(w, ' ')
+        write_u64(w, c[0].dyn)
+    }
     if (pos == 1) {
-        write_str(w, "]) ")
+        write_str(w, ") ")
     } else {
-        write_str(w, "]) body=")
+        write_str(w, ") body=")
     }
     dump_nodes(p, w, ir)
     dump_tables(c, w)
     fn_loop_align(p, w, m[0].fnode[me])
     dump_cold(c, w)
+    if (c[0].dyn != 0) {
+        write_str(w, " stack_arrays=")
+        write_u64(w, c[0].dyn)
+    }
     fn_module(p, w, m[0].fmod[me])
     fn_instance(p, w, m[0].x[0].finst[me])
     write_str(w, ")\n")
@@ -39759,6 +40058,18 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
         a_emit(c, "yield", NIL)
         return
     }
+    if (word_is(fname, "stack_alloc")) {
+        a_stack_alloc(c, result, get(p, e, 4))
+        return
+    }
+    if (word_is(fname, "stack_save")) {
+        a_stack_mark(c, 1, result, NIL)
+        return
+    }
+    if (word_is(fname, "stack_restore")) {
+        a_stack_mark(c, 0, NIL, get(p, e, 4))
+        return
+    }
     var mn: slice<u8> = a_ordered(fname, ord)
     if (mn.len == 0) {
         unsupported("cette opération atomique, ou cet ordre (cas, rc_inc, rc_dec, stack_*)")
@@ -40061,6 +40372,79 @@ fn a_ovf_put(c: ptr<C>, v: u64, reg: u64) {
         a_release(c, tr | A_T)
     }
     a_release(c, reg | A_T)
+}
+
+// buf = stack_alloc(n, N) sur aarch64 (aarch64.stack_alloc) : n > N au piège (b.hi), sub sp, sp,
+// n * size_of(T), le début aligné sur 64 par x16 (and ne lit pas sp), buf = sp
+fn a_stack_alloc(c: ptr<C>, result: u64, args: u64) {
+    var p: ptr<P> = c[0].p
+    if (result == NIL) {
+        unsupported("stack_alloc sans variable (une erreur pour aarch64)")
+    }
+    var count: u64 = args
+    var most: u64 = get(p, args, 7)
+    var rv: u64 = vindex(c, get(p, result, 2))
+    if (rv == NONE) {
+        unsupported("stack_alloc d'une autre forme (une erreur pour aarch64)")
+    }
+    var el: u64 = ptr_elem(p, c[0].vkind[rv])
+    if (el == NONE || most == NIL || !is_kind(p, most, N_IMM)) {
+        unsupported("stack_alloc d'une autre forme (une erreur pour aarch64)")
+    }
+    var size: u64 = es_bytes(p, el)
+    var mv: u64 = get(p, most, 2)
+    if (is_kind(p, count, N_IMM)) {
+        var cv: u64 = get(p, count, 2)
+        if (cv > mv) {
+            unsupported("plus d'éléments que @max (une erreur pour aarch64)")
+        }
+        a_constant(c, cv * size, A_X16)
+    } else {
+        var n: u64 = a_value(c, count, word_ref(p, "u64"), NONE)
+        a_constant(c, mv, A_X16)
+        a_emit2(c, "cmp", a_reg(c, n & 0xFFFF), a_reg(c, A_X16))
+        a_trap(c, "hi")                        // plus que @max : la pile irait plus loin que compté
+        if ((size & (size - 1)) == 0) {
+            var k: u64 = 0
+            while ((size >> k) != 1) {
+                k += 1
+            }
+            a_emit3(c, "lsl", a_reg(c, A_X16), a_reg(c, n & 0xFFFF), a_imm(c, k))
+        } else {
+            a_constant(c, size, A_X16)
+            a_emit3(c, "mul", a_reg(c, A_X16), a_reg(c, n & 0xFFFF), a_reg(c, A_X16))
+        }
+        a_release(c, n)
+    }
+    a_emit3(c, "sub", a_reg(c, A_SP), a_reg(c, A_SP), a_reg(c, A_X16))
+    a_emit2(c, "mov", a_reg(c, A_X16), a_reg(c, A_SP))
+    a_emit3(c, "and", a_reg(c, A_X16), a_reg(c, A_X16), imm_op(p, 0 - 64, 1))
+    a_emit2(c, "mov", a_reg(c, A_SP), a_reg(c, A_X16))
+    a_store_reg(c, rv, A_X16)
+}
+
+// stack { } sur aarch64 : mov xN, sp à l'entrée, mov sp, xN à chaque sortie
+fn a_stack_mark(c: ptr<C>, save: u64, result: u64, args: u64) {
+    var p: ptr<P> = c[0].p
+    if (save == 1) {
+        if (result == NIL) {
+            unsupported("stack_save sans variable (une erreur pour aarch64)")
+        }
+        var v: u64 = vindex(c, get(p, result, 2))
+        if (v == NONE) {
+            unsupported("stack_save d'une autre forme (une erreur pour aarch64)")
+        }
+        if (c[0].vreg[v] != NONE) {
+            a_emit2(c, "mov", a_reg(c, c[0].vreg[v]), a_reg(c, A_SP))
+        } else {
+            a_emit2(c, "mov", a_reg(c, A_X16), a_reg(c, A_SP))
+            a_store_reg(c, v, A_X16)
+        }
+        return
+    }
+    var sv: u64 = a_value(c, args, word_ref(p, "u64"), NONE)
+    a_emit2(c, "mov", a_reg(c, A_SP), a_reg(c, sv & 0xFFFF))
+    a_release(c, sv)
 }
 
 fn a_store_reg(c: ptr<C>, v: u64, r: u64) {
@@ -41578,7 +41962,7 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         }
     }
     var frame: u64 = (end + 15) / 16 * 16
-    if (end == 16 && c[0].calling == 0) {      // une feuille sans rien dans le cadre : pas de cadre
+    if (end == 16 && c[0].calling == 0 && c[0].dyn == 0) {   // une feuille sans rien dans le cadre : pas de cadre
         frame = 0
     }
     c[0].aframe = frame
@@ -41637,6 +42021,11 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     a_place(c, label_ret(c))
     c[0].line = get(p, f, 1)
     c[0].origin = word_ref(p, "")
+    if (c[0].dyn != 0) {                       // les tableaux rendus : sp là où le prologue l'a laissé
+        c[0].origin = dyn_origin(c, "sp revient à x29")
+        a_emit2(c, "mov", a_reg(c, A_SP), a_reg(c, A_FP))
+        c[0].origin = word_ref(p, "")
+    }
     a_saves(c, "ldp", "ldr")
     if (frame != 0 && frame <= 504) {
         a_emit4(c, "ldp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0, 0), a_imm(c, frame))
@@ -41807,6 +42196,10 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     dump_nodes(p, w, c[0].out)
     dump_tables(c, w)
     dump_cold(c, w)
+    if (c[0].dyn != 0) {
+        write_str(w, " stack_arrays=")
+        write_u64(w, c[0].dyn)
+    }
     fn_module(p, w, c[0].m[0].fmod[c[0].me])
     fn_instance(p, w, c[0].m[0].x[0].finst[c[0].me])
     write_str(w, ")\n")
