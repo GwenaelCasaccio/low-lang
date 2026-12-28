@@ -5137,7 +5137,7 @@ fn fe_lanes(p: ptr<P>, decls: u64, e: u64, el: u64) -> bool {
         if (bk == NONE) {
             return 1                           // pt None : une globale, Python la croit en voies
         }
-        var pe: u64 = ptr_elem(p, bk)
+        var pe: u64 = rd_base_elem(p, bk)
         return pe != NONE && same_text(p, pe, el)
     }
     if (kd == N_BINOP) {
@@ -5228,7 +5228,7 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
         if (get(p, st, 0) != N_ASSIGN || get(p, get(p, st, 4), 0) != N_INDEX || get(p, get(p, st, 4), 3) != NONE) {
             return NONE                        // le corps n'affecte que des éléments : une erreur
         }
-        var pe: u64 = ptr_elem(p, rd_kind(p, decls[0], get(p, get(p, st, 4), 2)))
+        var pe: u64 = rd_base_elem(p, rd_kind(p, decls[0], get(p, get(p, st, 4), 2)))
         if (!fe_int(p, pe) || (el != NONE && !same_text(p, el, pe))) {
             return NONE                        // des flottants, des types mêlés (une erreur)
         }
