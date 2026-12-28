@@ -270,6 +270,7 @@ struct C {
     vflt: [u64; 384]         // 32, 64 : un f32, un f64 (x86-64, dans un registre xmm) ; 0 sinon
     floats: u64             // 1 : la fonction a des flottants
     fret: u64               // 32, 64 : elle rend un f32, un f64 (xmm0)
+    vret: u64               // 128, 256 : elle rend un vecteur flottant (xmm0, ymm0), fret sa largeur d'élément
     fidx: u64               // 1 : index_mem accepte un élément flottant
     fkind: u64              // le type flottant de l'instruction en cours (exprs.Lowerer.type)
     fvec: u64               // sa largeur de vecteur (128, 256), 0 pour un scalaire
@@ -513,7 +514,7 @@ fn arg_place(p: ptr<P>, m: ptr<M>, g: u64, k: u64) -> u64 {
     var nf: u64 = 0
     var j: u64 = 0
     while (prm != NIL) {
-        var fl: u64 = float_bits(p, get(p, prm, 3))
+        var fl: u64 = float_bits(p, get(p, prm, 3)) | vec_bits(p, get(p, prm, 3))   // un vecteur : xmm / ymm aussi
         if (j == k && fl != 0) {
             if (nf >= 8) {
                 unsupported("plus de huit arguments flottants")
@@ -19020,6 +19021,10 @@ fn put_operand(c: ptr<C>, o: u64) {
             put_ref(p, c[0].vname[c[0].owner[r]])   // un flottant : son nom
             return
         }
+        if (r == XR && c[0].owner[r] == SELF && c[0].vret == 256 && (c[0].lent & (1 << r)) == 0) {
+            put_str(p, "ymm0")                 // fn.owner : le nom du registre du résultat, return_register
+            return
+        }
         if (get(p, o, 3) == 128) {
             put_str(p, "xmm")
         } else {
@@ -24151,7 +24156,13 @@ fn lower_fcall_return(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var value: u64 = get(p, st, 4)
     var gi: u64 = fn_index(c[0].m, p, get(p, value, 2))
-    if (gi == NONE || float_bits(p, get(p, c[0].m[0].fnode[gi], 3)) != c[0].fret) {
+    var same: u64 = 0                          // un vecteur : le même type ; un flottant : les mêmes bits
+    if (gi != NONE && c[0].vret != 0 && same_text(p, get(p, c[0].m[0].fnode[gi], 3), get(p, c[0].f, 3))) {
+        same = 1
+    } else if (gi != NONE && c[0].vret == 0 && float_bits(p, get(p, c[0].m[0].fnode[gi], 3)) == c[0].fret) {
+        same = 1
+    }
+    if (same == 0) {
         unsupported("return f(...) : f ne rend pas le type de la fonction")
     }
     var out: u64 = lower_call(c, st, value, NONE)
@@ -24177,7 +24188,12 @@ fn lower_freturn(c: ptr<C>, st: u64) -> u64 {
         unsupported("return sans valeur dans une fonction qui rend un flottant")
     }
     c[0].fkind = c[0].fret
-    if (!f_ok(c, value, c[0].fret)) {
+    if (c[0].vret != 0) {                      // un vecteur : gen_f à sa largeur, dans ymm0 / xmm0
+        c[0].fvec = c[0].vret
+        if (!v_ok(c, value, get(p, c[0].f, 3))) {
+            unsupported("un calcul vecteur d'une autre forme (types mêlés, appel, constante)")
+        }
+    } else if (!f_ok(c, value, c[0].fret)) {
         unsupported("un calcul flottant d'une autre forme (types mêlés, appel, constante entière)")
     }
     var val: u64 = f_indexed(c, value)
@@ -24201,6 +24217,7 @@ fn lower_freturn(c: ptr<C>, st: u64) -> u64 {
             c[0].temps = c[0].temps & ((1 << XR) ^ 0xFFFFFFFFFFFFFFFF)
         }
     }
+    c[0].fvec = 0
     release_index_temps(c)
     if (c[0].short == 1) {
         c[0].short = 0
@@ -26608,7 +26625,14 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
             unsupported("un appel avec trop d'arguments")
         }
         var place: u64 = NONE                  // exprs.arg_locations : entiers et flottants à part
-        if (v_var(c, a) != NONE || (kernel == 0 && np + ns < m[0].nparams[g] && vec_bits(p, param_kind(p, m, get(p, call, 2), np + ns)) != 0)) {
+        var avk: u64 = NONE                    // un vecteur flottant vers un paramètre de son type (x86-64)
+        if (kernel == 0 && vari == 0 && np + ns < m[0].nparams[g]) {
+            avk = param_kind(p, m, get(p, call, 2), np + ns)
+        }
+        if (m[0].a64 == 1 || avk == NONE || vec_bits(p, avk) == 0 || ivec_elem(p, avk) != 0 || vec_elem(p, avk) == 0) {
+            avk = NONE
+        }
+        if ((v_var(c, a) != NONE || (kernel == 0 && np + ns < m[0].nparams[g] && vec_bits(p, param_kind(p, m, get(p, call, 2), np + ns)) != 0)) && avk == NONE) {
             unsupported("un vecteur en argument (pas encore)")
         }
         if (kernel == 0 && vari == 0) {
@@ -26789,6 +26813,10 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         ga[0].dt[ga[0].nd] = tmp
         ga[0].dd[ga[0].nd] = ga[0].pd[first]
         ga[0].dk[ga[0].nd] = float_bits(p, param_kind(p, m, get(p, call, 2), first))
+        var dvk: u64 = param_kind(p, m, get(p, call, 2), first)
+        if (first < m[0].nparams[g] && vec_bits(p, dvk) != 0) {
+            ga[0].dk[ga[0].nd] = vec_elem(p, dvk) | (vec_bits(p, dvk) << 16)   // un vecteur : ses éléments, sa largeur
+        }
         if (ga[0].dk[ga[0].nd] == 0 && pfl[first] == 1) {   // printf(fmt, x) : un argument variadique, son type
             var vt: u64 = f_type(c, pa[first])
             if (vt == 0 || vt == NONE) {
@@ -26852,6 +26880,18 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         return c[0].out
     }
     var rt: u64 = get(p, m[0].fnode[g], 3)    // la variable qui reçoit : pas plus large que le résultat (check)
+    if (vec_bits(p, rt) != 0 || vec_bits(p, c[0].vkind[tv]) != 0) {   // un vecteur : depuis ymm0 / xmm0
+        if (m[0].a64 == 1 || ivec_elem(p, rt) != 0 || vec_elem(p, rt) == 0 || !same_text(p, rt, c[0].vkind[tv]) || c[0].vreg[tv] == NONE || c[0].valias[tv] != 0) {
+            unsupported("un résultat vecteur d'une autre forme (en mémoire, d'un autre type)")
+        }
+        c[0].fkind = vec_elem(p, rt)
+        c[0].fvec = vec_bits(p, rt)
+        if (c[0].vreg[tv] != XR) {
+            f_mov(c, c[0].vreg[tv], XR)
+        }
+        c[0].fvec = 0
+        return c[0].out
+    }
     if (float_bits(p, rt) != 0 || c[0].vflt[tv] != 0) {   // un flottant : depuis xmm0
         if (float_bits(p, rt) != c[0].vflt[tv] || c[0].valias[tv] != 0) {
             unsupported("un résultat flottant dans une variable d'un autre type")
@@ -26966,6 +27006,16 @@ fn arg_typed(c: ptr<C>, fname: u64, k: u64, a: u64, d: u64) {
         kind = c[0].m[0].x[0].u64_kind         // l'adresse d'un appel indirect, vers r11
     }
     var fb: u64 = float_bits(p, kind)
+    if (vec_bits(p, kind) != 0 && c[0].m[0].a64 == 0) {   // un vecteur flottant : gen_vec à sa largeur
+        c[0].fkind = vec_elem(p, kind)
+        c[0].fvec = vec_bits(p, kind)
+        if (!v_ok(c, a, kind)) {
+            unsupported("un argument vecteur d'une autre forme (types mêlés, appel, constante)")
+        }
+        gen_f(c, f_indexed(c, a), d)
+        c[0].fvec = 0
+        return
+    }
     if (fb != 0) {                             // un flottant : gen_vec dans xmm d
         c[0].fkind = fb
         if (!f_ok(c, a, fb)) {
@@ -26994,8 +27044,10 @@ fn flush_args(c: ptr<C>, g: ptr<A>) {
         }
         overwritten(c, d)
         if (g[0].dk[i] != 0) {
-            c[0].fkind = g[0].dk[i]
+            c[0].fkind = g[0].dk[i] & 0xFFFF
+            c[0].fvec = g[0].dk[i] >> 16
             f_mov(c, d, tmp)
+            c[0].fvec = 0
         } else {
             emit2(c, "mov", reg_op(p, d, 64), reg_op(p, tmp, 64))
         }
@@ -32384,7 +32436,9 @@ fn with_vzeroupper(c: ptr<C>, head: u64) -> u64 {
         if (get(p, k, 0) == I_LOOP) {
             set(p, k, 4, with_vzeroupper(c, get(p, k, 4)))
         } else if (instr_kind(p, k) && (mnemonic_is(p, k, "ret") || is_tail(p, k))) {
-            if (prev == NIL || !mnemonic_is(p, prev, "vzeroupper")) {
+            if ((prev == NIL || !mnemonic_is(p, prev, "vzeroupper")) && c[0].vret == 256) {
+                warn_at(c, get(p, k, 1), word_ref(p, "résultat en ymm0: pas de vzeroupper (pénalité AVX/SSE possible chez l'appelant)"))
+            } else if (prev == NIL || !mnemonic_is(p, prev, "vzeroupper")) {
                 var vz: u64 = node(p, I_INSTR, get(p, k, 1), word_ref(p, "vzeroupper"), word_ref(p, "vzeroupper"), NIL, word_ref(p, "ymm utilisés: vzeroupper implicite"), P_NONE)
                 out = append(p, out, vz)
             }
@@ -32877,6 +32931,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].pushed = 0
     c[0].floats = 0
     c[0].fret = 0
+    c[0].vret = 0
     c[0].fidx = 0
     c[0].fkind = 64
     c[0].fvec = 0
@@ -32911,6 +32966,10 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             c[0].floats = 1
         } else if (float_bits(p, ret) != 0) {
             c[0].fret = float_bits(p, ret)     // aarch64 : -> f64 dans d0
+        } else if (m[0].a64 == 0 && vec_bits(p, ret) != 0 && ivec_elem(p, ret) == 0 && vec_elem(p, ret) != 0) {
+            c[0].vret = vec_bits(p, ret)       // -> f32x8 : ymm0 (exprs.return_register)
+            c[0].fret = vec_elem(p, ret)
+            c[0].floats = 1
         } else if (int_bits(p, ret) == 0) {
             unsupported("une fonction qui ne rend pas un entier")
         }
