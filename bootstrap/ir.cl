@@ -2828,6 +2828,300 @@ fn generic_fn(p: ptr<P>, f: u64) -> bool {
     return 0
 }
 
+// comptime for v in lo..hi step s { } (comptime._block) : le corps recopié une fois par valeur, avant
+// toute autre passe ; dans chaque copie, v devient son nombre et acc#v#0 se colle (comptime._name :
+// acc#r#q -> acc1_3). Les comptime N = v des blocs englobants servent aux bornes (p.clets, rendu)
+fn cf_number(p: ptr<P>, e: u64) -> u64 {
+    var v: u64 = fold_consts(p, e)
+    if (get(p, v, 0) != N_IMM || get(p, v, 3) != 0) {
+        unsupported("comptime for : une borne qui n'est pas un nombre positif connu")
+    }
+    return get(p, v, 2)
+}
+
+// la valeur de la constante nommée t[a..b] (p.clets), ou NONE
+fn cf_lookup(p: ptr<P>, r: u64) -> u64 {
+    var lc: u64 = p[0].clets
+    while (lc != NIL) {
+        if (same_text(p, get(p, lc, 2), r)) {
+            return get(p, lc, 3)
+        }
+        lc = get(p, lc, 7)
+    }
+    return NONE
+}
+
+// comptime._name : acc#k -> acc2, acc#r#q -> acc1_3, acc#r#0 -> acc1_0
+fn cf_paste(p: ptr<P>, r: u64) -> u64 {
+    var t: slice<u8> = text_of(p, r)
+    var first: u64 = NONE
+    for (var i: u64 = 0; i < t.len && first == NONE; i += 1) {
+        if (t[i] == '#') {
+            first = i
+        }
+    }
+    if (first == NONE) {
+        return r
+    }
+    var start: u64 = r >> 24
+    var len: u64 = r & 0xFFFFFF
+    var vals: [u64; 8]                         // les nombres d'abord (lus sans écrire de texte)
+    var negs: [u64; 8]
+    var lits: [u64; 8]                         // NONE : une constante ; sinon le texte du chiffre
+    var n: u64 = 0
+    var i: u64 = first + 1
+    while (i <= len) {
+        var j: u64 = i
+        var tt: slice<u8> = text_of(p, r)
+        while (j < len && tt[j] != '#') {
+            j += 1
+        }
+        if (n == 8 || j == i) {
+            unsupported("comptime for : un nom collé d'une autre forme")
+        }
+        var piece: u64 = text_ref(start + i, j - i)
+        var ps: slice<u8> = text_of(p, piece)
+        var digits: u64 = 1
+        for (var q: u64 = 0; q < ps.len; q += 1) {
+            if (ps[q] < '0' || ps[q] > '9') {
+                digits = 0
+            }
+        }
+        lits[n] = NONE
+        if (digits == 1) {
+            lits[n] = piece
+        } else {
+            var v: u64 = cf_lookup(p, piece)
+            if (v == NONE) {
+                unsupported("comptime for : un nom collé à autre chose qu'une constante comptime (une erreur pour comptime)")
+            }
+            vals[n] = get(p, v, 2)
+            negs[n] = get(p, v, 3)
+        }
+        n += 1
+        i = j + 1
+    }
+    var m: u64 = mark(p)
+    put_ref(p, text_ref(start, first))
+    for (var k: u64 = 0; k < n; k += 1) {
+        if (k > 0) {
+            put_byte(p, '_')
+        }
+        if (lits[k] != NONE) {
+            put_ref(p, lits[k])
+        } else if (negs[k] != 0) {
+            put_byte(p, '-')
+            put_number(p, 0 - vals[k])
+        } else {
+            put_number(p, vals[k])
+        }
+    }
+    return since(p, m)
+}
+
+// une valeur de comptime faite de nombres, de noms et d'opérations seulement
+fn cf_simple(p: ptr<P>, e: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM || kd == N_NAME) {
+        return 1
+    }
+    if (kd == N_BINOP) {
+        return cf_simple(p, get(p, e, 4)) && cf_simple(p, get(p, e, 5))
+    }
+    return 0
+}
+
+fn cf_has_hash(p: ptr<P>, r: u64) -> bool {
+    var t: slice<u8> = text_of(p, r)
+    for (var i: u64 = 0; i < t.len; i += 1) {
+        if (t[i] == '#') {
+            return 1
+        }
+    }
+    return 0
+}
+
+// un nœud d'une copie (vars : les variables des comptime for qui l'entourent, N_PAIR a nom, b nombre)
+fn cf_node(p: ptr<P>, l: ptr<L>, k: u64, vars: u64) {
+    var kd: u64 = get(p, k, 0)
+    if (vars != NIL && kd == N_NAME) {
+        var vk: u64 = vars
+        while (vk != NIL) {
+            if (same_text(p, get(p, vk, 2), get(p, k, 2))) {
+                set(p, k, 0, N_IMM)            // une copie : changée sur place
+                set(p, k, 2, get(p, vk, 3))
+                set(p, k, 3, 0)
+                set(p, k, 4, 0)
+                set(p, k, 5, 0)
+                set(p, k, 6, 0)
+                return
+            }
+            vk = get(p, vk, 4)
+        }
+    }
+    if (vars != NIL && (kd == N_NAME || kd == N_VARDECL || kd == N_INDEX || kd == N_LABEL)) {
+        set(p, k, 2, cf_paste(p, get(p, k, 2)))
+    }
+    if (vars != NIL && kd == N_MTERM && get(p, k, 2) != NONE) {
+        var vk2: u64 = vars
+        while (vk2 != NIL) {
+            if (same_text(p, get(p, vk2, 2), get(p, k, 2))) {
+                unsupported("comptime for : la variable dans une adresse écrite [v*8]")
+            }
+            vk2 = get(p, vk2, 4)
+        }
+        if (cf_has_hash(p, get(p, k, 2))) {
+            unsupported("comptime for : un nom collé dans une adresse écrite")
+        }
+    }
+    if (kd == N_GOTO) {
+        var gl: u64 = get(p, k, 5)
+        while (gl != NIL) {
+            if (cf_has_hash(p, get(p, gl, 2))) {
+                unsupported("comptime for : une étiquette collée dans un goto")
+            }
+            gl = get(p, gl, 7)
+        }
+    }
+    if (kd == N_CFOR && get(p, k, 3) == NIL && extra_of(p, k) != NIL) {
+        unsupported("comptime for f in fields(T) (fieldloops)")
+    }
+    var rr: u64 = gen_roles(kd)
+    if (rr == NONE) {
+        unsupported("comptime for : une instruction pas encore portée dans le corps")
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            var kid: u64 = get(p, k, fd)
+            if (kid != NIL && kid != NONE) {
+                cf_node(p, l, kid, vars)
+            }
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            set(p, k, fd, cf_list(p, l, get(p, k, fd), vars))
+        }
+    }
+}
+
+fn cf_list(p: ptr<P>, l: ptr<L>, head: u64, vars: u64) -> u64 {
+    var scope: u64 = p[0].clets
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var next: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_CFOR) {
+            set(p, k, 7, NIL)
+            if (get(p, k, 3) == NIL && extra_of(p, k) != NIL) {
+                unsupported("comptime for f in fields(T) (fieldloops)")
+            }
+            var name: u64 = get(p, k, 2)
+            if (cf_lookup(p, name) != NONE) {
+                unsupported("comptime for : une variable qui masque une constante comptime (une erreur pour comptime)")
+            }
+            var lo: u64 = cf_number(p, get(p, k, 4))
+            var hi: u64 = cf_number(p, get(p, k, 5))
+            var by: u64 = 1
+            if (get(p, k, 3) != NIL) {
+                by = cf_number(p, get(p, k, 3))
+            }
+            if (by == 0) {
+                unsupported("comptime for : step 0 (une erreur pour comptime)")
+            }
+            var copies: u64 = 0
+            if (hi > lo) {
+                var span: u64 = hi - lo + by - 1
+                copies = span / by
+            }
+            if (copies > 256) {
+                unsupported("comptime for : plus de 256 copies (une erreur pour comptime)")
+            }
+            for (var c: u64 = 0; c < copies; c += 1) {
+                var v: u64 = lo + c * by
+                var pv: u64 = node(p, N_PAIR, 0, name, imm_node(p, v, 0), 0, 0, 0)
+                set(p, pv, 7, p[0].clets)
+                var keep: u64 = p[0].clets
+                p[0].clets = pv
+                var nv: u64 = node(p, N_PAIR, 0, name, v, vars, 0, 0)
+                var bad: u64 = l[0].gbad
+                l[0].gbad = 0
+                var copy: u64 = gen_copy(p, l, get(p, k, 6), 1)
+                if (l[0].gbad == 1) {
+                    unsupported("comptime for : une instruction pas encore copiée dans le corps")
+                }
+                l[0].gbad = bad
+                var cb: u64 = copy
+                while (cb != NIL) {
+                    if (get(p, cb, 0) == N_CLET) {
+                        unsupported("comptime for : un comptime local dans le corps (une erreur pour comptime)")
+                    }
+                    cb = get(p, cb, 7)
+                }
+                out = append(p, out, cf_list(p, l, copy, nv))
+                p[0].clets = keep
+            }
+            k = next
+            continue
+        }
+        if (kd == N_CLET && cf_simple(p, get(p, k, 4))) {   // size_of : laissé à front_block
+            var cv: u64 = clet_value(p, k)
+            var clt: u64 = node(p, N_PAIR, 0, get(p, k, 2), cv, 0, 0, 0)
+            set(p, clt, 7, p[0].clets)
+            p[0].clets = clt
+        }
+        set(p, k, 7, NIL)
+        cf_node(p, l, k, vars)
+        out = append(p, out, k)
+        k = next
+    }
+    p[0].clets = scope
+    return out
+}
+
+fn cf_any(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_CFOR) {
+            return 1
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && cf_any(p, get(p, k, fd), 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && cf_any(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn cfor_all(p: ptr<P>, l: ptr<L>) {
+    var saved: u64 = p[0].clets
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(&l[0].fns, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1 || generic_fn(p, f) || !cf_any(p, get(p, f, 5), 1)) {
+            continue
+        }
+        p[0].clets = NIL
+        set(p, f, 5, cf_list(p, l, get(p, f, 5), NIL))
+    }
+    p[0].clets = saved
+}
+
 // comptime.decide : avant toute autre passe (parser.expand_module) ; sur l.fns, tous les modules
 fn comptime_all(p: ptr<P>, l: ptr<L>) {
     var fs: slice<u64> = vec_slice(u64, &l[0].fns)
@@ -40025,6 +40319,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.path = slice(name, len)                  // les erreurs des passes : celles du fichier
     p.src = slice(src, u64(n))
     p.tk = main_tk
+    cfor_all(&p, &ld)                          // comptime for : le corps recopié, avant toute autre passe
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
     generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
