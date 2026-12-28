@@ -41344,6 +41344,9 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
             out = 1
         }
         var rr: u64 = child_roles(kd)
+        if (rr == NONE && (kd == N_MODE || kd == N_LABEL)) {
+            rr = 0                             // overflow(wrap) d'un @vectorize, une étiquette : sans enfants
+        }
         if (rr == NONE) {
             out = out | 2                      // pas encore parcouru ici
             rr = 0
@@ -41814,6 +41817,9 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
     }
     if (kd == N_RETURN && ru[0].ret != NONE && get(p, st, 4) != NIL) {
         return ru_return(p, l, ru, get(p, st, 4), line)
+    }
+    if (kd == N_MODE || kd == N_LABEL) {       // overflow(wrap) d'un @vectorize, une étiquette : rien à récrire
+        return st
     }
     var rr: u64 = child_roles(kd)
     if (rr == NONE || kd == N_MATCH || kd == N_ARM) {
