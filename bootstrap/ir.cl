@@ -2109,6 +2109,9 @@ fn bl_inside(p: ptr<P>, k: u64) -> bool {
     }
     var s: slice<u8> = text_of(p, k)
     for (var j: u64 = 0; j + 4 <= s.len; j += 1) {
+        if (s[j] == 'f' && s[j + 1] == 'n' && s[j + 2] == '(' && (j == 0 || (j == 4 && s[0] == 'p' && s[1] == 't' && s[2] == 'r' && s[3] == '<'))) {
+            return 0                           // fn(u64) -> bool, ptr<fn(u64) -> bool> : des adresses de fonctions
+        }
         if (s[j] == 'b' && s[j + 1] == 'o' && s[j + 2] == 'o' && s[j + 3] == 'l') {
             return 1
         }
@@ -2164,6 +2167,10 @@ fn bl_value(p: ptr<P>, l: ptr<L>, names: u64, e: u64) -> bool {
         var g: u64 = bl_fn(p, l, get(p, e, 2))
         if (g != NIL && bl_kind(p, get(p, g, 3))) {
             bl_args(p, l, names, e)
+            return 1
+        }
+        if (g == NIL && in_names(p, l[0].bfn, get(p, e, 2))) {
+            bl_args(p, l, names, e)            // f(x), f: fn(u64) -> bool : un appel par l'adresse
             return 1
         }
     }
@@ -2473,6 +2480,42 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
 
 // les bool de la fonction (variables, dans tous ses blocs) ajoutés à names (chaînés par le champ 4,
 // comme in_names) ; *any : un type qui contient bool, ou un bloc que bl_stmt ne connaît pas
+// fn(...) -> bool : l'adresse d'une fonction qui rend un bool
+fn bl_fn_kind(p: ptr<P>, k: u64) -> bool {
+    if (k == NONE || k == NIL) {
+        return 0
+    }
+    var s: slice<u8> = text_of(p, k)           // écrit fn(u64)->bool (parse_kind)
+    if (s.len < 10 || s[0] != 'f' || s[1] != 'n' || s[2] != '(') {
+        return 0
+    }
+    var e: u64 = s.len
+    return s[e - 6] == '-' && s[e - 5] == '>' && s[e - 4] == 'b' && s[e - 3] == 'o' && s[e - 2] == 'o' && s[e - 1] == 'l'
+}
+
+// les variables fn(...) -> bool déclarées dans head (et ses blocs)
+fn bl_fn_names(p: ptr<P>, head: u64, names: u64) -> u64 {
+    var out: u64 = names
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && bl_fn_kind(p, get(p, k, 3))) {
+            out = node(p, N_PAIR, 0, get(p, k, 2), 0, out, 0, 0)
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                out = bl_fn_names(p, get(p, k, fd), out)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
 fn bl_names(p: ptr<P>, head: u64, names: u64, any: ptr<u64>) -> u64 {
     var out: u64 = names
     var k: u64 = head
@@ -2551,8 +2594,12 @@ fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
             unsupported("un type qui contient un bool (ptr<bool>, [bool; n])")
         }
         var names: u64 = NIL
+        l[0].bfn = bl_fn_names(p, get(p, f, 5), NIL)
         var prm: u64 = get(p, f, 4)
         while (prm != NIL) {
+            if (bl_fn_kind(p, get(p, prm, 3))) {
+                l[0].bfn = node(p, N_PAIR, 0, get(p, prm, 2), 0, l[0].bfn, 0, 0)
+            }
             if (bl_inside(p, get(p, prm, 3))) {
                 unsupported("un type qui contient un bool (ptr<bool>, [bool; n])")
             }
@@ -4838,6 +4885,9 @@ fn gen_closure(p: ptr<P>, l: ptr<L>, g: u64, pr: u64, a: u64, tnames: ptr<u64>, 
         var held: bool = int_bits(p, ck) != 0
         if (cs.len > 4 && cs[0] == 'p' && cs[1] == 't' && cs[2] == 'r' && cs[3] == '<') {
             held = 1
+        }
+        if (word_is(cs, "f32") || word_is(cs, "f64")) {
+            held = 1                           // [k] un flottant : un paramètre xmm / v de plus
         }
         if (!held) {
             return NONE
@@ -35028,6 +35078,7 @@ struct L {
     alnode: Vec<u64>        // une closure repassée (N_NAME remplacé) : le nœud...
     alpre: Vec<u64>         // ...et le préfixe de ses captures (g__k : _Passed)
     bclosure: u64           // bool_all : la fonction en cours est une closure
+    bfn: u64                // bool_all : ses variables fn(...) -> bool (N_PAIR a nom)
     g0: [u64; 64]
     g1: [u64; 64]
     t0: [u64; 64]
