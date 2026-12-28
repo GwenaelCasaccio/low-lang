@@ -5187,7 +5187,11 @@ fn fe_through(p: ptr<P>, st: u64, v: u64, reg: u64, k: u64) -> u64 {
 fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
     var ln: u64 = get(p, f, 1)
     var var_name: u64 = get(p, f, 2)
-    if (var_name == NONE || get(p, f, 3) != NIL || rd_kind(p, decls[0], var_name) != NONE) {
+    var empty: u64 = 0
+    if (get(p, f, 3) == NONE) {
+        empty = 1                              // déplié d'un itérateur : may_be_empty (#666)
+    }
+    if (var_name == NONE || (get(p, f, 3) != NIL && empty == 0) || rd_kind(p, decls[0], var_name) != NONE) {
         return NONE                            // un itérateur (slices, iterators), ou une erreur
     }
     var unroll: u64 = 1
@@ -5291,13 +5295,27 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
     var last: u64 = NONE
     if (tail == 0) {
         var nc: u64 = cond(p, rd_name(p, var_name), "<", hi, ln)
-        out = append(p, out, node(p, N_LOOP, ln, word_ref(p, "for"), unroll << 8, nc, lbody, 0))
+        var mloop: u64 = node(p, N_LOOP, ln, word_ref(p, "for"), unroll << 8, nc, lbody, 0)
+        move_expects(p, f, mloop)              // comptime._with_expects : sur la boucle principale
+        var lo_imm: bool = get(p, lo, 0) == N_IMM
+        var hi_imm: bool = get(p, hi, 0) == N_IMM
+        if (empty == 1 && !(lo_imm && hi_imm)) {
+            var hcopy: u64 = dcopy(p, hi)
+            set(p, hcopy, 7, NIL)
+            var lcopy: u64 = dcopy(p, lo)
+            set(p, lcopy, 7, NIL)
+            var ec: u64 = cond(p, hcopy, "!=", lcopy, ln)
+            out = append(p, out, node(p, N_IF, ln, 0, 0, ec, mloop, NIL))
+        } else if (!(empty == 1 && get(p, hi, 2) == get(p, lo, 2) && get(p, hi, 3) == get(p, lo, 3))) {
+            out = append(p, out, mloop)        // une slice de longueur constante 0 : rien
+        }
     } else {
         last = fe_suffix(p, var_name, ".last")
         var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, rd_name(p, get(p, hi, 2)), imm(p, unroll), 0)
         out = append(p, out, node(p, N_VARDECL, ln, last, u64k, minus, 0, 0))
         var lc: u64 = cond(p, rd_name(p, var_name), "<=", rd_name(p, last), ln)
         var loop: u64 = node(p, N_LOOP, ln, word_ref(p, "for, principale"), unroll << 8, lc, lbody, 0)
+        move_expects(p, f, loop)
         var gc: u64 = cond(p, rd_name(p, get(p, hi, 2)), ">=", imm(p, get(p, lo, 2) + unroll), ln)
         out = append(p, out, node(p, N_IF, ln, 0, 0, gc, loop, NIL))
     }
@@ -5793,6 +5811,196 @@ fn vw_expand(p: ptr<P>, decls: ptr<u64>, w: u64, a64: u64) -> u64 {
     return out
 }
 
+// 1 : name écrit (name = ...) dans les instructions de e
+fn fe_writes(p: ptr<P>, e: u64, name: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            var tg: u64 = get(p, k, 4)
+            if (get(p, tg, 0) == N_NAME && same_text(p, get(p, tg, 2), name)) {
+                return 1
+            }
+            if (get(p, tg, 0) == N_VALUES) {
+                var q: u64 = get(p, tg, 4)
+                while (q != NIL) {
+                    if (get(p, q, 0) == N_NAME && same_text(p, get(p, q, 2), name)) {
+                        return 1
+                    }
+                    q = get(p, q, 7)
+                }
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr != NONE) {
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if ((((rr >> fd) & 1) != 0 || ((rr >> (fd + 8)) & 1) != 0) && fe_writes(p, get(p, k, fd), name)) {
+                    return 1
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// iterators.unfold d'un for x in a { } : 0 une forme pas encore portée ; 1 élément par élément (le
+// corps n'affecte que des éléments : for it.i in 0..a.len, comptime.elementwise) ; 2 une boucle
+// scalaire (for (it.i = 0; it.i < a.len; it.i += 1), un if par élément pour un filtre). out[0] :
+// l'indice. Les tranches de l'itérateur : vérifiées par l'appelant
+fn fe_iter_check(p: ptr<P>, f: u64, out: ptr<u64>) -> u64 {
+    var line: u64 = get(p, f, 1)
+    var it: u64 = get(p, f, 3)
+    var src: slice<u8> = text_of(p, get(p, it, 2))
+    var en: u64 = 0
+    if (word_is(src, "enumerate")) {
+        en = 1
+    } else if (!(word_is(src, "each") || word_is(src, "zip"))) {
+        return 0                               // rev, zip_shortest, chunks : pas encore
+    }
+    if (get(p, it, 6) != 0) {
+        return 0
+    }
+    var seqs: u64 = get(p, it, 4)
+    var binds: u64 = get(p, it, 5)
+    var ns: u64 = 0
+    var q: u64 = seqs
+    while (q != NIL) {
+        ns += 1
+        q = get(p, q, 7)
+    }
+    var el: u64 = binds
+    var ivar: u64 = NONE
+    if (en == 1) {
+        if (binds == NIL || get(p, binds, 3) != 0) {
+            return 0
+        }
+        ivar = get(p, binds, 2)
+        el = get(p, binds, 7)
+    } else {
+        var im: u64 = mark(p)
+        put_str(p, "it")
+        put_number(p, line)
+        put_str(p, ".i")
+        ivar = since(p, im)
+    }
+    var ne: u64 = 0
+    q = el
+    while (q != NIL) {
+        ne += 1
+        q = get(p, q, 7)
+    }
+    if (ns == 0 || ne != ns) {
+        return 0
+    }
+    var body: u64 = get(p, f, 6)
+    var when: u64 = get(p, it, 3)
+    if (en == 1 && fe_writes(p, body, ivar)) {
+        return 0                               // l'indice est une valeur : une erreur de Python
+    }
+    q = el
+    var sq: u64 = seqs
+    while (q != NIL) {
+        if (rd_itmisuse(p, body, get(p, q, 2), get(p, sq, 2))) {
+            return 0
+        }
+        if (when != NIL && rd_itmisuse(p, when, get(p, q, 2), get(p, sq, 2))) {
+            return 0
+        }
+        if (get(p, q, 3) == 0 && fe_writes(p, body, get(p, q, 2))) {
+            return 0                           // x = ... d'une valeur : une erreur de Python
+        }
+        q = get(p, q, 7)
+        sq = get(p, sq, 7)
+    }
+    out[0] = ivar
+    var elementwise: u64 = 1
+    if (body == NIL || when != NIL) {
+        elementwise = 0
+    }
+    var st: u64 = body
+    while (st != NIL && elementwise == 1) {
+        if (get(p, st, 0) != N_ASSIGN) {
+            elementwise = 0
+        } else {
+            var tg: u64 = get(p, st, 4)
+            if (get(p, tg, 0) != N_INDEX) {
+                elementwise = 0
+                if (get(p, tg, 0) == N_NAME) {
+                    q = el
+                    while (q != NIL) {
+                        if (get(p, q, 3) != 0 && same_text(p, get(p, q, 2), get(p, tg, 2))) {
+                            elementwise = 1    // &x = ... : l'élément a[i]
+                        }
+                        q = get(p, q, 7)
+                    }
+                }
+            }
+        }
+        st = get(p, st, 7)
+    }
+    if (elementwise == 1) {
+        return 1
+    }
+    if (extra_of(p, f) != NIL && extra_of(p, f) != NONE) {
+        return 0                               // des options sans un corps élément par élément : une erreur
+    }
+    if (when != NIL) {
+        var wk: u64 = get(p, when, 0)
+        if (wk != N_BINOP && wk != N_COND) {
+            return 0
+        }
+        var wo: slice<u8> = text_of(p, get(p, when, 2))
+        if (!(word_is(wo, "==") || word_is(wo, "!=") || word_is(wo, "<") || word_is(wo, ">") || word_is(wo, "<=") || word_is(wo, ">="))) {
+            return 0
+        }
+    }
+    return 2
+}
+
+// les liaisons remplacées par leurs éléments (corps et filtre), puis for ivar in 0..a.len
+fn fe_iter_apply(p: ptr<P>, f: u64, ivar: u64) {
+    var it: u64 = get(p, f, 3)
+    var seqs: u64 = get(p, it, 4)
+    var el: u64 = get(p, it, 5)
+    var src: slice<u8> = text_of(p, get(p, it, 2))
+    if (word_is(src, "enumerate")) {
+        el = get(p, el, 7)
+    }
+    var sq: u64 = seqs
+    while (el != NIL) {
+        rd_itsub(p, get(p, f, 6), get(p, el, 2), get(p, sq, 2), ivar)
+        if (get(p, it, 3) != NIL) {
+            rd_itsub(p, get(p, it, 3), get(p, el, 2), get(p, sq, 2), ivar)
+        }
+        el = get(p, el, 7)
+        sq = get(p, sq, 7)
+    }
+    var lm: u64 = mark(p)
+    put_ref(p, get(p, seqs, 2))
+    put_str(p, ".len")
+    var hi: u64 = node(p, N_NAME, 0, since(p, lm), 0, 0, 0, 0)
+    set(p, hi, 7, NIL)
+    var lo: u64 = imm_node(p, 0, 0)
+    set(p, lo, 7, NIL)
+    set(p, f, 2, ivar)
+    set(p, f, 4, lo)
+    set(p, f, 5, hi)
+}
+
+// 1 : chaque suite de l'itérateur est une slice des déclarations
+fn fe_iter_slices(p: ptr<P>, decls: u64, f: u64) -> bool {
+    var q: u64 = get(p, get(p, f, 3), 4)
+    while (q != NIL) {
+        var sk: u64 = sl_elem(p, rd_kind(p, decls, get(p, q, 2)))
+        if (sk == NONE) {
+            return 0
+        }
+        q = get(p, q, 7)
+    }
+    return 1
+}
+
 fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
     var out: u64 = NIL
     var k: u64 = head
@@ -5800,8 +6008,18 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
         var next: u64 = get(p, k, 7)
         var kd: u64 = get(p, k, 0)
         set(p, k, 7, NIL)
+        if (kd == N_FOREACH && (a64 & 2) == 0 && get(p, k, 3) != NIL && fe_iter_slices(p, decls[0], k)) {
+            var iv: [u64; 1]
+            if (fe_iter_check(p, k, &iv[0]) == 1) {
+                fe_iter_apply(p, k, iv[0])     // for x in a, élément par élément : for it.i in 0..a.len
+                set(p, k, 3, NONE)             // may_be_empty, le temps de fe_expand
+            }
+        }
         if (kd == N_FOREACH && (a64 & 2) == 0) {
             var fe: u64 = fe_expand(p, decls, k)
+            if (get(p, k, 3) == NONE) {
+                set(p, k, 3, NIL)              // pas déplié : un for i in 0..n, refusé plus loin
+            }
             if (fe != NONE) {
                 out = append(p, out, fe)
                 k = next
@@ -7795,6 +8013,37 @@ fn sl_search(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     return out
 }
 
+// iterators.unfold, la boucle scalaire : for x in a { e } (un corps qui n'affecte pas que des
+// éléments, ou un filtre) : var it.i: u64 ; for (it.i = 0; it.i < a.len; it.i += 1) { e[x := a[it.i]] }
+fn sl_foreach(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
+    var q: u64 = get(p, get(p, st, 3), 4)
+    while (q != NIL) {
+        if (sl_index(s, p, get(p, q, 2)) == NONE) {
+            return NIL
+        }
+        q = get(p, q, 7)
+    }
+    var iv: [u64; 1]
+    if (fe_iter_check(p, st, &iv[0]) != 2) {
+        return NIL
+    }
+    var line: u64 = get(p, st, 1)
+    var when: u64 = get(p, get(p, st, 3), 3)
+    fe_iter_apply(p, st, iv[0])
+    var ivar: u64 = iv[0]
+    var body: u64 = get(p, st, 6)
+    if (when != NIL) {
+        var wc: u64 = sl_n(p, N_COND, line, get(p, when, 2), 0, get(p, when, 4), get(p, when, 5), 0)
+        body = sl_n(p, N_IF, line, 0, 0, wc, body, NIL)
+    }
+    var init: u64 = sl_assign(p, line, ivar, sl_imm(p, 0, 0))
+    var c: u64 = sl_n(p, N_COND, line, word_ref(p, "<"), 0, sl_name(p, ivar), get(p, st, 5), 0)
+    var step: u64 = sl_n(p, N_ASSIGN, line, word_ref(p, "+"), 0, sl_name(p, ivar), sl_imm(p, 1, 0), 0)
+    var lp: u64 = sl_n(p, N_FOR, line, init, 0, c, step, body)
+    move_expects(p, st, lp)
+    return append(p, sl_decl(p, line, ivar, word_ref(p, "u64"), NIL), lp)
+}
+
 fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     var held: u64 = sl_held(s, p, l, st)
     if (held != NIL) {
@@ -7815,8 +8064,22 @@ fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
         if (kd == N_MODE) {
             mt = text_of(p, get(p, st, 2))
         }
+        if (kd == N_FOREACH) {
+            var fx: u64 = sl_foreach(s, p, l, st)
+            if (fx != NIL) {
+                var fout: u64 = NIL
+                var fk: u64 = fx
+                while (fk != NIL) {
+                    var fnx: u64 = get(p, fk, 7)
+                    set(p, fk, 7, NIL)
+                    fout = append(p, fout, sl_statement(s, p, l, fk))
+                    fk = fnx
+                }
+                return fout
+            }
+        }
         if (kd == N_FOREACH || word_is(mt, "BoundsMode")) {
-            s[0].bad = 16                       // bounds(...), un itérateur : pas encore
+            s[0].bad = 16                       // bounds(...), un autre itérateur : pas encore
         }
     }
     if (kd == N_RED && get(p, get(p, st, 6), 5) != NIL) {
