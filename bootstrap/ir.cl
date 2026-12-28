@@ -29802,6 +29802,10 @@ fn vs_c_only(p: ptr<P>, list: u64) -> bool {
         }
         var mt: slice<u8> = text_of(p, get(p, k, 2))
         var op: slice<u8> = text_of(p, get(p, k, 3))
+        if (word_is(mt, "scaling")) {          // sema._scaling : vérifié, pas dans l'IR (une erreur sinon)
+            k = get(p, k, 7)
+            continue
+        }
         if (!word_is(mt, "vs_c") || !word_is(op, "<=")) {
             return 0
         }
@@ -29828,8 +29832,7 @@ fn plain_attrs(p: ptr<P>, a: u64) -> bool {
     if (flags != 0) {                          // @hot : hot_vars
         return 0
     }
-    var more: u64 = get(p, a, 6)                // @align_loops, @same_as (same_as_all) : acceptés
-    return get(p, more, 5) == NIL
+    return 1                                   // @align_loops, @same_as (same_as_all), @data(t = scaling(...)) : acceptés
 }
 
 // sema.check_same_as : @same_as(ref), ref une fonction du programme aux mêmes paramètres (types, dans
