@@ -287,6 +287,8 @@ struct C {
     whole: u64              // 1 : l'adresse d'une struct entière (@copy a[i] = b[j]), sans champ ni taille
     coldb: u64              // @cold : les blocs froids, mis après le code de la fonction (IR)
     coldn: u64              // leurs (étiquette, étiquette de fin) : cold=[...]
+    ovbits: u64             // overflow(check) : la pile des modes, bit 0 le courant (ov_mode)
+    trapped: u64            // 1 : un saut vers le piège .Lf_overflow (fn.trap_used)
     wscale: u64             // usage : 64^(profondeur @cold) par occurrence hors de tout bloc froid
     ndg: u64                // les avertissements de la fonction : ligne, message (texte)
     dgl: [u64; 64]
@@ -6056,6 +6058,30 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
                 continue
             }
         }
+        if (kd == N_MODE) {
+            var rmt: slice<u8> = text_of(p, get(p, k, 3))
+            if (word_is(rmt, "end")) {
+                RD_OVBITS = RD_OVBITS >> 1
+            } else if (word_is(rmt, "check")) {
+                RD_OVBITS = (RD_OVBITS << 1) | 1
+            } else {
+                RD_OVBITS = RD_OVBITS << 1
+            }
+        }
+        if (kd == N_RED && (RD_OVBITS & 1) == 1) {
+            var crk: slice<u8> = text_of(p, get(p, get(p, k, 6), 4))
+            var ctk: u64 = rd_kind(p, decls[0], get(p, k, 2))
+            var cint: u64 = 1
+            if (ctk != NONE) {
+                var ctt: slice<u8> = text_of(p, ctk)
+                if (word_is(ctt, "f32") || word_is(ctt, "f64") || ptr_elem(p, ctk) != NONE || word_is(ctt, "ptr") || word_is(ctt, "bool")) {
+                    cint = 0
+                }
+            }
+            if (word_is(crk, "sum") && cint == 1) {
+                unsupported("une somme entière sous overflow(check) (comptime._checked_sum, pas encore)")
+            }
+        }
         if (kd == N_RED && (a64 & 2) == 0) {
             var red: u64 = rd_expand(p, decls, k, a64 & 1)
             if (red != NONE) {
@@ -6170,6 +6196,7 @@ fn reductions_all(p: ptr<P>, l: ptr<L>) {
             rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
             fp = get(p, fp, 7)
         }
+        RD_OVBITS = 0
         set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64))
     }
 }
@@ -6199,6 +6226,7 @@ fn vectorize_insts(p: ptr<P>, l: ptr<L>, late: u64) {
             rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
             fp = get(p, fp, 7)
         }
+        RD_OVBITS = 0
         set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64 | 2))
     }
 }
@@ -11707,7 +11735,7 @@ fn fd_calls(p: ptr<P>, e: u64, chain: u64) -> bool {
 fn wrap_mode(p: ptr<P>, k: u64) {
     var wt: slice<u8> = text_of(p, get(p, k, 2))
     var mt: slice<u8> = text_of(p, get(p, k, 3))
-    if (!word_is(wt, "OverflowMode") || (!word_is(mt, "wrap") && !word_is(mt, "end"))) {
+    if (!word_is(wt, "OverflowMode") || (!word_is(mt, "wrap") && !word_is(mt, "end") && !word_is(mt, "check"))) {
         unsupported("un mode overflow(check) ou bounds(...)")
     }
 }
@@ -13345,6 +13373,7 @@ struct H {
     kk: [u64; 1024]
     nk: u64
     ret: u64                // le type rendu par la fonction, ou NONE
+    ovbits: u64             // overflow(check) : la pile des modes (conditions modes, ov_mode)
 }
 
 // --- les types des expressions (conditions.Kinds) ----------------------------------------------
@@ -14196,7 +14225,7 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
     if (kd == N_BINOP) {
         var l: u64 = hoist_expr(p, h, get(p, e, 4), line, 0, want, pre)
         var r: u64 = hoist_expr(p, h, get(p, e, 5), line, 0, want, pre)
-        if (is_div(p, e) && top == 0 && float_bits(p, kind_of(p, h, e)) == 0) {   // une division dans une expression : seule, avant
+        if ((is_div(p, e) || hs_checked_mul(p, h, e)) && top == 0 && float_bits(p, kind_of(p, h, e)) == 0) {   // une division dans une expression : seule, avant
             var kind: u64 = kind_of(p, h, e)
             if (kind == NONE) {
                 kind = word_ref(p, "u64")
@@ -14446,6 +14475,19 @@ fn compared_side(p: ptr<P>, h: ptr<H>, side: u64, other: u64, left_of_two: u64, 
     return hoisted_name(p, h, side, held, NONE, line, pre)
 }
 
+// overflow(check) : un produit u64 de deux variables est un mul (rdx:rax), seul comme une division
+fn hs_checked_mul(p: ptr<P>, h: ptr<H>, e: u64) -> bool {
+    if ((h[0].ovbits & 1) == 0 || !op_is(p, e, "*") || is_kind(p, get(p, e, 4), N_IMM) || is_kind(p, get(p, e, 5), N_IMM)) {
+        return 0
+    }
+    var k: u64 = kind_of(p, h, e)
+    if (k == NONE) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, k)
+    return word_is(kt, "u64")
+}
+
 // un côté de comparaison : ses appels et divisions avant, côté par côté (split)
 fn split(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
     var kd: u64 = get(p, e, 0)
@@ -14610,6 +14652,16 @@ fn hoist_block(p: ptr<P>, h: ptr<H>, head: u64) -> u64 {
         var nxt: u64 = get(p, k, 7)
         set(p, k, 7, NIL)
         var kd: u64 = get(p, k, 0)
+        if (kd == N_MODE) {
+            var hmt: slice<u8> = text_of(p, get(p, k, 3))
+            if (word_is(hmt, "end")) {
+                h[0].ovbits = h[0].ovbits >> 1
+            } else if (word_is(hmt, "check")) {
+                h[0].ovbits = (h[0].ovbits << 1) | 1
+            } else {
+                h[0].ovbits = h[0].ovbits << 1
+            }
+        }
         var line: u64 = get(p, k, 1)
         var pre: u64 = NIL
         if (kd == N_ASSIGN) {
@@ -15010,6 +15062,9 @@ fn visit(c: ptr<C>, head: u64) {
         pos_put(c, k, at)
         grow(c, at)
         var kd: u64 = get(p, k, 0)
+        if (kd == N_MODE) {
+            ov_mode(c, k)
+        }
         var call: u64 = call_of(p, k)
         if (call != NIL && c[0].colddepth > 0 && c[0].m[0].a64 == 0) {   // live.cold_calls (x86-64)
             vec_push_or_exit(u64, &c[0].ccalls, &p[0].heap, at)
@@ -15039,6 +15094,10 @@ fn visit(c: ptr<C>, head: u64) {
         }
         if (div_of(p, k) != NIL && !(c[0].floats == 1 && f_target(c, k) && !glob_int_div(c, k))) {   // une division flottante : vdivsd
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)
+        } else if (c[0].m[0].a64 == 0 && ov_product(c, k) == 2) {
+            unsupported("overflow(check) : un produit rangé dans un élément ou une globale, peut-être u64 (ir.cl)")
+        } else if (c[0].m[0].a64 == 0 && ov_product(c, k) == 1) {
+            vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)   // overflow(check) : x = a * b sur des u64, mul
         } else if (bl_overflow(p, k) && op_is(p, get(p, k, 5), "mul_overflow")) {
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)   // mul_overflow : mul, rdx:rax (int_divisions)
         } else if (cas_of(p, k)) {             // lock cmpxchg : rax seul (taken_at), le bit 62
@@ -18566,12 +18625,28 @@ fn x_normalize(c: ptr<C>, ty: u64, t: u64, force: u64) {
     if (w == 32 && !x_signed(p, ty)) {
         var wrote: u64 = 0                     // la dernière instruction a écrit t sur 32 bits
         if (force == 0 && c[0].out != NIL) {
-            var last: u64 = c[0].out
-            while (get(p, last, 7) != NIL) {
-                last = get(p, last, 7)
+            var trap: u64 = NIL                // un saut vers le piège après l'opération : regardé au-delà
+            if (c[0].trapped == 1) {
+                trap = ov_label(c)
             }
-            var o: u64 = get(p, last, 4)
-            if (get(p, last, 0) == I_INSTR && o != NIL && get(p, o, 0) == O_REG && get(p, o, 2) == t && get(p, o, 3) == 32) {
+            var last: u64 = NIL
+            var it: u64 = c[0].out
+            while (it != NIL) {
+                var io: u64 = get(p, it, 4)
+                var jumps: u64 = 0
+                if (trap != NIL && get(p, it, 0) == I_INSTR && io != NIL && get(p, io, 0) == O_LABEL && same_text(p, get(p, io, 2), trap)) {
+                    jumps = 1
+                }
+                if (jumps == 0) {
+                    last = it
+                }
+                it = get(p, it, 7)
+            }
+            var o: u64 = NIL
+            if (last != NIL) {
+                o = get(p, last, 4)
+            }
+            if (last != NIL && get(p, last, 0) == I_INSTR && o != NIL && get(p, o, 0) == O_REG && get(p, o, 2) == t && get(p, o, 3) == 32) {
                 var mn: slice<u8> = text_of(p, get(p, last, 2))
                 if (!word_is(mn, "cmp") && !word_is(mn, "test") && !word_is(mn, "div") && !word_is(mn, "idiv") && !word_is(mn, "mul")) {
                     wrote = 1                  // isa.semantics(...).dest_written
@@ -19984,7 +20059,7 @@ fn x_turn(c: ptr<C>, e: u64, t: u64) -> bool {
     var p: ptr<P> = c[0].p
     var ty: u64 = c[0].xty
     var width: u64 = int_bits(p, ty)
-    if (x_signed(p, ty) || (width != 32 && width != 64) || !op_is(p, e, "|")) {
+    if (x_signed(p, ty) || (width != 32 && width != 64) || !op_is(p, e, "|") || x_checks(c, "-")) {
         return 0
     }
     var k: u64 = NIL
@@ -20065,6 +20140,7 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
             rhs = x
         } else if (is_kind(p, lhs, N_NAME) && reg_of(c, lhs) == t && precedence(op) >= 1 && !word_is(op, "<<") && !word_is(op, ">>") && !word_is(op, "*")) {
             int_apply(c, get(p, e, 2), t, rhs)   // x = x op (... x ...) : la droite à part, puis op sur x
+            x_trap_on(c, get(p, e, 2))
             return
         } else {
             var tmp: u64 = temp(c)
@@ -20074,7 +20150,11 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
             return
         }
     }
-    if (word_is(op, "*")) {
+    if (word_is(op, "*") && x_checks(c, op) && !sgn) {
+        x_checked_umul(c, lhs, rhs, t)
+        return
+    }
+    if (word_is(op, "*") && !x_checks(c, op)) {
         var k: u64 = log2_of(p, rhs)
         var other: u64 = lhs
         if (is_kind(p, lhs, N_IMM)) {
@@ -20145,6 +20225,7 @@ fn int_binop(c: ptr<C>, e: u64, t: u64) {
         return
     }
     int_apply(c, get(p, e, 2), t, rhs)
+    x_trap_on(c, get(p, e, 2))
 }
 
 // le suffixe de cmov/set d'une comparaison qui tient (SETCC), ou qui ne tient pas (KEEP)
@@ -23561,6 +23642,13 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
         x_struct_copy(c, target, value)
         return c[0].out
     }
+    var ovp: u64 = ov_product(c, st)
+    if (ovp == 2) {
+        unsupported("overflow(check) : un produit u64 rangé dans un élément ou une globale (ir.cl)")
+    }
+    if (ovp == 1) {
+        return x_checked_product(c, target, op, value)
+    }
     if (is_kind(p, target, N_INDEX)) {
         lower_store(c, target, op, value)
         return c[0].out
@@ -23615,6 +23703,7 @@ fn lower_assign_body(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u6
         }
         if (direct == 1) {
             emit2(c, m, mem, operand(c, rhs))
+            x_trap_on(c, op)
             return c[0].out
         }
         var tmp: u64 = temp(c)
@@ -24212,6 +24301,226 @@ fn held_low(c: ptr<C>, value: u64, width: u64) -> u64 {
 
 // q = a / b, r = a % b (exprs.Lowerer.divide) : par 2^k un décalage ou un and ; par une autre
 // constante une multiplication par un nombre magique ; sinon div, le dividende dans rdx:rax
+// --- overflow(check) (sema fn.overflow, exprs.trap_on_overflow, aarch64.checking) --------------
+// la pile des modes : bit 0 le mode courant (1 : check), un bit de plus par mode ouvert ; dans
+// visit (int_divisions : un produit u64 vérifié prend rdx:rax) puis dans l'abaissement
+fn ov_mode(c: ptr<C>, k: u64) {
+    var p: ptr<P> = c[0].p
+    var mt: slice<u8> = text_of(p, get(p, k, 3))
+    if (word_is(mt, "end")) {
+        c[0].ovbits = c[0].ovbits >> 1
+    } else if (word_is(mt, "check")) {
+        c[0].ovbits = (c[0].ovbits << 1) | 1
+    } else {
+        c[0].ovbits = c[0].ovbits << 1
+    }
+}
+
+// un entier qui déborde : ni un pointeur, ni un bool, ni un flottant
+fn ov_int(c: ptr<C>, ty: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (ty == NONE || int_bits(p, ty) == 0 || float_bits(p, ty) != 0 || ptr_elem(p, ty) != NONE) {
+        return 0
+    }
+    var tt: slice<u8> = text_of(p, ty)
+    return !word_is(tt, "bool") && !word_is(tt, "ptr")
+}
+
+// .Lf_overflow : le piège, après le code de la fonction
+fn ov_label(c: ptr<C>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: u64 = mark(p)
+    put_str(p, ".L")
+    put_ref(p, c[0].fname)
+    put_str(p, "_overflow")
+    return since(p, m)
+}
+
+// x = a * b, x *= b, var x: u64 = a * b vérifiés, sans constante (exprs._u64_product) :
+// 0 non, 1 une variable u64 (mul, rdx:rax), 2 ailleurs (un élément, une globale : refusé)
+fn ov_product(c: ptr<C>, k: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if ((c[0].ovbits & 1) == 0) {
+        return 0
+    }
+    var kd: u64 = get(p, k, 0)
+    var target: u64 = NIL
+    var value: u64 = NIL
+    var o: slice<u8> = ""
+    var name: u64 = NIL
+    if (kd == N_VARDECL) {
+        value = get(p, k, 4)
+        name = get(p, k, 2)
+    } else if (kd == N_ASSIGN) {
+        target = get(p, k, 4)
+        value = get(p, k, 5)
+        o = text_of(p, get(p, k, 2))
+        if (is_kind(p, target, N_NAME)) {
+            name = get(p, target, 2)
+        }
+    } else {
+        return 0
+    }
+    if (value == NIL) {
+        return 0
+    }
+    var pa: u64 = NIL
+    var pb: u64 = NIL
+    if (word_is(o, "*")) {
+        pa = target
+        pb = value
+    } else if (o.len == 0 && is_kind(p, value, N_BINOP) && op_is(p, value, "*")) {
+        pa = get(p, value, 4)
+        pb = get(p, value, 5)
+    }
+    if (pa == NIL || is_kind(p, pa, N_IMM) || is_kind(p, pb, N_IMM)) {
+        return 0
+    }
+    if (name == NIL && is_kind(p, target, N_INDEX)) {   // p[i] = a * b : _written_kind, l'élément
+        var bv: u64 = vindex(c, get(p, target, 2))
+        if (bv == NONE || c[0].vglob[bv] != NONE) {
+            return 2                           // une globale, un tableau local : pas décidé ici
+        }
+        var el: u64 = ptr_elem(p, c[0].vkind[bv])
+        if (el == NONE) {
+            return 2
+        }
+        var elt: slice<u8> = text_of(p, el)
+        if (word_is(elt, "u64")) {
+            return 2
+        }
+        if (int_bits(p, el) != 0 || float_bits(p, el) != 0) {
+            return 0
+        }
+        return 2                               // une struct : le type du champ
+    }
+    if (name == NIL) {
+        return 2
+    }
+    var v: u64 = vindex(c, name)
+    if (v == NONE || c[0].vglob[v] != NONE) {
+        return 2
+    }
+    var vt: slice<u8> = text_of(p, c[0].vkind[v])
+    if (word_is(vt, "u64")) {
+        return 1
+    }
+    return 0
+}
+
+// une opération + - * entière vérifiée ici (exprs.checks)
+fn x_checks(c: ptr<C>, op: slice<u8>) -> bool {
+    if ((c[0].ovbits & 1) == 0) {
+        return 0
+    }
+    if (!word_is(op, "+") && !word_is(op, "-") && !word_is(op, "*")) {
+        return 0
+    }
+    return ov_int(c, c[0].xty)
+}
+
+// jo / jc / ja / jne <débordement> (exprs.jump_to_trap)
+fn x_trap_jump(c: ptr<C>, jcc: slice<u8>) {
+    var p: ptr<P> = c[0].p
+    var lab: u64 = ov_label(c)
+    var m: u64 = mark(p)
+    put_str(p, jcc)
+    put_str(p, " <débordement>")
+    var tx: u64 = since(p, m)
+    var mn: u64 = word_ref(p, jcc)
+    var ops: u64 = node(p, O_LABEL, 0, lab, 0, 0, 0, 0)
+    c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, mn, tx, ops, c[0].origin, P_NONE))
+    c[0].trapped = 1
+}
+
+// après un + - * entier vérifié : jo (signé), jc (non signé) vers le piège (trap_on_overflow)
+fn x_trap_on(c: ptr<C>, op: u64) {
+    var o: slice<u8> = text_of(c[0].p, op)
+    if (!x_checks(c, o)) {
+        return
+    }
+    if (int_bits(c[0].p, c[0].xty) < 32) {
+        unsupported("overflow(check) sur un entier de 8 ou 16 bits (une erreur pour exprs)")
+    }
+    if (x_signed(c[0].p, c[0].xty)) {
+        x_trap_jump(c, "jo")
+    } else {
+        x_trap_jump(c, "jc")
+    }
+}
+
+// un produit non signé vérifié (checked_unsigned_mul) : imul ne laisse pas de flag pour lui. Par
+// une constante c, la borne testée avant (cmp t, max / c ; ja) ; u32 par u32, le produit exact
+// sur 64 bits, dont la moitié haute doit être nulle. u64 par u64 : mul (lower_assign_body).
+fn x_checked_umul(c: ptr<C>, lhs: u64, rhs: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var a: u64 = lhs
+    var b: u64 = rhs
+    if (is_kind(p, a, N_IMM)) {
+        a = rhs
+        b = lhs
+    }
+    var bits: u64 = int_bits(p, c[0].xty)
+    if (bits < 32) {
+        unsupported("overflow(check) sur un entier de 8 ou 16 bits (une erreur pour exprs)")
+    }
+    var mask: u64 = 0xFFFFFFFFFFFFFFFF
+    if (bits < 64) {
+        mask = (1 << bits) - 1
+    }
+    gen_int(c, a, t)
+    if (is_kind(p, b, N_IMM)) {
+        var cv: u64 = get(p, b, 2) & mask
+        if (cv > 1) {
+            var bound: u64 = mask / cv
+            if (bound < (1 << 31) || (bits == 32 && bound < (1 << 32))) {
+                emit2(c, "cmp", reg_op(p, t, 64), imm_op(p, bound, 0))
+            } else {
+                var tmp: u64 = temp(c)
+                emit2(c, "mov", reg_op(p, tmp, 64), imm_op(p, bound, 0))
+                emit2(c, "cmp", reg_op(p, t, 64), reg_op(p, tmp, 64))
+                release(c, tmp)
+            }
+            x_trap_jump(c, "ja")
+        }
+        int_apply(c, word_ref(p, "*"), t, b)
+        return
+    }
+    if (bits == 64) {
+        unsupported("overflow(check) : un produit u64 de deux variables dans une expression (une erreur pour exprs)")
+    }
+    var w: u64 = c[0].w32                      // u32 : gardé étendu de zéros, le produit 64 bits est exact
+    c[0].w32 = 0
+    int_apply(c, word_ref(p, "*"), t, b)
+    var tmp2: u64 = temp(c)
+    emit2(c, "mov", reg_op(p, tmp2, 64), reg_op(p, t, 64))
+    emit2(c, "shr", reg_op(p, tmp2, 64), imm_op(p, 32, 0))
+    release(c, tmp2)
+    c[0].w32 = w
+    x_trap_jump(c, "jne")
+}
+
+// x = a * b vérifié, u64 : mul (rdx:rax), puis jc (exprs.u64_product, unsigned_mul_overflow)
+fn x_checked_product(c: ptr<C>, target: u64, op: u64, value: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var o: slice<u8> = text_of(p, op)
+    var a: u64 = target
+    var b: u64 = value
+    if (o.len == 0) {
+        a = get(p, value, 4)
+        b = get(p, value, 5)
+    }
+    if (!is_kind(p, a, N_NAME) || !is_kind(p, b, N_NAME)) {
+        unsupported("overflow(check) : un produit u64 vérifié d'autre chose que deux variables (ir.cl)")
+    }
+    c[0].xty = c[0].vkind[var_of(c, target)]
+    x_check(c, a, c[0].xty)
+    x_check(c, b, c[0].xty)
+    x_umul_overflow(c, target, unspill(c, a), unspill(c, b))
+    x_trap_jump(c, "jc")
+    return c[0].out
+}
+
 // --- r, o = add_overflow(a, b) : x86 (exprs.Lowerer.overflow) ----------------------------------
 // l'opération comme r = a + b la ferait (add, sub, imul ; * non signé : mul, rdx:rax), puis le
 // flag qu'elle laisse : seto (signé), setc (non signé). 8 et 16 bits : calculé sur 64 bits, le
@@ -25646,7 +25955,8 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
     } else if (kd == N_LOOP) {
         got = lower_loop(c, k)
     } else if (kd == N_MODE) {
-        got = NIL                              // overflow(wrap) { } : le mode par défaut, aucune instruction
+        ov_mode(c, k)                          // overflow(check) { }, @overflow(check) : aucune instruction
+        got = NIL
     } else {
         got = lower_break(c, k)
     }
@@ -27493,6 +27803,10 @@ fn through(p: ptr<P>, from: u64, d: u64, s: u64) -> u64 {
             return NIL
         }
         if (atomic_marked(p, k)) {             // folds._plain : ni atomic ni consume
+            return NIL
+        }
+        var tsem: u64 = bf_sem(text_of(p, get(p, k, 2)))
+        if (tsem != NONE && (tsem & 0x80) != 0) {   // isa.CONTROL : jo <débordement> aussi
             return NIL
         }
         var rd: u64 = reads_of(p, k)
@@ -29544,6 +29858,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
     return out
 }
 
+global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
 global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
 global SF_LINE: u64 = 0
@@ -30090,6 +30405,8 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     c[0].nsl = 0
     c[0].coldb = NIL                           // une nouvelle tentative : ses blocs froids à elle
     c[0].coldn = NIL
+    c[0].ovbits = 0
+    c[0].trapped = 0
     var ir: u64 = lower_block(c, body)
     if (!ends(p, body)) {
         if (c[0].has_ret == 1) {
@@ -30108,6 +30425,10 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     }
     if (c[0].coldb != NIL) {                   // @cold : après le code de la fonction
         ir = append(p, ir, c[0].coldb)
+    }
+    if (c[0].trapped == 1) {                   // un piège par fonction, après son code : ud2 (SIGILL)
+        ir = append(p, ir, ir_label(c, ov_label(c)))
+        ir = append(p, ir, node(p, I_INSTR, get(p, f, 1), word_ref(p, "ud2"), word_ref(p, "ud2"), NIL, word_ref(p, "débordement : arrêt du programme (SIGILL)"), P_NONE))
     }
     if (c[0].uses_ymm == 1) {                  // @copy d'une struct de 32 octets ou plus (sema._with_vzeroupper)
         ir = with_vzeroupper(c, ir)
@@ -30613,6 +30934,8 @@ fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
     c[0].nsl = 0
     c[0].coldb = NIL                           // une nouvelle tentative : ses blocs froids à elle
     c[0].coldn = NIL
+    c[0].ovbits = 0
+    c[0].trapped = 0
     var ir: u64 = lower_block(c, body)
     var last: u64 = last_of(p, body)
     var ended: u64 = 0
@@ -30639,6 +30962,10 @@ fn raw_attempt(c: ptr<C>, body: u64) -> u64 {
     }
     if (c[0].coldb != NIL) {                   // @cold : après le code de la fonction
         ir = append(p, ir, c[0].coldb)
+    }
+    if (c[0].trapped == 1) {                   // un piège par fonction, après son code : ud2 (SIGILL)
+        ir = append(p, ir, ir_label(c, ov_label(c)))
+        ir = append(p, ir, node(p, I_INSTR, get(p, f, 1), word_ref(p, "ud2"), word_ref(p, "ud2"), NIL, word_ref(p, "débordement : arrêt du programme (SIGILL)"), P_NONE))
     }
     if (c[0].uses_ymm == 1) {
         ir = with_vzeroupper(c, ir)
@@ -31260,7 +31587,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             touch1(c, 0, v, 1)
         }
     }
+    c[0].ovbits = 0
     visit(c, body)
+    c[0].ovbits = 0
     var cl: slice<u64> = vec_slice(u64, &c[0].calls)
     c[0].calling = 0
     c[0].aligned = 0
@@ -31628,6 +31957,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     hs.n = 0
     hs.m = m
     hs.nk = 0
+    hs.ovbits = 0
     hs.ret = get(p, f, 3)
     var pk: u64 = get(p, f, 4)
     while (pk != NIL) {
@@ -37483,6 +37813,63 @@ fn a_rotation(c: ptr<C>, lhs: u64, rhs: u64, width: u64, count: ptr<u64>) -> u64
     return x
 }
 
+// un + - * entier vérifié ici (aarch64.checking) : les refus de x86
+fn a_checking(c: ptr<C>, o: slice<u8>, t: u64) -> bool {
+    if ((c[0].ovbits & 1) == 0) {
+        return 0
+    }
+    if (!word_is(o, "+") && !word_is(o, "-") && !word_is(o, "*")) {
+        return 0
+    }
+    if (!ov_int(c, t)) {
+        return 0
+    }
+    if (a_bits(c, t) < 32) {
+        unsupported("overflow(check) sur un entier de 8 ou 16 bits (une erreur pour aarch64)")
+    }
+    return 1
+}
+
+// b.cc vers le piège de la fonction (brk, après son épilogue)
+fn a_trap(c: ptr<C>, cc: slice<u8>) {
+    var p: ptr<P> = c[0].p
+    var lab: u64 = ov_label(c)
+    var m: u64 = mark(p)
+    put_str(p, "b.")
+    put_str(p, cc)
+    var mn: slice<u8> = text_of(p, since(p, m))
+    a_emit(c, mn, a_lab(c, lab))
+    c[0].trapped = 1
+}
+
+// cbnz x16, .Lf_overflow : un test et un saut, sans flags (trap_if_nonzero ; l'étiquette d'abord)
+fn a_trap_nonzero(c: ptr<C>, r: u64) {
+    var p: ptr<P> = c[0].p
+    var lab: u64 = ov_label(c)
+    var lop: u64 = a_lab(c, lab)
+    var rop: u64 = a_reg(c, r)
+    var m: u64 = mark(p)
+    put_str(p, "cbnz ")
+    a_put_operand(p, rop)
+    put_str(p, ", ")
+    put_ref(p, lab)
+    var tx: u64 = since(p, m)
+    set(p, lop, 7, rop)
+    c[0].out = append(p, c[0].out, node(p, I_INSTR, c[0].line, word_ref(p, "cbnz"), tx, lop, c[0].origin, P_NONE))
+    c[0].trapped = 1
+}
+
+// _TRAP_CC : vs (signé), hs (une retenue), lo (un emprunt)
+fn a_trap_cc(o: slice<u8>, sgn: bool) -> slice<u8> {
+    if (sgn) {
+        return "vs"
+    }
+    if (word_is(o, "+")) {
+        return "hs"
+    }
+    return "lo"
+}
+
 fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var o: slice<u8> = text_of(p, op)
@@ -37492,7 +37879,12 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
     if ((word_is(o, "<<") || word_is(o, ">>")) && width < 64) {
         narrow = 1
     }
-    if (word_is(o, "*")) {                     // x * 2^k : lsl
+    var checked: bool = a_checking(c, o, t)
+    var cview: u64 = narrow                    // vérifié : les flags de la largeur du type
+    if (checked && width == 32) {
+        cview = 1
+    }
+    if (word_is(o, "*") && !checked) {         // x * 2^k : lsl
         var k: u64 = log2_of(p, rhs)
         if (k > 0 && k < width) {
             return a_binop(c, word_ref(p, "<<"), lhs, imm_node(p, k, 0), t, dest)
@@ -37609,7 +38001,15 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
         if (word_is(o, ">>") && sgn) {
             mn = "asr"
         }
-        a_emit3(c, mn, a_view(p, out4, narrow), a_view(p, sa & 0xFFFF, narrow), a_imm(c, amount))
+        if (checked && word_is(o, "+")) {
+            mn = "adds"
+        } else if (checked) {
+            mn = "subs"
+        }
+        a_emit3(c, mn, a_view(p, out4, cview), a_view(p, sa & 0xFFFF, cview), a_imm(c, amount))
+        if (checked) {
+            a_trap(c, a_trap_cc(o, sgn))
+        }
         if (narrow == 1) {
             a_normalize(c, out4, t)
         }
@@ -37667,6 +38067,33 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
             hmn = "smulh"
         }
         a_emit3(c, hmn, a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+    } else if (checked && !word_is(o, "*")) {
+        var cmn: slice<u8> = "subs"
+        if (word_is(o, "+")) {
+            cmn = "adds"
+        }
+        a_emit3(c, cmn, a_view(p, out5, cview), a_view(p, ra, cview), a_view(p, rb, cview))
+        a_trap(c, a_trap_cc(o, sgn))
+    } else if (checked && !sgn) {              // pas de flag : la moitié haute doit être nulle
+        if (width == 64) {
+            a_emit3(c, "umulh", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
+            a_emit3(c, "mul", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+        } else {                               // u32, gardé étendu de zéros : le produit 64 bits est exact
+            a_emit3(c, "mul", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+            a_emit3(c, "lsr", a_reg(c, A_X16), a_reg(c, out5), a_imm(c, 32))
+        }
+        a_trap_nonzero(c, A_X16)
+    } else if (checked && width == 64) {       // la moitié haute doit être le signe de la basse
+        a_emit3(c, "smulh", a_reg(c, A_X16), a_reg(c, ra), a_reg(c, rb))
+        a_emit3(c, "mul", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+        a_emit3(c, "asr", a_reg(c, A_X17), a_reg(c, out5), a_imm(c, 63))
+        a_emit2(c, "cmp", a_reg(c, A_X16), a_reg(c, A_X17))
+        a_trap(c, "ne")
+    } else if (checked) {                      // i32, gardé étendu de son signe : le produit 64 bits est exact
+        a_emit3(c, "mul", a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
+        a_emit2(c, "sxtw", a_reg(c, A_X16), reg_op(p, out5, 32))
+        a_emit2(c, "cmp", a_reg(c, out5), a_reg(c, A_X16))
+        a_trap(c, "ne")
     } else {
         var mn2: slice<u8> = a_mnemonic(c, op)
         a_emit3(c, mn2, a_reg(c, out5), a_reg(c, ra), a_reg(c, rb))
@@ -39677,6 +40104,9 @@ fn a_statement(c: ptr<C>, st: u64) {
     } else {
         c[0].origin = a_stmt_text(p, st)
     }
+    if (kd == N_MODE) {
+        ov_mode(c, st)                         // overflow(check) { } (aarch64 modes)
+    }
     if (kd == N_VARDECL && arr_index(c, get(p, st, 2)) != NONE) {
         if (get(p, st, 4) != NIL) {
             unsupported("un tableau local avec une valeur")
@@ -41201,6 +41631,8 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     }
     c[0].coldb = NIL
     c[0].coldn = NIL
+    c[0].ovbits = 0
+    c[0].trapped = 0
     a_block(c, get(p, f, 5))
     a_place(c, label_ret(c))
     c[0].line = get(p, f, 1)
@@ -41220,6 +41652,12 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         c[0].out = a_tail_epilogues(c, c[0].out, frame)
     }
     c[0].out = bool_flags(c, c[0].out, 1)
+    if (c[0].trapped == 1) {                   // le piège : brk (SIGTRAP)
+        c[0].line = get(p, f, 1)
+        c[0].origin = word_ref(p, "")
+        a_place(c, ov_label(c))
+        a_emit(c, "brk", a_imm(c, 1))
+    }
 }
 
 // return tail g(x) sur aarch64 (aarch64.tail_call) : les refus de lower_tail
