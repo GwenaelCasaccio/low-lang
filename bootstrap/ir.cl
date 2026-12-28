@@ -3122,6 +3122,219 @@ fn cfor_all(p: ptr<P>, l: ptr<L>) {
     p[0].clets = saved
 }
 
+// --- comptime.reduction : s = sum(i in lo..hi) e, une somme entière, un accumulateur ---
+//
+// Dépliée comme Python (comptime._block, _generated) : overflow(wrap), var i = lo, s = 0, i.last =
+// hi - 1, puis if (hi >= lo + 1) { do { s += e ; i += 1 } while (i <= i.last) }, la boucle de rôle
+// « sum, principale » à 1 élément par tour. Les autres formes (des voies vecteur, un flottant,
+// unroll, tail, threads, un itérateur, count, max, min) restent refusées. decls : les paramètres
+// et les variables déclarées jusque-là (N_PAIR nom, type), la dernière d'abord.
+
+fn rd_kind(p: ptr<P>, decls: u64, name: u64) -> u64 {
+    var k: u64 = decls
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), name)) {
+            return get(p, k, 3)
+        }
+        k = get(p, k, 7)
+    }
+    return NONE
+}
+
+// un élément a[i] d'un tableau d'entiers (comptime._int_element), son type ; NONE sinon
+fn rd_element(p: ptr<P>, decls: u64, e: u64) -> u64 {
+    if (get(p, e, 0) != N_INDEX || get(p, e, 3) != NONE) {
+        return NONE
+    }
+    var el: u64 = ptr_elem(p, rd_kind(p, decls, get(p, e, 2)))
+    if (el == NONE || !th_integer(p, el)) {
+        return NONE
+    }
+    return el
+}
+
+// comptime._lane_reads : des éléments de 64 bits (w = 64) ou 32 bits joints par + - & | ^ (* sur 32)
+fn rd_lanes(p: ptr<P>, decls: u64, e: u64, w: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_INDEX) {
+        var el: u64 = rd_element(p, decls, e)
+        if (el == NONE) {
+            return 0
+        }
+        var et: slice<u8> = text_of(p, el)
+        if (w == 64) {
+            return word_is(et, "u64") || word_is(et, "i64")
+        }
+        return word_is(et, "u32") || word_is(et, "i32")
+    }
+    if (kd != N_BINOP) {
+        return 0
+    }
+    var op: slice<u8> = text_of(p, get(p, e, 2))
+    if (!(word_is(op, "+") || word_is(op, "-") || word_is(op, "&") || word_is(op, "|") || word_is(op, "^") || (word_is(op, "*") && w == 32))) {
+        return 0
+    }
+    return rd_lanes(p, decls, get(p, e, 4), w) && rd_lanes(p, decls, get(p, e, 5), w)
+}
+
+fn rd_decl(p: ptr<P>, decls: ptr<u64>, name: u64, kind: u64) {
+    var d: u64 = node(p, N_PAIR, 0, name, kind, 0, 0, 0)
+    set(p, d, 7, decls[0])
+    decls[0] = d
+}
+
+// la réduction r dépliée (une chaîne) ; NONE si elle ne l'est pas ici : laissée, refusée par la
+// descente si la fonction est atteinte (la std en a d'autres formes)
+fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64) -> u64 {
+    var ln: u64 = get(p, r, 1)
+    var target: u64 = get(p, r, 2)
+    var var_name: u64 = get(p, r, 3)
+    var more: u64 = get(p, r, 6)
+    var rk: slice<u8> = text_of(p, get(p, more, 4))
+    var vt: slice<u8> = text_of(p, var_name)
+    if (!word_is(rk, "sum") || get(p, more, 5) != NIL || vt.len == 0) {
+        return NONE                            // une réduction autre qu'une somme sur lo..hi (count, max, min, un itérateur)
+    }
+    var op: u64 = get(p, more, 2)
+    while (op != NIL) {
+        var on: slice<u8> = text_of(p, get(p, op, 2))
+        var ov: u64 = get(p, op, 3)
+        if (!word_is(on, "unroll") || get(p, ov, 0) != N_IMM || get(p, ov, 2) != 1) {
+            return NONE                            // une réduction avec unroll, tail ou threads (des accumulateurs, parallel)
+        }
+        op = get(p, op, 7)
+    }
+    var tk: u64 = rd_kind(p, decls[0], target)
+    if (tk == NONE || !th_integer(p, tk)) {
+        return NONE                            // une réduction dans autre chose qu'un entier déclaré avant (des voies flottantes)
+    }
+    if (rd_kind(p, decls[0], var_name) != NONE) {
+        return NONE                            // une réduction dont l'indice est déjà une variable (une erreur pour comptime)
+    }
+    var body: u64 = get(p, more, 3)
+    var tt: slice<u8> = text_of(p, tk)
+    var wide: u64 = 0
+    if (word_is(tt, "u64") || word_is(tt, "i64")) {
+        wide = 64
+    } else if (word_is(tt, "u32") || word_is(tt, "i32")) {
+        wide = 32
+    }
+    var inner: u64 = body
+    if (get(p, inner, 0) == N_CONVERT) {        // u64(a[i]) : _unwidened
+        inner = get(p, inner, 4)
+    }
+    if (wide != 0 && (rd_lanes(p, decls[0], body, wide) || rd_element(p, decls[0], inner) != NONE)) {
+        return NONE                            // une réduction en voies vecteur (comptime._int_lanes)
+    }
+    var lo: u64 = fold_consts(p, get(p, r, 4))
+    var hi: u64 = get(p, r, 5)
+    if (get(p, lo, 0) != N_IMM || get(p, lo, 3) != 0 || get(p, hi, 0) != N_NAME || get(p, fold_consts(p, hi), 0) != N_NAME) {
+        return NONE                            // une réduction dont le début n'est pas une constante ou la fin pas une variable (une erreur pour comptime)
+    }
+    var u64k: u64 = word_ref(p, "u64")
+    var ow: u64 = word_ref(p, "OverflowMode")
+    var out: u64 = node(p, N_MODE, ln, ow, word_ref(p, "wrap"), 0, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, var_name, u64k, lo, 0, 0))
+    out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, node(p, N_NAME, 0, target, 0, 0, 0, 0), imm(p, 0), 0))
+    var lm: u64 = mark(p)
+    put_ref(p, var_name)
+    put_str(p, ".last")
+    var last: u64 = since(p, lm)
+    var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, node(p, N_NAME, 0, get(p, hi, 2), 0, 0, 0, 0), imm(p, 1), 0)
+    out = append(p, out, node(p, N_VARDECL, ln, last, u64k, minus, 0, 0))
+    var add: u64 = node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, node(p, N_NAME, 0, target, 0, 0, 0, 0), body, 0)
+    var step: u64 = node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, node(p, N_NAME, 0, var_name, 0, 0, 0, 0), imm(p, 1), 0)
+    set(p, add, 7, step)
+    var lc: u64 = cond(p, node(p, N_NAME, 0, var_name, 0, 0, 0, 0), "<=", node(p, N_NAME, 0, last, 0, 0, 0, 0), ln)
+    var loop: u64 = node(p, N_LOOP, ln, word_ref(p, "sum, principale"), 1 << 8, lc, add, 0)
+    var start: u64 = get(p, lo, 2) + 1
+    var gc: u64 = cond(p, node(p, N_NAME, 0, get(p, hi, 2), 0, 0, 0, 0), ">=", imm(p, start), ln)
+    out = append(p, out, node(p, N_IF, ln, 0, 0, gc, loop, NIL))
+    out = append(p, out, node(p, N_MODE, ln, ow, word_ref(p, "end"), 0, 0, 0))
+    rd_decl(p, decls, var_name, u64k)
+    rd_decl(p, decls, last, u64k)
+    return out
+}
+
+fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var next: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        set(p, k, 7, NIL)
+        if (kd == N_RED) {
+            var red: u64 = rd_expand(p, decls, k)
+            if (red != NONE) {
+                out = append(p, out, red)
+                k = next
+                continue
+            }
+        }
+        if (kd == N_VARDECL) {
+            rd_decl(p, decls, get(p, k, 2), get(p, k, 3))
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                set(p, k, fd, rd_list(p, decls, get(p, k, fd)))
+            }
+        }
+        out = append(p, out, k)
+        k = next
+    }
+    return out
+}
+
+fn rd_any(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_RED) {
+            return 1
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && rd_any(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn reductions_all(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(&l[0].fns, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1 || generic_fn(p, f) || !rd_any(p, get(p, f, 5), 1)) {
+            continue
+        }
+        var decls: u64 = NIL
+        var fp: u64 = get(p, f, 4)
+        while (fp != NIL) {
+            rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
+            fp = get(p, fp, 7)
+        }
+        set(p, f, 5, rd_list(p, &decls, get(p, f, 5)))
+    }
+}
+
 // comptime.decide : avant toute autre passe (parser.expand_module) ; sur l.fns, tous les modules
 fn comptime_all(p: ptr<P>, l: ptr<L>) {
     var fs: slice<u64> = vec_slice(u64, &l[0].fns)
@@ -17544,7 +17757,7 @@ fn lower_loop(c: ptr<C>, st: u64) -> u64 {
         var back: u64 = node(p, O_LABEL, 0, label, 0, 0, 0, 0)
         body = append(p, body, node(p, I_INSTR, at, word_ref(p, "jmp"), word_ref(p, "jmp <début de boucle>"), back, NONE, P_NONE))
         check_expects(p, st)
-        var forever: u64 = node(p, I_LOOP, get(p, st, 1), label, loop_role(p, st), body, loop_expects(p, st), 0)
+        var forever: u64 = node(p, I_LOOP, get(p, st, 1), label, loop_role(p, st), body, loop_expects(p, st), loop_elements(p, st))
         if (c[0].lend[d] == 1) {
             set(p, forever, 7, ir_label(c, label_ref(c, "end", k)))
         }
@@ -17569,7 +17782,7 @@ fn lower_loop(c: ptr<C>, st: u64) -> u64 {
         }
     }
     check_expects(p, st)
-    var out: u64 = node(p, I_LOOP, get(p, st, 1), label, loop_role(p, st), body, loop_expects(p, st), 0)
+    var out: u64 = node(p, I_LOOP, get(p, st, 1), label, loop_role(p, st), body, loop_expects(p, st), loop_elements(p, st))
     if (c[0].lend[d] == 1 || get(p, cond, 0) == N_BOOLOP) {
         set(p, out, 7, ir_label(c, end_label))
     }
@@ -19110,6 +19323,14 @@ fn atomic_value_store(c: ptr<C>, mn: slice<u8>, mem: u64, value: u64) {
 }
 
 // le rôle d'une boucle engendrée (lock(m[i]) { } : "prise du verrou"...), 0 sinon ; IrLoop.role
+// une boucle faite par comptime (sum) : ses éléments par tour (IrLoop elements), 0 sinon
+fn loop_elements(p: ptr<P>, st: u64) -> u64 {
+    if (get(p, st, 0) != N_LOOP) {
+        return 0
+    }
+    return get(p, st, 3) >> 8
+}
+
 fn loop_role(p: ptr<P>, st: u64) -> u64 {
     if (get(p, st, 0) != N_LOOP) {
         return 0
@@ -22804,6 +23025,10 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
         if (get(p, n, 3) != 0 && get(p, n, 3) != NIL) {   // role : une boucle d'un verrou
             write_byte(w, ' ')
             quoted_ref(p, w, get(p, n, 3))
+        }
+        if (get(p, n, 6) != 0) {               // elements : une boucle de sum
+            write_byte(w, ' ')
+            write_u64(w, get(p, n, 6))
         }
         write_byte(w, ')')
         return
@@ -34701,7 +34926,7 @@ fn a_loop(c: ptr<C>, st: u64) {
         line = c[0].line
     }
     check_expects(p, st)
-    c[0].out = append(p, c[0].out, node(p, I_LOOP, line, top, loop_role(p, st), inner, loop_expects(p, st), 0))
+    c[0].out = append(p, c[0].out, node(p, I_LOOP, line, top, loop_role(p, st), inner, loop_expects(p, st), loop_elements(p, st)))
     a_place(c, end)
 }
 
@@ -40352,6 +40577,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.tk = main_tk
     cfor_all(&p, &ld)                          // comptime for : le corps recopié, avant toute autre passe
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
+    reductions_all(&p, &ld)                   // comptime.reduction : s = sum(i in lo..hi) e
     generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
