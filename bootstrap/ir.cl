@@ -35949,11 +35949,8 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     }
     // les interfaces et les impls d'un import : leurs méthodes renommées Type__f (generics._impls,
     // gen_methods) ; celles du fichier : refusées
-    if (p[0].impls.len + p[0].interfaces.len != 0) {   // generics._impls les vérifie, atteintes ou non :
-        if (l[0].ns == 0 || !from_lib(p, l, path)) {   // celles de la bibliothèque le sont (ses tests)
-            unsupported("des interfaces hors de la bibliothèque (std)")
-        }
-    }
+    // generics._impls les vérifie, atteintes ou non : une impl fausse est une erreur pour Python,
+    // hors de la comparaison ; celles du fichier sont prises comme celles de la bibliothèque
     select_variants(p, l)
     var ens: slice<u64> = vec_slice(u64, &p[0].enums)
     for (var j: u64 = 0; j < ens.len; j += 1) {    // modules._merge : ceux des imports après
