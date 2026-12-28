@@ -6191,16 +6191,20 @@ fn reductions_all(p: ptr<P>, l: ptr<L>) {
         if (twice == 1 || generic_fn(p, f) || !rd_any(p, get(p, f, 5), 1)) {
             continue
         }
-        rd_consts(p, get(p, f, 5), get(p, f, 5))
-        var decls: u64 = NIL
-        var fp: u64 = get(p, f, 4)
-        while (fp != NIL) {
-            rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
-            fp = get(p, fp, 7)
-        }
-        RD_OVBITS = 0
-        set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64))
+        rd_one(p, l, f)
     }
+}
+
+fn rd_one(p: ptr<P>, l: ptr<L>, f: u64) {
+    rd_consts(p, get(p, f, 5), get(p, f, 5))
+    var decls: u64 = NIL
+    var fp: u64 = get(p, f, 4)
+    while (fp != NIL) {
+        rd_decl(p, &decls, get(p, fp, 2), get(p, fp, 3))
+        fp = get(p, fp, 7)
+    }
+    RD_OVBITS = 0
+    set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64))
 }
 
 // les @vectorize while des instances (compare__u8 de std.mem) : dépliés avec les types concrets ;
@@ -10906,7 +10910,7 @@ fn pl_run(p: ptr<P>, t: ptr<u64>, var_name: u64, body: u64, ln: u64) -> u64 {
 }
 
 // parallel._Rewriter.parallel : la fonction __parL_f, puis ce qui remplace la boucle chez f
-fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64) -> u64 {
+fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u64 {
     var ln: u64 = get(p, st, 1)
     var opts: u64 = get(p, st, 4)
     var loop: u64 = get(p, st, 5)
@@ -10986,16 +10990,13 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64) -> u64 {
     } else {
         unsupported("parallel for sur des tranches (zip, enumerate : pas encore)")
     }
-    var qs: PL
+    var qs: PL                                 // les noms du corps ; les var de f, lues avant toute récriture
     var q: ptr<PL> = &qs
     q[0].nn = 0
-    q[0].nd = 0
-    var pr: u64 = get(p, f, 4)
-    while (pr != NIL) {
-        pl_declare(p, q, get(p, pr, 2), get(p, pr, 3))
-        pr = get(p, pr, 7)
+    q[0].nd = dq[0].nd
+    for (var dk: u64 = 0; dk < 2 * dq[0].nd; dk += 1) {
+        q[0].decl[dk] = dq[0].decl[dk]
     }
-    pl_declared(p, q, get(p, f, 5), 1)
     var inner: PL
     inner.nn = 0
     inner.nd = 0
@@ -11208,14 +11209,14 @@ fn pl_has_bounds(p: ptr<P>, head: u64) -> bool {
 }
 
 // comptime.map_nodes(body, s.Parallel, one) : chaque parallel for, dans tous les blocs
-fn pl_block(p: ptr<P>, l: ptr<L>, f: u64, at: u64, head: u64) -> u64 {
+fn pl_block(p: ptr<P>, l: ptr<L>, f: u64, at: u64, head: u64, dq: ptr<PL>) -> u64 {
     var out: u64 = NIL
     var k: u64 = head
     while (k != NIL) {
         var nxt: u64 = get(p, k, 7)
         set(p, k, 7, NIL)
         if (get(p, k, 0) == N_PARALLEL) {
-            k = pl_parallel(p, l, f, at, k)
+            k = pl_parallel(p, l, f, at, k, dq)
         } else {
             var rr: u64 = gen_roles(get(p, k, 0))
             if (rr == NONE) {
@@ -11223,7 +11224,7 @@ fn pl_block(p: ptr<P>, l: ptr<L>, f: u64, at: u64, head: u64) -> u64 {
             }
             for (var fd: u64 = 2; fd < 7; fd += 1) {
                 if (((rr >> (fd + 8)) & 1) != 0 && get(p, k, fd) != NIL && get(p, k, fd) != NONE) {
-                    set(p, k, fd, pl_block(p, l, f, at, get(p, k, fd)))
+                    set(p, k, fd, pl_block(p, l, f, at, get(p, k, fd), dq))
                 }
             }
         }
@@ -11244,8 +11245,31 @@ fn parallel_all(p: ptr<P>, l: ptr<L>) {
                 twice = 1
             }
         }
+        var par: u64 = 0
         if (twice == 0 && th_has(p, get(p, fj, 5), N_PARALLEL)) {
-            set(p, fj, 5, pl_block(p, l, fj, j, get(p, fj, 5)))
+            par = 1
+        }
+        var red: u64 = 0
+        if (twice == 0 && rl_any(p, get(p, fj, 5))) {
+            red = 1
+        }
+        if (par == 0 && red == 0) {
+            continue
+        }
+        var dq: PL                             // parallel : declared, lu sur le corps d'origine de f
+        dq.nn = 0
+        dq.nd = 0
+        var pr: u64 = get(p, fj, 4)
+        while (pr != NIL) {
+            pl_declare(p, &dq, get(p, pr, 2), get(p, pr, 3))
+            pr = get(p, pr, 7)
+        }
+        pl_declared(p, &dq, get(p, fj, 5), 1)
+        if (par == 1) {
+            set(p, fj, 5, pl_block(p, l, fj, j, get(p, fj, 5), &dq))
+        }
+        if (red == 1) {                        // puis les réductions threads = T
+            set(p, fj, 5, rl_block_all(p, l, fj, j, get(p, fj, 5), &dq))
         }
     }
     var fs1: slice<u64> = vec_slice(u64, &l[0].fns)
@@ -11254,6 +11278,343 @@ fn parallel_all(p: ptr<P>, l: ptr<L>) {
             l[0].f1[i] = fs1.len
         }
     }
+}
+
+// "redL_" + x
+fn rl_n(p: ptr<P>, ln: u64, x: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "red")
+    put_number(p, ln)
+    put_byte(p, '_')
+    put_str(p, x)
+    return since(p, m)
+}
+
+fn rl_ref(p: ptr<P>, ln: u64, x: slice<u8>) -> u64 {
+    return pl_name(p, rl_n(p, ln, x))
+}
+
+fn rl_bin(p: ptr<P>, ln: u64, x: slice<u8>, op: slice<u8>, a: u64, b: u64) -> u64 {
+    return pl_bin(p, rl_n(p, ln, x), op, a, b, ln)
+}
+
+fn rl_decl(p: ptr<P>, ln: u64, x: slice<u8>, init: u64) -> u64 {
+    return pl_decl(p, rl_n(p, ln, x), "u64", init, ln)
+}
+
+fn rl_op(p: ptr<P>, op: slice<u8>, a: u64, b: u64) -> u64 {
+    return node(p, N_BINOP, 0, word_ref(p, op), 0, a, b, 0)
+}
+
+// _min(tag_x, tag_len)
+fn rl_min(p: ptr<P>, ln: u64, x: slice<u8>) -> u64 {
+    return pl_min(p, rl_n(p, ln, x), rl_n(p, ln, "len"), ln)
+}
+
+// _Reducer.reduce.block : le bloc a..b du thread t (lo, hi, n déjà lus)
+fn rl_range(p: ptr<P>, ln: u64, tv: u64) -> u64 {
+    var out: u64 = rl_decl(p, ln, "len", rl_op(p, "-", rl_ref(p, ln, "hi"), rl_ref(p, ln, "lo")))
+    out = append(p, out, rl_decl(p, ln, "per", rl_op(p, "+", rl_ref(p, ln, "len"), rl_ref(p, ln, "n"))))
+    out = append(p, out, rl_bin(p, ln, "per", "-", rl_ref(p, ln, "per"), imm(p, 1)))
+    out = append(p, out, rl_bin(p, ln, "per", "/", rl_ref(p, ln, "per"), rl_ref(p, ln, "n")))
+    out = append(p, out, rl_decl(p, ln, "s", rl_op(p, "*", tv, rl_ref(p, ln, "per"))))
+    out = append(p, out, rl_min(p, ln, "s"))
+    out = append(p, out, rl_decl(p, ln, "e", rl_op(p, "+", rl_ref(p, ln, "s"), rl_ref(p, ln, "per"))))
+    out = append(p, out, rl_min(p, ln, "e"))
+    out = append(p, out, rl_decl(p, ln, "a", rl_op(p, "+", rl_ref(p, ln, "lo"), rl_ref(p, ln, "s"))))
+    return append(p, out, rl_decl(p, ln, "b", rl_op(p, "+", rl_ref(p, ln, "lo"), rl_ref(p, ln, "e"))))
+}
+
+fn rl_zero(p: ptr<P>, kind: u64) -> u64 {
+    if (float_bits(p, kind) != 0) {
+        return node(p, N_FLOAT, 0, word_ref(p, "0.0"), 0, 0, 0, 0)
+    }
+    return imm(p, 0)
+}
+
+// tag_parts[i]
+fn rl_part(p: ptr<P>, ln: u64, i: u64) -> u64 {
+    return node(p, N_INDEX, 0, rl_n(p, ln, "parts"), NONE, i, 0, 0)
+}
+
+// _combine : x = x + y (sum, count), le plus grand (max) ou le plus petit (min)
+fn rl_combine(p: ptr<P>, ln: u64, rk: slice<u8>) -> u64 {
+    var x: u64 = rl_n(p, ln, "x")
+    if (word_is(rk, "sum") || word_is(rk, "count")) {
+        return pl_bin(p, x, "+", pl_name(p, x), rl_ref(p, ln, "y"), ln)
+    }
+    var op: slice<u8> = "<"
+    if (word_is(rk, "max")) {
+        op = ">"
+    }
+    var c: u64 = cond(p, rl_ref(p, ln, "y"), op, pl_name(p, x), ln)
+    return node(p, N_IF, ln, NIL, 0, c, pl_set(p, x, rl_ref(p, ln, "y"), ln), NIL)
+}
+
+// parallel._Reducer.reduce : s = sum(i in lo..hi, threads = T) e -> T blocs, un arbre par paires
+fn pl_reduce(p: ptr<P>, l: ptr<L>, f: u64, at: u64, red: u64, dq: ptr<PL>) -> u64 {
+    var ln: u64 = get(p, red, 1)
+    var more: u64 = get(p, red, 6)
+    var opts: u64 = get(p, more, 2)
+    var tv: u64 = pl_opt(p, opts, "threads")
+    if (!is_kind(p, tv, N_IMM) || get(p, tv, 2) < 2 || get(p, tv, 2) > 64) {
+        unsupported("threads = ... d'une réduction : un nombre de 2 à 64 (une erreur pour parallel)")
+    }
+    var threads: u64 = get(p, tv, 2)
+    if (get(p, more, 5) != NIL) {
+        unsupported("une réduction sur un itérateur, threads = T (une erreur pour parallel)")
+    }
+    var rk: slice<u8> = text_of(p, get(p, more, 4))
+    if (!word_is(rk, "sum") && !word_is(rk, "count") && !word_is(rk, "max") && !word_is(rk, "min")) {
+        unsupported("une réduction d'une autre sorte, threads = T (pas encore)")
+    }
+    var qs: PL                                 // les noms du corps ; les var de f, lues avant toute récriture
+    var q: ptr<PL> = &qs
+    q[0].nn = 0
+    q[0].nd = dq[0].nd
+    for (var dk: u64 = 0; dk < 2 * dq[0].nd; dk += 1) {
+        q[0].decl[dk] = dq[0].decl[dk]
+    }
+    var target: u64 = get(p, red, 2)
+    var kind: u64 = pl_kind(p, q, target)
+    if (kind == NONE || (!th_integer(p, kind) && float_bits(p, kind) == 0)) {
+        unsupported("la cible d'une réduction, threads = T, ni entier ni flottant (une erreur pour parallel)")
+    }
+    var esz: u64 = es_bytes(p, kind)
+    var stride: u64 = 64 / esz
+    var ivar: u64 = get(p, red, 3)
+    var body: u64 = get(p, more, 3)
+    pl_names(p, q, body, 0)
+    var caps: [u64; 64]
+    var nc: u64 = 0
+    for (var k: u64 = 0; k < q[0].nn; k += 1) {
+        var nm: u64 = q[0].names[k]
+        if (same_text(p, nm, ivar) || pl_kind(p, q, nm) == NONE) {
+            continue
+        }
+        if (nc == 64) {
+            unsupported("une réduction, threads = T : plus de 64 variables prises (pas encore)")
+        }
+        var j: u64 = nc
+        while (j > 0 && pl_less(p, nm, caps[j - 1])) {
+            caps[j] = caps[j - 1]
+            j -= 1
+        }
+        caps[j] = nm
+        nc += 1
+    }
+    for (var k: u64 = 0; k < nc; k += 1) {
+        var ck: u64 = pl_kind(p, q, caps[k])
+        if (!th_integer(p, ck) && !kt_starts(p, ck, "ptr<")) {
+            unsupported("une réduction, threads = T : une variable prise ni entier ni pointeur (bool : pas encore)")
+        }
+    }
+    var mk: u64 = mark(p)
+    put_str(p, "ptr<")
+    put_ref(p, kind)
+    put_byte(p, '>')
+    var pk: u64 = since(p, mk)
+    var args: u64 = rl_n(p, ln, "args")
+    var tid: u64 = rl_n(p, ln, "t")
+    var mn: u64 = mark(p)
+    put_str(p, "__red")
+    put_number(p, ln)
+    put_byte(p, '_')
+    put_ref(p, get(p, f, 2))
+    var fname: u64 = since(p, mn)
+    // la fonction du thread
+    var head: u64 = rl_decl(p, ln, "lo", pl_w(p, args, 0))
+    head = append(p, head, rl_decl(p, ln, "hi", pl_w(p, args, 1)))
+    head = append(p, head, rl_decl(p, ln, "n", pl_w(p, args, 2)))
+    var pconv: u64 = node(p, N_CONVERT, 0, pk, 0, pl_w(p, args, 3), 0, 0)
+    head = append(p, head, node(p, N_VARDECL, ln, rl_n(p, ln, "parts"), pk, pconv, 0, 0))
+    var rebased: u64 = NIL
+    for (var k: u64 = 0; k < nc; k += 1) {
+        var ck: u64 = pl_kind(p, q, caps[k])
+        var word: u64 = pl_w(p, args, 4 + k)
+        if (kt_starts(p, ck, "ptr<")) {        // depuis le premier élément du bloc : la boucle va de 0 à b - a
+            var wn: u64 = th_name(p, "_w", k, "")
+            var mw: u64 = mark(p)
+            put_str(p, "red")
+            put_number(p, ln)
+            put_ref(p, wn)
+            var wname: u64 = since(p, mw)
+            head = append(p, head, node(p, N_VARDECL, ln, wname, ck, node(p, N_CONVERT, 0, ck, 0, word, 0, 0), 0, 0))
+            var first_el: u64 = node(p, N_INDEX, 0, wname, NONE, rl_ref(p, ln, "a"), 0, 0)
+            rebased = append(p, rebased, node(p, N_VARDECL, ln, caps[k], ck, node(p, N_REF, 0, 0, 0, first_el, 0, 0), 0, 0))
+        } else {
+            var ckt: slice<u8> = text_of(p, ck)
+            if (!word_is(ckt, "u64")) {
+                word = node(p, N_CONVERT, 0, ck, 0, word, 0, 0)
+            }
+            head = append(p, head, node(p, N_VARDECL, ln, caps[k], ck, word, 0, 0))
+        }
+    }
+    var acc: u64 = rl_n(p, ln, "acc")
+    var lo0: u64 = get(p, red, 4)              // l'appelant garde lo, hi ; la réduction du thread : 0..cnt
+    var hi0: u64 = get(p, red, 5)
+    var kept: u64 = NIL
+    var o: u64 = opts
+    while (o != NIL) {
+        var on: slice<u8> = text_of(p, get(p, o, 2))
+        if (!word_is(on, "threads")) {
+            kept = append(p, kept, node(p, N_PAIR, 0, get(p, o, 2), get(p, o, 3), 0, 0, 0))
+        }
+        o = get(p, o, 7)
+    }
+    set(p, more, 2, kept)
+    set(p, red, 2, acc)
+    set(p, red, 4, imm(p, 0))
+    set(p, red, 5, rl_ref(p, ln, "cnt"))
+    set(p, red, 7, NIL)
+    var work: u64 = append(p, rl_range(p, ln, pl_name(p, tid)), rebased)
+    work = append(p, work, rl_decl(p, ln, "cnt", rl_op(p, "-", rl_ref(p, ln, "b"), rl_ref(p, ln, "a"))))
+    work = append(p, work, node(p, N_VARDECL, ln, acc, kind, rl_zero(p, kind), 0, 0))
+    work = append(p, work, rl_decl(p, ln, "slot", rl_op(p, "*", pl_name(p, tid), imm(p, stride))))
+    var st: u64 = node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rl_part(p, ln, rl_ref(p, ln, "slot")), pl_name(p, acc), 0)
+    var some: u64 = cond(p, rl_ref(p, ln, "a"), "<", rl_ref(p, ln, "b"), ln)
+    work = append(p, work, node(p, N_IF, ln, NIL, 0, some, append(p, red, st), NIL))
+    var tp: u64 = node(p, N_PARAM, ln, tid, word_ref(p, "u64"), 0, 0, 0)
+    set(p, tp, 7, node(p, N_PARAM, ln, args, word_ref(p, "ptr<u64>"), 0, 0, 0))
+    var attrs: u64 = node(p, N_FATTR, 0, NIL, NIL, NIL, 0, node(p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
+    var w: u64 = node(p, N_FUNCTION, ln, fname, NONE, tp, append(p, head, work), attrs)
+    vec_push_or_exit(u64, &l[0].fns, &p[0].heap, w)
+    vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, vget(&l[0].fmod, at))
+    rd_one(p, l, w)                            // comptime.reduction, plus tard chez Python : la réduction du bloc
+    // chez l'appelant
+    var mw2: u64 = mark(p)
+    put_str(p, "[u64; ")
+    put_number(p, 4 + nc)
+    put_byte(p, ']')
+    var wk: u64 = since(p, mw2)
+    var mc: u64 = mark(p)
+    put_str(p, "[u64; ")
+    put_number(p, (threads + 1) * 8)
+    put_byte(p, ']')
+    var ck2: u64 = since(p, mc)
+    var cells: u64 = rl_n(p, ln, "cells")
+    var out: u64 = node(p, N_VARDECL, ln, args, wk, NIL, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, cells, ck2, NIL, 0, 0))
+    out = append(p, out, pl_store(p, args, 0, pl_conv(p, "u64", lo0), ln))
+    out = append(p, out, pl_store(p, args, 1, pl_conv(p, "u64", hi0), ln))
+    out = append(p, out, pl_store(p, args, 2, imm(p, threads), ln))
+    var c0: u64 = node(p, N_REF, 0, 0, 0, pl_w(p, cells, 0), 0, 0)
+    out = append(p, out, rl_decl(p, ln, "base", pl_conv(p, "u64", c0)))
+    out = append(p, out, rl_bin(p, ln, "base", "+", rl_ref(p, ln, "base"), imm(p, 63)))
+    out = append(p, out, rl_bin(p, ln, "base", ">>", rl_ref(p, ln, "base"), imm(p, 6)))
+    out = append(p, out, rl_bin(p, ln, "base", "<<", rl_ref(p, ln, "base"), imm(p, 6)))
+    out = append(p, out, pl_store(p, args, 3, rl_ref(p, ln, "base"), ln))
+    for (var k: u64 = 0; k < nc; k += 1) {
+        out = append(p, out, pl_store(p, args, 4 + k, pl_conv(p, "u64", pl_name(p, caps[k])), ln))
+    }
+    var kn: u64 = rl_n(p, ln, "k")
+    var sargs: u64 = pl_name(p, kn)
+    set(p, sargs, 7, node(p, N_REF, 0, 0, 0, pl_w(p, args, 0), 0, 0))
+    var scall: u64 = node(p, N_FNCALL, 0, fname, 0, sargs, 0, 0)
+    var sopts: u64 = node(p, N_PAIR, 0, word_ref(p, "stack"), imm(p, 65536), 0, 0, 0)
+    var spn: u64 = node(p, N_SPAWN, ln, 0, 0, scall, sopts, 0)
+    var zeroed: u64 = rl_decl(p, ln, "z", rl_op(p, "*", pl_name(p, kn), imm(p, 8)))
+    var zc: u64 = node(p, N_INDEX, 0, cells, NONE, rl_ref(p, ln, "z"), 0, 0)
+    zeroed = append(p, zeroed, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, zc, imm(p, 0), 0))
+    zeroed = append(p, zeroed, spn)
+    var each: u64 = pl_for(p, kn, imm(p, 0), imm(p, threads), zeroed, ln)
+    out = append(p, out, node(p, N_SCOPE, ln, 0, 0, each, ln, 0))
+    out = append(p, out, rl_decl(p, ln, "lo", clone(p, lo0)))
+    out = append(p, out, rl_decl(p, ln, "hi", clone(p, hi0)))
+    out = append(p, out, rl_decl(p, ln, "n", imm(p, threads)))
+    out = append(p, out, rl_range(p, ln, imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "m", imm(p, 0)))
+    var mb: u64 = rl_bin(p, ln, "m", "+", rl_ref(p, ln, "len"), rl_ref(p, ln, "per"))
+    mb = append(p, mb, rl_bin(p, ln, "m", "-", rl_ref(p, ln, "m"), imm(p, 1)))
+    mb = append(p, mb, rl_bin(p, ln, "m", "/", rl_ref(p, ln, "m"), rl_ref(p, ln, "per")))
+    var nz: u64 = cond(p, rl_ref(p, ln, "per"), "!=", imm(p, 0), ln)
+    out = append(p, out, node(p, N_IF, ln, NIL, 0, nz, mb, NIL))
+    var pconv2: u64 = node(p, N_CONVERT, 0, pk, 0, pl_w(p, args, 3), 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, rl_n(p, ln, "parts"), pk, pconv2, 0, 0))
+    out = append(p, out, rl_decl(p, ln, "step", imm(p, 1)))
+    out = append(p, out, rl_decl(p, ln, "i", imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "j", imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "p", imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "q", imm(p, 0)))
+    out = append(p, out, rl_decl(p, ln, "twice", imm(p, 0)))
+    out = append(p, out, node(p, N_VARDECL, ln, rl_n(p, ln, "x"), kind, rl_zero(p, kind), 0, 0))
+    out = append(p, out, node(p, N_VARDECL, ln, rl_n(p, ln, "y"), kind, rl_zero(p, kind), 0, 0))
+    var inner: u64 = rl_bin(p, ln, "p", "*", rl_ref(p, ln, "i"), imm(p, stride))
+    inner = append(p, inner, rl_bin(p, ln, "q", "*", rl_ref(p, ln, "j"), imm(p, stride)))
+    inner = append(p, inner, pl_set(p, rl_n(p, ln, "x"), rl_part(p, ln, rl_ref(p, ln, "p")), ln))
+    inner = append(p, inner, pl_set(p, rl_n(p, ln, "y"), rl_part(p, ln, rl_ref(p, ln, "q")), ln))
+    inner = append(p, inner, rl_combine(p, ln, rk))
+    inner = append(p, inner, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rl_part(p, ln, rl_ref(p, ln, "p")), rl_ref(p, ln, "x"), 0))
+    inner = append(p, inner, rl_bin(p, ln, "i", "+", rl_ref(p, ln, "i"), rl_ref(p, ln, "twice")))
+    inner = append(p, inner, rl_bin(p, ln, "j", "+", rl_ref(p, ln, "i"), rl_ref(p, ln, "step")))
+    var outer: u64 = pl_set(p, rl_n(p, ln, "i"), imm(p, 0), ln)
+    outer = append(p, outer, rl_bin(p, ln, "twice", "*", rl_ref(p, ln, "step"), imm(p, 2)))
+    outer = append(p, outer, rl_bin(p, ln, "j", "+", rl_ref(p, ln, "i"), rl_ref(p, ln, "step")))
+    var cj: u64 = cond(p, rl_ref(p, ln, "j"), "<", rl_ref(p, ln, "m"), ln)
+    outer = append(p, outer, node(p, N_WHILE, ln, 0, 0, cj, inner, 0))
+    outer = append(p, outer, rl_bin(p, ln, "step", "*", rl_ref(p, ln, "step"), imm(p, 2)))
+    var cs: u64 = cond(p, rl_ref(p, ln, "step"), "<", rl_ref(p, ln, "m"), ln)
+    out = append(p, out, node(p, N_WHILE, ln, 0, 0, cs, outer, 0))
+    out = append(p, out, pl_set(p, target, rl_zero(p, kind), ln))
+    var cm: u64 = cond(p, rl_ref(p, ln, "m"), "!=", imm(p, 0), ln)
+    out = append(p, out, node(p, N_IF, ln, NIL, 0, cm, pl_set(p, target, rl_part(p, ln, imm(p, 0)), ln), NIL))
+    var yes: u64 = cond(p, imm(p, 1), "==", imm(p, 1), ln)
+    return node(p, N_IF, ln, NIL, 4, yes, out, NIL)
+}
+
+// une réduction avec threads = T
+fn rl_threaded(p: ptr<P>, k: u64) -> bool {
+    if (get(p, k, 0) != N_RED) {
+        return 0
+    }
+    var more: u64 = get(p, k, 6)
+    return more != NIL && pl_opt(p, get(p, more, 2), "threads") != NONE
+}
+
+// comptime.map_nodes(body, s.Reduction, reduce) : après les parallel for, comme Python
+fn rl_block_all(p: ptr<P>, l: ptr<L>, f: u64, at: u64, head: u64, dq: ptr<PL>) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (rl_threaded(p, k)) {
+            k = pl_reduce(p, l, f, at, k, dq)
+        } else {
+            var rr: u64 = gen_roles(get(p, k, 0))
+            if (rr == NONE) {
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0 && get(p, k, fd) != NIL && get(p, k, fd) != NONE) {
+                    set(p, k, fd, rl_block_all(p, l, f, at, get(p, k, fd), dq))
+                }
+            }
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
+}
+
+fn rl_any(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        if (rl_threaded(p, k)) {
+            return 1
+        }
+        var rr: u64 = gen_roles(get(p, k, 0))
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && rl_any(p, get(p, k, fd))) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
 }
 
 fn threads_all(p: ptr<P>, l: ptr<L>) {
