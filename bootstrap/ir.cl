@@ -697,9 +697,9 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
         c[0].floats = 1                        // un f32, un f64 : un registre xmm
     } else if (fb != 0) {
         fb = fb                                // aarch64 : un f32, un f64 dans un registre v (s, d)
-    } else if (c[0].m[0].a64 == 1 && param == 0 && a64_is_vec(p, kind)) {
+    } else if (c[0].m[0].a64 == 1 && a64_is_vec(p, kind)) {
         fb = 128                               // u8x16, i32x4 : un registre v entier (lu, écrit seulement)
-    } else if (vb != 0 && c[0].m[0].a64 == 0 && param == 0) {
+    } else if (vb != 0 && c[0].m[0].a64 == 0) {   // un paramètre vecteur : son xmm / ymm (System V)
         c[0].floats = 1                        // f32x8, f32x4 : un registre ymm, xmm (lu, écrit seulement)
         fb = vb
         if (vb == 256) {
@@ -18886,20 +18886,34 @@ fn lower_ivec(c: ptr<C>, st: u64, target: u64, value: u64, tv: u64) {
     if (vn != NONE && !same_text(p, c[0].vkind[vn], kind)) {
         unsupported("un vecteur entier d'un autre type (une erreur pour check)")
     }
-    if (is_kind(p, target, N_NAME) && is_kind(p, value, N_INDEX) && get(p, value, 3) == NONE) {
-        if (int_bits(p, index_elem(c, value)) != ib) {
+    var vview: bool = 0                        // une vue repliée (views.fold) : u64@&G[8]
+    if (is_view(p, value) || is_gview(p, value)) {
+        vview = 1
+    }
+    var tview: bool = 0
+    if (is_view(p, target) || is_gview(p, target)) {
+        tview = 1
+    }
+    if (is_kind(p, target, N_NAME) && is_kind(p, value, N_INDEX) && (vview || get(p, value, 3) == NONE)) {
+        if (!vview && int_bits(p, index_elem(c, value)) != ib) {
             unsupported("un vecteur entier lu dans un tableau d'un autre type (une erreur pour check)")
         }
         var src: u64 = f_indexed(c, value)
         emit2(c, f_mov_mem(c), reg_op(p, reg_of(c, target), fw(c)), f_operand(c, src))
         return
     }
-    if (is_kind(p, target, N_INDEX) && get(p, target, 3) == NONE && vn != NONE && c[0].vreg[vn] != NONE) {
-        if (int_bits(p, index_elem(c, target)) != ib) {
+    if (is_kind(p, target, N_INDEX) && (tview || get(p, target, 3) == NONE) && vn != NONE && c[0].vreg[vn] != NONE) {
+        if (!tview && int_bits(p, index_elem(c, target)) != ib) {
             unsupported("un vecteur entier écrit dans un tableau d'un autre type (une erreur pour check)")
         }
         var dst: u64 = f_indexed(c, target)
         emit2(c, f_mov_mem(c), f_operand(c, dst), reg_op(p, reg_of(c, value), fw(c)))
+        return
+    }
+    if (is_kind(p, target, N_NAME) && vn != NONE && c[0].vreg[vn] != NONE) {   // une copie : vmovaps
+        if (c[0].vreg[vn] != c[0].vreg[tv]) {
+            f_mov(c, c[0].vreg[tv], c[0].vreg[vn])
+        }
         return
     }
     if (is_kind(p, target, N_NAME) && is_kind(p, value, N_BUILTIN) && op_is(p, value, "splat")) {
@@ -18939,7 +18953,7 @@ fn lower_ivec(c: ptr<C>, st: u64, target: u64, value: u64, tv: u64) {
         emit2(c, bc, reg_op(p, t, fw(c)), reg_op(p, t, 128))
         return
     }
-    unsupported("un vecteur entier d'une autre forme (calcul : pas encore)")
+    refuse_in(c, "un vecteur entier d'une autre forme (calcul : pas encore)", c[0].vname[tv])
 }
 
 fn lower_vec(c: ptr<C>, st: u64) -> u64 {
@@ -21386,6 +21400,9 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
             unsupported("un appel avec trop d'arguments")
         }
         var place: u64 = NONE                  // exprs.arg_locations : entiers et flottants à part
+        if (v_var(c, a) != NONE || (kernel == 0 && np + ns < m[0].nparams[g] && vec_bits(p, param_kind(p, m, get(p, call, 2), np + ns)) != 0)) {
+            unsupported("un vecteur en argument (pas encore)")
+        }
         if (kernel == 0 && vari == 0) {
             place = arg_place(p, m, g, np + ns)
         } else if (vari == 1) {                // _variadic_params : après ..., le type de l'argument lui-même
@@ -27891,10 +27908,15 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
             write_byte(w, ' ')
             if (pass == 0 && c[0].valias[v] != 0) {   // p: rdi : le registre nommé
                 quoted_reg(w, c[0].vreg[v], (c[0].valias[v] >> 8) & 0xFFF)
+            } else if (pass == 0 && c[0].vflt[v] == 256) {
+                quoted_reg(w, c[0].vreg[v], 256)   // un vecteur de 256 bits : ymm
             } else if (pass == 0) {
                 var rn: slice<u8> = reg64(c[0].vreg[v])
                 quoted_str(w, rn)
             } else {
+                if (c[0].vflt[v] >= 128) {
+                    unsupported("un paramètre vecteur en mémoire (pas encore)")
+                }
                 if (c[0].vflt[v] == 32) {
                     write_str(w, "\"dword [rsp")
                 } else {
@@ -36117,7 +36139,7 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var mn: slice<u8> = text_of(p, get(p, st, 2))
     var fm: bool = word_is(mn, "fmov")         // fmov x <- d, ou retour (les 64 bits bas d'un vecteur)
-    if (word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr")) {
+    if (word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge")) {
         a_raw_vec(c, st)
         return
     }
@@ -37242,6 +37264,13 @@ fn a_attempt(c: ptr<C>, spare: u64) {
             continue
         }
         var src: u64 = c[0].aarr[v]
+        if (c[0].vflt[v] >= 128) {             // un vecteur : mov v31.16b, v0.16b
+            if (c[0].vreg[v] == NONE) {
+                unsupported("aarch64 : un paramètre vecteur en mémoire (pas encore)")
+            }
+            a_emit2(c, "mov", reg_op(p, c[0].vreg[v], AV_16B), reg_op(p, src, AV_16B))
+            continue
+        }
         if (c[0].vflt[v] != 0) {               // v0 -> son registre (fmov d31, d0), ou sa case
             var fv: u64 = c[0].vflt[v] + 1
             if (c[0].vreg[v] != NONE) {
