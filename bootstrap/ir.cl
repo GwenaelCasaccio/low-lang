@@ -2109,6 +2109,9 @@ fn bl_inside(p: ptr<P>, k: u64) -> bool {
     }
     var s: slice<u8> = text_of(p, k)
     for (var j: u64 = 0; j + 4 <= s.len; j += 1) {
+        if (s[j] == 'f' && s[j + 1] == 'n' && s[j + 2] == '(' && (j == 0 || (j == 4 && s[0] == 'p' && s[1] == 't' && s[2] == 'r' && s[3] == '<'))) {
+            return 0                           // fn(u64) -> bool, ptr<fn(u64) -> bool> : des adresses de fonctions
+        }
         if (s[j] == 'b' && s[j + 1] == 'o' && s[j + 2] == 'o' && s[j + 3] == 'l') {
             return 1
         }
@@ -2164,6 +2167,17 @@ fn bl_value(p: ptr<P>, l: ptr<L>, names: u64, e: u64) -> bool {
         var g: u64 = bl_fn(p, l, get(p, e, 2))
         if (g != NIL && bl_kind(p, get(p, g, 3))) {
             bl_args(p, l, names, e)
+            return 1
+        }
+        if (g == NIL && in_names(p, l[0].bfn, get(p, e, 2))) {
+            bl_args(p, l, names, e)            // f(x), f: fn(u64) -> bool : un appel par l'adresse
+            return 1
+        }
+    }
+    if (e != NIL && get(p, e, 0) == N_BINOP && op_is(p, e, "select") && is_kind(p, get(p, e, 5), N_BINOP)) {
+        var arms: u64 = get(p, e, 5)           // select(r == 0, 1, 0) : un cmov entier, 0 ou 1
+        if (bl_unit(p, get(p, arms, 4)) && bl_unit(p, get(p, arms, 5))) {
+            bl_none(p, l, names, get(p, e, 4))
             return 1
         }
     }
@@ -2458,14 +2472,50 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
         bl_block(p, l, names, ret, get(p, st, 4))
         return
     }
-    if (kd == N_BREAK || kd == N_CONTINUE || kd == N_MODE || kd == N_OPTMODE) {
-        return
+    if (kd == N_BREAK || kd == N_CONTINUE || kd == N_MODE || kd == N_OPTMODE || kd == N_CLET) {
+        return                                 // comptime k = 8 : un nombre, pas un bool
     }
     unsupported("une instruction d'une autre forme dans une fonction qui a des bool")
 }
 
 // les bool de la fonction (variables, dans tous ses blocs) ajoutés à names (chaînés par le champ 4,
 // comme in_names) ; *any : un type qui contient bool, ou un bloc que bl_stmt ne connaît pas
+// fn(...) -> bool : l'adresse d'une fonction qui rend un bool
+fn bl_fn_kind(p: ptr<P>, k: u64) -> bool {
+    if (k == NONE || k == NIL) {
+        return 0
+    }
+    var s: slice<u8> = text_of(p, k)           // écrit fn(u64)->bool (parse_kind)
+    if (s.len < 10 || s[0] != 'f' || s[1] != 'n' || s[2] != '(') {
+        return 0
+    }
+    var e: u64 = s.len
+    return s[e - 6] == '-' && s[e - 5] == '>' && s[e - 4] == 'b' && s[e - 3] == 'o' && s[e - 2] == 'o' && s[e - 1] == 'l'
+}
+
+// les variables fn(...) -> bool déclarées dans head (et ses blocs)
+fn bl_fn_names(p: ptr<P>, head: u64, names: u64) -> u64 {
+    var out: u64 = names
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && bl_fn_kind(p, get(p, k, 3))) {
+            out = node(p, N_PAIR, 0, get(p, k, 2), 0, out, 0, 0)
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                out = bl_fn_names(p, get(p, k, fd), out)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
 fn bl_names(p: ptr<P>, head: u64, names: u64, any: ptr<u64>) -> u64 {
     var out: u64 = names
     var k: u64 = head
@@ -2544,8 +2594,12 @@ fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
             unsupported("un type qui contient un bool (ptr<bool>, [bool; n])")
         }
         var names: u64 = NIL
+        l[0].bfn = bl_fn_names(p, get(p, f, 5), NIL)
         var prm: u64 = get(p, f, 4)
         while (prm != NIL) {
+            if (bl_fn_kind(p, get(p, prm, 3))) {
+                l[0].bfn = node(p, N_PAIR, 0, get(p, prm, 2), 0, l[0].bfn, 0, 0)
+            }
             if (bl_inside(p, get(p, prm, 3))) {
                 unsupported("un type qui contient un bool (ptr<bool>, [bool; n])")
             }
@@ -3191,7 +3245,14 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
                 vec_push_or_exit(u64, &l[0].alnode, &p[0].heap, k)
                 vec_push_or_exit(u64, &l[0].alpre, &p[0].heap, apre)
             }
-            if (at != NONE) {                  // un type, ou une fonction comptime passée à son tour
+            if (at != NONE && at < nt && ((l[0].gnum >> at) & 1) != 0) {
+                set(p, k, 0, N_IMM)            // comptime k: u64 : son nombre (generics._substituted)
+                set(p, k, 2, gen_digits(p, args[at]))
+                set(p, k, 3, 0)
+                set(p, k, 4, 0)
+                set(p, k, 5, 0)
+                set(p, k, 6, 0)
+            } else if (at != NONE) {           // un type, ou une fonction comptime passée à son tour
                 set(p, k, 2, args[at])
             } else if (has_angle(p, get(p, k, 2))) {
                 set(p, k, 2, gen_kind(p, names, args, nt, get(p, k, 2)))
@@ -3342,9 +3403,13 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
     var params: u64 = NIL
     l[0].gbad = 0
     l[0].gtypes = nt
+    l[0].gnum = 0
     var pr: u64 = get(p, g, 4)
     while (pr != NIL) {
         if (get(p, pr, 4) == 1 && !gen_fn_param(p, get(p, pr, 3))) {
+            if (gen_numeric(p, get(p, pr, 3))) {
+                l[0].gnum = l[0].gnum | (1 << nn)
+            }
             names[nn] = get(p, pr, 2)
             nn += 1
         }
@@ -3394,6 +3459,9 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
         gen_sub(p, l, c, &names[0], args, nn)
         c = get(p, c, 7)
     }
+    if (l[0].gnum != 0) {
+        gen_fold(p, l, body, 1)                // generics._chosen : x >> (64 - k) devient x >> 57
+    }
     var ret: u64 = gen_kind(p, &names[0], args, nt, get(p, g, 3))
     var f: u64 = node(p, N_FUNCTION, get(p, g, 1), name, ret, params, body, get(p, g, 6))
     if (l[0].gbad == 1) {
@@ -3402,6 +3470,8 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
     } else if (ct_scan(p, body)) {
         set(p, f, 5, ct_block(p, l, body))     // generics._chosen : le comptime if que ses types décident
     }
+    // comptime k = 8 en tête du corps (generics._substituted) : retiré par comptime._block avant
+    // toute autre passe, k déjà remplacé par son nombre : rien à poser
     vec_push_or_exit(u64, &l[0].insts, &p[0].heap, f)
     vec_push_or_exit(u64, &l[0].imods, &p[0].heap, gmod)
     var sm: u64 = mark(p)                      // instance="sum(T = u32)"
@@ -4816,6 +4886,9 @@ fn gen_closure(p: ptr<P>, l: ptr<L>, g: u64, pr: u64, a: u64, tnames: ptr<u64>, 
         if (cs.len > 4 && cs[0] == 'p' && cs[1] == 't' && cs[2] == 'r' && cs[3] == '<') {
             held = 1
         }
+        if (word_is(cs, "f32") || word_is(cs, "f64")) {
+            held = 1                           // [k] un flottant : un paramètre xmm / v de plus
+        }
         if (!held) {
             return NONE
         }
@@ -4871,6 +4944,154 @@ fn gen_closure(p: ptr<P>, l: ptr<L>, g: u64, pr: u64, a: u64, tnames: ptr<u64>, 
     return idx
 }
 
+// comptime k: u64 : un paramètre nombre (limits_of : u8...i64, bool)
+fn gen_numeric(p: ptr<P>, kind: u64) -> bool {
+    var ks: slice<u8> = text_of(p, kind)
+    if (word_is(ks, "bool")) {
+        return 1
+    }
+    if (ks.len < 2 || (ks[0] != 'u' && ks[0] != 'i')) {
+        return 0
+    }
+    return int_bits(p, kind) != 0 && ptr_elem(p, kind) == NONE
+}
+
+// generics.number : l'argument d'un comptime k: u64 plié (un entier, une const, size_of/align_of
+// d'un scalaire) ; NONE sinon, ou s'il est négatif ou ne tient pas dans le type
+fn gen_number(p: ptr<P>, a: u64, kind: u64) -> u64 {
+    var v: u64 = NONE
+    var kd: u64 = get(p, a, 0)
+    if (kd == N_IMM && get(p, a, 3) == 0) {
+        v = get(p, a, 2)
+    } else if (kd == N_NAME) {
+        var g: u64 = global_named(p, get(p, a, 2))
+        if (g != NONE && const_value(p, g) != NIL) {
+            var cv: u64 = const_value(p, g)
+            if (get(p, cv, 3) == 0) {
+                v = get(p, cv, 2)
+            }
+        }
+    } else if (is_size_call(p, a)) {
+        var ty: u64 = get(p, a, 4)
+        if (ty != NIL && get(p, ty, 7) == NIL && get(p, ty, 0) == N_NAME) {
+            var tn: slice<u8> = text_of(p, get(p, ty, 2))
+            var b: u64 = int_bits(p, get(p, ty, 2))
+            if (word_is(tn, "f32")) {
+                b = 32
+            } else if (word_is(tn, "f64")) {
+                b = 64
+            }
+            if (b != 0) {
+                v = b / 8
+            }
+        }
+    }
+    if (v == NONE || (v >> 63) != 0) {
+        return NONE
+    }
+    var kb: u64 = int_bits(p, kind)
+    var kt: slice<u8> = text_of(p, kind)
+    if (word_is(kt, "bool")) {
+        kb = 1
+    } else if (kt[0] == 'i') {
+        kb -= 1
+    }
+    if (kb < 64 && (v >> kb) != 0) {
+        return NONE                            // l'erreur de generics : ne tient pas dans le type
+    }
+    return v
+}
+
+// le nombre écrit en décimal (un argument comptime k: u64 d'une instance)
+fn gen_digits(p: ptr<P>, r: u64) -> u64 {
+    var s: slice<u8> = text_of(p, r)
+    var v: u64 = 0
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        v = v * 10 + u64(s[i] - '0')
+    }
+    return v
+}
+
+// generics._chosen, folded : x op y, deux nombres, plié s'il ne rend pas un négatif ; un appel
+// (size_of...) à côté d'un nombre : pas encore (la fonction est empoisonnée)
+fn gen_fold(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                gen_fold(p, l, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                gen_fold(p, l, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_BINOP) {
+            var lhs: u64 = get(p, k, 4)
+            var rhs: u64 = get(p, k, 5)
+            var lk: u64 = get(p, lhs, 0)
+            var rk: u64 = get(p, rhs, 0)
+            if ((lk == N_IMM || lk == N_FNCALL) && (rk == N_IMM || rk == N_FNCALL)) {
+                var op: slice<u8> = text_of(p, get(p, k, 2))
+                var simple: u64 = 0
+                if (word_is(op, "+") || word_is(op, "-") || word_is(op, "*") || word_is(op, "&") || word_is(op, "|") || word_is(op, "^")) {
+                    simple = 1
+                }
+                var va: u64 = get(p, lhs, 2)
+                var vb: u64 = get(p, rhs, 2)
+                var signs: u64 = 0
+                if (lk == N_IMM && rk == N_IMM) {
+                    signs = get(p, lhs, 3) | get(p, rhs, 3)
+                }
+                if (lk == N_IMM && rk == N_IMM && signs == 0 && simple == 0) {
+                    var done: u64 = 1          // / % << >> de deux nombres positifs (comptime.constant)
+                    var r2: u64 = 0
+                    if (word_is(op, "/") && vb != 0) {
+                        r2 = va / vb
+                    } else if (word_is(op, "%") && vb != 0) {
+                        r2 = va % vb
+                    } else if (word_is(op, ">>") && vb < 64) {
+                        r2 = va >> vb
+                    } else if (word_is(op, "<<") && vb < 64 && ((va << vb) >> vb) == va && ((va << vb) >> 63) == 0) {
+                        r2 = va << vb
+                    } else {
+                        done = 0
+                    }
+                    if (done == 1) {
+                        set(p, k, 0, N_IMM)
+                        set(p, k, 2, r2)
+                        set(p, k, 3, 0)
+                        set(p, k, 4, 0)
+                        set(p, k, 5, 0)
+                        set(p, k, 6, 0)
+                    } else {
+                        l[0].gbad = 1
+                    }
+                } else if (lk == N_FNCALL || rk == N_FNCALL || simple == 0) {
+                    l[0].gbad = 1
+                } else {
+                    var r: u64 = fold_op(p, op, lhs, rhs)
+                    if (get(p, r, 3) == 0) {
+                        set(p, k, 0, N_IMM)
+                        set(p, k, 2, get(p, r, 2))
+                        set(p, k, 3, 0)
+                        set(p, k, 4, 0)
+                        set(p, k, 5, 0)
+                        set(p, k, 6, 0)
+                    }
+                }
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
 // first : seulement les closures de l'appel, faites avant ses autres arguments (function_arg puis
 // rest) et remplacées par leur nom ; sinon l'instance (NONE si on ne sait pas la faire)
 fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64, cur: u64, first: u64) -> u64 {
@@ -4898,6 +5119,16 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64, cur: u64, first: u64) -> u6
                 cprm[nfn] = pr
                 fns[nfn] = NONE
                 nfn += 1
+            } else if (gen_numeric(p, get(p, pr, 3))) {
+                var nv: u64 = gen_number(p, a, get(p, pr, 3))
+                if (nv == NONE || na == 8) {
+                    return NONE                // generics.number : une expression qu'on ne plie pas encore
+                }
+                var nm0: u64 = mark(p)
+                put_number(p, nv)
+                tnames[na] = get(p, pr, 2)
+                args[na] = since(p, nm0)       // f__1 : le nombre écrit, comme un type
+                na += 1
             } else if (get(p, a, 0) != N_NAME) {
                 return NONE                    // un nombre
             } else if (gen_fn_param(p, get(p, pr, 3))) {
@@ -5028,9 +5259,38 @@ fn gen_called(p: ptr<P>, l: ptr<L>, cur: u64, k: u64) {
         return
     }
     var owner: u64 = text_ref((name >> 24), dot)
-    if (type_arg(p, l, owner)) {
+    if (type_arg(p, l, owner) && gen_suffixed(p, l, t[dot + 1..t.len])) {
         gen_poison(p, l, cur, 3)               // une méthode d'un impl générique, ou une erreur pour generics
+    }                                          // aucune f__x : method rend None, l'appel reste (Option.Some(v))
+}
+
+// une fonction (générique ou non) dont le nom finit par __x (generics.method : f.name.endswith)
+fn gen_suffixed(p: ptr<P>, l: ptr<L>, x: slice<u8>) -> bool {
+    for (var w: u64 = 0; w < 2; w += 1) {
+        var v: slice<u64> = vec_slice(u64, &l[0].fns)
+        if (w == 1) {
+            v = vec_slice(u64, &l[0].gfns)
+        }
+        for (var j: u64 = 0; j < v.len; j += 1) {
+            var fname: slice<u8> = text_of(p, get(p, v[j], 2))
+            if (fname.len >= x.len + 2) {
+                var at: u64 = fname.len - x.len
+                var same: u64 = 1
+                if (fname[at - 1] != '_' || fname[at - 2] != '_') {
+                    same = 0
+                }
+                for (var q: u64 = 0; q < x.len; q += 1) {
+                    if (fname[at + q] != x[q]) {
+                        same = 0
+                    }
+                }
+                if (same == 1) {
+                    return 1
+                }
+            }
+        }
     }
+    return 0
 }
 
 // generics.rewrite sur e (et la suite de sa liste si chain), dans la fonction cur
@@ -6046,6 +6306,97 @@ fn threads_all(p: ptr<P>, l: ptr<L>) {
     for (var i: u64 = 0; i < l[0].nm; i += 1) {   // la vue fusionnée finissait au bout : les __spawn_f en sont
         if (l[0].f1[i] == nf) {
             l[0].f1[i] = fs1.len
+        }
+    }
+}
+
+// sstacks._rewritten : sstack { corps } -> { var sstackN.mark: u64 = sstack_mark()
+//                                           defer sstack_release(sstackN.mark)
+//                                           corps }, un if toujours pris (threads._block)
+fn ss_rewritten(p: ptr<P>, st: u64) -> u64 {
+    var ln: u64 = get(p, st, 1)
+    var mk: u64 = th_name(p, "sstack", ln, ".mark")
+    var body: u64 = ss_block(p, get(p, st, 4))
+    var init: u64 = node(p, N_FNCALL, 0, word_ref(p, "sstack_mark"), 0, NIL, 0, 0)
+    var decl: u64 = node(p, N_VARDECL, ln, mk, word_ref(p, "u64"), init, 0, 0)
+    var arg: u64 = node(p, N_NAME, 0, mk, 0, 0, 0, 0)
+    var call: u64 = node(p, N_FNCALL, 0, word_ref(p, "sstack_release"), 0, arg, 0, 0)
+    var cs: u64 = node(p, N_CALLSTMT, get(p, st, 5), 0, 0, call, 0, 0)
+    var back: u64 = node(p, N_DEFER, ln, 0, 0, cs, 0, 0)
+    set(p, decl, 7, back)
+    set(p, back, 7, body)
+    var cond: u64 = node(p, N_COND, ln, word_ref(p, "=="), 0, imm(p, 1), imm(p, 1), 0)
+    return node(p, N_IF, ln, NIL, 4, cond, decl, NIL)   // block=True : sans test
+}
+
+// comptime.map_nodes(body, s.SStack, _rewritten) : chaque bloc sstack, jusque dans les autres blocs
+fn ss_block(p: ptr<P>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_SSTACK) {
+            k = ss_rewritten(p, k)
+        } else if (kd == N_IF) {
+            set(p, k, 5, ss_block(p, get(p, k, 5)))
+            set(p, k, 6, ss_block(p, get(p, k, 6)))
+        } else if (kd == N_WHILE || kd == N_LOOP) {
+            set(p, k, 5, ss_block(p, get(p, k, 5)))
+        } else if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
+            set(p, k, 6, ss_block(p, get(p, k, 6)))
+        } else if (kd == N_DEFER || kd == N_SCOPE) {
+            set(p, k, 4, ss_block(p, get(p, k, 4)))
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                set(p, am, 5, ss_block(p, get(p, am, 5)))
+                am = get(p, am, 7)
+            }
+        }
+        out = append(p, out, k)
+        k = next
+    }
+    return out
+}
+
+// sstacks.rewrite : sur l.fns et les tests, après threads.rewrite, avant defer.rewrite
+fn sstack_all(p: ptr<P>, l: ptr<L>) {
+    var any: u64 = 0
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (th_has(p, get(p, fs[j], 5), N_SSTACK)) {
+            any = 1
+        }
+    }
+    var ts: slice<u64> = vec_slice(u64, &l[0].tst)
+    for (var j: u64 = 0; j < ts.len; j += 1) {
+        if (th_has(p, get(p, ts[j], 5), N_SSTACK)) {
+            any = 1
+        }
+    }
+    if (any == 0) {
+        return
+    }
+    var has_mark: u64 = 0
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        var fname: slice<u8> = text_of(p, get(p, fs[j], 2))
+        if (word_is(fname, "sstack_mark")) {
+            has_mark = 1
+        }
+    }
+    if (has_mark == 0) {
+        unsupported("sstack { } sans import std.sstack (une erreur pour Python)")
+    }
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (th_has(p, get(p, fs[j], 5), N_SSTACK)) {
+            set(p, fs[j], 5, ss_block(p, get(p, fs[j], 5)))
+        }
+    }
+    for (var j: u64 = 0; j < ts.len; j += 1) {
+        if (th_has(p, get(p, ts[j], 5), N_SSTACK)) {
+            set(p, ts[j], 5, ss_block(p, get(p, ts[j], 5)))
         }
     }
 }
@@ -8006,7 +8357,27 @@ fn nl_stmt(p: ptr<P>, l: ptr<L>, nb: ptr<NB>, x: u64, known: u64) -> u64 {
     return known
 }
 
-// ?ptr<T> écrit ptr<T> (nulls._erase_text), dans un texte de type
+// " in ar>" à partir de j dans t : la longueur jusqu'au '>' compris, 0 sinon (regions._IN)
+fn region_at(t: slice<u8>, j: u64) -> u64 {
+    if (j + 5 >= t.len || t[j] != ' ' || t[j + 1] != 'i' || t[j + 2] != 'n' || t[j + 3] != ' ') {
+        return 0
+    }
+    var b: u8 = t[j + 4]
+    if (!((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_')) {
+        return 0
+    }
+    var k: u64 = j + 5
+    while (k < t.len && word_char(t[k]) && t[k] != '.') {
+        k += 1
+    }
+    if (k < t.len && t[k] == '>') {
+        return k + 1 - j
+    }
+    return 0
+}
+
+// ?ptr<T> écrit ptr<T> (nulls._erase_text), ptr<T in ar> écrit ptr<T> (regions._erase), dans
+// un texte de type
 fn nl_erased(p: ptr<P>, k: u64) -> u64 {
     if (k == NONE || k == NIL) {
         return k
@@ -8017,6 +8388,9 @@ fn nl_erased(p: ptr<P>, k: u64) -> u64 {
         if (t[j] == '?' && t[j + 1] == 'p' && t[j + 2] == 't' && t[j + 3] == 'r' && t[j + 4] == '<') {
             has = 1
         }
+        if (region_at(t, j) != 0) {
+            has = 1
+        }
     }
     if (has == 0) {
         return k
@@ -8024,7 +8398,8 @@ fn nl_erased(p: ptr<P>, k: u64) -> u64 {
     var start: u64 = k >> 24
     var len: u64 = k & 0xFFFFFF
     var m: u64 = mark(p)
-    for (var i: u64 = 0; i < len; i += 1) {
+    var i: u64 = 0
+    while (i < len) {
         var tx: slice<u8> = vec_slice(u8, &p[0].text)
         var c: u8 = tx[start + i]
         var skip: u64 = 0
@@ -8033,8 +8408,16 @@ fn nl_erased(p: ptr<P>, k: u64) -> u64 {
                 skip = 1
             }
         }
-        if (skip == 0) {
-            put_byte(p, c)
+        var whole: slice<u8> = tx[start..start + len]
+        var rl: u64 = region_at(whole, i)
+        if (rl != 0) {                         // " in ar>" -> ">"
+            put_byte(p, '>')
+            i += rl
+        } else {
+            if (skip == 0) {
+                put_byte(p, c)
+            }
+            i += 1
         }
     }
     return since(p, m)
@@ -9088,7 +9471,7 @@ fn int_bits(p: ptr<P>, kind: u64) -> u64 {
     if (word_is(k, "u32") || word_is(k, "i32")) {
         return 32
     }
-    if (word_is(k, "u64") || word_is(k, "i64")) {
+    if (word_is(k, "u64") || word_is(k, "i64") || word_is(k, "ptr")) {   // ptr : une adresse sans type (exprs.PTR)
         return 64
     }
     return 0
@@ -10093,6 +10476,10 @@ fn reads(c: ptr<C>, e: u64, out: ptr<u64>) {
         }
         return
     }
+    if (kd == N_MEM) {                         // [data + i*8] : ses noms
+        instr_reads(c, e, out)
+        return
+    }
     if (kd == N_ATOMIC) {                      // s.misplaced_atomic : l'erreur de Python
         unsupported("une opération atomique ailleurs que seule sur sa ligne")
     }
@@ -10488,6 +10875,14 @@ fn flow_one(c: ptr<C>, st: u64, nxt: u64, brk: u64, cont: u64) -> u64 {
     }
     if (kd == N_CONTINUE) {
         edge(c, at, cont)
+        return at
+    }
+    if (kd == N_INSTR && op_is(p, st, "jmp") && jump_label(p, c[0].f, st)) {
+        var lp: u64 = vget(&c[0].pos, jump_target(p, c[0].f, st))
+        if (lp == NONE) {
+            unsupported("@inline : un saut vers une étiquette sans position")
+        }
+        edge(c, at, lp)                        // jmp f.1.end : vers son étiquette
         return at
     }
     if (kd == N_IF) {
@@ -12668,6 +13063,10 @@ fn put_side(p: ptr<P>, e: u64, outer: slice<u8>, right: u64) {
 
 fn put_expr(p: ptr<P>, e: u64) {
     var kd: u64 = get(p, e, 0)
+    if (kd == N_MEM) {                         // x = [data + i*8]
+        put_mem_text(p, e)
+        return
+    }
     if (kd == N_BINOP && op_is(p, e, "select") && is_kind(p, get(p, e, 5), N_BINOP)) {
         put_str(p, "select(")                  // str(BinOp) : select(c, x, y)
         put_expr(p, get(p, e, 4))
@@ -14072,6 +14471,9 @@ fn f_hidden(c: ptr<C>, e: u64) -> bool {
 fn x_indexed(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
+    if (kd == N_MEM) {
+        return typed_mem(c, e)
+    }
     if (kd == N_BINOP) {
         var l: u64 = x_indexed(c, get(p, e, 4))
         var r: u64 = x_indexed(c, get(p, e, 5))
@@ -14551,6 +14953,45 @@ fn term_reg(c: ptr<C>, x: u64) -> u64 {
         return x & 0xFFFF
     }
     return c[0].vreg[x]
+}
+
+// x = [data + i*8] dans une fonction typée (sema.resolve_mem) : la base, l'indice, des variables
+// 64 bits en registre ; sans taille (qword), sans symbole
+fn typed_mem(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (get(p, e, 2) != NONE) {
+        unsupported("[...] typé avec une taille (pas encore)")
+    }
+    var base: u64 = NONE
+    var idx: u64 = NONE
+    var scale: u64 = 1
+    var disp: u64 = 0
+    var tm: u64 = get(p, e, 4)
+    while (tm != NIL) {
+        if (get(p, tm, 2) == NONE) {
+            disp = disp + get(p, tm, 4)
+        } else {
+            var v: u64 = vindex(c, get(p, tm, 2))
+            if (v == NONE || c[0].vreg[v] == NONE || c[0].vreg[v] >= 16 || int_bits(p, c[0].vkind[v]) != 64) {
+                unsupported("[...] typé : un terme qui n'est pas une variable 64 bits en registre (pas encore)")
+            }
+            if (get(p, tm, 3) != 1 || base != NONE) {
+                var sc: u64 = get(p, tm, 3)
+                if (idx != NONE || (sc != 1 && sc != 2 && sc != 4 && sc != 8)) {
+                    unsupported("[...] typé : deux indices ou une échelle invalide (une erreur pour sema)")
+                }
+                idx = v
+                scale = sc
+            } else {
+                base = v
+            }
+        }
+        tm = get(p, tm, 7)
+    }
+    if (base == NONE) {
+        unsupported("[...] typé sans base (pas encore)")
+    }
+    return node(p, I_MEM, 0, base, idx, scale, disp, NONE)
 }
 
 // i * scale quand scale n'est pas 1, 2, 4 ou 8 : un lea (k * 1, 2, 4, 8), sinon mov + imul (scaled_index)
@@ -22857,6 +23298,18 @@ fn fn_addrs(p: ptr<P>, m: ptr<M>, f: u64, e: u64, chain: u64) {
 }
 
 // avant tout le reste (comptime.expand) : les pointeurs des tableaux globaux en tête du corps
+// la ligne de la première instruction (first) : un comptime local n'y est plus (comptime.settle)
+fn wg_first(p: ptr<P>, body: u64) -> u64 {
+    var k: u64 = body
+    while (k != NIL && get(p, k, 0) == N_CLET) {
+        k = get(p, k, 7)
+    }
+    if (k == NIL) {
+        return 0
+    }
+    return get(p, k, 1)
+}
+
 fn with_globals(p: ptr<P>, f: u64) {
     var any: u64 = 0
     var tany: u64 = 0
@@ -22876,7 +23329,7 @@ fn with_globals(p: ptr<P>, f: u64) {
         var tused: Vec<u64>
         vec_init(u64, &tused)
         tls_walk(p, f, body, 1, &tused)
-        var tfirst: u64 = get(p, body, 1)
+        var tfirst: u64 = wg_first(p, body)
         var thead: u64 = NIL
         for (var j: u64 = 0; j < gs.len; j += 1) {
             var tn: u64 = get(p, gs[j], 2)
@@ -22903,7 +23356,7 @@ fn with_globals(p: ptr<P>, f: u64) {
     var used: Vec<u64>
     vec_init(u64, &used)
     wg_walk(p, f, body, 1, &used)
-    var first: u64 = get(p, body, 1)
+    var first: u64 = wg_first(p, body)
     var head: u64 = NIL
     for (var j: u64 = 0; j < gs.len; j += 1) {       // dans l'ordre des globales
         var name: u64 = get(p, gs[j], 2)
@@ -23623,7 +24076,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
             rr = 0
             if (kd == N_FOREACH || kd == N_CFOR) {
                 rr = (1 << 4) | (1 << 5) | (1 << 14)
-            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN) {
+            } else if (kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_YIELD || kd == N_BIND || kd == N_SPAWN || kd == N_CLET) {
                 rr = 1 << 4
             } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
                 rr = 1 << 12
@@ -24499,6 +24952,43 @@ fn raw_mem(c: ptr<C>, e: u64) -> u64 {
     return mem_op(p, base, idx, scale, disp, size)
 }
 
+// str(Mem) : [a + i*8 - 16], avec sa taille devant (qword [...])
+fn put_mem_text(p: ptr<P>, o: u64) {
+    if (get(p, o, 2) != NONE) {
+        put_ref(p, get(p, o, 2))
+        put_byte(p, ' ')
+    }
+    put_byte(p, '[')
+    var t: u64 = get(p, o, 4)
+    var parts: u64 = 0
+    while (t != NIL) {
+        if (get(p, t, 2) == NONE) {
+            var d: u64 = get(p, t, 4)
+            if ((d >> 63) == 1) {
+                put_str(p, " - ")
+                put_number(p, 0 - d)
+            } else {
+                if (parts > 0) {
+                    put_str(p, " + ")
+                }
+                put_number(p, d)
+            }
+        } else {
+            if (parts > 0) {
+                put_str(p, " + ")
+            }
+            put_ref(p, get(p, t, 2))
+            if (get(p, t, 3) != 1) {
+                put_byte(p, '*')
+                put_number(p, get(p, t, 3))
+            }
+        }
+        parts += 1
+        t = get(p, t, 7)
+    }
+    put_byte(p, ']')
+}
+
 // str(Instr) : l'instruction telle qu'écrite, ses noms, ses constantes, ses adresses (str(Mem))
 fn instr_text(p: ptr<P>, st: u64) -> u64 {
     var mk: u64 = mark(p)
@@ -24518,43 +25008,62 @@ fn instr_text(p: ptr<P>, st: u64) -> u64 {
         } else if (kd == N_IMM) {
             put_signed(p, get(p, o, 2), get(p, o, 3))
         } else {
-            if (get(p, o, 2) != NONE) {
-                put_ref(p, get(p, o, 2))
-                put_byte(p, ' ')
-            }
-            put_byte(p, '[')
-            var t: u64 = get(p, o, 4)
-            var parts: u64 = 0
-            while (t != NIL) {
-                if (get(p, t, 2) == NONE) {
-                    var d: u64 = get(p, t, 4)
-                    if ((d >> 63) == 1) {
-                        put_str(p, " - ")
-                        put_number(p, 0 - d)
-                    } else {
-                        if (parts > 0) {
-                            put_str(p, " + ")
-                        }
-                        put_number(p, d)
-                    }
-                } else {
-                    if (parts > 0) {
-                        put_str(p, " + ")
-                    }
-                    put_ref(p, get(p, t, 2))
-                    if (get(p, t, 3) != 1) {
-                        put_byte(p, '*')
-                        put_number(p, get(p, t, 3))
-                    }
-                }
-                parts += 1
-                t = get(p, t, 7)
-            }
-            put_byte(p, ']')
+            put_mem_text(p, o)
         }
         o = get(p, o, 7)
     }
     return since(p, mk)
+}
+
+// l'étiquette nommée name dans ces instructions (aarch64._labels), dans l'ordre ; seen[0] : 1 si
+// l'instruction st a été rencontrée avant elle (un saut en avant)
+fn label_seek(p: ptr<P>, head: u64, name: u64, st: u64, seen: ptr<u64>) -> u64 {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        if (k == st) {
+            seen[0] = 1
+        }
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_LABEL && same_text(p, get(p, k, 2), name)) {
+            return k
+        }
+        var rr: u64 = gen_roles(kd)
+        if (kd == N_LOOP) {
+            rr = il_roles(kd)                  // le latch aussi
+        }
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                var got: u64 = label_seek(p, get(p, k, fd), name, st, seen)
+                if (got != NONE) {
+                    return got
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return NONE
+}
+
+// jmp L, L une étiquette plus bas dans la fonction f (sema._lower_jump ; en arrière, live_ranges
+// rendrait None : pas encore) ; son nœud, ou NONE
+fn jump_target(p: ptr<P>, f: u64, st: u64) -> u64 {
+    var o: u64 = get(p, st, 4)
+    if (o == NIL || get(p, o, 7) != NIL || get(p, o, 0) != N_NAME) {
+        return NONE
+    }
+    var seen: u64 = 0
+    var lab: u64 = label_seek(p, get(p, f, 5), get(p, o, 2), st, &seen)
+    if (lab == NONE || seen == 0) {
+        return NONE
+    }
+    return lab
+}
+
+fn jump_label(p: ptr<P>, f: u64, st: u64) -> bool {
+    return jump_target(p, f, st) != NONE
 }
 
 // une instruction écrite (sema._lower_instr) : ses opérandes résolus, son texte tel qu'écrit
@@ -24564,6 +25073,10 @@ fn x_instr(c: ptr<C>, st: u64) -> u64 {
     var sem: u64 = isa_sem(mn)
     if (sem == NONE) {
         unsupported("une instruction écrite que le modèle ISA ne connaît pas")
+    }
+    if (word_is(mn, "jmp") && jump_label(p, c[0].f, st)) {   // @inline : un return, vers la fin de la copie
+        var lop: u64 = node(p, O_LABEL, 0, user_label(c, get(p, get(p, st, 4), 2)), 0, 0, 0, 0)
+        return node(p, I_INSTR, get(p, st, 1), get(p, st, 2), instr_text(p, st), lop, NONE, P_NONE)
     }
     if ((sem & S_BRANCH) != 0 && !word_is(mn, "ret")) {
         unsupported("un saut ou un appel écrit")
@@ -28766,6 +29279,85 @@ fn il_received(p: ptr<P>, st: u64, sink: u64) -> u64 {
     return node(p, N_ASSIGN, get(p, st, 1), word_ref(p, ""), 0, sink, v, 0)
 }
 
+// _jumps.block : chaque return e devenu sink = e ; jmp end, dans les boucles, les if et les match
+fn il_jumps_block(p: ptr<P>, stmts: u64, sink: u64, end: u64) -> u64 {
+    var res: u64 = NIL
+    var k: u64 = stmts
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_RETURN) {
+            var got: u64 = il_received(p, k, sink)
+            if (got != NIL) {
+                res = append(p, res, got)
+            }
+            var op: u64 = node(p, N_NAME, 0, end, 0, 0, 0, 0)
+            res = append(p, res, node(p, N_INSTR, get(p, k, 1), word_ref(p, "jmp"), 0, op, 0, 0))
+        } else {
+            var n: u64 = copy_node(p, k)
+            if (kd == N_WHILE) {
+                set(p, n, 5, il_jumps_block(p, get(p, k, 5), sink, end))
+            } else if (kd == N_LOOP) {         // le corps et le latch (s.Loop)
+                set(p, n, 5, il_jumps_block(p, get(p, k, 5), sink, end))
+                set(p, n, 6, il_jumps_block(p, get(p, k, 6), sink, end))
+            } else if (kd == N_FOR) {
+                set(p, n, 5, il_jumps_block(p, get(p, k, 5), sink, end))
+                set(p, n, 6, il_jumps_block(p, get(p, k, 6), sink, end))
+            } else if (kd == N_IF) {
+                set(p, n, 5, il_jumps_block(p, get(p, k, 5), sink, end))
+                set(p, n, 6, il_jumps_block(p, get(p, k, 6), sink, end))
+            } else if (kd == N_MATCH) {
+                var arms: u64 = NIL
+                var am: u64 = get(p, k, 5)
+                while (am != NIL) {
+                    var na: u64 = copy_node(p, am)
+                    set(p, na, 5, il_jumps_block(p, get(p, am, 5), sink, end))
+                    arms = append(p, arms, na)
+                    am = get(p, am, 7)
+                }
+                set(p, n, 5, arms)
+            }
+            res = append(p, res, n)
+        }
+        k = get(p, k, 7)
+    }
+    return res
+}
+
+// _jumps : la copie avec ses sauts, le label end après elle (le dernier saut retiré : la fin suit)
+fn il_jumps(p: ptr<P>, f: u64, stmts: u64, sink: u64, end: u64) -> u64 {
+    var res: u64 = il_jumps_block(p, stmts, sink, end)
+    if (il_count(p, res, 1, N_RETURN) > 0) {
+        unsupported("@inline : return dans un bloc pas recopiable (une erreur pour inline)")
+    }
+    var prev: u64 = NIL
+    var lk: u64 = res
+    while (lk != NIL && get(p, lk, 7) != NIL) {
+        prev = lk
+        lk = get(p, lk, 7)
+    }
+    var lm: slice<u8> = ""
+    if (lk != NIL && get(p, lk, 0) == N_INSTR) {
+        lm = text_of(p, get(p, lk, 2))
+    }
+    if (word_is(lm, "jmp")) {
+        var o: u64 = get(p, lk, 4)
+        if (o != NIL && get(p, o, 0) == N_NAME && get(p, o, 7) == NIL && same_text(p, get(p, o, 2), end)) {
+            if (prev == NIL) {
+                res = NIL
+            } else {
+                set(p, prev, 7, NIL)
+            }
+        }
+    }
+    var ln: u64 = get(p, f, 1)
+    var sk: u64 = stmts
+    while (sk != NIL) {
+        ln = get(p, sk, 1)
+        sk = get(p, sk, 7)
+    }
+    return append(p, res, node(p, N_LABEL, ln, end, 0, 0, 0, 0))
+}
+
 // _tail : chaque return e devenu sink = e, ce qui suit une branche qui sort dans celle qui ne sort pas ;
 // 0 si un return est dans une boucle ou un match, ou si le reste déclarerait deux fois (_NeedJump)
 fn il_tail(p: ptr<P>, stmts: u64, sink: u64, out: ptr<u64>) -> bool {
@@ -29131,8 +29723,12 @@ fn il_typed(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64, call: u64, line: 
         return il_join(p, params, copied)
     }
     var tl: u64 = NIL
-    if (!il_tail(p, copied, sink, &tl)) {       // _jumps : un saut à f.1.end, pas encore
-        unsupported("@inline : un return dans une boucle ou un match, ou avant des déclarations (jmp f.1.end : pas encore)")
+    if (!il_tail(p, copied, sink, &tl)) {       // _NeedJump : un saut à f.1.end (_jumps)
+        var em: u64 = mark(p)
+        put_ref(p, tag)
+        put_str(p, ".end")
+        var end: u64 = since(p, em)
+        tl = il_jumps(p, f, copied, sink, end)
     }
     return il_join(p, unread, il_join(p, params, tl))
 }
@@ -33083,6 +33679,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_goto(c, st)
     } else if (kd == N_CALLSTMT) {
         a_call(c, get(p, st, 4))
+    } else if (kd == N_INSTR && op_is(p, st, "jmp") && jump_label(p, c[0].f, st)) {
+        a_emit(c, "b", a_lab(c, user_label(c, get(p, get(p, st, 4), 2))))   // @inline : un return, vers la fin de la copie
     } else if (kd == N_INSTR && op_is(p, st, "ud2") && get(p, st, 4) == NIL) {
         a_emit(c, "brk", a_imm(c, 1))         // le piège d'une vérification (SIGTRAP)
     } else if (kd == N_INSTR && c[0].mixed == 1) {
@@ -34480,6 +35078,7 @@ struct L {
     alnode: Vec<u64>        // une closure repassée (N_NAME remplacé) : le nœud...
     alpre: Vec<u64>         // ...et le préfixe de ses captures (g__k : _Passed)
     bclosure: u64           // bool_all : la fonction en cours est une closure
+    bfn: u64                // bool_all : ses variables fn(...) -> bool (N_PAIR a nom)
     g0: [u64; 64]
     g1: [u64; 64]
     t0: [u64; 64]
@@ -34501,6 +35100,7 @@ struct L {
     urets: Vec<u64>         // regunions : le type rendu de chaque fonction, d'avant la récriture
     gbad: u64
     gtypes: u64                                // generics : combien de names sont des types
+    gnum: u64                                  // generics : les names qui sont des nombres (comptime k: u64), un bit chacun
     gkm: u64                                   // la vue du fichier (generics : ses fonctions)
     gorig: u64                                 // la générique dont gen_sub récrit la copie (one_value)
 }
@@ -34999,8 +35599,8 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
         if (get(p, ss[j], 5) != NIL) {         // générique : des instances à l'usage (generics.py)
             var tp: u64 = get(p, ss[j], 5)
             while (tp != NIL) {
-                if (get(p, tp, 3) != NONE) {
-                    unsupported("une struct générique à paramètre numérique (comptime N: u64)")
+                if (get(p, tp, 3) != NONE && !gen_numeric(p, get(p, tp, 3))) {
+                    unsupported("une struct générique à paramètre d'un autre genre (ni type ni nombre)")
                 }
                 tp = get(p, tp, 7)
             }
@@ -35285,6 +35885,43 @@ fn substituted(p: ptr<P>, g: u64, args: ptr<u64>, k: u64) -> u64 {
     return since(p, m)
 }
 
+// l'argument a d'un comptime N: u64 d'une struct générique : un nombre ou une const, écrit en décimal
+fn struct_number(p: ptr<P>, a: u64, kind: u64) -> u64 {
+    var s: slice<u8> = text_of(p, a)
+    var v: u64 = 0
+    var digits: u64 = 1
+    if (s.len == 0 || s.len > 19) {
+        digits = 0
+    }
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        if (s[i] < '0' || s[i] > '9') {
+            digits = 0
+        }
+    }
+    if (digits == 1) {
+        v = gen_digits(p, a)
+    } else {
+        var g: u64 = global_named(p, a)
+        if (g == NONE || const_value(p, g) == NIL || get(p, const_value(p, g), 3) != 0) {
+            unsupported("un argument de struct générique qui n'est ni un nombre ni une const (une erreur pour generics)")
+        }
+        v = get(p, const_value(p, g), 2)
+    }
+    var kb: u64 = int_bits(p, kind)
+    var kt: slice<u8> = text_of(p, kind)
+    if (word_is(kt, "bool")) {
+        kb = 1
+    } else if (kt[0] == 'i') {
+        kb -= 1
+    }
+    if ((v >> 63) != 0 || (kb < 64 && (v >> kb) != 0)) {
+        unsupported("un nombre qui ne tient pas dans le paramètre de la struct (une erreur pour generics)")
+    }
+    var m: u64 = mark(p)
+    put_number(p, v)
+    return since(p, m)
+}
+
 // l'instance G__a_b de g (faite une fois) : ses champs, les paramètres remplacés
 fn instance_of(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, ln: u64) -> u64 {
     var np: u64 = 0
@@ -35296,11 +35933,24 @@ fn instance_of(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, ln: u64) -
     if (np != na) {
         unsupported("une struct générique avec trop ou trop peu de types (une erreur pour generics)")
     }
+    pn = get(p, g, 5)
+    for (var j: u64 = 0; j < na; j += 1) {     // Ring<8>, Ring<N> : le nombre (generics.number)
+        if (get(p, pn, 3) != NONE) {
+            args[j] = struct_number(p, args[j], get(p, pn, 3))
+        }
+        pn = get(p, pn, 7)
+    }
     var m: u64 = mark(p)
     put_ref(p, get(p, g, 2))
     put_str(p, "__")
+    pn = get(p, g, 5)
     for (var j: u64 = 0; j < na; j += 1) {
-        if (!type_arg(p, l, args[j])) {
+        var numeric: u64 = 0
+        if (get(p, pn, 3) != NONE) {
+            numeric = 1
+        }
+        pn = get(p, pn, 7)
+        if (numeric == 0 && !type_arg(p, l, args[j])) {
             unsupported("un argument de struct générique qui n'est pas un type (une erreur pour generics)")
         }
         if (j > 0) {
@@ -39069,6 +39719,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
+    sstack_all(&p, &ld)                        // sstacks.rewrite : sstack { }, une marque et un defer
     defer_all(&p, &ld)                         // defer.rewrite : avant toute autre passe
     slices_all(&p, &ld)                        // slices.rewrite : chaque slice<T> en (s_ptr, s_len)
     strings_all(&p, &ld, km)                   // comptime._literals : les .LstrN
@@ -39116,7 +39767,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     unsupported(sws)
                 }
                 if (why == 3) {
-                    unsupported("generics : un appel de générique d'une autre forme (interface, nombre, fonction comptime, slice)")
+                    var gwm: u64 = mark(&p)
+                    put_str(&p, "generics : un appel de générique d'une autre forme (interface, nombre, fonction comptime, slice) dans ")
+                    put_ref(&p, get(&p, rf[j], 2))
+                    var gw_text: u64 = since(&p, gwm)
+                    var gws: slice<u8> = text_of(&p, gw_text)
+                    unsupported(gws)
                 }
                 unsupported("generics : une instance dont le corps a une instruction pas encore copiée, T.f(...)")
             }
