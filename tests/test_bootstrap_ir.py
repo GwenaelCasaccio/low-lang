@@ -382,7 +382,9 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     d[n] = x a plain store in vec_push_reserved__u64, __u32 and __ptr<u8>; regunions.cl: Option, Result and
     a union of one's own in registers (regunions.py), r.tag and r.i, returned as (u8, carrier), passed as
     two parameters, return f(x) received in try1, return tail f(x) kept a jump; niches.cl: Option<ptr<u64>>,
-    a niche (enums._with_niche): o.i alone, None the null pointer, o.tag == U.X a test of the pointer."""
+    a niche (enums._with_niche): o.i alone, None the null pointer, o.tag == U.X a test of the pointer;
+    file_impls.cl: an interface and impls of the file itself beside std.hash's, all renamed Type__f;
+    spawn_pin.cl: spawn(pin = pcore(i)) and pcore(*), thread_pin(t, 1, rank) before thread_start."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
