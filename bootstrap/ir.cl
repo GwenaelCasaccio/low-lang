@@ -3457,7 +3457,7 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
         if (rd_compare(p, decls[0], get(p, more, 3), &cv[0])) {
             return rd_count(p, decls, r, a64, &cv[0])   // comptime._int_count
         }
-        return NONE                            // _count, _narrow_count (pas encore)
+        return rd_narrow(p, decls, r)          // _narrow_count ; _count (flottants) : pas encore
     }
     if (!word_is(rk, "sum")) {
         return NONE                            // max, min
@@ -4280,6 +4280,134 @@ fn rd_extreme(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
         var ic: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
         out = append(p, out, node(p, N_IF, ln, 0, 0, ic, rest, NIL))
     }
+    out = append(p, out, node(p, N_MODE, ln, ow, word_ref(p, "end"), 0, 0, 0))
+    rd_decl(p, decls, var_name, u64k)
+    return out
+}
+
+// un côté de la comparaison d'un count sur 8 ou 16 bits : 1 un élément de ce type, 0 une constante
+// ou une variable entière, NONE autre chose (laissé à Python)
+fn rd_narrow_side(p: ptr<P>, decls: u64, e: u64, el: ptr<u64>) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        return 0
+    }
+    if (kd == N_NAME) {
+        var nk: u64 = rd_kind(p, decls, get(p, e, 2))
+        if (nk == NONE || !th_integer(p, nk) || ptr_elem(p, nk) != NONE) {
+            return NONE
+        }
+        return 0
+    }
+    var ek: u64 = rd_element(p, decls, e)
+    if (ek == NONE) {
+        return NONE
+    }
+    var et: slice<u8> = text_of(p, ek)
+    if (!(word_is(et, "u8") || word_is(et, "i8") || word_is(et, "u16") || word_is(et, "i16"))) {
+        return NONE
+    }
+    if (el[0] != NONE && !same_text(p, el[0], ek)) {
+        return NONE                            // deux types : une erreur pour comptime
+    }
+    el[0] = ek
+    return 1
+}
+
+// comptime._narrow_count : count sur des éléments de 8 ou 16 bits, un par un, sans branchement :
+// les éléments lus dans k.x / k.y, k.e = k.x > 7 (setcc, cset), k += u64(k.e)
+fn rd_narrow(p: ptr<P>, decls: ptr<u64>, r: u64) -> u64 {
+    var ln: u64 = get(p, r, 1)
+    var target: u64 = get(p, r, 2)
+    var var_name: u64 = get(p, r, 3)
+    var more: u64 = get(p, r, 6)
+    var body: u64 = get(p, more, 3)
+    if (get(p, body, 0) != N_BINOP) {
+        return NONE
+    }
+    var ot: slice<u8> = text_of(p, get(p, body, 2))
+    if (!(word_is(ot, ">") || word_is(ot, "<") || word_is(ot, ">=") || word_is(ot, "<=") || word_is(ot, "==") || word_is(ot, "!="))) {
+        return NONE
+    }
+    var tk: u64 = rd_kind(p, decls[0], target)
+    if (tk == NONE) {
+        return NONE
+    }
+    var tkt: slice<u8> = text_of(p, tk)
+    if (!(word_is(tkt, "u64") || word_is(tkt, "i64"))) {
+        return NONE
+    }
+    var op: u64 = get(p, more, 2)
+    while (op != NIL) {
+        var on: slice<u8> = text_of(p, get(p, op, 2))
+        var ov: u64 = get(p, op, 3)
+        if (word_is(on, "unroll") && get(p, ov, 0) == N_IMM && get(p, ov, 3) == 0 && get(p, ov, 2) >= 1 && get(p, ov, 2) <= 32) {
+            op = get(p, op, 7)
+        } else if ((word_is(on, "tail") || word_is(on, "via")) && get(p, ov, 0) == N_NAME) {
+            var tv: slice<u8> = text_of(p, get(p, ov, 2))
+            if (word_is(on, "tail") && !word_is(tv, "scalar")) {
+                return NONE                    // tail = none : une erreur
+            }
+            if (word_is(on, "via") && !word_is(tv, "lanes")) {
+                return NONE
+            }
+            op = get(p, op, 7)
+        } else {
+            return NONE
+        }
+    }
+    if (rd_kind(p, decls[0], var_name) != NONE) {
+        return NONE
+    }
+    var lo: u64 = fold_consts(p, get(p, r, 4))
+    var hi: u64 = fold_consts(p, get(p, r, 5))
+    if ((get(p, lo, 0) != N_IMM && get(p, lo, 0) != N_NAME) || (get(p, hi, 0) != N_IMM && get(p, hi, 0) != N_NAME)) {
+        return NONE
+    }
+    var el: u64 = NONE
+    var lhs: u64 = get(p, body, 4)
+    var rhs: u64 = get(p, body, 5)
+    var rl: u64 = rd_narrow_side(p, decls[0], lhs, &el)
+    var rr: u64 = rd_narrow_side(p, decls[0], rhs, &el)
+    if (rl == NONE || rr == NONE || el == NONE) {
+        return NONE
+    }
+    var u64k: u64 = word_ref(p, "u64")
+    var boolk: u64 = word_ref(p, "bool")
+    var ow: u64 = word_ref(p, "OverflowMode")
+    var out: u64 = node(p, N_MODE, ln, ow, word_ref(p, "wrap"), 0, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, var_name, u64k, lo, 0, 0))
+    out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), imm(p, 0), 0))
+    var one: u64 = rd_sub(p, target, "e")
+    out = append(p, out, node(p, N_VARDECL, ln, one, boolk, imm(p, 0), 0, 0))
+    rd_decl(p, decls, one, boolk)
+    var lbody: u64 = NIL
+    var nl: u64 = rd_cside(p, lhs, var_name, 0)
+    var nr: u64 = rd_cside(p, rhs, var_name, 0)
+    if (rl == 1) {
+        var xn: u64 = rd_sub(p, target, "x")
+        out = append(p, out, node(p, N_VARDECL, ln, xn, el, imm(p, 0), 0, 0))
+        rd_decl(p, decls, xn, el)
+        lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, xn), nl, 0))
+        nl = rd_name(p, xn)
+    }
+    if (rr == 1) {
+        var yn: u64 = rd_sub(p, target, "y")
+        out = append(p, out, node(p, N_VARDECL, ln, yn, el, imm(p, 0), 0, 0))
+        rd_decl(p, decls, yn, el)
+        lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, yn), nr, 0))
+        nr = rd_name(p, yn)
+    }
+    var test: u64 = node(p, N_BINOP, 0, get(p, body, 2), 0, nl, nr, 0)
+    lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, one), test, 0))
+    var cvt: u64 = node(p, N_CONVERT, 0, u64k, 0, rd_name(p, one), 0, 0)
+    lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, target), cvt, 0))
+    lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, var_name), imm(p, 1), 0))
+    var rc: u64 = cond(p, rd_name(p, var_name), "<", rd_cside(p, hi, var_name, 0), ln)
+    var rest: u64 = node(p, N_LOOP, ln, word_ref(p, "count, reste"), 1 << 8, rc, lbody, 0)
+    move_expects(p, r, rest)
+    var ic: u64 = cond(p, rd_name(p, var_name), "<", rd_cside(p, hi, var_name, 0), ln)
+    out = append(p, out, node(p, N_IF, ln, 0, 0, ic, rest, NIL))
     out = append(p, out, node(p, N_MODE, ln, ow, word_ref(p, "end"), 0, 0, 0))
     rd_decl(p, decls, var_name, u64k)
     return out
