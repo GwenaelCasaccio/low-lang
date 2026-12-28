@@ -19097,8 +19097,9 @@ fn loop_role(p: ptr<P>, st: u64) -> u64 {
 }
 
 // lock(m[i]) { } : l'instruction qui prend (section="acquire", 4) ou rend (section="release", 8) le
-// verrou, la dernière atomique ou lock ... (exprs.Lowerer.atomic, aarch64.marked) ; sur son opérande
-// mémoire, au-dessus de la marque atomic / consume
+// verrou ; barrier(b[i], n) : celle de l'arrivée (section="barrier", 12). La dernière atomique ou
+// lock ... (exprs.Lowerer.atomic, aarch64.marked) ; sur son opérande mémoire, au-dessus de la
+// marque atomic / consume
 fn section_mark(c: ptr<C>, e: u64) {
     var p: ptr<P> = c[0].p
     var role: u64 = get(p, e, 5)
@@ -19111,6 +19112,8 @@ fn section_mark(c: ptr<C>, e: u64) {
         bit = 4
     } else if (word_is(rt, "release")) {
         bit = 8
+    } else if (word_is(rt, "barrier")) {
+        bit = 12                               // barrier(b[i], n) : l'atomic_add de l'arrivée (parser)
     } else {
         unsupported("une section de verrou d'un autre rôle")
     }
@@ -22872,7 +22875,9 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
         }
         am = get(p, am, 7)
     }
-    if ((sect & 4) != 0) {
+    if ((sect & 12) == 12) {
+        write_str(w, " section=\"barrier\"")
+    } else if ((sect & 4) != 0) {
         write_str(w, " section=\"acquire\"")
     } else if ((sect & 8) != 0) {
         write_str(w, " section=\"release\"")
