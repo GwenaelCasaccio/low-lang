@@ -540,6 +540,69 @@ fn unsupported(what: slice<u8>) {
     sys_exit_group(3)
 }
 
+// sema.check_in_register, aarch64._check_in_register : chaque nom d'un in_register (avant fn ou avant
+// une de ses boucles) a un registre pour toute la fonction ; sinon l'erreur de Python, refusée
+fn ir_names(c: ptr<C>, list: u64) {
+    var p: ptr<P> = c[0].p
+    var e: u64 = list
+    while (e != NIL) {
+        if (is_in_register(p, e)) {
+            var w: slice<u8> = text_of(p, get(p, e, 5))
+            var i: u64 = 0
+            while (i < w.len) {
+                while (i < w.len && (w[i] == ' ' || w[i] == ',')) {
+                    i += 1
+                }
+                var st: u64 = i
+                while (i < w.len && w[i] != ',' && w[i] != ' ') {
+                    i += 1
+                }
+                if (i > st) {
+                    var found: u64 = 0
+                    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+                        var vn: slice<u8> = text_of(p, c[0].vname[v])
+                        if (bytes_same(vn, w[st..i]) && (c[0].vreg[v] != NONE || c[0].valias[v] != 0)) {
+                            found = 1
+                        }
+                    }
+                    if (found == 0) {
+                        unsupported("in_register : une variable sans registre pour toute la fonction (une erreur pour Python)")
+                    }
+                }
+            }
+        }
+        e = get(p, e, 7)
+    }
+}
+
+fn ir_walk(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        ir_names(c, loop_expects(p, k))
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                ir_walk(c, get(p, k, fd))
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn check_in_register(c: ptr<C>) {
+    var p: ptr<P> = c[0].p
+    var a: u64 = get(p, c[0].f, 6)
+    if (a != NIL && a != 0) {
+        ir_names(c, loop_expects(p, a))
+    }
+    ir_walk(c, get(p, c[0].f, 5))
+}
+
 fn vindex(c: ptr<C>, name: u64) -> u64 {
     var p: ptr<P> = c[0].p
     for (var k: u64 = 0; k < c[0].nv; k += 1) {
@@ -1415,7 +1478,23 @@ fn expect_refused(p: ptr<P>, e: u64) {
     unsupported(t)
 }
 
+// @expect(in_register(a, b)) : une propriété, pas une comparaison
+fn is_in_register(p: ptr<P>, e: u64) -> bool {
+    if (get(p, e, 0) != N_EXPECT || get(p, e, 2) == NONE || get(p, e, 3) != NONE || get(p, e, 5) == NONE) {
+        return 0
+    }
+    var x: u64 = get(p, e, 6)
+    if (x != NIL && x != 0 && (get(p, x, 2) != NONE || get(p, x, 3) != NONE || get(p, x, 4) != NONE || get(p, x, 5) != 0)) {
+        return 0
+    }
+    var mt: slice<u8> = text_of(p, get(p, e, 2))
+    return word_is(mt, "in_register")
+}
+
 fn check_expect(p: ptr<P>, e: u64) {
+    if (is_in_register(p, e)) {
+        return                                 // vérifié après l'allocation (check_in_register)
+    }
     var x: u64 = get(p, e, 6)
     if (get(p, x, 2) != NONE) {
         var ua: slice<u8> = text_of(p, get(p, x, 2))
@@ -25266,6 +25345,10 @@ fn collect(c: ptr<C>, head: u64) {
 fn vs_c_only(p: ptr<P>, list: u64) -> bool {
     var k: u64 = list
     while (k != NIL) {
+        if (is_in_register(p, k)) {            // vérifié après l'allocation (check_in_register)
+            k = get(p, k, 7)
+            continue
+        }
         if (get(p, k, 0) != N_EXPECT || get(p, k, 2) == NONE || get(p, k, 3) == NONE) {
             return 0
         }
@@ -28539,6 +28622,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (c[0].nsl > 0) {
         unsupported("plus de registre libre pour un résultat intermédiaire")
     }
+    check_in_register(c)
     ir = one_multiplication(p, ir)             // products.one_multiplication, avant folds.fold_copies
     ir = fold_copies(p, ir)
     ir = bool_flags(c, ir, 0)
@@ -38234,6 +38318,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     if (c[0].short == 1) {
         unsupported("plus de registre libre pour un résultat intermédiaire")
     }
+    check_in_register(c)
     if (shown == 0) {                          // la première passe : les avertissements seulement
         stack_info(c, c[0].out)
         flush_warnings(c)
