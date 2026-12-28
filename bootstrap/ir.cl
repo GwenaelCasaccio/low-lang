@@ -2575,6 +2575,18 @@ fn bl_cond(p: ptr<P>, l: ptr<L>, names: u64, c: u64) {
     bl_none(p, l, names, rhs)
 }
 
+// r, o = add_overflow(a, b) (sub_overflow, mul_overflow) : deux noms, sans opérateur
+fn bl_overflow(p: ptr<P>, st: u64) -> bool {
+    var tg: u64 = get(p, st, 4)
+    var v: u64 = get(p, st, 5)
+    var op: slice<u8> = text_of(p, get(p, st, 2))
+    if (op.len != 0 || get(p, tg, 0) != N_VALUES || get(p, v, 0) != N_BINOP) {
+        return 0
+    }
+    var vo: slice<u8> = text_of(p, get(p, v, 2))
+    return word_is(vo, "add_overflow") || word_is(vo, "sub_overflow") || word_is(vo, "mul_overflow")
+}
+
 fn bl_block(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, head: u64) {
     var k: u64 = head
     while (k != NIL) {
@@ -2595,6 +2607,16 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
             }
         } else {
             bl_none(p, l, names, get(p, st, 4))
+        }
+        return
+    }
+    if (kd == N_ASSIGN && bl_overflow(p, st)) {
+        var ov: u64 = get(p, st, 5)            // r, o = add_overflow(a, b) : o un bool, les opérandes non
+        bl_none(p, l, names, get(p, ov, 4))
+        bl_none(p, l, names, get(p, ov, 5))
+        var r0: u64 = get(p, get(p, st, 4), 4)
+        if (r0 != NIL) {
+            bl_none(p, l, names, r0)
         }
         return
     }
@@ -13183,6 +13205,12 @@ fn is_div(p: ptr<P>, e: u64) -> bool {
     return word_is(op, "/") || word_is(op, "%") || word_is(op, "mulhi")   // syntax.DIVLIKE
 }
 
+// syntax.OVERFLOW : add_overflow, sub_overflow, mul_overflow
+fn is_overflow_op(p: ptr<P>, op: u64) -> bool {
+    var t: slice<u8> = text_of(p, op)
+    return word_is(t, "add_overflow") || word_is(t, "sub_overflow") || word_is(t, "mul_overflow")
+}
+
 fn is_mulhi(p: ptr<P>, op: u64) -> bool {
     var t: slice<u8> = text_of(p, op)
     return word_is(t, "mulhi")
@@ -15011,6 +15039,8 @@ fn visit(c: ptr<C>, head: u64) {
         }
         if (div_of(p, k) != NIL && !(c[0].floats == 1 && f_target(c, k) && !glob_int_div(c, k))) {   // une division flottante : vdivsd
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)
+        } else if (bl_overflow(p, k) && op_is(p, get(p, k, 5), "mul_overflow")) {
+            vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at)   // mul_overflow : mul, rdx:rax (int_divisions)
         } else if (cas_of(p, k)) {             // lock cmpxchg : rax seul (taken_at), le bit 62
             vec_push_or_exit(u64, &c[0].divs, &p[0].heap, at | (1 << 62))
         }
@@ -17645,8 +17675,9 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ')')
         return
     }
-    if (kd == N_BINOP && is_mulhi(p, get(p, e, 2))) {   // str(s.BinOp) : une fonction, mulhi(a, b)
-        put_str(p, "mulhi(")
+    if (kd == N_BINOP && (is_mulhi(p, get(p, e, 2)) || is_overflow_op(p, get(p, e, 2)))) {   // str(s.BinOp) : une fonction, mulhi(a, b)
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '(')
         put_expr(p, get(p, e, 4))
         put_str(p, ", ")
         put_expr(p, get(p, e, 5))
@@ -24181,6 +24212,224 @@ fn held_low(c: ptr<C>, value: u64, width: u64) -> u64 {
 
 // q = a / b, r = a % b (exprs.Lowerer.divide) : par 2^k un décalage ou un and ; par une autre
 // constante une multiplication par un nombre magique ; sinon div, le dividende dans rdx:rax
+// --- r, o = add_overflow(a, b) : x86 (exprs.Lowerer.overflow) ----------------------------------
+// l'opération comme r = a + b la ferait (add, sub, imul ; * non signé : mul, rdx:rax), puis le
+// flag qu'elle laisse : seto (signé), setc (non signé). 8 et 16 bits : calculé sur 64 bits, le
+// résultat étendu depuis sa largeur, comparé (setne).
+
+// o = le flag (overflow_flag) : setcc dans son octet bas, mis à zéro avant l'opération, sinon
+// étendu après (movzx)
+fn x_overflow_flag(c: ptr<C>, setcc: slice<u8>, o: u64, zeroed: u64) {
+    var p: ptr<P> = c[0].p
+    var home: u64 = unspill(c, o)
+    var dest: u64 = NONE
+    if (is_kind(p, home, N_NAME)) {
+        dest = reg_of(c, home)
+    } else {
+        dest = temp(c)
+    }
+    var low: u64 = reg_op(p, dest, 8)
+    if (zeroed == 0) {
+        set(p, low, 4, 1)                      // fn.defined.add : setcc garde le reste, movzx le jette
+    }
+    raw1(c, setcc, low)
+    if (zeroed == 0) {
+        raw2(c, "movzx", reg_op(p, dest, 32), reg_op(p, dest, 8))
+    }
+    if (!is_kind(p, home, N_NAME)) {
+        var hm: u64 = operand(c, home)
+        set(p, hm, 4, 1)
+        raw2(c, "mov", hm, reg_op(p, dest, 64))
+        release(c, dest)
+    }
+}
+
+// mul : rdx:rax = rax * b, CF (et OF) quand rdx, la moitié haute, n'est pas nul
+fn x_umul_overflow(c: ptr<C>, r: u64, a: u64, b: u64) {
+    var p: ptr<P> = c[0].p
+    var busy: u64 = ((1 << R_AX) | (1 << R_DX)) & (c[0].temps ^ 0xFFFFFFFFFFFFFFFF)
+    c[0].temps = c[0].temps | busy
+    var tmp: u64 = NONE
+    var x: u64 = a
+    var y: u64 = b
+    if (is_kind(p, y, N_NAME) && (reg_of(c, y) == R_AX || reg_of(c, y) == R_DX)) {
+        if (is_kind(p, x, N_NAME) && reg_of(c, x) != R_AX && reg_of(c, x) != R_DX) {
+            x = b                              // commutatif : mul lit l'autre en place
+            y = a
+        } else {
+            unsupported("un opérande de mul_overflow dans rax ou rdx, que mul écrit (une erreur pour exprs)")
+        }
+    }
+    if (int_bits(p, c[0].xty) == 32) {
+        c[0].w32 = 1
+    }
+    gen_int(c, x, R_AX)
+    var d: u64 = NIL
+    if (is_kind(p, y, N_NAME)) {
+        d = reg_op(p, reg_of(c, y), 64)
+    } else if (is_kind(p, y, N_IMM)) {
+        tmp = temp(c)
+        gen_int(c, y, tmp)
+        d = reg_op(p, tmp, 64)
+    } else {
+        d = operand(c, y)
+        set(p, d, 4, 1)                        // qword, dword sous w32 (emit)
+    }
+    set(p, d, 7, NIL)
+    emit(c, "mul", d)
+    c[0].w32 = 0
+    if (c[0].short == 0) {
+        finish_reg(c, r, R_AX, 0)              // mov : les flags restent
+    }
+    if (tmp != NONE) {
+        release(c, tmp)
+    }
+    c[0].temps = c[0].temps & (busy ^ 0xFFFFFFFFFFFFFFFF)
+}
+
+fn lower_overflow(c: ptr<C>, st: u64) -> u64 {
+    var got: u64 = lower_overflow_in(c, st)
+    if (c[0].short == 1) {
+        c[0].short = 0
+        return NIL
+    }
+    release_index_temps(c)
+    return got
+}
+
+fn lower_overflow_in(c: ptr<C>, st: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    c[0].out = NIL
+    c[0].line = get(p, st, 1)
+    c[0].origin = stmt_text(p, st)
+    c[0].nmem = 0
+    var e: u64 = get(p, st, 5)
+    narrow_pre(c, e)
+    var items: u64 = get(p, get(p, st, 4), 4)
+    if (items == NIL || get(p, items, 7) == NIL || get(p, get(p, items, 7), 7) != NIL) {
+        unsupported("add_overflow : deux variables reçoivent le résultat et le débordement (une erreur pour exprs)")
+    }
+    var r: u64 = items
+    var o: u64 = get(p, items, 7)
+    if (!is_kind(p, r, N_NAME) || !is_kind(p, o, N_NAME)) {
+        unsupported("add_overflow : deux variables reçoivent le résultat et le débordement (une erreur pour exprs)")
+    }
+    var ty: u64 = c[0].vkind[var_of(c, r)]
+    var oty: u64 = c[0].vkind[var_of(c, o)]
+    var tt: slice<u8> = text_of(p, ty)
+    var ot: slice<u8> = text_of(p, oty)
+    if (int_bits(p, ty) == 0 || ptr_elem(p, ty) != NONE || word_is(tt, "bool") || word_is(tt, "ptr")) {
+        unsupported("add_overflow porte sur des entiers (une erreur pour exprs)")
+    }
+    if (!word_is(ot, "bool")) {
+        unsupported("add_overflow : le débordement va dans un bool (une erreur pour exprs)")
+    }
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    if (!(is_kind(p, lhs, N_NAME) || is_kind(p, lhs, N_IMM)) || !(is_kind(p, rhs, N_NAME) || is_kind(p, rhs, N_IMM))) {
+        unsupported("add_overflow porte sur des variables ou des constantes (une erreur pour exprs)")
+    }
+    c[0].xty = ty
+    x_check(c, lhs, ty)
+    x_check(c, rhs, ty)
+    var fname: slice<u8> = text_of(p, get(p, e, 2))
+    var op: u64 = word_ref(p, "+")
+    if (word_is(fname, "sub_overflow")) {
+        op = word_ref(p, "-")
+    } else if (word_is(fname, "mul_overflow")) {
+        op = word_ref(p, "*")
+    }
+    var sgn: bool = x_signed(p, ty)
+    var width: u64 = int_bits(p, ty)
+    var a: u64 = unspill(c, lhs)
+    var b: u64 = unspill(c, rhs)
+    var umul: u64 = 0
+    if (word_is(fname, "mul_overflow") && !sgn) {
+        umul = 1
+    }
+    var home: u64 = unspill(c, r)
+    var o_home: u64 = unspill(c, o)
+    var zeroed: u64 = NONE                     // o mis à zéro avant (xor : sans dépendance sur l'ancien)
+    if (is_kind(p, o_home, N_NAME)) {
+        var oc: u64 = reg_of(c, o_home)
+        var taken: u64 = cell_regs(c, e)
+        if (is_kind(p, home, N_NAME)) {
+            taken = taken | (1 << reg_of(c, home))
+        }
+        if (((taken >> oc) & 1) == 0 && !(umul == 1 && (oc == R_AX || oc == R_DX))) {
+            zeroed = oc
+            raw2(c, "xor", reg_op(p, oc, 32), reg_op(p, oc, 32))
+            c[0].temps = c[0].temps | (1 << oc)    // aucun temporaire de l'opération dedans
+        }
+    }
+    var zflag: u64 = 0
+    if (zeroed != NONE) {
+        zflag = 1
+    }
+    var bin: u64 = node(p, N_BINOP, 0, op, 0, a, b, 0)
+    if (width < 32) {                          // exact sur 64 bits : débordé s'il n'est pas ses bits bas, étendus
+        var exact: u64 = temp(c)
+        int_binop(c, bin, exact)
+        var dest: u64 = NONE
+        if (is_kind(p, home, N_NAME)) {
+            dest = reg_of(c, home)
+        } else {
+            dest = temp(c)
+        }
+        if (sgn) {
+            raw2(c, "movsx", reg_op(p, dest, 64), reg_op(p, exact, width))
+        } else {
+            raw2(c, "movzx", reg_op(p, dest, 32), reg_op(p, exact, width))
+        }
+        raw2(c, "cmp", reg_op(p, dest, 64), reg_op(p, exact, 64))
+        release(c, exact)
+        if (zeroed != NONE) {
+            c[0].temps = c[0].temps & ((1 << zeroed) ^ 0xFFFFFFFFFFFFFFFF)
+        }
+        x_overflow_flag(c, "setne", o, zflag)
+        if (!is_kind(p, home, N_NAME)) {
+            finish_reg(c, r, dest, 0)
+            release(c, dest)
+        }
+        return c[0].out
+    }
+    if (umul == 1) {
+        x_umul_overflow(c, r, a, b)
+        if (zeroed != NONE) {
+            c[0].temps = c[0].temps & ((1 << zeroed) ^ 0xFFFFFFFFFFFFFFFF)
+        }
+        x_overflow_flag(c, "setc", o, zflag)
+        return c[0].out
+    }
+    var dest2: u64 = NONE
+    if (is_kind(p, home, N_NAME)) {
+        dest2 = reg_of(c, home)
+    } else {
+        dest2 = temp(c)
+    }
+    if (width == 32) {
+        c[0].w32 = 1
+    }
+    int_binop(c, bin, dest2)
+    c[0].w32 = 0
+    if (zeroed != NONE) {
+        c[0].temps = c[0].temps & ((1 << zeroed) ^ 0xFFFFFFFFFFFFFFFF)
+    }
+    if (sgn) {
+        x_overflow_flag(c, "seto", o, zflag)
+    } else {
+        x_overflow_flag(c, "setc", o, zflag)
+    }
+    if (sgn && width == 32) {
+        x_normalize(c, ty, dest2, 1)
+    }
+    if (!is_kind(p, home, N_NAME)) {
+        finish_reg(c, r, dest2, 0)
+        release(c, dest2)
+    }
+    return c[0].out
+}
+
 fn lower_divide(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> u64 {
     var got: u64 = lower_divide_in(c, st, target, op, a, b)
     release_index_temps(c)                     // a[i] = x / d : son adresse (le finally de Lowerer)
@@ -25344,7 +25593,9 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
     } else if (kd == N_ASSIGN) {
         focus(c, get(p, k, 4))
         focus(c, get(p, k, 5))
-        if (call_of(p, k) != NIL && is_kind(p, get(p, k, 4), N_VALUES)) {
+        if (bl_overflow(p, k)) {
+            got = lower_overflow(c, k)         // r, o = add_overflow(a, b)
+        } else if (call_of(p, k) != NIL && is_kind(p, get(p, k, 4), N_VALUES)) {
             got = lower_call(c, k, get(p, k, 5), NONE)
             if (got != NIL) {
                 got = x_receive(c, k, get(p, k, 5), get(p, k, 4), got)
@@ -39233,6 +39484,158 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
 }
 
 // la variable v reçoit le registre r (aarch64.store d'un _InReg) : mov, ou par un temporaire vers sa place
+// r, o = add_overflow(a, b) (aarch64.overflow) : adds / subs écrivent les flags, puis cset vs
+// (signé), hs (une retenue), lo (un emprunt). Un produit : sa moitié haute (smulh / umulh ;
+// smull / umull en 32 bits), comparée. 8 et 16 bits : exact sur 64 bits, comparé à lui-même étendu.
+fn a_overflow(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var e: u64 = get(p, st, 5)
+    var items: u64 = get(p, get(p, st, 4), 4)
+    if (items == NIL || get(p, items, 7) == NIL || get(p, get(p, items, 7), 7) != NIL) {
+        unsupported("add_overflow : deux variables reçoivent le résultat et le débordement (une erreur pour aarch64)")
+    }
+    var r: u64 = items
+    var o: u64 = get(p, items, 7)
+    if (!is_kind(p, r, N_NAME) || !is_kind(p, o, N_NAME) || !a_local(c, r) || !a_local(c, o)) {
+        unsupported("add_overflow : deux variables reçoivent le résultat et le débordement (une erreur pour aarch64)")
+    }
+    var rv: u64 = vindex(c, get(p, r, 2))
+    var ov: u64 = vindex(c, get(p, o, 2))
+    var t: u64 = c[0].vkind[rv]
+    var tt: slice<u8> = text_of(p, t)
+    var ot: slice<u8> = text_of(p, c[0].vkind[ov])
+    if (c[0].vflt[rv] != 0 || int_bits(p, t) == 0 || ptr_elem(p, t) != NONE || word_is(tt, "bool") || word_is(tt, "ptr")) {
+        unsupported("add_overflow porte sur des entiers (une erreur pour aarch64)")
+    }
+    if (!word_is(ot, "bool")) {
+        unsupported("add_overflow : le débordement va dans un bool (une erreur pour aarch64)")
+    }
+    var lhs: u64 = get(p, e, 4)
+    var rhs: u64 = get(p, e, 5)
+    if (!(is_kind(p, lhs, N_NAME) || is_kind(p, lhs, N_IMM)) || !(is_kind(p, rhs, N_NAME) || is_kind(p, rhs, N_IMM))) {
+        unsupported("add_overflow porte sur des variables ou des constantes (ir.cl)")
+    }
+    var fname: slice<u8> = text_of(p, get(p, e, 2))
+    var prod: u64 = 0
+    var sub: u64 = 0
+    if (word_is(fname, "mul_overflow")) {
+        prod = 1
+    } else if (word_is(fname, "sub_overflow")) {
+        sub = 1
+    }
+    var sgn: bool = a_signed(c, t)
+    var width: u64 = a_bits(c, t)
+    var a: u64 = a_value(c, lhs, t, NONE)
+    var b: u64 = a_value(c, rhs, t, NONE)
+    var ra: u64 = a & 0xFFFF
+    var rb: u64 = b & 0xFFFF
+    var r_home: u64 = c[0].vreg[rv]
+    var o_home: u64 = c[0].vreg[ov]
+    var out: u64 = NONE
+    if (r_home != NONE && (prod == 0 || (r_home != ra && r_home != rb))) {
+        out = r_home                           // droit dans son registre ; un produit lit ses opérandes deux fois
+    } else {
+        out = a_temp(c)
+    }
+    var flag: u64 = o_home
+    if (o_home == NONE) {
+        flag = a_temp(c)
+    }
+    var vw: u64 = 64
+    if (width == 32) {
+        vw = 32
+    }
+    var opa: u64 = reg_op(p, ra, vw)
+    var opb: u64 = reg_op(p, rb, vw)
+    if (width < 32) {
+        var mn: slice<u8> = "add"
+        if (sub == 1) {
+            mn = "sub"
+        } else if (prod == 1) {
+            mn = "mul"
+        }
+        a_emit3(c, mn, a_reg(c, A_X16), opa, opb)
+        if (sgn) {
+            var sx: slice<u8> = "sxth"
+            if (width == 8) {
+                sx = "sxtb"
+            }
+            a_emit2(c, sx, a_reg(c, out), reg_op(p, A_X16, 32))
+        } else {
+            var ux: slice<u8> = "uxth"
+            if (width == 8) {
+                ux = "uxtb"
+            }
+            a_emit2(c, ux, reg_op(p, out, 32), reg_op(p, A_X16, 32))
+        }
+        a_emit2(c, "cmp", a_reg(c, out), a_reg(c, A_X16))
+        a_emit2(c, "cset", reg_op(p, flag, 32), a_lab(c, word_ref(p, "ne")))
+    } else if (prod == 0) {
+        var an: slice<u8> = "adds"
+        if (sub == 1) {
+            an = "subs"
+        }
+        a_emit3(c, an, reg_op(p, out, vw), opa, opb)
+        var cc: slice<u8> = "vs"
+        if (!sgn && sub == 0) {
+            cc = "hs"
+        } else if (!sgn) {
+            cc = "lo"
+        }
+        a_emit2(c, "cset", reg_op(p, flag, 32), a_lab(c, word_ref(p, cc)))
+        if (sgn) {
+            a_normalize(c, out, t)
+        }
+    } else if (width == 64) {
+        a_emit3(c, "mul", a_reg(c, out), opa, opb)
+        var hn: slice<u8> = "umulh"
+        if (sgn) {
+            hn = "smulh"
+        }
+        a_emit3(c, hn, a_reg(c, flag), opa, opb)
+        if (sgn) {
+            a_emit3(c, "asr", a_reg(c, A_X16), a_reg(c, out), a_imm(c, 63))
+            a_emit2(c, "cmp", a_reg(c, flag), a_reg(c, A_X16))
+        } else {
+            a_emit2(c, "cmp", a_reg(c, flag), a_imm(c, 0))
+        }
+        a_emit2(c, "cset", reg_op(p, flag, 32), a_lab(c, word_ref(p, "ne")))
+    } else {                                   // le produit 64 bits de deux 32 bits : il tient s'il est sa moitié basse, étendue
+        if (sgn) {
+            a_emit3(c, "smull", a_reg(c, out), opa, opb)
+            a_emit2(c, "sxtw", a_reg(c, A_X16), reg_op(p, out, 32))
+        } else {
+            a_emit3(c, "umull", a_reg(c, out), opa, opb)
+            a_emit2(c, "mov", reg_op(p, A_X16, 32), reg_op(p, out, 32))
+        }
+        a_emit2(c, "cmp", a_reg(c, out), a_reg(c, A_X16))
+        a_emit2(c, "cset", reg_op(p, flag, 32), a_lab(c, word_ref(p, "ne")))
+        a_emit2(c, "mov", a_reg(c, out), a_reg(c, A_X16))
+    }
+    a_release(c, a)
+    a_release(c, b)
+    if (out != r_home) {
+        a_ovf_put(c, rv, out)
+    }
+    if (flag != o_home) {
+        a_ovf_put(c, ov, flag)
+    }
+}
+
+// store(name, _InReg(reg)) : dans son registre, ou un temporaire et str ; reg rendu
+fn a_ovf_put(c: ptr<C>, v: u64, reg: u64) {
+    var home: u64 = c[0].vreg[v]
+    if (home != NONE) {
+        a_emit2(c, "mov", a_reg(c, home), a_reg(c, reg))
+    } else {
+        var tr: u64 = a_temp(c)
+        a_emit2(c, "mov", a_reg(c, tr), a_reg(c, reg))
+        a_emit2(c, "str", a_reg(c, tr), a_mem(c, A_FP, a_slot(c, c[0].slot[v]), 0))
+        a_release(c, tr | A_T)
+    }
+    a_release(c, reg | A_T)
+}
+
 fn a_store_reg(c: ptr<C>, v: u64, r: u64) {
     if (c[0].vglob[v] != NONE) {
         unsupported("le résultat d'une opération atomique dans une globale")
@@ -39302,6 +39705,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_vassign(c, st)                       // un vecteur entier calculé, v op= e
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_INDEX) && a_vec_name(c, get(p, st, 5)) != NONE && plain_assign(p, st)) {
         a_vec_store(c, get(p, st, 4), a_vec_name(c, get(p, st, 5)))
+    } else if (kd == N_ASSIGN && bl_overflow(p, st)) {
+        a_overflow(c, st)                      // r, o = add_overflow(a, b)
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 4), N_VALUES) && is_kind(p, get(p, st, 5), N_FNCALL)) {
         a_receive(c, get(p, st, 4), get(p, st, 5))
     } else if (kd == N_ASSIGN && is_kind(p, get(p, st, 5), N_ATOMIC)) {
