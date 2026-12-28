@@ -2661,6 +2661,27 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
     if (kd == N_BREAK || kd == N_CONTINUE || kd == N_MODE || kd == N_OPTMODE || kd == N_CLET) {
         return                                 // comptime k = 8 : un nombre, pas un bool
     }
+    if (kd == N_RED && get(p, get(p, st, 6), 5) != NIL) {
+        var more: u64 = get(p, st, 6)          // r = any(x in s) x > c : r = it.i < s.len (iterators._search)
+        var rk: slice<u8> = text_of(p, get(p, more, 4))
+        var body: u64 = get(p, more, 3)
+        var bk: u64 = get(p, body, 0)
+        var tb: u64 = 0
+        if (in_names(p, names, get(p, st, 2))) {
+            tb = 1
+        }
+        var search: u64 = 0
+        if (word_is(rk, "any") || word_is(rk, "all")) {
+            search = 1
+        } else if (word_is(rk, "find")) {
+            search = 2
+        }
+        if ((bk == N_BINOP || bk == N_COND) && get(p, more, 2) == NIL && ((search == 1 && tb == 1) || (search == 2 && tb == 0))) {
+            bl_none(p, l, names, get(p, body, 4))
+            bl_none(p, l, names, get(p, body, 5))
+            return
+        }
+    }
     unsupported("une instruction d'une autre forme dans une fonction qui a des bool")
 }
 
@@ -7427,6 +7448,180 @@ fn sl_write(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     return append(p, out, sl_n(p, N_ASSIGN, line, word_ref(p, ""), 0, w1, sl_name(p, ln), 0))
 }
 
+// x seul (la liaison de l'itérateur)
+fn sl_bind_is(p: ptr<P>, e: u64, x: u64) -> bool {
+    return get(p, e, 0) == N_NAME && same_text(p, get(p, e, 2), x)
+}
+
+// 1 : x, ou x.f, lu dans e
+fn sl_mentions(p: ptr<P>, e: u64, x: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME || kd == N_INDEX) {
+            var t: slice<u8> = text_of(p, get(p, k, 2))
+            var xt: slice<u8> = text_of(p, x)
+            if (t.len >= xt.len && word_is(t[0..xt.len], xt) && (t.len == xt.len || t[xt.len] == '.')) {
+                return 1
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            return 1
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if ((((rr >> fd) & 1) != 0 || ((rr >> (fd + 8)) & 1) != 0) && sl_mentions(p, get(p, k, fd), x)) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// iterators._search : k = find(x in s) x == c -> k = 0 ; while (k < s.len && s[k] != c) { k += 1 },
+// @vectorize si les éléments se comparent par vecteurs ; any, all : sur it<ligne>.i, puis r = i < n
+// (any) ou i == n (all). NIL : une autre forme (refusée, cas 17)
+fn sl_search(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
+    var line: u64 = get(p, st, 1)
+    var more: u64 = get(p, st, 6)
+    var it: u64 = get(p, more, 5)
+    var rk: slice<u8> = text_of(p, get(p, more, 4))
+    var which: u64 = NONE
+    if (word_is(rk, "find")) {
+        which = 0
+    } else if (word_is(rk, "any")) {
+        which = 1
+    } else if (word_is(rk, "all")) {
+        which = 2
+    }
+    if (which == NONE || get(p, more, 2) != NIL || get(p, it, 3) != NIL) {
+        return NIL
+    }
+    var src: slice<u8> = text_of(p, get(p, it, 2))
+    var seqs: u64 = get(p, it, 4)
+    var binds: u64 = get(p, it, 5)
+    if (!word_is(src, "each") || seqs == NIL || get(p, seqs, 7) != NIL || binds == NIL || get(p, binds, 7) != NIL || get(p, binds, 3) != 0) {
+        return NIL
+    }
+    var seq: u64 = get(p, seqs, 2)
+    var j: u64 = sl_index(s, p, seq)
+    if (j == NONE) {
+        return NIL                             // pas une tranche : une erreur de Python
+    }
+    var elem: u64 = s[0].elems[j]
+    var body: u64 = get(p, more, 3)
+    var bk: u64 = get(p, body, 0)
+    if (bk != N_BINOP && bk != N_COND) {
+        return NIL
+    }
+    var op: slice<u8> = text_of(p, get(p, body, 2))
+    var ops: [u64; 6]
+    var negs: [u64; 6]
+    var swaps: [u64; 6]
+    ops[0] = word_ref(p, "==")
+    ops[1] = word_ref(p, "!=")
+    ops[2] = word_ref(p, "<")
+    ops[3] = word_ref(p, ">=")
+    ops[4] = word_ref(p, ">")
+    ops[5] = word_ref(p, "<=")
+    negs[0] = 1
+    negs[1] = 0
+    negs[2] = 3
+    negs[3] = 2
+    negs[4] = 5
+    negs[5] = 4
+    swaps[0] = 0
+    swaps[1] = 1
+    swaps[2] = 4
+    swaps[3] = 5
+    swaps[4] = 2
+    swaps[5] = 3
+    var oi: u64 = NONE
+    for (var q: u64 = 0; q < 6; q += 1) {
+        var qt: slice<u8> = text_of(p, ops[q])
+        if (word_is(op, qt)) {
+            oi = q
+        }
+    }
+    if (oi == NONE) {
+        return NIL
+    }
+    var bnd: u64 = get(p, binds, 2)
+    var lhs: u64 = get(p, body, 4)
+    var rhs: u64 = get(p, body, 5)
+    var lx: bool = sl_bind_is(p, lhs, bnd)
+    var rx: bool = sl_bind_is(p, rhs, bnd)
+    if (!lx && rx) {
+        var tmp: u64 = lhs
+        lhs = rhs
+        rhs = tmp
+        oi = swaps[oi]
+    } else if (!lx) {
+        return NIL                             // la comparaison ne lit pas l'élément : une erreur de Python
+    }
+    if (sl_mentions(p, rhs, bnd)) {
+        return NIL
+    }
+    var target: u64 = get(p, st, 2)
+    var ivar: u64 = target
+    if (which != 0) {
+        var im: u64 = mark(p)
+        put_str(p, "it")
+        put_number(p, line)
+        put_str(p, ".i")
+        ivar = since(p, im)
+    }
+    var out: u64 = NIL
+    set(p, rhs, 7, NIL)
+    if (get(p, rhs, 0) != N_NAME) {
+        var km: u64 = mark(p)
+        put_str(p, "it")
+        put_number(p, line)
+        put_str(p, ".k")
+        var key: u64 = since(p, km)
+        out = append(p, out, sl_decl(p, line, key, elem, rhs))
+        rhs = sl_name(p, key)
+    }
+    if (which == 0) {
+        out = append(p, out, sl_assign(p, line, ivar, sl_imm(p, 0, 0)))
+    } else {
+        out = append(p, out, sl_decl(p, line, ivar, word_ref(p, "u64"), sl_imm(p, 0, 0)))
+    }
+    var ti: u64 = negs[oi]
+    if (which == 2) {
+        ti = oi
+    }
+    var et: slice<u8> = text_of(p, elem)
+    var vec: u64 = 0
+    if (word_is(et, "f32") || word_is(et, "f64")) {
+        vec = 1
+    } else if ((word_is(et, "i32") || word_is(et, "u32") || word_is(et, "u8") || word_is(et, "i8")) && ti < 2) {
+        vec = 1
+    }
+    var lm: u64 = mark(p)
+    put_ref(p, seq)
+    put_str(p, ".len")
+    var n: u64 = since(p, lm)
+    var c1: u64 = sl_n(p, N_COND, line, word_ref(p, "<"), 0, sl_name(p, ivar), sl_name(p, n), 0)
+    var at: u64 = sl_n(p, N_INDEX, 0, seq, NONE, sl_name(p, ivar), 0, 0)
+    var c2: u64 = sl_n(p, N_COND, line, ops[ti], 0, at, rhs, 0)
+    var both: u64 = sl_n(p, N_BOOLOP, 0, word_ref(p, "&&"), 0, c1, c2, 0)
+    var step: u64 = sl_n(p, N_ASSIGN, line, word_ref(p, "+"), 0, sl_name(p, ivar), sl_imm(p, 1, 0), 0)
+    var w: u64 = sl_n(p, N_WHILE, line, vec, vec, both, step, 0)
+    move_expects(p, st, w)
+    out = append(p, out, w)
+    if (which != 0) {
+        var cmp: u64 = word_ref(p, "<")
+        if (which == 2) {
+            cmp = word_ref(p, "==")
+        }
+        var res: u64 = sl_n(p, N_BINOP, 0, cmp, 0, sl_name(p, ivar), sl_name(p, n), 0)
+        out = append(p, out, sl_assign(p, line, target, res))
+    }
+    return out
+}
+
 fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     var held: u64 = sl_held(s, p, l, st)
     if (held != NIL) {
@@ -7452,7 +7647,20 @@ fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
         }
     }
     if (kd == N_RED && get(p, get(p, st, 6), 5) != NIL) {
-        s[0].bad = 17
+        var found: u64 = sl_search(s, p, l, st)
+        if (found == NIL) {
+            s[0].bad = 17                       // un autre itérateur : pas encore
+        } else {
+            var fout: u64 = NIL
+            var fk: u64 = found
+            while (fk != NIL) {
+                var fnx: u64 = get(p, fk, 7)
+                set(p, fk, 7, NIL)
+                fout = append(p, fout, sl_statement(s, p, l, fk))
+                fk = fnx
+            }
+            return fout
+        }
     }
     if (kd == N_VARDECL && sl_elem(p, get(p, st, 3)) != NONE) {
         var name: u64 = get(p, st, 2)
