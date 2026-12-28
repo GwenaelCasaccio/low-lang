@@ -18664,10 +18664,25 @@ fn a64_vec_lane(p: ptr<P>, kind: u64) -> slice<u8> {
     if (word_is(kt, "u8x16")) {
         return kt[0..2]
     }
-    if (word_is(kt, "i32x4") || word_is(kt, "f32x4") || word_is(kt, "f64x2")) {
+    if (word_is(kt, "i32x4") || word_is(kt, "f32x4") || word_is(kt, "f64x2") || word_is(kt, "i64x2")) {
         return kt[0..3]
     }
     return ""
+}
+
+// les voies d'un vecteur NEON pour une instruction : .4s (f32x4, i32x4), .2d (f64x2, i64x2), .16b (u8x16)
+fn a_any_lk(p: ptr<P>, kind: u64) -> u64 {
+    var lane: slice<u8> = a64_vec_lane(p, kind)
+    if (lane.len == 0) {
+        return 0
+    }
+    if (lane[1] == '8') {
+        return AV_16B
+    }
+    if (lane[1] == '6') {
+        return AV_2D
+    }
+    return AV_4S
 }
 
 fn a64_is_vec(p: ptr<P>, kind: u64) -> bool {
@@ -32294,17 +32309,21 @@ const A_X17 = 81
 const A_T = 0x10000     // une valeur (_Val) : son registre, | A_T si c'est un temporaire à rendre
 const AQ = 128          // aarch64 : q<k> (un vecteur entier dans v<k>) est le registre AQ + k
 
-// les voies nommées après v<k> : .4s (2), .2d (3), .16b (4), .2s (5), .s[0] (6), .d[0] (7)
+// les voies nommées après v<k> : .4s (2), .2d (3), .16b (4), .2s (5), .s[0] (6), .d[0] (7), .8b (8),
+// .8h (9), .4h (10)
 const AV_4S = 2
 const AV_2D = 3
 const AV_16B = 4
 const AV_2S = 5
 const AV_S0 = 6
 const AV_D0 = 7
+const AV_8B = 8
+const AV_8H = 9
+const AV_4H = 10
 
 fn a64_lanes(bits: u64) -> slice<u8> {
-    var t: slice<u8> = ".4s  .2d  .16b .2s  .s[0].d[0]"
-    if (bits < 2 || bits > 7) {
+    var t: slice<u8> = ".4s  .2d  .16b .2s  .s[0].d[0].8b  .8h  .4h  "
+    if (bits < 2 || bits > 10) {
         return ""
     }
     var k: u64 = (bits - 2) * 5
@@ -32322,7 +32341,7 @@ fn a64_reg(r: u64, bits: u64) -> slice<u8> {
             qs = "d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10d11d12d13d14d15d16d17d18d19d20d21d22d23d24d25d26d27d28d29d30d31"
         } else if (bits == 33) {
             qs = "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10s11s12s13s14s15s16s17s18s19s20s21s22s23s24s25s26s27s28s29s30s31"
-        } else if (bits >= 1 && bits <= 7) {   // v<k>, et ses voies (a64_lanes)
+        } else if (bits >= 1 && bits <= 10) {  // v<k>, et ses voies (a64_lanes)
             qs = "v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10v11v12v13v14v15v16v17v18v19v20v21v22v23v24v25v26v27v28v29v30v31"
         }
         var kq: u64 = (r - AQ) * 3
@@ -34980,7 +34999,13 @@ fn a_vec_lanes(c: ptr<C>, idx: u64, v: u64) {
     var lane: slice<u8> = a64_vec_lane(p, c[0].vkind[v])
     var elem: u64 = index_elem(c, idx)
     var et: slice<u8> = text_of(p, elem)
-    if (!word_is(et, lane)) {
+    var lb: u64 = 8                            // i8 dans u8x16, u32 dans i32x4 : les mêmes octets
+    if (lane[1] == '3') {
+        lb = 32
+    } else if (lane[1] == '6') {
+        lb = 64
+    }
+    if (!word_is(et, lane) && int_bits(p, elem) != lb) {
         refuse_in(c, "un vecteur lu ou écrit dans un tableau d'un autre type", c[0].vname[v])
     }
 }
@@ -35703,6 +35728,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         if (get(p, st, 4) != NIL) {
             unsupported("un tableau local avec une valeur")
         }
+    } else if (kd == N_VARDECL && c[0].vflt[vindex(c, get(p, st, 2))] >= 128 && is_kind(p, get(p, st, 4), N_BUILTIN) && op_is(p, get(p, st, 4), "splat") && a_vlk(p, get(p, st, 3)) == 0) {
+        a_isplat(c, vindex(c, get(p, st, 2)), get(p, st, 4))
     } else if (kd == N_VARDECL && c[0].vflt[vindex(c, get(p, st, 2))] >= 128) {
         if (get(p, st, 4) != NIL && a_vlk(p, get(p, st, 3)) != 0) {
             a_vassign(c, st)
@@ -35878,12 +35905,97 @@ fn a_fmov_op(c: ptr<C>, r: u64, v: u64, narrow: u64) -> u64 {
     return a_view(c[0].p, r, narrow)
 }
 
+// aarch64.raw : mvn, shrn, cmeq / fcmgt..., and / orr sur des vecteurs en registres (vectorized_neon)
+fn a_raw_vec(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var mn: slice<u8> = text_of(p, get(p, st, 2))
+    var regs: [u64; 3]
+    var lk: u64 = 0
+    var n: u64 = 0
+    var o: u64 = get(p, st, 4)
+    var imm_v: u64 = NONE
+    while (o != NIL) {
+        if (n == 2 && word_is(mn, "shrn")) {
+            if (!is_kind(p, o, N_IMM)) {
+                unsupported("aarch64 : shrn d, a, #k (une erreur pour aarch64.raw)")
+            }
+            imm_v = get(p, o, 2)
+        } else {
+            if (n >= 3 || !is_kind(p, o, N_NAME)) {
+                unsupported("aarch64 : une instruction vecteur écrite d'une autre forme")
+            }
+            var v: u64 = vindex(c, get(p, o, 2))
+            if (v == NONE || c[0].vreg[v] == NONE || c[0].vflt[v] < 128) {
+                unsupported("aarch64 : un opérande hors d'un registre vecteur (une erreur pour aarch64.raw)")
+            }
+            regs[n] = c[0].vreg[v]
+            if (n == 0) {
+                lk = a_any_lk(p, c[0].vkind[v])
+            }
+        }
+        n += 1
+        o = get(p, o, 7)
+    }
+    if (lk == 0) {
+        unsupported("aarch64 : une instruction vecteur écrite d'une autre forme")
+    }
+    if (word_is(mn, "mvn")) {
+        if (n != 2) {
+            unsupported("aarch64 : mvn d, a")
+        }
+        a_emit2(c, "mvn", reg_op(p, regs[0], AV_16B), reg_op(p, regs[1], AV_16B))
+        return
+    }
+    if (n != 3) {
+        unsupported("aarch64 : une instruction vecteur écrite à trois opérandes")
+    }
+    if (word_is(mn, "shrn")) {                 // _NARROW : chaque voie réduite de moitié
+        var wide: u64 = AV_8H
+        var narrow: u64 = AV_8B
+        if (lk == AV_4S) {
+            wide = AV_4S
+            narrow = AV_4H
+        } else if (lk == AV_2D) {
+            wide = AV_2D
+            narrow = AV_2S
+        }
+        a_emit3(c, "shrn", reg_op(p, regs[0], narrow), reg_op(p, regs[1], wide), a_imm(c, imm_v))
+        return
+    }
+    if (word_is(mn, "and") || word_is(mn, "orr")) {
+        lk = AV_16B
+    }
+    a_emit3(c, mn, reg_op(p, regs[0], lk), reg_op(p, regs[1], lk), reg_op(p, regs[2], lk))
+}
+
+// v = splat(x), v un vecteur entier : dup v.16b, w (x : 64 bits pour i64x2)
+fn a_isplat(c: ptr<C>, v: u64, e: u64) {
+    var p: ptr<P> = c[0].p
+    var arg: u64 = get(p, e, 4)
+    var at: u64 = a_type(c, arg)
+    if (at == NONE || float_bits(p, at) != 0 || c[0].vreg[v] == NONE || int_bits(p, at) == 0) {
+        unsupported("aarch64 : splat d'autre chose qu'un entier (une erreur pour aarch64)")
+    }
+    var lk: u64 = a_any_lk(p, c[0].vkind[v])
+    var a: u64 = a_value(c, arg, at, NONE)
+    a_release(c, a)
+    if (lk == AV_2D) {
+        a_emit2(c, "dup", reg_op(p, c[0].vreg[v], lk), a_reg(c, a & 0xFFFF))
+    } else {
+        a_emit2(c, "dup", reg_op(p, c[0].vreg[v], lk), reg_op(p, a & 0xFFFF, 32))
+    }
+}
+
 // aarch64.raw_spilled : rbit / clz / rev sur des variables entières ; celles du cadre chargées avant
 // dans un temporaire (pas le premier opérande, seulement écrit), le premier rangé après
 fn a_raw_spilled(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var mn: slice<u8> = text_of(p, get(p, st, 2))
     var fm: bool = word_is(mn, "fmov")         // fmov x <- d, ou retour (les 64 bits bas d'un vecteur)
+    if (word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr")) {
+        a_raw_vec(c, st)
+        return
+    }
     if (!(word_is(mn, "rbit") || word_is(mn, "clz") || word_is(mn, "rev") || fm)) {
         unsupported("aarch64 : une instruction écrite autre que rbit, clz, rev, fmov (pas encore)")
     }
