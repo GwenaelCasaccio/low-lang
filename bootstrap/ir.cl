@@ -3339,11 +3339,20 @@ fn rd_kind(p: ptr<P>, decls: u64, name: u64) -> u64 {
 }
 
 // un élément a[i] d'un tableau d'entiers (comptime._int_element), son type ; NONE sinon
+// T d'un ptr<T>, ou d'une slice<T> : comptime.reduction passe chez Python après slices (a_ptr[i])
+fn rd_base_elem(p: ptr<P>, k: u64) -> u64 {
+    var el: u64 = ptr_elem(p, k)
+    if (el == NONE) {
+        el = sl_elem(p, k)
+    }
+    return el
+}
+
 fn rd_element(p: ptr<P>, decls: u64, e: u64) -> u64 {
     if (get(p, e, 0) != N_INDEX || get(p, e, 3) != NONE) {
         return NONE
     }
-    var el: u64 = ptr_elem(p, rd_kind(p, decls, get(p, e, 2)))
+    var el: u64 = rd_base_elem(p, rd_kind(p, decls, get(p, e, 2)))
     if (el == NONE || !th_integer(p, el)) {
         return NONE
     }
@@ -3449,15 +3458,179 @@ fn rd_name(p: ptr<P>, x: u64) -> u64 {
 // descente si la fonction est atteinte (la std en a d'autres formes). unroll = U : U accumulateurs
 // s, s.1 .. s.(U-1), le corps décalé de k (comptime._shift), combinés en arbre (_tree), puis le reste
 // un par un (_rest) ; tail = none : la boucle seule, do { } while (i < hi), sans garde ni reste.
+// 1 : x lu autrement que seul (x.f, x[k]), ou une tranche de l'itérateur passée entière (s)
+fn rd_itmisuse(p: ptr<P>, e: u64, x: u64, whole: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME || kd == N_INDEX) {
+            var t: slice<u8> = text_of(p, get(p, k, 2))
+            var xt: slice<u8> = text_of(p, x)
+            if (t.len > xt.len && word_is(t[0..xt.len], xt) && t[xt.len] == '.') {
+                return 1
+            }
+            if (kd == N_INDEX && same_text(p, get(p, k, 2), x)) {
+                return 1
+            }
+            if (kd == N_NAME && same_text(p, get(p, k, 2), whole)) {
+                return 1
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            return 1
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if ((((rr >> fd) & 1) != 0 || ((rr >> (fd + 8)) & 1) != 0) && rd_itmisuse(p, get(p, k, fd), x, whole)) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// iterators._substitute : chaque liaison x devient s[i]
+fn rd_itsub(p: ptr<P>, e: u64, x: u64, seq: u64, ivar: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME && same_text(p, get(p, k, 2), x)) {
+            var iv: u64 = node(p, N_NAME, 0, ivar, 0, 0, 0, 0)
+            set(p, iv, 7, NIL)
+            set(p, k, 0, N_INDEX)
+            set(p, k, 1, 0)
+            set(p, k, 2, seq)
+            set(p, k, 3, NONE)
+            set(p, k, 4, iv)
+            set(p, k, 5, 0)
+            set(p, k, 6, 0)
+        } else {
+            var rr: u64 = child_roles(kd)
+            for (var fd: u64 = 2; fd < 7 && rr != NONE; fd += 1) {
+                if (((rr >> fd) & 1) != 0 || ((rr >> (fd + 8)) & 1) != 0) {
+                    rd_itsub(p, get(p, k, fd), x, seq, ivar)
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// iterators.unfold d'une réduction : s = sum((x, y) in zip(a, b)) x * y devient
+// s = sum(it<ligne>.i in 0..a.len) a[it.i] * b[it.i] (enumerate : sur son indice). 0 : une autre
+// forme (un filtre, chunks, compact, zip_shortest, une liaison &x : laissée, refusée plus loin)
+fn rd_unfold(p: ptr<P>, decls: u64, r: u64) -> bool {
+    var line: u64 = get(p, r, 1)
+    var more: u64 = get(p, r, 6)
+    var it: u64 = get(p, more, 5)
+    var rk: slice<u8> = text_of(p, get(p, more, 4))
+    if (!(word_is(rk, "sum") || word_is(rk, "max") || word_is(rk, "min") || word_is(rk, "count"))) {
+        return 0
+    }
+    if (get(p, it, 3) != NIL || get(p, it, 6) != 0) {
+        return 0
+    }
+    var src: slice<u8> = text_of(p, get(p, it, 2))
+    var en: u64 = 0
+    if (word_is(src, "enumerate")) {
+        en = 1
+    } else if (!(word_is(src, "each") || word_is(src, "rev") || word_is(src, "zip"))) {
+        return 0
+    }
+    var seqs: u64 = get(p, it, 4)
+    var binds: u64 = get(p, it, 5)
+    var ns: u64 = 0
+    var q: u64 = seqs
+    while (q != NIL) {
+        var sk: u64 = rd_kind(p, decls, get(p, q, 2))
+        if (sk == NONE) {
+            return 0
+        }
+        var skt: slice<u8> = text_of(p, sk)
+        if (skt.len < 7 || !word_is(skt[0..6], "slice<")) {
+            return 0                           // pas une tranche : une erreur de Python
+        }
+        ns += 1
+        q = get(p, q, 7)
+    }
+    var ivar: u64 = NONE
+    var el: u64 = binds
+    if (en == 1) {
+        if (binds == NIL || get(p, binds, 3) != 0) {
+            return 0
+        }
+        ivar = get(p, binds, 2)
+        el = get(p, binds, 7)
+    } else {
+        var im: u64 = mark(p)
+        put_str(p, "it")
+        put_number(p, line)
+        put_str(p, ".i")
+        ivar = since(p, im)
+    }
+    var ne: u64 = 0
+    q = el
+    while (q != NIL) {
+        if (get(p, q, 3) != 0) {
+            return 0                           // &x : pas une réduction
+        }
+        ne += 1
+        q = get(p, q, 7)
+    }
+    if (ne == 0 || (ns != 1 && ns != ne)) {
+        return 0
+    }
+    var body: u64 = get(p, more, 3)
+    q = el
+    var sq: u64 = seqs
+    while (q != NIL) {
+        if (rd_itmisuse(p, body, get(p, q, 2), get(p, sq, 2))) {
+            return 0
+        }
+        if (ns != 1) {
+            sq = get(p, sq, 7)
+        }
+        q = get(p, q, 7)
+    }
+    q = el
+    sq = seqs
+    while (q != NIL) {
+        rd_itsub(p, body, get(p, q, 2), get(p, sq, 2), ivar)
+        if (ns != 1) {
+            sq = get(p, sq, 7)
+        }
+        q = get(p, q, 7)
+    }
+    var lm: u64 = mark(p)
+    put_ref(p, get(p, seqs, 2))
+    put_str(p, ".len")
+    var hi: u64 = node(p, N_NAME, 0, since(p, lm), 0, 0, 0, 0)
+    set(p, hi, 7, NIL)
+    var lo: u64 = imm_node(p, 0, 0)
+    set(p, lo, 7, NIL)
+    set(p, r, 3, ivar)
+    set(p, r, 4, lo)
+    set(p, r, 5, hi)
+    set(p, more, 5, NIL)
+    return 1
+}
+
 fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
     var ln: u64 = get(p, r, 1)
     var target: u64 = get(p, r, 2)
     var var_name: u64 = get(p, r, 3)
     var more: u64 = get(p, r, 6)
     var rk: slice<u8> = text_of(p, get(p, more, 4))
+    if (get(p, more, 5) != NIL) {
+        if (!rd_unfold(p, decls[0], r)) {
+            return NONE                        // un autre itérateur
+        }
+        var_name = get(p, r, 3)
+    }
     var vt: slice<u8> = text_of(p, var_name)
-    if (get(p, more, 5) != NIL || vt.len == 0) {
-        return NONE                            // un itérateur
+    if (vt.len == 0) {
+        return NONE
     }
     var ftk: u64 = rd_kind(p, decls[0], target)
     if (ftk != NONE && (word_is(rk, "sum") || word_is(rk, "max") || word_is(rk, "min"))) {
@@ -4444,7 +4617,7 @@ fn rd_felement(p: ptr<P>, decls: u64, e: u64) -> u64 {
     if (get(p, e, 0) != N_INDEX || get(p, e, 3) != NONE) {
         return NONE
     }
-    var el: u64 = ptr_elem(p, rd_kind(p, decls, get(p, e, 2)))
+    var el: u64 = rd_base_elem(p, rd_kind(p, decls, get(p, e, 2)))
     if (el == NONE) {
         return NONE
     }
