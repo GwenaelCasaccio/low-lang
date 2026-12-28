@@ -3443,6 +3443,15 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
             return rd_float(p, decls, r, a64)  // comptime._float_lanes
         }
     }
+    if (ftk != NONE && (word_is(rk, "max") || word_is(rk, "min"))) {
+        var xe: u64 = rd_element(p, decls[0], get(p, more, 3))
+        if (xe != NONE && same_text(p, xe, ftk)) {
+            var xet: slice<u8> = text_of(p, xe)
+            if (word_is(xet, "u64") || word_is(xet, "i64") || word_is(xet, "u32") || word_is(xet, "i32")) {
+                return rd_extreme(p, decls, r, a64)   // comptime._int_extreme
+            }
+        }
+    }
     if (!word_is(rk, "sum")) {
         return NONE                            // count, max, min
     }
@@ -3982,6 +3991,280 @@ fn rd_int32(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64, body: u64) -> u64 {
     if (tail == 1) {
         var one: u64 = node(p, N_ASSIGN, ln, plus, 0, rd_name(p, target), rd_shift(p, body, var_name, 0), 0)
         set(p, one, 7, node(p, N_ASSIGN, ln, plus, 0, rd_name(p, var_name), imm(p, 1), 0))
+        var rc: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        var rm: u64 = mark(p)
+        put_ref(p, what)
+        put_str(p, ", reste")
+        var rest: u64 = node(p, N_LOOP, ln, since(p, rm), 1 << 8, rc, one, 0)
+        var ic: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, ic, rest, NIL))
+    }
+    out = append(p, out, node(p, N_MODE, ln, ow, word_ref(p, "end"), 0, 0, 0))
+    rd_decl(p, decls, var_name, u64k)
+    return out
+}
+
+// acc = max(acc, other) voie par voie (_int_extreme.keep, _neon_extreme.keep) ; mask : la variable
+// du masque, cmp : vpcmpgtq / vpcmpgtd / cmgt / cmhi, blend : vblendvpd / vblendvps / bit ; NEON 32
+// bits : smax / umax... (cmp, blend NONE)
+fn rd_keep(p: ptr<P>, ln: u64, ismax: u64, ops: ptr<u64>, acc: u64, other: u64) -> u64 {
+    var mask: u64 = ops[0]
+    var cmpw: u64 = ops[1]
+    var blend: u64 = ops[2]
+    if (cmpw == NONE) {
+        return node(p, N_INSTR, ln, ops[3], 0, list3(p, rd_name(p, acc), rd_name(p, acc), rd_name(p, other)), 0, 0)
+    }
+    var bigger: u64 = acc
+    var smaller: u64 = other
+    if (ismax == 1) {
+        bigger = other
+        smaller = acc
+    }
+    var out: u64 = node(p, N_INSTR, ln, cmpw, 0, list3(p, rd_name(p, mask), rd_name(p, bigger), rd_name(p, smaller)), 0, 0)
+    if (ops[4] == 1) {                         // bit acc, other, m
+        return append(p, out, node(p, N_INSTR, ln, blend, 0, list3(p, rd_name(p, acc), rd_name(p, other), rd_name(p, mask)), 0, 0))
+    }
+    var four: u64 = append(p, list3(p, rd_name(p, acc), rd_name(p, acc), rd_name(p, other)), rd_name(p, mask))
+    return append(p, out, node(p, N_INSTR, ln, blend, 0, four, 0, 0))
+}
+
+// comptime._int_extreme : m = max(i in lo..hi) a[i], des éléments entiers du type de m. AVX2 : une
+// comparaison et un mélange (vpcmpgtq + vblendvpd, vpcmpgtd + vblendvps), les non signés le bit de
+// signe retourné (vpxor) ; les voies rangées dans un petit tableau, réduites une par une. NEON
+// (_neon_extreme) : smax / umax sur 32 bits puis smaxv ; sur 64 bits cmgt / cmhi et bit, puis les
+// deux voies (fmov, umov). Le reste un par un.
+fn rd_extreme(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
+    var ln: u64 = get(p, r, 1)
+    var target: u64 = get(p, r, 2)
+    var var_name: u64 = get(p, r, 3)
+    var more: u64 = get(p, r, 6)
+    var what: u64 = get(p, more, 4)
+    var rk: slice<u8> = text_of(p, what)
+    var ismax: u64 = 0
+    if (word_is(rk, "max")) {
+        ismax = 1
+    }
+    var body: u64 = get(p, more, 3)
+    var kind: u64 = rd_kind(p, decls[0], target)
+    var kt: slice<u8> = text_of(p, kind)
+    var narrow: u64 = 0
+    if (word_is(kt, "u32") || word_is(kt, "i32")) {
+        narrow = 1
+    }
+    var sgn: u64 = 0
+    if (word_is(kt, "i64") || word_is(kt, "i32")) {
+        sgn = 1
+    }
+    var unroll: u64 = 1
+    var tail: u64 = 1
+    var op: u64 = get(p, more, 2)
+    while (op != NIL) {
+        var on: slice<u8> = text_of(p, get(p, op, 2))
+        var ov: u64 = get(p, op, 3)
+        if (word_is(on, "unroll") && get(p, ov, 0) == N_IMM && get(p, ov, 3) == 0 && get(p, ov, 2) >= 1 && get(p, ov, 2) <= 32) {
+            unroll = get(p, ov, 2)
+        } else if (word_is(on, "tail") && get(p, ov, 0) == N_NAME) {
+            var tv: slice<u8> = text_of(p, get(p, ov, 2))
+            if (word_is(tv, "none")) {
+                tail = 0
+            } else if (word_is(tv, "scalar")) {
+                tail = 1
+            } else {
+                return NONE
+            }
+        } else {
+            return NONE                        // threads (parallel), une erreur
+        }
+        op = get(p, op, 7)
+    }
+    if (rd_kind(p, decls[0], var_name) != NONE) {
+        return NONE
+    }
+    var lo: u64 = fold_consts(p, get(p, r, 4))
+    var hi: u64 = fold_consts(p, get(p, r, 5))
+    if ((get(p, lo, 0) != N_IMM && get(p, lo, 0) != N_NAME) || (get(p, hi, 0) != N_IMM && get(p, hi, 0) != N_NAME)) {
+        return NONE
+    }
+    if (tail == 1 && (get(p, lo, 0) != N_IMM || get(p, lo, 3) != 0 || get(p, hi, 0) != N_NAME)) {
+        return NONE
+    }
+    var b0: u64 = rd_shift(p, body, var_name, 0)
+    if (b0 == NONE) {
+        return NONE
+    }
+    var u64k: u64 = word_ref(p, "u64")
+    var vm: u64 = mark(p)                      // i64x4 / i32x8 ; NEON : i64x2 / i32x4
+    var lanes: u64 = 4
+    if (a64 == 1) {
+        lanes = 2
+    }
+    if (narrow == 1) {
+        lanes = lanes * 2
+        put_str(p, "i32x")
+    } else {
+        put_str(p, "i64x")
+    }
+    put_number(p, lanes)
+    var vtype: u64 = since(p, vm)
+    var step: u64 = lanes * unroll
+    var ow: u64 = word_ref(p, "OverflowMode")
+    var out: u64 = node(p, N_MODE, ln, ow, word_ref(p, "wrap"), 0, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, var_name, u64k, lo, 0, 0))
+    out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), b0, 0))
+    var x: u64 = rd_sub(p, target, "x")
+    var mk: u64 = rd_sub(p, target, "m")
+    var bk: u64 = rd_sub(p, target, "b")
+    var flip: u64 = 0                          // AVX2 : les non signés, le bit de signe retourné
+    if (a64 == 0 && sgn == 0) {
+        flip = 1
+        var top: u64 = rd_sub(p, target, "top")
+        var topv: u64 = 1 << 63
+        if (narrow == 1) {
+            topv = 1 << 31
+        }
+        out = append(p, out, node(p, N_VARDECL, ln, top, kind, imm(p, topv), 0, 0))
+        var sb: u64 = node(p, N_BUILTIN, 0, word_ref(p, "splat"), 0, rd_name(p, top), 0, 0)
+        out = append(p, out, node(p, N_VARDECL, ln, bk, vtype, sb, 0, 0))
+        rd_decl(p, decls, top, kind)
+        rd_decl(p, decls, bk, vtype)
+    }
+    var a0: u64 = rd_facc(p, target, 0)
+    var s0: u64 = node(p, N_BUILTIN, 0, word_ref(p, "splat"), 0, rd_name(p, target), 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, a0, vtype, s0, 0, 0))
+    if (flip == 1) {
+        out = append(p, out, rd_instr(p, ln, "vpxor", a0, a0, bk))
+    }
+    for (var k: u64 = 1; k < unroll; k += 1) {
+        out = append(p, out, node(p, N_VARDECL, ln, rd_facc(p, target, k), vtype, rd_name(p, a0), 0, 0))
+    }
+    for (var k: u64 = 0; k < unroll; k += 1) {
+        rd_decl(p, decls, rd_facc(p, target, k), vtype)
+    }
+    out = append(p, out, node(p, N_VARDECL, ln, x, vtype, NIL, 0, 0))
+    rd_decl(p, decls, x, vtype)
+    var ops: [u64; 5]                          // mask, comparaison, mélange, instruction 32 bits NEON, bit
+    ops[0] = mk
+    ops[4] = 0
+    var pre: u64 = mark(p)
+    if (sgn == 1) {
+        put_byte(p, 's')
+    } else {
+        put_byte(p, 'u')
+    }
+    put_ref(p, what)
+    ops[3] = since(p, pre)
+    if (a64 == 0) {
+        if (narrow == 1) {
+            ops[1] = word_ref(p, "vpcmpgtd")
+            ops[2] = word_ref(p, "vblendvps")
+        } else {
+            ops[1] = word_ref(p, "vpcmpgtq")
+            ops[2] = word_ref(p, "vblendvpd")
+        }
+    } else if (narrow == 1) {
+        ops[1] = NONE
+        ops[2] = NONE
+    } else {
+        if (sgn == 1) {
+            ops[1] = word_ref(p, "cmgt")
+        } else {
+            ops[1] = word_ref(p, "cmhi")
+        }
+        ops[2] = word_ref(p, "bit")
+        ops[4] = 1
+    }
+    if (ops[1] != NONE) {
+        out = append(p, out, node(p, N_VARDECL, ln, mk, vtype, NIL, 0, 0))
+        rd_decl(p, decls, mk, vtype)
+    }
+    var lbody: u64 = NIL
+    for (var k: u64 = 0; k < unroll; k += 1) {
+        var ck: u64 = rd_shift(p, body, var_name, k * lanes)
+        if (ck == NONE) {
+            return NONE
+        }
+        lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, x), ck, 0))
+        if (flip == 1) {
+            lbody = append(p, lbody, rd_instr(p, ln, "vpxor", x, x, bk))
+        }
+        lbody = append(p, lbody, rd_keep(p, ln, ismax, &ops[0], rd_facc(p, target, k), x))
+    }
+    lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, var_name), imm(p, step), 0))
+    var loop: u64 = NONE
+    if (tail == 0) {
+        var nc: u64 = cond(p, rd_name(p, var_name), "<", hi, ln)
+        loop = node(p, N_LOOP, ln, what, step << 8, nc, lbody, 0)
+        out = append(p, out, loop)
+    } else {
+        var last: u64 = rd_sub(p, var_name, "last")
+        var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, rd_name(p, get(p, hi, 2)), imm(p, step), 0)
+        out = append(p, out, node(p, N_VARDECL, ln, last, u64k, minus, 0, 0))
+        var lc: u64 = cond(p, rd_name(p, var_name), "<=", rd_name(p, last), ln)
+        var pm: u64 = mark(p)
+        put_ref(p, what)
+        put_str(p, ", principale")
+        loop = node(p, N_LOOP, ln, since(p, pm), step << 8, lc, lbody, 0)
+        var gc: u64 = cond(p, rd_name(p, get(p, hi, 2)), ">=", imm(p, get(p, lo, 2) + step), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, gc, loop, NIL))
+        rd_decl(p, decls, last, u64k)
+    }
+    move_expects(p, r, loop)
+    var width: u64 = 1
+    while (width < unroll) {
+        for (var k: u64 = 0; k < unroll; k += 2 * width) {
+            if (k + width < unroll) {
+                out = append(p, out, rd_keep(p, ln, ismax, &ops[0], rd_facc(p, target, k), rd_facc(p, target, k + width)))
+            }
+        }
+        width = width * 2
+    }
+    if (a64 == 0) {
+        if (flip == 1) {
+            out = append(p, out, rd_instr(p, ln, "vpxor", a0, a0, bk))
+        }
+        var ln_name: u64 = rd_sub(p, target, "lanes")
+        var pn: u64 = rd_sub(p, target, "p")
+        var am: u64 = mark(p)
+        put_byte(p, '[')
+        put_ref(p, kind)
+        put_str(p, "; ")
+        put_number(p, lanes)
+        put_byte(p, ']')
+        var akind: u64 = since(p, am)
+        var pk: u64 = mark(p)
+        put_str(p, "ptr<")
+        put_ref(p, kind)
+        put_byte(p, '>')
+        var pkind: u64 = since(p, pk)
+        out = append(p, out, node(p, N_VARDECL, ln, ln_name, akind, NIL, 0, 0))
+        var rf: u64 = node(p, N_REF, 0, 0, 0, rd_name(p, ln_name), 0, 0)
+        out = append(p, out, node(p, N_VARDECL, ln, pn, pkind, rf, 0, 0))
+        rd_decl(p, decls, ln_name, akind)
+        rd_decl(p, decls, pn, pkind)
+        var cell: u64 = node(p, N_INDEX, 0, pn, NONE, imm(p, 0), 0, 0)
+        out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, cell, rd_name(p, a0), 0))
+        for (var k: u64 = 0; k < lanes; k += 1) {
+            var ck2: u64 = node(p, N_INDEX, 0, pn, NONE, imm(p, k), 0, 0)
+            out = append(p, out, node(p, N_ASSIGN, ln, what, 0, rd_name(p, target), ck2, 0))
+        }
+    } else if (narrow == 1) {
+        var vm2: u64 = mark(p)
+        put_ref(p, ops[3])
+        put_byte(p, 'v')
+        var acr: u64 = since(p, vm2)
+        out = append(p, out, node(p, N_INSTR, ln, acr, 0, append(p, rd_name(p, target), rd_name(p, a0)), 0, 0))
+    } else {
+        var high: u64 = rd_sub(p, target, "h")
+        out = append(p, out, node(p, N_VARDECL, ln, high, kind, imm(p, 0), 0, 0))
+        rd_decl(p, decls, high, kind)
+        out = append(p, out, node(p, N_INSTR, ln, word_ref(p, "fmov"), 0, append(p, rd_name(p, target), rd_name(p, a0)), 0, 0))
+        var um: u64 = list3(p, rd_name(p, high), rd_name(p, a0), imm(p, 1))
+        out = append(p, out, node(p, N_INSTR, ln, word_ref(p, "umov"), 0, um, 0, 0))
+        out = append(p, out, node(p, N_ASSIGN, ln, what, 0, rd_name(p, target), rd_name(p, high), 0))
+    }
+    if (tail == 1) {
+        var one: u64 = node(p, N_ASSIGN, ln, what, 0, rd_name(p, target), rd_shift(p, body, var_name, 0), 0)
+        set(p, one, 7, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, var_name), imm(p, 1), 0))
         var rc: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
         var rm: u64 = mark(p)
         put_ref(p, what)
@@ -33628,10 +33911,11 @@ const AV_D0 = 7
 const AV_8B = 8
 const AV_8H = 9
 const AV_4H = 10
+const AV_D1 = 11                               // v.d[1] : la voie haute (umov)
 
 fn a64_lanes(bits: u64) -> slice<u8> {
-    var t: slice<u8> = ".4s  .2d  .16b .2s  .s[0].d[0].8b  .8h  .4h  "
-    if (bits < 2 || bits > 10) {
+    var t: slice<u8> = ".4s  .2d  .16b .2s  .s[0].d[0].8b  .8h  .4h  .d[1]"
+    if (bits < 2 || bits > 11) {
         return ""
     }
     var k: u64 = (bits - 2) * 5
@@ -33649,7 +33933,7 @@ fn a64_reg(r: u64, bits: u64) -> slice<u8> {
             qs = "d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10d11d12d13d14d15d16d17d18d19d20d21d22d23d24d25d26d27d28d29d30d31"
         } else if (bits == 33) {
             qs = "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10s11s12s13s14s15s16s17s18s19s20s21s22s23s24s25s26s27s28s29s30s31"
-        } else if (bits >= 1 && bits <= 10) {  // v<k>, et ses voies (a64_lanes)
+        } else if (bits >= 1 && bits <= 11) {  // v<k>, et ses voies (a64_lanes)
             qs = "v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10v11v12v13v14v15v16v17v18v19v20v21v22v23v24v25v26v27v28v29v30v31"
         }
         var kq: u64 = (r - AQ) * 3
@@ -37399,7 +37683,7 @@ fn a_raw_vec(c: ptr<C>, st: u64) {
         a_emit3(c, "shrn", reg_op(p, regs[0], narrow), reg_op(p, regs[1], wide), a_imm(c, imm_v))
         return
     }
-    if (word_is(mn, "and") || word_is(mn, "orr")) {
+    if (word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "bit")) {
         lk = AV_16B
     }
     if (word_is(mn, "uaddw") || word_is(mn, "saddw")) {   // les voies basses de b, élargies
@@ -37437,8 +37721,12 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var mn: slice<u8> = text_of(p, get(p, st, 2))
     var fm: bool = word_is(mn, "fmov")         // fmov x <- d, ou retour (les 64 bits bas d'un vecteur)
-    if (word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge") || word_is(mn, "uaddw") || word_is(mn, "saddw") || word_is(mn, "uaddw2") || word_is(mn, "saddw2")) {
+    if (word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge") || word_is(mn, "uaddw") || word_is(mn, "saddw") || word_is(mn, "uaddw2") || word_is(mn, "saddw2") || word_is(mn, "bit") || word_is(mn, "smax") || word_is(mn, "smin") || word_is(mn, "umax") || word_is(mn, "umin")) {
         a_raw_vec(c, st)
+        return
+    }
+    if (word_is(mn, "umov") || word_is(mn, "smaxv") || word_is(mn, "sminv") || word_is(mn, "umaxv") || word_is(mn, "uminv")) {
+        a_raw_lane(c, st)
         return
     }
     if (!(word_is(mn, "rbit") || word_is(mn, "clz") || word_is(mn, "rev") || fm)) {
@@ -37506,6 +37794,48 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     if (t1 != NONE) {
         a_release(c, t1 | A_T)
     }
+}
+
+// aarch64.raw : umov x, v, k (une voie dans un registre général) ; smaxv / sminv / umaxv / uminv x, v
+// (à travers les voies dans un temporaire s, puis fmov w et le signe étendu)
+fn a_raw_lane(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var mn: slice<u8> = text_of(p, get(p, st, 2))
+    var o0: u64 = get(p, st, 4)
+    var o1: u64 = NIL
+    if (o0 != NIL) {
+        o1 = get(p, o0, 7)
+    }
+    if (o0 == NIL || o1 == NIL || !is_kind(p, o0, N_NAME) || !is_kind(p, o1, N_NAME)) {
+        unsupported("aarch64 : umov, smaxv... sur des variables (une erreur pour aarch64.raw)")
+    }
+    var o2: u64 = get(p, o1, 7)
+    var v0: u64 = vindex(c, get(p, o0, 2))
+    var v1: u64 = vindex(c, get(p, o1, 2))
+    if (v0 == NONE || v1 == NONE || c[0].vreg[v0] == NONE || c[0].vreg[v1] == NONE || c[0].vflt[v0] != 0 || c[0].vflt[v1] < 128) {
+        unsupported("aarch64 : umov, smaxv... hors des registres (une erreur pour aarch64.raw)")
+    }
+    var d: u64 = c[0].vreg[v0]
+    var a: u64 = c[0].vreg[v1]
+    if (word_is(mn, "umov")) {
+        if (o2 == NIL || !is_kind(p, o2, N_IMM) || get(p, o2, 2) > 1 || get(p, o2, 7) != NIL) {
+            unsupported("aarch64 : umov x, v, k hors de k = 0 ou 1 (pas encore)")
+        }
+        var lane: u64 = AV_D0
+        if (get(p, o2, 2) == 1) {
+            lane = AV_D1
+        }
+        a_emit2(c, "umov", reg_op(p, d, 64), reg_op(p, a, lane))
+        return
+    }
+    if (o2 != NIL) {
+        unsupported("aarch64 : smaxv x, v à deux opérandes (une erreur pour aarch64.raw)")
+    }
+    var x: u64 = a_ftemp(c)
+    a_emit2(c, mn, reg_op(p, x, 33), reg_op(p, a, a_any_lk(p, c[0].vkind[v1])))
+    a_emit2(c, "fmov", reg_op(p, d, 32), reg_op(p, x, 33))
+    a_normalize(c, d, c[0].vkind[v0])
+    a_release(c, x | A_T)
 }
 
 // les résultats dans x0, x1 : aucun quand la fonction rend un flottant (d0)
