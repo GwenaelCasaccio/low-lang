@@ -26922,6 +26922,12 @@ fn variadic_float(c: ptr<C>, a: u64) -> u64 {
     if (get(p, a, 0) == N_IMM) {
         return 0
     }
+    if (get(p, a, 0) == N_FLOAT) {             // seul après ..., un littéral flottant est un f64 (source_type)
+        return 1
+    }
+    if (get(p, a, 0) == N_CONVERT && float_bits(p, get(p, a, 2)) == 64) {
+        return 1                               // f64(x) : un double
+    }
     if (get(p, a, 0) != N_NAME || vindex(c, get(p, a, 2)) == NONE) {
         unsupported("un argument variadique qui n'est ni une constante ni une variable")
     }
@@ -26998,6 +27004,10 @@ fn arg_typed(c: ptr<C>, fname: u64, k: u64, a: u64, d: u64) {
     if (k > 0 && (ag == c[0].m[0].sysg || k >= c[0].m[0].nparams[ag])) {   // exprs._variadic_params
         if (get(p, a, 0) == N_IMM) {
             kind = c[0].m[0].i64_kind
+        } else if (get(p, a, 0) == N_FLOAT) {
+            kind = word_ref(p, "f64")
+        } else if (get(p, a, 0) == N_CONVERT) {
+            kind = get(p, a, 2)
         } else {
             kind = c[0].vkind[vindex(c, get(p, a, 2))]
         }
