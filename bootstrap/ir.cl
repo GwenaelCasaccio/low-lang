@@ -24130,6 +24130,15 @@ fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
         x_stack_mark(c, 1, result)
         return
     }
+    if (word_is(fname, "stack_probe")) {       // #375 : une page sous la pile touchée, dans l'ordre
+        c[0].xty = word_ref(p, "u64")
+        var at: u64 = unspill(c, get(p, e, 4))
+        if (!is_kind(p, at, N_NAME)) {
+            unsupported("stack_probe : l'adresse en mémoire (une erreur pour exprs)")
+        }
+        raw2(c, "mov", mem_op(p, reg_of(c, at), NONE, 1, 0, 1), imm_op(p, 0, 0))
+        return
+    }
     if (word_is(fname, "stack_restore")) {
         x_stack_mark(c, 0, get(p, e, 4))
         return
@@ -24796,6 +24805,200 @@ fn with_frame_pointer(c: ptr<C>, body: u64) -> u64 {
     set(p, ops, 7, reg_op(p, R_SP, 64))
     var first: u64 = node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, "mov"), word_ref(p, "mov rbp, rsp"), ops, origin, P_NONE)
     return append(p, first, rest)
+}
+
+// --- probes.insert (#375) : un tableau `on stack @max(N)` qui pourrait sauter la garde est sondé ---
+
+const STACK_GUARD = 1048576                    // target.stack_guard : 1 Mio sous une pile
+
+// les stack_alloc du corps, à toute profondeur
+fn sa_count(p: ptr<P>, head: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (sa_alloc_of(p, k) != NIL) {
+            n += 1
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0) {
+                n += sa_count(p, get(p, k, fd))
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+// un nom de l'arène : "_probe" + k + suffixe
+fn pr_name(p: ptr<P>, k: u64, left: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "_probe")
+    put_number(p, k)
+    if (left == 1) {
+        put_str(p, "_left")
+    }
+    return since(p, m)
+}
+
+fn pr_ref(p: ptr<P>, k: u64, left: u64) -> u64 {
+    var nm: u64 = pr_name(p, k, left)
+    return node(p, N_NAME, 0, nm, 0, 0, 0, 0)
+}
+
+// les sondes avant un tableau (probes._probe) : n pris au plus @max, ses pages touchées du haut vers
+// le bas, écrites comme le parseur écrit un while : un if, puis un do-while
+fn pr_probe(p: ptr<P>, st: u64, k: u64, size: u64) -> u64 {
+    var ln: u64 = get(p, st, 1)
+    var sal: u64 = sa_alloc_of(p, st)
+    var count: u64 = get(p, sal, 4)
+    var most: u64 = get(p, count, 7)
+    var out: u64 = node(p, N_VARDECL, ln, pr_name(p, k, 0), word_ref(p, "u64"), NIL, 0, 0)
+    var saved: u64 = atomic(p, "stack_save", NIL, "seq_cst", "")
+    out = append(p, out, assign(p, pr_ref(p, k, 0), "", saved, ln))
+    if (is_kind(p, count, N_IMM)) {
+        var cv: u64 = get(p, count, 2)
+        if (is_kind(p, most, N_IMM) && get(p, most, 2) < cv) {
+            cv = get(p, most, 2)
+        }
+        out = append(p, out, node(p, N_VARDECL, ln, pr_name(p, k, 1), word_ref(p, "u64"), imm(p, cv * size), 0, 0))
+    } else {
+        out = append(p, out, node(p, N_VARDECL, ln, pr_name(p, k, 1), word_ref(p, "u64"), clone(p, count), 0, 0))
+        var big: u64 = cond(p, pr_ref(p, k, 1), ">", clone(p, most), ln)
+        var cap: u64 = assign(p, pr_ref(p, k, 1), "", clone(p, most), ln)
+        out = append(p, out, node(p, N_IF, ln, NIL, 0, big, cap, NIL))
+        var nb: u64 = node(p, N_BINOP, 0, word_ref(p, "*"), 0, pr_ref(p, k, 1), imm(p, size), 0)
+        out = append(p, out, assign(p, pr_ref(p, k, 1), "", nb, ln))
+    }
+    var body: u64 = assign(p, pr_ref(p, k, 0), "-", imm(p, 4096), ln)
+    body = append(p, body, assign(p, pr_ref(p, k, 1), "-", imm(p, 4096), ln))
+    var touch: u64 = atomic(p, "stack_probe", pr_ref(p, k, 0), "seq_cst", "")
+    body = append(p, body, effect(p, touch, ln))
+    var t1: u64 = cond(p, pr_ref(p, k, 1), ">", imm(p, 4096), ln)
+    var t2: u64 = cond(p, pr_ref(p, k, 1), ">", imm(p, 4096), ln)
+    var lp: u64 = node(p, N_LOOP, ln, word_ref(p, ""), 0, t2, body, 0)
+    return append(p, out, node(p, N_IF, ln, NIL, 0, t1, lp, NIL))
+}
+
+// les stack_alloc dans l'ordre de probes._allocs (une pile : la dernière instruction d'abord, le
+// dernier champ d'abord, else avant then) : ord[k - 1] est l'affectation de _probek
+fn pr_order(p: ptr<P>, root: u64, k: u64, ord: ptr<u64>, n: ptr<u64>) {
+    if (k == NIL || k == NONE) {
+        return
+    }
+    pr_order(p, root, get(p, k, 7), ord, n)
+    if (sa_alloc_of(p, k) != NIL) {
+        if (n[0] < 64) {
+            ord[n[0]] = k
+            var dk: u64 = sa_decl(p, root, get(p, get(p, k, 4), 2))
+            ord[64 + n[0]] = 8                 // la taille de l'élément, lue avant toute récriture
+            if (dk != NONE) {
+                ord[64 + n[0]] = es_bytes(p, ptr_elem(p, dk))
+            }
+        }
+        n[0] += 1
+        return
+    }
+    var rr: u64 = gen_roles(get(p, k, 0))
+    if (rr == NONE) {
+        rr = 0
+    }
+    var fd: u64 = 6
+    while (fd >= 2) {
+        if (((rr >> (fd + 8)) & 1) != 0) {
+            pr_order(p, root, get(p, k, fd), ord, n)
+        }
+        fd -= 1
+    }
+}
+
+// chaque bloc : les sondes avant chacun de ses tableaux (probes._blocks)
+fn pr_block(p: ptr<P>, root: u64, head: u64, ord: ptr<u64>, n: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nxt: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (sa_alloc_of(p, k) != NIL) {
+            var id: u64 = 0
+            var size: u64 = 8
+            for (var q: u64 = 0; q < n; q += 1) {
+                if (ord[q] == k) {
+                    id = q + 1
+                    size = ord[64 + q]
+                }
+            }
+            out = append(p, out, pr_probe(p, k, id, size))
+        } else {
+            var rr: u64 = gen_roles(get(p, k, 0))
+            if (rr == NONE) {
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0 && get(p, k, fd) != NIL && get(p, k, fd) != NONE) {
+                    set(p, k, fd, pr_block(p, root, get(p, k, fd), ord, n))
+                }
+            }
+        }
+        out = append(p, out, k)
+        k = nxt
+    }
+    return out
+}
+
+fn probes_all(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0                     // la même fonction deux fois dans l.fns : récrite une fois
+        for (var q: u64 = 0; q < j; q += 1) {
+            if (vget(&l[0].fns, q) == f) {
+                twice = 1
+            }
+        }
+        var body: u64 = get(p, f, 5)
+        if (twice == 1 || sa_total(p, body, body) < STACK_GUARD) {
+            continue
+        }
+        var ord: [u64; 128]                    // les affectations, puis la taille de leur élément
+        var n: u64 = 0
+        pr_order(p, body, body, &ord[0], &n)
+        if (n > 64) {
+            continue                           // lower_function refuse
+        }
+        set(p, f, 5, pr_block(p, body, body, &ord[0], n))
+    }
+}
+
+// le corps porte ses sondes (probes_all) : stack_probe quelque part
+fn sa_probed(p: ptr<P>, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            var v: u64 = get(p, k, 5)
+            if (v != NIL && get(p, v, 0) == N_ATOMIC) {
+                var an: slice<u8> = text_of(p, get(p, v, 2))
+                if (word_is(an, "stack_probe")) {
+                    return 1
+                }
+            }
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && sa_probed(p, get(p, k, fd))) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
 }
 
 // --- r, o = add_overflow(a, b) : x86 (exprs.Lowerer.overflow) ----------------------------------
@@ -31742,8 +31945,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].caddr = constant_addresses(p, get(p, f, 5))
     c[0].fname = get(p, f, 2)
     c[0].dyn = sa_total(p, get(p, f, 5), get(p, f, 5))
-    if (c[0].dyn >= (1 << 20)) {
-        unsupported("des tableaux sur la pile plus grands que la garde : sondés (probes.py, pas encore)")
+    if (c[0].dyn >= STACK_GUARD && !sa_probed(p, get(p, f, 5))) {
+        unsupported("des tableaux sur la pile plus grands que la garde, plus de 64 (probes.py, pas encore)")
     }
     c[0].debug = debug
     c[0].raw = 0
@@ -40066,6 +40269,12 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
         a_stack_mark(c, 1, result, NIL)
         return
     }
+    if (word_is(fname, "stack_probe")) {       // #375 : une page sous la pile touchée, dans l'ordre
+        var pv: u64 = a_value(c, get(p, e, 4), word_ref(p, "u64"), NONE)
+        a_emit2(c, "str", a_reg(c, A_ZR), a_mem(c, pv & 0xFFFF, 0, 0))
+        a_release(c, pv)
+        return
+    }
     if (word_is(fname, "stack_restore")) {
         a_stack_mark(c, 0, NIL, get(p, e, 4))
         return
@@ -47365,6 +47574,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
     regunions_all(&p, &ld)                     // regunions.rewrite : Option, Result en registres
+    probes_all(&p, &ld)                        // probes.insert : au-delà de la garde, sondé (#375)
     arrayfields_all(&p, &ld)                   // arrayfields.rewrite : r[0].data[i] un seul accès
     fnptrs_all(&p, &ld)                        // fnptrs.rewrite : h(x) par une variable fn(...)
     structvars_all(&p, &ld)                    // structvars.by_value : var it: Item -> [Item; 1]
