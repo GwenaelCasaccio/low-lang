@@ -3189,7 +3189,7 @@ fn rd_decl(p: ptr<P>, decls: ptr<u64>, name: u64, kind: u64) {
 fn rd_shift(p: ptr<P>, e: u64, v: u64, k: u64) -> u64 {
     var kd: u64 = get(p, e, 0)
     var n: u64 = node(p, kd, get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
-    if (kd == N_IMM) {
+    if (kd == N_IMM || kd == N_FLOAT) {        // 2.0 : un littéral flottant, tel quel
         return n
     }
     if (kd == N_NAME) {
@@ -3253,15 +3253,25 @@ fn rd_name(p: ptr<P>, x: u64) -> u64 {
 // descente si la fonction est atteinte (la std en a d'autres formes). unroll = U : U accumulateurs
 // s, s.1 .. s.(U-1), le corps décalé de k (comptime._shift), combinés en arbre (_tree), puis le reste
 // un par un (_rest) ; tail = none : la boucle seule, do { } while (i < hi), sans garde ni reste.
-fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64) -> u64 {
+fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
     var ln: u64 = get(p, r, 1)
     var target: u64 = get(p, r, 2)
     var var_name: u64 = get(p, r, 3)
     var more: u64 = get(p, r, 6)
     var rk: slice<u8> = text_of(p, get(p, more, 4))
     var vt: slice<u8> = text_of(p, var_name)
-    if (!word_is(rk, "sum") || get(p, more, 5) != NIL || vt.len == 0) {
-        return NONE                            // count, max, min, un itérateur
+    if (get(p, more, 5) != NIL || vt.len == 0) {
+        return NONE                            // un itérateur
+    }
+    var ftk: u64 = rd_kind(p, decls[0], target)
+    if (ftk != NONE && (word_is(rk, "sum") || word_is(rk, "max") || word_is(rk, "min"))) {
+        var ftt: slice<u8> = text_of(p, ftk)
+        if (word_is(ftt, "f32") || word_is(ftt, "f64")) {
+            return rd_float(p, decls, r, a64)  // comptime._float_lanes
+        }
+    }
+    if (!word_is(rk, "sum")) {
+        return NONE                            // count, max, min
     }
     var unroll: u64 = 1
     var tail: u64 = 1                          // 1 : scalar (le défaut d'un résultat scalaire), 0 : none
@@ -3380,6 +3390,172 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64) -> u64 {
     rd_decl(p, decls, var_name, u64k)
     for (var k: u64 = 1; k < unroll; k += 1) {
         rd_decl(p, decls, rd_acc(p, target, k), tk)
+    }
+    if (last != NONE) {
+        rd_decl(p, decls, last, u64k)
+    }
+    return out
+}
+
+// le nom k de l'accumulateur d'une réduction flottante : s.0, s.1...
+fn rd_facc(p: ptr<P>, target: u64, k: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, target)
+    put_byte(p, '.')
+    put_number(p, k)
+    return since(p, m)
+}
+
+// comptime.reduction, un résultat f32 / f64 : des accumulateurs vecteur s.0 .. s.(U-1) (f32x8 /
+// f64x4 ; NEON : f32x4 / f64x2), combinés en arbre, puis hsum / hmax / hmin dans s, le reste un par
+// un. max et min partent du premier élément, copié dans chaque voie (splat). NONE : laissée
+// (refusée ensuite), une erreur pour comptime aussi.
+fn rd_float(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
+    var ln: u64 = get(p, r, 1)
+    var target: u64 = get(p, r, 2)
+    var var_name: u64 = get(p, r, 3)
+    var more: u64 = get(p, r, 6)
+    var what: u64 = get(p, more, 4)
+    var rk: slice<u8> = text_of(p, what)
+    var tk: u64 = rd_kind(p, decls[0], target)
+    var unroll: u64 = 1
+    var tail: u64 = 1
+    var op: u64 = get(p, more, 2)
+    while (op != NIL) {
+        var on: slice<u8> = text_of(p, get(p, op, 2))
+        var ov: u64 = get(p, op, 3)
+        if (word_is(on, "unroll") && get(p, ov, 0) == N_IMM && get(p, ov, 3) == 0 && get(p, ov, 2) >= 1 && get(p, ov, 2) <= 32) {
+            unroll = get(p, ov, 2)
+        } else if (word_is(on, "tail") && get(p, ov, 0) == N_NAME) {
+            var tv: slice<u8> = text_of(p, get(p, ov, 2))
+            if (word_is(tv, "none")) {
+                tail = 0
+            } else if (word_is(tv, "scalar")) {
+                tail = 1
+            } else {
+                return NONE
+            }
+        } else {
+            return NONE                        // threads (parallel), une erreur
+        }
+        op = get(p, op, 7)
+    }
+    if (rd_kind(p, decls[0], var_name) != NONE) {
+        return NONE
+    }
+    var lo: u64 = fold_consts(p, get(p, r, 4))
+    var hi: u64 = fold_consts(p, get(p, r, 5))
+    if ((get(p, lo, 0) != N_IMM && get(p, lo, 0) != N_NAME) || (get(p, hi, 0) != N_IMM && get(p, hi, 0) != N_NAME)) {
+        return NONE
+    }
+    if (tail == 1 && (get(p, lo, 0) != N_IMM || get(p, lo, 3) != 0 || get(p, hi, 0) != N_NAME)) {
+        return NONE                            // avec un reste : début constant, fin variable (une erreur)
+    }
+    var f64: u64 = 0
+    var tkt: slice<u8> = text_of(p, tk)
+    if (word_is(tkt, "f64")) {
+        f64 = 1
+    }
+    var lanes: u64 = 8 >> f64                  // 256 bits ; NEON : 128
+    if (a64 == 1) {
+        lanes = 4 >> f64
+    }
+    var am: u64 = mark(p)
+    put_ref(p, tk)
+    put_byte(p, 'x')
+    put_number(p, lanes)
+    var acc: u64 = since(p, am)
+    var step: u64 = lanes * unroll
+    var body: u64 = get(p, more, 3)
+    var opw: u64 = word_ref(p, "+")
+    var issum: u64 = 1
+    if (!word_is(rk, "sum")) {
+        opw = what
+        issum = 0
+    }
+    var u64k: u64 = word_ref(p, "u64")
+    var ow: u64 = word_ref(p, "OverflowMode")
+    var out: u64 = node(p, N_MODE, ln, ow, word_ref(p, "wrap"), 0, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, var_name, u64k, lo, 0, 0))
+    if (issum == 1) {
+        for (var k: u64 = 0; k < unroll; k += 1) {
+            out = append(p, out, node(p, N_VARDECL, ln, rd_facc(p, target, k), acc, imm(p, 0), 0, 0))
+        }
+    } else {                                   // le premier élément, dans chaque voie
+        var b0: u64 = rd_shift(p, body, var_name, 0)
+        if (b0 == NONE) {
+            return NONE
+        }
+        out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), b0, 0))
+        var a0: u64 = rd_facc(p, target, 0)
+        var first: u64 = node(p, N_BUILTIN, 0, word_ref(p, "splat"), 0, rd_name(p, target), 0, 0)
+        out = append(p, out, node(p, N_VARDECL, ln, a0, acc, first, 0, 0))
+        for (var k: u64 = 1; k < unroll; k += 1) {
+            out = append(p, out, node(p, N_VARDECL, ln, rd_facc(p, target, k), acc, rd_name(p, a0), 0, 0))
+        }
+    }
+    var lbody: u64 = NIL
+    for (var k: u64 = 0; k < unroll; k += 1) {
+        var ck: u64 = rd_shift(p, body, var_name, k * lanes)
+        if (ck == NONE) {
+            return NONE
+        }
+        lbody = append(p, lbody, node(p, N_ASSIGN, ln, opw, 0, rd_name(p, rd_facc(p, target, k)), ck, 0))
+    }
+    lbody = append(p, lbody, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, var_name), imm(p, step), 0))
+    var last: u64 = NONE
+    var loop: u64 = NONE
+    if (tail == 0) {
+        var nc: u64 = cond(p, rd_name(p, var_name), "<", hi, ln)
+        loop = node(p, N_LOOP, ln, what, step << 8, nc, lbody, 0)
+        out = append(p, out, loop)
+    } else {
+        var lm: u64 = mark(p)
+        put_ref(p, var_name)
+        put_str(p, ".last")
+        last = since(p, lm)
+        var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, rd_name(p, get(p, hi, 2)), imm(p, step), 0)
+        out = append(p, out, node(p, N_VARDECL, ln, last, u64k, minus, 0, 0))
+        var lc: u64 = cond(p, rd_name(p, var_name), "<=", rd_name(p, last), ln)
+        var pm: u64 = mark(p)
+        put_ref(p, what)
+        put_str(p, ", principale")
+        loop = node(p, N_LOOP, ln, since(p, pm), step << 8, lc, lbody, 0)
+        var gc: u64 = cond(p, rd_name(p, get(p, hi, 2)), ">=", imm(p, get(p, lo, 2) + step), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, gc, loop, NIL))
+    }
+    move_expects(p, r, loop)                   // _with_expects : la boucle principale
+    var width: u64 = 1                         // _tree
+    while (width < unroll) {
+        for (var k: u64 = 0; k < unroll; k += 2 * width) {
+            if (k + width < unroll) {
+                var ka: u64 = rd_facc(p, target, k)
+                var kb: u64 = rd_facc(p, target, k + width)
+                out = append(p, out, node(p, N_ASSIGN, ln, opw, 0, rd_name(p, ka), rd_name(p, kb), 0))
+            }
+        }
+        width = width * 2
+    }
+    var hm: u64 = mark(p)
+    put_byte(p, 'h')
+    put_ref(p, what)
+    var hz: u64 = node(p, N_BUILTIN, 0, since(p, hm), 0, rd_name(p, rd_facc(p, target, 0)), 0, 0)
+    out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), hz, 0))
+    if (tail == 1) {                           // _rest
+        var one: u64 = node(p, N_ASSIGN, ln, opw, 0, rd_name(p, target), rd_shift(p, body, var_name, 0), 0)
+        set(p, one, 7, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, var_name), imm(p, 1), 0))
+        var rc: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        var rm: u64 = mark(p)
+        put_ref(p, what)
+        put_str(p, ", reste")
+        var rest: u64 = node(p, N_LOOP, ln, since(p, rm), 1 << 8, rc, one, 0)
+        var ic: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, ic, rest, NIL))
+    }
+    out = append(p, out, node(p, N_MODE, ln, ow, word_ref(p, "end"), 0, 0, 0))
+    rd_decl(p, decls, var_name, u64k)
+    for (var k: u64 = 0; k < unroll; k += 1) {
+        rd_decl(p, decls, rd_facc(p, target, k), acc)
     }
     if (last != NONE) {
         rd_decl(p, decls, last, u64k)
@@ -4115,7 +4291,7 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
             }
         }
         if (kd == N_RED && (a64 & 2) == 0) {
-            var red: u64 = rd_expand(p, decls, k)
+            var red: u64 = rd_expand(p, decls, k, a64 & 1)
             if (red != NONE) {
                 out = append(p, out, red)
                 k = next
@@ -14758,6 +14934,12 @@ fn put_expr(p: ptr<P>, e: u64) {
 }
 
 // str(stmt) : x = v, x += v, return v
+// v = max(v, e), v = min(v, e) : une affectation min / max (comptime.reduction)
+fn assign_minmax(p: ptr<P>, st: u64) -> bool {
+    var ao: slice<u8> = text_of(p, get(p, st, 2))
+    return is_minmax(ao)
+}
+
 fn stmt_text(p: ptr<P>, st: u64) -> u64 {
     var m: u64 = mark(p)
     var kd: u64 = get(p, st, 0)
@@ -14792,6 +14974,15 @@ fn stmt_text(p: ptr<P>, st: u64) -> u64 {
         put_expr(p, get(p, st, 4))
         put_str(p, " = ")
         put_expr(p, get(p, st, 5))
+    } else if (kd == N_ASSIGN && assign_minmax(p, st)) {
+        put_expr(p, get(p, st, 4))             // m = max(m, a[i]) (syntax.FUNCTIONS)
+        put_str(p, " = ")
+        put_ref(p, get(p, st, 2))
+        put_byte(p, '(')
+        put_expr(p, get(p, st, 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, st, 5))
+        put_byte(p, ')')
     } else if (kd == N_ASSIGN) {
         put_expr(p, get(p, st, 4))
         put_byte(p, ' ')
@@ -19001,7 +19192,7 @@ fn lower_vec(c: ptr<C>, st: u64) -> u64 {
     if (c[0].fkind == 0 || c[0].vreg[tv] == NONE) {
         unsupported("un vecteur d'une autre forme (entier, en mémoire : pas encore)")
     }
-    if (word_is(ot, "copy") || (ot.len > 0 && !(word_is(ot, "+") || word_is(ot, "-") || word_is(ot, "*") || word_is(ot, "/") || word_is(ot, "&") || word_is(ot, "|") || word_is(ot, "^")))) {
+    if (word_is(ot, "copy") || (ot.len > 0 && !(word_is(ot, "+") || word_is(ot, "-") || word_is(ot, "*") || word_is(ot, "/") || word_is(ot, "&") || word_is(ot, "|") || word_is(ot, "^") || is_minmax(ot)))) {
         unsupported("une affectation vecteur d'une autre forme")
     }
     if (!v_ok(c, value, kind) || (is_kind(p, target, N_INDEX) && !v_ok(c, target, kind))) {
@@ -19818,7 +20009,7 @@ fn lower_fassign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
     if (o.len == 0 && is_kind(p, value, N_IMM) && get(p, value, 2) == 0) {
         zero = 1                               // x = 0.0 : x = 0 (comptime._literals), vxorps
     }
-    if (word_is(o, "copy") || (o.len > 0 && !(word_is(o, "+") || word_is(o, "-") || word_is(o, "*") || word_is(o, "/")))) {
+    if (word_is(o, "copy") || (o.len > 0 && !(word_is(o, "+") || word_is(o, "-") || word_is(o, "*") || word_is(o, "/") || is_minmax(o)))) {
         unsupported("une affectation flottante d'une autre forme")
     }
     if (zero == 0 && !f_ok(c, value, t)) {
@@ -34841,6 +35032,15 @@ fn a_stmt_text(p: ptr<P>, st: u64) -> u64 {
         put_expr(p, get(p, st, 4))
         put_str(p, " = ")
         put_expr(p, get(p, st, 5))
+    } else if (kd == N_ASSIGN && assign_minmax(p, st)) {
+        put_expr(p, get(p, st, 4))             // m = max(m, a[i]) (syntax.FUNCTIONS)
+        put_str(p, " = ")
+        put_ref(p, get(p, st, 2))
+        put_byte(p, '(')
+        put_expr(p, get(p, st, 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, st, 5))
+        put_byte(p, ')')
     } else if (kd == N_ASSIGN) {
         put_expr(p, get(p, st, 4))
         put_byte(p, ' ')
@@ -35485,7 +35685,7 @@ fn a_vassign(c: ptr<C>, st: u64) {
         e = get(p, st, 5)
         var ot: slice<u8> = text_of(p, get(p, st, 2))
         if (ot.len > 0) {
-            if (!(word_is(ot, "+") || word_is(ot, "-") || word_is(ot, "*") || word_is(ot, "/") || word_is(ot, "&") || word_is(ot, "|") || word_is(ot, "^"))) {
+            if (!(word_is(ot, "+") || word_is(ot, "-") || word_is(ot, "*") || word_is(ot, "/") || word_is(ot, "&") || word_is(ot, "|") || word_is(ot, "^") || is_minmax(ot))) {
                 unsupported("aarch64 : une affectation vecteur d'une autre forme")
             }
             e = node(p, N_BINOP, 0, get(p, st, 2), 0, get(p, st, 4), e, 0)
