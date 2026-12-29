@@ -2427,10 +2427,69 @@ fn bl_fn(p: ptr<P>, l: ptr<L>, name: u64) -> u64 {
 }
 
 fn bl_name(p: ptr<P>, names: u64, e: u64) -> bool {
+    if (bl_field(p, e)) {
+        return 1
+    }
     if (e == NIL || get(p, e, 0) != N_NAME) {
         return 0
     }
     return in_names(p, names, get(p, e, 2))
+}
+
+// p[i].ok, p[i].f[j].ok, t.ok : un champ dont le nom est celui d'un champ bool d'une struct (toutes :
+// un champ d'une autre struct du même nom est pris pour un bool, un refus de plus seulement)
+fn bl_field(p: ptr<P>, e: u64) -> bool {
+    if (BL_FIELDS == NIL || e == NIL || e == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_INDEX && get(p, e, 3) != NONE && get(p, e, 3) != NIL) {
+        return in_names(p, BL_FIELDS, get(p, e, 3))
+    }
+    if (kd == N_CHAINED) {
+        return in_names(p, BL_FIELDS, get(p, e, 2))
+    }
+    if (kd == N_NAME) {
+        var r: u64 = get(p, e, 2)
+        var t: slice<u8> = text_of(p, r)
+        var dot: u64 = NONE
+        for (var q: u64 = 0; q < t.len; q += 1) {
+            if (t[q] == '.') {
+                dot = q
+            }
+        }
+        if (dot == NONE) {
+            return 0
+        }
+        return in_names(p, BL_FIELDS, text_ref((r >> 24) + dot + 1, t.len - dot - 1))
+    }
+    return 0
+}
+
+// un champ bool nommé dans e (la liste si chain) : la fonction est vérifiée
+fn bl_mentions(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (bl_field(p, k)) {
+            return 1
+        }
+        var rr: u64 = walk_roles(get(p, k, 0))
+        if (rr == NONE) {
+            return 1                           // une forme inconnue : vérifiée (bl_stmt la refusera)
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && bl_mentions(p, get(p, k, fd), 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && bl_mentions(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
 }
 
 fn bl_unit(p: ptr<P>, e: u64) -> bool {
@@ -2560,10 +2619,13 @@ fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
     }
     var kd: u64 = get(p, e, 0)
     if (kd == N_NAME) {
-        if (in_names(p, names, get(p, e, 2))) {
+        if (in_names(p, names, get(p, e, 2)) || bl_field(p, e)) {
             unsupported("un bool dans un calcul (exprs.py : ses règles, pas encore)")
         }
         return
+    }
+    if ((kd == N_INDEX || kd == N_CHAINED) && bl_field(p, e)) {
+        unsupported("un champ bool dans un calcul (exprs.py : ses règles, pas encore)")
     }
     if (kd == N_IMM || kd == N_STR || kd == N_ADDROF || kd == N_FLOAT) {
         return
@@ -2616,7 +2678,7 @@ fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
     if (kd == N_CONVERT && int_bits(p, get(p, e, 2)) != 0 && bl_name(p, names, get(p, e, 4))) {
         return                                 // u64(c), c un bool : son octet, 0 ou 1, étendu
     }
-    if (kd == N_CONVERT || kd == N_NOT || kd == N_REF) {
+    if (kd == N_CONVERT || kd == N_NOT || kd == N_REF || kd == N_TRY) {   // f(x)? : l'appel, sans bool
         bl_none(p, l, names, get(p, e, 4))
         return
     }
@@ -2633,7 +2695,14 @@ fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
         bl_none(p, l, names, get(p, e, 5))
         return
     }
-    unsupported("une expression d'une autre forme dans une fonction qui a des bool")
+    var bm: u64 = mark(p)
+    put_str(p, "une expression d'une autre forme dans une fonction qui a des bool (nœud ")
+    put_number(p, kd)
+    put_str(p, ", ")
+    put_ref(p, get(p, BL_FN, 2))
+    put_str(p, ")")
+    var bt: slice<u8> = text_of(p, since(p, bm))
+    unsupported(bt)
 }
 
 // une condition : b (b != 0), b == 0, b != 1... ; sans bool ailleurs
@@ -2957,14 +3026,30 @@ fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
             unsupported("une globale bool")
         }
     }
+    BL_FIELDS = NIL
     var ss: slice<u64> = vec_slice(u64, &l[0].sts)
     for (var s: u64 = 0; s < ss.len; s += 1) {
         var fd: u64 = get(p, ss[s], 4)
         while (fd != NIL) {
-            if (bl_kind(p, get(p, fd, 3)) || bl_inside(p, get(p, fd, 3))) {
-                unsupported("un champ bool")
+            if (bl_inside(p, get(p, fd, 3))) {
+                unsupported("un champ d'un type qui contient un bool (ptr<bool>, [bool; n])")
+            }
+            if (bl_kind(p, get(p, fd, 3))) {
+                BL_FIELDS = node(p, N_PAIR, 0, get(p, fd, 2), 0, BL_FIELDS, 0, 0)
             }
             fd = get(p, fd, 7)
+        }
+    }
+    for (var s: u64 = 0; s < l[0].gen.len; s += 1) {   // struct Box<T> { ok: bool } : le même nom
+        var gfd: u64 = get(p, vget(&l[0].gen, s), 4)
+        while (gfd != NIL) {
+            if (bl_inside(p, get(p, gfd, 3))) {
+                unsupported("un champ d'un type qui contient un bool (ptr<bool>, [bool; n])")
+            }
+            if (bl_kind(p, get(p, gfd, 3))) {
+                BL_FIELDS = node(p, N_PAIR, 0, get(p, gfd, 2), 0, BL_FIELDS, 0, 0)
+            }
+            gfd = get(p, gfd, 7)
         }
     }
     var fs: slice<u64> = vec_slice(u64, &l[0].fns)
@@ -3000,6 +3085,9 @@ fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
             prm = get(p, prm, 7)
         }
         names = bl_names(p, get(p, f, 5), names, &any)
+        if (BL_FIELDS != NIL && any == 0 && names == NIL && bl_mentions(p, get(p, f, 5), 1)) {
+            any = 1
+        }
         if (any == 1 || names != NIL) {
             BL_FN = f
             bl_block(p, l, names, get(p, f, 3), get(p, f, 5))
@@ -33454,6 +33542,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
 global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
+global BL_FIELDS: u64 = 0                      // bool_all : les noms des champs bool des structs (NIL : aucun)
 global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
 global SF_LINE: u64 = 0
