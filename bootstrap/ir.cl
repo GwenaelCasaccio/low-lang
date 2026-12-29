@@ -2504,6 +2504,17 @@ fn bl_args(p: ptr<P>, l: ptr<L>, names: u64, call: u64) {
 }
 
 // aucun bool dans e (sauf dans les arguments bool d'un appel)
+// un refus de bool_all, avec la fonction vérifiée
+fn bl_refuse(p: ptr<P>, why: slice<u8>) {
+    var bm: u64 = mark(p)
+    put_str(p, why)
+    put_str(p, " (")
+    put_ref(p, get(p, BL_FN, 2))
+    put_str(p, ")")
+    var bt: slice<u8> = text_of(p, since(p, bm))
+    unsupported(bt)
+}
+
 fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
     if (e == NIL || e == NONE) {
         return
@@ -2545,7 +2556,7 @@ fn bl_none(p: ptr<P>, l: ptr<L>, names: u64, e: u64) {
                 sother = get(p, st, 4)
             }
             if (!(word_is(sop, "==") || word_is(sop, "!=")) || !bl_unit(p, sother)) {
-                unsupported("un bool comparé à autre chose que 0 ou 1")
+                bl_refuse(p, "un bool comparé à autre chose que 0 ou 1")
             }
         } else {
             bl_none(p, l, names, st)
@@ -2631,8 +2642,8 @@ fn bl_cond(p: ptr<P>, l: ptr<L>, names: u64, c: u64) {
         if (bl_name(p, names, rhs)) {
             other = lhs
         }
-        if (!(word_is(op, "==") || word_is(op, "!=")) || !bl_unit(p, other)) {
-            unsupported("un bool comparé à autre chose que 0 ou 1")
+        if (!(word_is(op, "==") || word_is(op, "!=")) || !(bl_unit(p, other) || bl_name(p, names, other))) {
+            bl_refuse(p, "un bool comparé à autre chose que 0, 1 ou un bool")
         }
         return
     }
@@ -2786,7 +2797,37 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
             return
         }
     }
-    unsupported("une instruction d'une autre forme dans une fonction qui a des bool")
+    if (kd == N_LABEL) {
+        return
+    }
+    if (kd == N_INSTR) {                       // vpor t, v, d : aucun opérande ne nomme un bool
+        var op: u64 = get(p, st, 4)
+        while (op != NIL && op != NONE) {
+            if (is_kind(p, op, N_MEM)) {
+                var tm: u64 = get(p, op, 4)
+                while (tm != NIL && tm != NONE) {
+                    if (get(p, tm, 2) != NONE && in_names(p, names, get(p, tm, 2))) {
+                        unsupported("un bool en opérande d'une instruction écrite")
+                    }
+                    tm = get(p, tm, 7)
+                }
+            } else if (is_kind(p, op, N_NAME) && in_names(p, names, get(p, op, 2))) {
+                unsupported("un bool en opérande d'une instruction écrite")
+            } else if (!is_kind(p, op, N_NAME) && !is_kind(p, op, N_IMM)) {
+                unsupported("un opérande d'instruction écrite d'une autre forme dans une fonction qui a des bool")
+            }
+            op = get(p, op, 7)
+        }
+        return
+    }
+    var bm: u64 = mark(p)
+    put_str(p, "une instruction d'une autre forme dans une fonction qui a des bool (nœud ")
+    put_number(p, kd)
+    put_str(p, ", ")
+    put_ref(p, get(p, BL_FN, 2))
+    put_str(p, ")")
+    var bt: slice<u8> = text_of(p, since(p, bm))
+    unsupported(bt)
 }
 
 // les bool de la fonction (variables, dans tous ses blocs) ajoutés à names (chaînés par le champ 4,
@@ -2921,6 +2962,7 @@ fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
         }
         names = bl_names(p, get(p, f, 5), names, &any)
         if (any == 1 || names != NIL) {
+            BL_FN = f
             bl_block(p, l, names, get(p, f, 3), get(p, f, 5))
         }
     }
@@ -31922,6 +31964,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
 }
 
 global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
+global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
 global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
 global SF_LINE: u64 = 0
