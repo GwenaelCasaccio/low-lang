@@ -32729,24 +32729,6 @@ fn fuse_all(p: ptr<P>, l: ptr<L>) {
     if (ng == 0) {
         return
     }
-    for (var j2: u64 = 0; j2 < l[0].fns.len; j2 += 1) {
-        var f2: u64 = vget(&l[0].fns, j2)
-        var pr: u64 = get(p, f2, 4)
-        while (pr != NIL) {
-            if (gf_frame_kind(p, get(p, pr, 3))) {
-                unsupported("generators : une frame de générateur (next(&g), pas encore)")
-            }
-            pr = get(p, pr, 7)
-        }
-        if (gf_frames_in(p, get(p, f2, 5), 1)) {
-            unsupported("generators : une frame de générateur (next(&g), pas encore)")
-        }
-    }
-    for (var j3: u64 = 0; j3 < l[0].gls.len; j3 += 1) {
-        if (gf_frame_kind(p, get(p, vget(&l[0].gls, j3), 3))) {
-            unsupported("generators : une frame de générateur (next(&g), pas encore)")
-        }
-    }
     var gs: GS
     gs.ng = 0
     gs.ns = 0
@@ -32758,6 +32740,7 @@ fn fuse_all(p: ptr<P>, l: ptr<L>) {
             set(p, f4, 5, gf_chain(p, l, &gs, &nz, 0, get(p, f4, 5)))
         }
     }
+    gm_all(p, l)                               // next(&g) : les machines, puis leurs appelants
     for (var j5: u64 = 0; j5 < l[0].fns.len; j5 += 1) {
         var f5: u64 = vget(&l[0].fns, j5)
         if (gf_is_gen(p, f5)) {
@@ -32803,6 +32786,1186 @@ fn gf_struct_kind(p: ptr<P>, l: ptr<L>, kind: u64) -> bool {
         }
     }
     return 0
+}
+
+// --- generators._machine : next(&g), une frame chez l'appelant (X.frame) et X__next, une machine à
+// états : un goto par l'état, chaque yield un return Option.Some(v) puis une étiquette de reprise
+
+struct GM {
+    vn: [u64; 64]           // les variables (paramètres, puis les var du corps) : generators.kinds
+    vk: [u64; 64]
+    nv: u64
+    np: u64
+    uses: [u64; 512]        // _Liveness : un nœud par instruction, ses noms en masque de bits
+    defs: [u64; 512]
+    sb: [u64; 512]
+    sc: [u64; 512]
+    live: [u64; 512]
+    nn: u64
+    se: [u64; 1024]         // les successeurs, à la suite
+    ne: u64
+    labn: [u64; 64]
+    labk: [u64; 64]
+    nl: u64
+    yid: [u64; 256]         // chaque yield et son nœud
+    yk: [u64; 256]
+    ny: u64
+    exit: u64
+}
+
+struct MT {
+    x: [u64; 16]            // les générateurs repris par next : leur nom, leur gen fn
+    gen: [u64; 16]
+    ent: [u64; 16]          // ce que le début lit (des N_NAME chaînés, dans l'ordre de la frame)
+    n: u64
+}
+
+fn gm_var(p: ptr<P>, gm: ptr<GM>, r: u64) -> u64 {
+    for (var i: u64 = 0; i < gm[0].nv; i += 1) {
+        if (same_text(p, gm[0].vn[i], r)) {
+            return i
+        }
+    }
+    return NONE
+}
+
+// _reads : les noms lus (Name, la base d'un Index ou d'un Range), en bits des variables
+fn gm_reads(p: ptr<P>, gm: ptr<GM>, e: u64, chain: u64) -> u64 {
+    var out: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME || kd == N_INDEX || kd == N_RANGE) {
+            var v: u64 = gm_var(p, gm, get(p, k, 2))
+            if (v != NONE) {
+                out = out | (1 << v)
+            }
+        }
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                out = out | gm_reads(p, gm, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                out = out | gm_reads(p, gm, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+fn gm_new(gm: ptr<GM>, uses: u64, defs: u64) -> u64 {
+    if (gm[0].nn == 512) {
+        unsupported("generators : plus de 512 instructions dans un générateur repris par next")
+    }
+    var k: u64 = gm[0].nn
+    gm[0].uses[k] = uses
+    gm[0].defs[k] = defs
+    gm[0].sb[k] = 0
+    gm[0].sc[k] = 0
+    gm[0].live[k] = 0
+    gm[0].nn += 1
+    return k
+}
+
+fn gm_edge(gm: ptr<GM>, a: u64) {
+    if (gm[0].ne == 1024) {
+        unsupported("generators : plus de 1024 arcs dans un générateur repris par next")
+    }
+    gm[0].se[gm[0].ne] = a
+    gm[0].ne += 1
+}
+
+fn gm_to(gm: ptr<GM>, k: u64, a: u64) {
+    gm[0].sb[k] = gm[0].ne
+    gm[0].sc[k] = 1
+    gm_edge(gm, a)
+}
+
+fn gm_to2(gm: ptr<GM>, k: u64, a: u64, b: u64) {
+    gm[0].sb[k] = gm[0].ne
+    gm[0].sc[k] = 2
+    gm_edge(gm, a)
+    gm_edge(gm, b)
+}
+
+fn gm_label(p: ptr<P>, gm: ptr<GM>, r: u64) -> u64 {
+    for (var i: u64 = 0; i < gm[0].nl; i += 1) {
+        if (same_text(p, gm[0].labn[i], r)) {
+            return gm[0].labk[i]
+        }
+    }
+    if (gm[0].nl == 64) {
+        unsupported("generators : plus de 64 étiquettes dans un générateur repris par next")
+    }
+    var k: u64 = gm_new(gm, 0, 0)
+    gm[0].labn[gm[0].nl] = r
+    gm[0].labk[gm[0].nl] = k
+    gm[0].nl += 1
+    return k
+}
+
+fn gm_block(p: ptr<P>, gm: ptr<GM>, head: u64, nxt: u64, brk: u64, cont: u64) -> u64 {
+    var st: [u64; 256]
+    var n: u64 = 0
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        if (n == 256) {
+            unsupported("generators : un bloc de plus de 256 instructions")
+        }
+        st[n] = k
+        n += 1
+        k = get(p, k, 7)
+    }
+    var entry: u64 = nxt
+    while (n > 0) {
+        n -= 1
+        entry = gm_stmt(p, gm, st[n], entry, brk, cont)
+    }
+    return entry
+}
+
+fn gm_bit(p: ptr<P>, gm: ptr<GM>, r: u64) -> u64 {
+    var v: u64 = gm_var(p, gm, r)
+    if (v == NONE) {
+        return 0
+    }
+    return 1 << v
+}
+
+// _Liveness.stmt
+fn gm_stmt(p: ptr<P>, gm: ptr<GM>, st: u64, nxt: u64, brk: u64, cont: u64) -> u64 {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_VARDECL) {
+        var k1: u64 = gm_new(gm, gm_reads(p, gm, get(p, st, 4), 0), gm_bit(p, gm, get(p, st, 2)))
+        gm_to(gm, k1, nxt)
+        return k1
+    }
+    if (kd == N_ASSIGN) {
+        var t: u64 = get(p, st, 4)
+        var op: slice<u8> = text_of(p, get(p, st, 2))
+        var k2: u64 = NONE
+        if (get(p, t, 0) == N_NAME && op.len == 0) {
+            k2 = gm_new(gm, gm_reads(p, gm, get(p, st, 5), 0), gm_bit(p, gm, get(p, t, 2)))
+        } else {
+            k2 = gm_new(gm, gm_reads(p, gm, t, 0) | gm_reads(p, gm, get(p, st, 5), 0), 0)
+        }
+        gm_to(gm, k2, nxt)
+        return k2
+    }
+    if (kd == N_YIELD) {
+        var k3: u64 = gm_new(gm, gm_reads(p, gm, get(p, st, 4), 0), 0)
+        gm_to(gm, k3, nxt)
+        if (gm[0].ny == 256) {
+            unsupported("generators : plus de 250 yield, l'état tient dans un u8 (une erreur pour Python)")
+        }
+        gm[0].yid[gm[0].ny] = st
+        gm[0].yk[gm[0].ny] = k3
+        gm[0].ny += 1
+        return k3
+    }
+    if (kd == N_RETURN) {
+        var k4: u64 = gm_new(gm, gm_reads(p, gm, get(p, st, 4), 0), 0)
+        gm_to(gm, k4, gm[0].exit)
+        return k4
+    }
+    if (kd == N_BREAK || kd == N_CONTINUE) {
+        var k5: u64 = gm_new(gm, 0, 0)
+        if (kd == N_BREAK) {
+            gm_to(gm, k5, brk)
+        } else {
+            gm_to(gm, k5, cont)
+        }
+        return k5
+    }
+    if (kd == N_LABEL) {
+        var k6: u64 = gm_label(p, gm, get(p, st, 2))
+        gm_to(gm, k6, nxt)
+        return k6
+    }
+    if (kd == N_INSTR) {
+        var mn: slice<u8> = text_of(p, get(p, st, 2))
+        var o: u64 = get(p, st, 4)
+        if (word_is(mn, "jmp") && o != NIL && get(p, o, 7) == NIL && get(p, o, 0) == N_NAME) {
+            var k7: u64 = gm_new(gm, 0, 0)
+            gm_to(gm, k7, gm_label(p, gm, get(p, o, 2)))
+            return k7
+        }
+        var k8: u64 = gm_new(gm, gm_reads(p, gm, st, 0), 0)
+        gm_to(gm, k8, nxt)
+        return k8
+    }
+    if (kd == N_IF) {
+        var th: u64 = gm_block(p, gm, get(p, st, 5), nxt, brk, cont)
+        var el: u64 = gm_block(p, gm, get(p, st, 6), nxt, brk, cont)
+        var k9: u64 = gm_new(gm, gm_reads(p, gm, get(p, st, 4), 0), 0)
+        gm_to2(gm, k9, th, el)
+        return k9
+    }
+    if (kd == N_WHILE) {
+        var hw: u64 = gm_new(gm, gm_reads(p, gm, get(p, st, 4), 0), 0)
+        var bw: u64 = gm_block(p, gm, get(p, st, 5), hw, nxt, hw)
+        gm_to2(gm, hw, bw, nxt)
+        return hw
+    }
+    if (kd == N_FOR) {
+        var init: u64 = get(p, st, 2)
+        var step: u64 = get(p, st, 5)
+        if (init == NIL || init == NONE || step == NIL || step == NONE) {
+            unsupported("generators : un for sans init ou sans pas dans un générateur repris par next")
+        }
+        var hf: u64 = gm_new(gm, gm_reads(p, gm, get(p, st, 4), 0), 0)
+        var sf: u64 = gm_stmt(p, gm, step, hf, nxt, hf)
+        var bf: u64 = gm_block(p, gm, get(p, st, 6), sf, nxt, sf)
+        gm_to2(gm, hf, bf, nxt)
+        return gm_stmt(p, gm, init, hf, brk, cont)
+    }
+    if (kd == N_MATCH) {
+        var arms: [u64; 64]
+        var na: u64 = 0
+        var arm: u64 = get(p, st, 5)
+        while (arm != NIL && arm != NONE) {
+            if (na == 63) {
+                unsupported("generators : un match de plus de 63 bras")
+            }
+            arms[na] = gm_block(p, gm, get(p, arm, 5), nxt, brk, cont)
+            na += 1
+            arm = get(p, arm, 7)
+        }
+        arms[na] = nxt
+        na += 1
+        var km: u64 = gm_new(gm, gm_reads(p, gm, get(p, st, 4), 0), 0)
+        gm[0].sb[km] = gm[0].ne
+        gm[0].sc[km] = na
+        for (var i: u64 = 0; i < na; i += 1) {
+            gm_edge(gm, arms[i])
+        }
+        return km
+    }
+    if (kd == N_CALLSTMT || kd == N_MODE || kd == N_OPTMODE || kd == N_CLET) {
+        var kc: u64 = gm_new(gm, gm_reads(p, gm, st, 0), 0)
+        gm_to(gm, kc, nxt)
+        return kc
+    }
+    unsupported("generators : une instruction pas encore dans un générateur repris par next (une erreur pour Python)")
+    return NONE
+}
+
+fn gm_out(gm: ptr<GM>, k: u64) -> u64 {
+    var out: u64 = 0
+    for (var i: u64 = 0; i < gm[0].sc[k]; i += 1) {
+        out = out | gm[0].live[gm[0].se[gm[0].sb[k] + i]]
+    }
+    return out
+}
+
+fn gm_solve(gm: ptr<GM>) {
+    var changed: u64 = 1
+    while (changed == 1) {
+        changed = 0
+        var k: u64 = gm[0].nn
+        while (k > 0) {
+            k -= 1
+            var nw: u64 = gm[0].uses[k] | (gm_out(gm, k) & (gm[0].defs[k] ^ 0xFFFFFFFFFFFFFFFF))
+            if (nw != gm[0].live[k]) {
+                gm[0].live[k] = nw
+                changed = 1
+            }
+        }
+    }
+}
+
+fn gm_size(p: ptr<P>, kind: u64) -> u64 {
+    var t: slice<u8> = text_of(p, kind)
+    if (word_is(t, "u8") || word_is(t, "i8") || word_is(t, "bool")) {
+        return 1
+    }
+    if (word_is(t, "u16") || word_is(t, "i16")) {
+        return 2
+    }
+    if (word_is(t, "u32") || word_is(t, "i32") || word_is(t, "f32")) {
+        return 4
+    }
+    return 8
+}
+
+fn gm_less_text(p: ptr<P>, a: u64, b: u64) -> bool {
+    var x: slice<u8> = text_of(p, a)
+    var y: slice<u8> = text_of(p, b)
+    var n: u64 = x.len
+    if (y.len < n) {
+        n = y.len
+    }
+    for (var i: u64 = 0; i < n; i += 1) {
+        if (x[i] != y[i]) {
+            return x[i] < y[i]
+        }
+    }
+    return x.len < y.len
+}
+
+// la clé de tri d'une variable de la frame : (-taille, pas un paramètre, nom)
+fn gm_before(p: ptr<P>, gm: ptr<GM>, a: u64, b: u64) -> bool {
+    var sa: u64 = gm_size(p, gm[0].vk[a])
+    var sb: u64 = gm_size(p, gm[0].vk[b])
+    if (sa != sb) {
+        return sa > sb
+    }
+    var pa: u64 = 1
+    if (a < gm[0].np) {
+        pa = 0
+    }
+    var pb: u64 = 1
+    if (b < gm[0].np) {
+        pb = 0
+    }
+    if (pa != pb) {
+        return pa < pb
+    }
+    return gm_less_text(p, gm[0].vn[a], gm[0].vn[b])
+}
+
+fn gm_collect(p: ptr<P>, gm: ptr<GM>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var v: u64 = gm_var(p, gm, get(p, k, 2))
+            if (v != NONE && !same_text(p, gm[0].vk[v], get(p, k, 3))) {
+                unsupported("generators : une variable déclarée deux fois, de deux types (une erreur pour Python)")
+            }
+            if (v == NONE) {
+                if (gm[0].nv == 64) {
+                    unsupported("generators : plus de 64 variables dans un générateur repris par next")
+                }
+                gm[0].vn[gm[0].nv] = get(p, k, 2)
+                gm[0].vk[gm[0].nv] = get(p, k, 3)
+                gm[0].nv += 1
+            }
+        }
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                gm_collect(p, gm, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                gm_collect(p, gm, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// written : les noms affectés (x = ..., x op= ...) ou déclarés ; refs : ceux dont on prend l'adresse
+fn gm_marks(p: ptr<P>, gm: ptr<GM>, e: u64, chain: u64, what: u64) -> u64 {
+    var out: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var t: u64 = get(p, k, 4)
+        if (what == 0 && kd == N_ASSIGN && get(p, t, 0) == N_NAME) {
+            out = out | gm_bit(p, gm, get(p, t, 2))
+        }
+        if (what == 0 && kd == N_VARDECL) {
+            out = out | gm_bit(p, gm, get(p, k, 2))
+        }
+        if (what == 1 && kd == N_REF && get(p, t, 0) == N_NAME) {
+            out = out | gm_bit(p, gm, get(p, t, 2))
+        }
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                out = out | gm_marks(p, gm, get(p, k, fd), 0, what)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                out = out | gm_marks(p, gm, get(p, k, fd), 1, what)
+            }
+        }
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// gen.frame[0].v
+fn gm_at(p: ptr<P>, v: u64) -> u64 {
+    var n: u64 = node(p, N_INDEX, 0, word_ref(p, "gen.frame"), v, imm_node(p, 0, 0), 0, 0)
+    set(p, n, 7, NIL)
+    return n
+}
+
+fn gm_assign(p: ptr<P>, target: u64, value: u64, line: u64) -> u64 {
+    set(p, target, 7, NIL)
+    set(p, value, 7, NIL)
+    var a: u64 = node(p, N_ASSIGN, line, word_ref(p, ""), 0, target, value, 0)
+    set(p, a, 7, NIL)
+    return a
+}
+
+fn gm_name(p: ptr<P>, r: u64, line: u64) -> u64 {
+    var n: u64 = node(p, N_NAME, line, r, 0, 0, 0, 0)
+    set(p, n, 7, NIL)
+    return n
+}
+
+// loads : v = gen.frame[0].v, pour v de la frame (dans son ordre) parmi ces bits
+fn gm_loads(p: ptr<P>, gm: ptr<GM>, order: ptr<u64>, no: u64, bits: u64, line: u64) -> u64 {
+    var out: u64 = NIL
+    for (var i: u64 = 0; i < no; i += 1) {
+        var v: u64 = order[i]
+        if (((bits >> v) & 1) != 0) {
+            out = append(p, out, gm_assign(p, gm_name(p, gm[0].vn[v], line), gm_at(p, gm[0].vn[v]), line))
+        }
+    }
+    return out
+}
+
+// done : l'état au-delà de la table, Option.None rendu
+fn gm_done(p: ptr<P>, gm: ptr<GM>, line: u64) -> u64 {
+    var st: u64 = gm_assign(p, gm_at(p, word_ref(p, "state")), imm_node(p, gm[0].ny + 1, 0), line)
+    var r: u64 = node(p, N_RETURN, line, 0, 0, gm_name(p, word_ref(p, "Option.None"), line), 0, 0)
+    set(p, r, 7, NIL)
+    return append(p, st, r)
+}
+
+// _machine.lower
+fn gm_lower(p: ptr<P>, gm: ptr<GM>, x: u64, order: ptr<u64>, no: u64, written: u64, count: ptr<u64>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL && st != NONE) {
+        var nx: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        var kd: u64 = get(p, st, 0)
+        var line: u64 = get(p, st, 1)
+        if (kd == N_VARDECL) {
+            if (get(p, st, 4) != NIL) {
+                out = append(p, out, gm_assign(p, gm_name(p, get(p, st, 2), line), get(p, st, 4), line))
+            }
+        } else if (kd == N_YIELD) {
+            count[0] += 1
+            var k: u64 = count[0]
+            var keep: u64 = 0
+            for (var i: u64 = 0; i < gm[0].ny; i += 1) {
+                if (gm[0].yid[i] == st) {
+                    keep = gm_out(gm, gm[0].yk[i])
+                }
+            }
+            for (var j: u64 = 0; j < no; j += 1) {
+                var v: u64 = order[j]
+                if (((keep >> v) & 1) != 0 && ((written >> v) & 1) != 0) {
+                    out = append(p, out, gm_assign(p, gm_at(p, gm[0].vn[v]), gm_name(p, gm[0].vn[v], line), line))
+                }
+            }
+            out = append(p, out, gm_assign(p, gm_at(p, word_ref(p, "state")), imm_node(p, k, 0), line))
+            var value: u64 = get(p, st, 4)
+            set(p, value, 7, NIL)
+            var some: u64 = node(p, N_FNCALL, line, word_ref(p, "Option.Some"), 0, value, 0, 0)
+            set(p, some, 7, NIL)
+            var r: u64 = node(p, N_RETURN, line, 0, 0, some, 0, 0)
+            set(p, r, 7, NIL)
+            out = append(p, out, r)
+            var m1: u64 = mark(p)
+            put_ref(p, x)
+            put_str(p, ".reprise")
+            put_number(p, k)
+            var lab: u64 = node(p, N_LABEL, line, since(p, m1), 0, 0, 0, 0)
+            set(p, lab, 7, NIL)
+            out = append(p, out, lab)
+            out = append(p, out, gm_loads(p, gm, order, no, keep, line))
+        } else if (kd == N_RETURN) {
+            out = append(p, out, gm_done(p, gm, line))
+        } else {
+            var init: u64 = get(p, st, 2)
+            if (kd == N_FOR && init != NIL && init != NONE && get(p, init, 0) == N_VARDECL && get(p, init, 4) != NIL) {
+                set(p, st, 2, gm_assign(p, gm_name(p, get(p, init, 2), line), get(p, init, 4), line))
+            }
+            if (kd == N_MATCH) {
+                var arm: u64 = get(p, st, 5)
+                while (arm != NIL && arm != NONE) {
+                    set(p, arm, 5, gm_lower(p, gm, x, order, no, written, count, get(p, arm, 5)))
+                    arm = get(p, arm, 7)
+                }
+            } else {
+                var blk: u64 = gf_blocks(kd)
+                for (var fd: u64 = 2; fd < 7; fd += 1) {
+                    if (((blk >> fd) & 1) != 0) {
+                        set(p, st, fd, gm_lower(p, gm, x, order, no, written, count, get(p, st, fd)))
+                    }
+                }
+            }
+            out = append(p, out, st)
+        }
+        st = nx
+    }
+    return out
+}
+
+// generators._machine : X__next et X.frame d'un générateur ; ent[0] : ce que le début lit
+fn gm_build(p: ptr<P>, l: ptr<L>, g: u64, ent: ptr<u64>) {
+    var x: u64 = get(p, g, 2)
+    var gm: GM
+    gm.nv = 0
+    gm.nn = 0
+    gm.ne = 0
+    gm.nl = 0
+    gm.ny = 0
+    var pr: u64 = get(p, g, 4)
+    while (pr != NIL) {
+        if (gm.nv == 64) {
+            unsupported("generators : plus de 64 variables dans un générateur repris par next")
+        }
+        gm.vn[gm.nv] = get(p, pr, 2)
+        gm.vk[gm.nv] = get(p, pr, 3)
+        gm.nv += 1
+        pr = get(p, pr, 7)
+    }
+    gm.np = gm.nv
+    var body: u64 = gf_copy(p, get(p, g, 5), 1)
+    if (gf_count(p, body, 1, N_GENFOR) != 0) {
+        unsupported("generators : un for (x in g(...)) dans un générateur repris par next (pas encore)")
+    }
+    gm_collect(p, &gm, body, 1)
+    for (var i: u64 = 0; i < gm.nv; i += 1) {
+        var vt: slice<u8> = text_of(p, gm.vn[i])
+        if (word_is(vt, "state")) {
+            unsupported("generators : 'state' nomme le champ d'état de la frame (une erreur pour Python)")
+        }
+    }
+    gm.exit = gm_new(&gm, 0, 0)
+    var entry: u64 = gm_block(p, &gm, body, gm.exit, gm.exit, gm.exit)
+    for (var i2: u64 = 0; i2 < gm.nl; i2 += 1) {
+        if (gm.sc[gm.labk[i2]] == 0) {
+            unsupported("generators : une étiquette hors du corps (une erreur pour Python)")
+        }
+    }
+    gm_solve(&gm)
+    var all: u64 = 0xFFFFFFFFFFFFFFFF
+    if (gm.nv < 64) {
+        all = (1 << gm.nv) - 1
+    }
+    var entm: u64 = gm.live[entry] & all
+    var kept: u64 = entm
+    for (var i3: u64 = 0; i3 < gm.ny; i3 += 1) {
+        kept = kept | (gm_out(&gm, gm.yk[i3]) & all)
+    }
+    if ((kept & gm_marks(p, &gm, body, 1, 1)) != 0) {
+        unsupported("generators : &v d'une variable qui traverse un yield (une erreur pour Python)")
+    }
+    for (var i4: u64 = 0; i4 < gm.nv; i4 += 1) {
+        if (((kept >> i4) & 1) != 0) {
+            var kt: slice<u8> = text_of(p, gm.vk[i4])
+            if (sl_elem(p, gm.vk[i4]) != NONE) {
+                unsupported("generators : une slice qui traverse un yield (une erreur pour Python)")
+            }
+            if (kt.len > 0 && kt[0] == '[') {
+                unsupported("generators : un tableau qui traverse un yield (dans la frame : pas encore)")
+            }
+        }
+    }
+    var order: [u64; 64]
+    var no: u64 = 0
+    for (var i5: u64 = 0; i5 < gm.nv; i5 += 1) {
+        if (((kept >> i5) & 1) != 0) {
+            var at: u64 = no
+            while (at > 0 && gm_before(p, &gm, i5, order[at - 1])) {
+                order[at] = order[at - 1]
+                at -= 1
+            }
+            order[at] = i5
+            no += 1
+        }
+    }
+    var written: u64 = gm_marks(p, &gm, body, 1, 0)
+    var end: u64 = get(p, g, 1)
+    var ob: u64 = get(p, g, 5)
+    if (ob != NIL) {
+        end = get(p, last_of(p, ob), 1)
+    }
+    var count: u64 = 0
+    var lowered: u64 = gm_lower(p, &gm, x, &order[0], no, written, &count, body)
+    var line: u64 = get(p, g, 1)
+    var head: u64 = NIL
+    for (var i6: u64 = 0; i6 < gm.nv; i6 += 1) {
+        var d: u64 = node(p, N_VARDECL, line, gm.vn[i6], gm.vk[i6], NIL, 0, 0)
+        set(p, d, 7, NIL)
+        head = append(p, head, d)
+    }
+    var m1: u64 = mark(p)
+    put_ref(p, x)
+    put_str(p, ".debut")
+    var debut: u64 = since(p, m1)
+    var tbl: u64 = gm_name(p, debut, line)
+    for (var k: u64 = 1; k <= gm.ny; k += 1) {
+        var m2: u64 = mark(p)
+        put_ref(p, x)
+        put_str(p, ".reprise")
+        put_number(p, k)
+        tbl = append(p, tbl, gm_name(p, since(p, m2), line))
+    }
+    var gt: u64 = node(p, N_GOTO, line, 0, 0, gm_at(p, word_ref(p, "state")), tbl, 0)
+    set(p, gt, 7, NIL)
+    head = append(p, head, gt)
+    var past: u64 = node(p, N_RETURN, line, 0, 0, gm_name(p, word_ref(p, "Option.None"), line), 0, 0)
+    set(p, past, 7, NIL)
+    head = append(p, head, past)
+    var ld: u64 = node(p, N_LABEL, line, debut, 0, 0, 0, 0)
+    set(p, ld, 7, NIL)
+    head = append(p, head, ld)
+    head = append(p, head, gm_loads(p, &gm, &order[0], no, entm, line))
+    var fbody: u64 = append(p, head, lowered)
+    fbody = append(p, fbody, gm_done(p, &gm, end))
+    var m3: u64 = mark(p)
+    put_ref(p, x)
+    put_str(p, ".frame")
+    var frame: u64 = since(p, m3)
+    var m4: u64 = mark(p)
+    put_str(p, "ptr<")
+    put_ref(p, frame)
+    put_byte(p, '>')
+    var pk: u64 = since(p, m4)
+    var param: u64 = node(p, N_PARAM, line, word_ref(p, "gen.frame"), pk, 0, 1, NIL)
+    set(p, param, 7, NIL)
+    var m5: u64 = mark(p)
+    put_str(p, "Option<")
+    put_ref(p, get(p, g, 3))
+    put_byte(p, '>')
+    var ret: u64 = since(p, m5)
+    var m6: u64 = mark(p)
+    put_ref(p, x)
+    put_str(p, "__next")
+    var fname: u64 = since(p, m6)
+    var fa: u64 = get(p, g, 6)
+    var nattrs: u64 = fa
+    if (fa != NIL && fa != NONE) {
+        nattrs = node(p, N_FATTR, get(p, fa, 1), get(p, fa, 2), get(p, fa, 3), get(p, fa, 4), get(p, fa, 5) & ((F_GEN | F_INLINE | F_ASYNC) ^ 0xFFFFFFFFFFFFFFFF), get(p, fa, 6))
+        set(p, nattrs, 7, NIL)
+    }
+    var nf: u64 = node(p, N_FUNCTION, line, fname, ret, param, fbody, nattrs)
+    set(p, nf, 7, NIL)
+    var gmod: u64 = NONE
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        if (vget(&l[0].fns, j) == g) {
+            gmod = vget(&l[0].fmod, j)
+        }
+    }
+    var oldf: u64 = l[0].fns.len
+    vec_push_or_exit(u64, &l[0].fns, &p[0].heap, nf)
+    vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, gmod)
+    for (var i7: u64 = 0; i7 < l[0].nm; i7 += 1) {
+        if (l[0].f1[i7] == oldf) {
+            l[0].f1[i7] = l[0].fns.len
+        }
+    }
+    var fields: u64 = NIL                      // la frame : les scalaires gardés, puis l'état
+    for (var i8: u64 = 0; i8 < no; i8 += 1) {
+        var fp: u64 = node(p, N_PARAM, 0, gm.vn[order[i8]], gm.vk[order[i8]], 0, 0, NIL)
+        set(p, fp, 7, NIL)
+        fields = append(p, fields, fp)
+    }
+    var fs: u64 = node(p, N_PARAM, 0, word_ref(p, "state"), word_ref(p, "u8"), 0, 0, NIL)
+    set(p, fs, 7, NIL)
+    fields = append(p, fields, fs)
+    var sn: u64 = node(p, N_STRUCT, line, frame, 0, fields, 0, 0)
+    set(p, sn, 7, NIL)
+    var olds: u64 = l[0].sts.len
+    vec_push_or_exit(u64, &l[0].sts, &p[0].heap, sn)
+    for (var i9: u64 = 0; i9 < l[0].nm; i9 += 1) {
+        if (l[0].s1[i9] == olds) {
+            l[0].s1[i9] = l[0].sts.len
+        }
+    }
+    var en: u64 = NIL
+    for (var i10: u64 = 0; i10 < no; i10 += 1) {
+        if (((entm >> order[i10]) & 1) != 0) {
+            en = append(p, en, gm_name(p, gm.vn[order[i10]], line))
+        }
+    }
+    ent[0] = en
+}
+
+// _frame_of : range.frame, ptr<range.frame>, [range.frame; 4] -> range ; NONE sinon
+fn gm_frame_of(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE || kind == NIL) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kind)
+    var a: u64 = 0
+    var b: u64 = t.len
+    if (t.len > 4 && t[0] == 'p' && t[1] == 't' && t[2] == 'r' && t[3] == '<' && t[t.len - 1] == '>') {
+        a = 4
+        b = t.len - 1
+    } else if (t.len > 1 && t[0] == '[') {
+        a = 1
+        var semi: u64 = NONE
+        for (var i: u64 = 1; i < t.len; i += 1) {
+            if (semi == NONE && t[i] == ';') {
+                semi = i
+            }
+        }
+        if (semi == NONE || t[t.len - 1] != ']') {
+            return NONE
+        }
+        b = semi
+    }
+    if (b < a + 7) {
+        return NONE
+    }
+    var w: slice<u8> = t[a..b]
+    var e: u64 = w.len - 6
+    if (!(w[e] == '.' && w[e + 1] == 'f' && w[e + 2] == 'r' && w[e + 3] == 'a' && w[e + 4] == 'm' && w[e + 5] == 'e')) {
+        return NONE
+    }
+    for (var j: u64 = 0; j < e; j += 1) {
+        var c: u8 = w[j]
+        var word: u64 = 0
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+            word = 1
+        }
+        if (word == 0) {
+            return NONE
+        }
+    }
+    return word_ref(p, w[0..e])
+}
+
+fn gm_machine(p: ptr<P>, mt: ptr<MT>, x: u64) -> u64 {
+    if (x == NONE) {
+        return NONE
+    }
+    for (var i: u64 = 0; i < mt[0].n; i += 1) {
+        if (same_text(p, mt[0].x[i], x)) {
+            return i
+        }
+    }
+    return NONE
+}
+
+// kind exactement X.frame (une frame, pas un pointeur vers elle) : la machine, ou NONE
+fn gm_own_frame(p: ptr<P>, mt: ptr<MT>, kind: u64) -> u64 {
+    var x: u64 = gm_frame_of(p, kind)
+    if (x == NONE) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kind)
+    if (t[0] == '[' || t[t.len - 1] == '>') {
+        return NONE
+    }
+    return gm_machine(p, mt, x)
+}
+
+struct KC {
+    names: [u64; 512]       // _Callers.kinds : les types des paramètres et des var de la fonction
+    kinds: [u64; 512]
+    n: u64
+}
+
+fn kc_add(kc: ptr<KC>, r: u64, k: u64) {
+    if (kc[0].n == 512) {
+        unsupported("generators : plus de 512 variables dans une fonction qui reprend un générateur")
+    }
+    kc[0].names[kc[0].n] = r
+    kc[0].kinds[kc[0].n] = k
+    kc[0].n += 1
+}
+
+fn kc_kind(p: ptr<P>, kc: ptr<KC>, r: u64) -> u64 {
+    var i: u64 = kc[0].n
+    while (i > 0) {
+        i -= 1
+        if (same_text(p, kc[0].names[i], r)) {
+            return kc[0].kinds[i]
+        }
+    }
+    return NONE
+}
+
+fn kc_collect(p: ptr<P>, kc: ptr<KC>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            kc_add(kc, get(p, k, 2), get(p, k, 3))
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                kc_collect(p, kc, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                kc_collect(p, kc, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// _Callers.target : la machine de next(arg)
+fn gm_target(p: ptr<P>, mt: ptr<MT>, kc: ptr<KC>, a: u64) -> u64 {
+    var kd: u64 = get(p, a, 0)
+    if (kd == N_REF) {
+        var t: u64 = get(p, a, 4)
+        if (get(p, t, 0) == N_NAME) {
+            var k1: u64 = kc_kind(p, kc, get(p, t, 2))
+            if (k1 != NONE) {
+                var t1: slice<u8> = text_of(p, k1)
+                if (t1.len >= 6 && t1[t1.len - 6] == '.' && t1[t1.len - 1] == 'e') {
+                    return gm_machine(p, mt, gm_frame_of(p, k1))
+                }
+            }
+            return NONE
+        }
+        if (get(p, t, 0) == N_INDEX) {
+            return gm_machine(p, mt, gm_frame_of(p, kc_kind(p, kc, get(p, t, 2))))
+        }
+        return NONE
+    }
+    if (kd == N_NAME) {
+        var k2: u64 = kc_kind(p, kc, get(p, a, 2))
+        if (k2 != NONE) {
+            var t2: slice<u8> = text_of(p, k2)
+            if (t2.len > 4 && t2[0] == 'p' && t2[1] == 't' && t2[2] == 'r' && t2[3] == '<') {
+                return gm_machine(p, mt, gm_frame_of(p, k2))
+            }
+        }
+    }
+    return NONE
+}
+
+// _Callers.calls : next(&g) -> X__next(&g)
+fn gm_calls(p: ptr<P>, mt: ptr<MT>, kc: ptr<KC>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                gm_calls(p, mt, kc, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                gm_calls(p, mt, kc, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_FNCALL) {
+            var nt: slice<u8> = text_of(p, get(p, k, 2))
+            if (word_is(nt, "next")) {
+                var a: u64 = get(p, k, 4)
+                if (a == NIL || get(p, a, 7) != NIL) {
+                    unsupported("generators : next prend l'adresse d'une frame, next(&g) (une erreur pour Python)")
+                }
+                var m: u64 = gm_target(p, mt, kc, a)
+                if (m == NONE) {
+                    unsupported("generators : next d'autre chose qu'une frame de générateur (une erreur pour Python)")
+                }
+                var m1: u64 = mark(p)
+                put_ref(p, mt[0].x[m])
+                put_str(p, "__next")
+                set(p, k, 2, since(p, m1))
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// _Callers.create : v.state = 0, v.p = a pour chaque paramètre que le début lit
+fn gm_create(p: ptr<P>, mt: ptr<MT>, kc: ptr<KC>, v: u64, m: u64, call: u64, line: u64) -> u64 {
+    var g: u64 = mt[0].gen[m]
+    var np: u64 = 0
+    var pr: u64 = get(p, g, 4)
+    while (pr != NIL) {
+        np += 1
+        pr = get(p, pr, 7)
+    }
+    var na: u64 = 0
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        na += 1
+        a = get(p, a, 7)
+    }
+    if (na != np) {
+        unsupported("generators : un nombre d'arguments faux (une erreur pour Python)")
+    }
+    gm_calls(p, mt, kc, get(p, call, 4), 1)
+    var m1: u64 = mark(p)
+    put_ref(p, v)
+    put_str(p, ".state")
+    var out: u64 = gm_assign(p, gm_name(p, since(p, m1), line), imm_node(p, 0, 0), line)
+    var en: u64 = mt[0].ent[m]
+    while (en != NIL) {
+        var pn: u64 = get(p, en, 2)
+        var arg: u64 = NONE
+        pr = get(p, g, 4)
+        a = get(p, call, 4)
+        while (pr != NIL) {
+            if (same_text(p, get(p, pr, 2), pn)) {
+                arg = a
+            }
+            pr = get(p, pr, 7)
+            a = get(p, a, 7)
+        }
+        if (arg == NONE) {
+            unsupported("generators : le début lit une variable qui n'est pas un paramètre (pas encore)")
+        }
+        var m2: u64 = mark(p)
+        put_ref(p, v)
+        put_byte(p, '.')
+        put_ref(p, pn)
+        var target: u64 = gm_name(p, since(p, m2), line)
+        var value: u64 = gf_copy(p, arg, 0)
+        out = append(p, out, gm_assign(p, target, value, line))
+        en = get(p, en, 7)
+    }
+    return out
+}
+
+fn gm_cbody(p: ptr<P>, mt: ptr<MT>, kc: ptr<KC>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL && st != NONE) {
+        var nx: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        var kd: u64 = get(p, st, 0)
+        var line: u64 = get(p, st, 1)
+        var done: u64 = 0
+        if (kd == N_VARDECL && get(p, st, 4) != NIL) {
+            var m: u64 = gm_own_frame(p, mt, get(p, st, 3))
+            if (m != NONE) {
+                var init: u64 = get(p, st, 4)
+                if (get(p, init, 0) != N_FNCALL || !same_text(p, get(p, init, 2), mt[0].x[m])) {
+                    unsupported("generators : une frame de générateur ne se copie pas (une erreur pour Python)")
+                }
+                set(p, st, 4, NIL)
+                out = append(p, out, st)
+                out = append(p, out, gm_create(p, mt, kc, get(p, st, 2), m, init, line))
+                done = 1
+            }
+        }
+        if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_NAME) {
+            var tn: u64 = get(p, get(p, st, 4), 2)
+            var m2: u64 = gm_own_frame(p, mt, kc_kind(p, kc, tn))
+            if (m2 != NONE) {
+                var op: slice<u8> = text_of(p, get(p, st, 2))
+                var value: u64 = get(p, st, 5)
+                if (op.len != 0 || get(p, value, 0) != N_FNCALL || !same_text(p, get(p, value, 2), mt[0].x[m2])) {
+                    unsupported("generators : une frame de générateur ne se copie pas (une erreur pour Python)")
+                }
+                out = append(p, out, gm_create(p, mt, kc, tn, m2, value, line))
+                done = 1
+            }
+        }
+        if (done == 0) {
+            if (kd == N_MATCH) {
+                var arm: u64 = get(p, st, 5)
+                while (arm != NIL && arm != NONE) {
+                    set(p, arm, 5, gm_cbody(p, mt, kc, get(p, arm, 5)))
+                    arm = get(p, arm, 7)
+                }
+            } else {
+                var blk: u64 = gf_blocks(kd)
+                for (var fd: u64 = 2; fd < 7; fd += 1) {
+                    if (((blk >> fd) & 1) != 0) {
+                        set(p, st, fd, gm_cbody(p, mt, kc, get(p, st, fd)))
+                    }
+                }
+            }
+            gm_calls(p, mt, kc, st, 0)
+            out = append(p, out, st)
+        }
+        st = nx
+    }
+    return out
+}
+
+// generators.fuse après la fusion : les générateurs dont une frame est nommée, leur machine ; puis
+// chez les appelants les frames créées et next(&g) -> X__next(&g)
+fn gm_all(p: ptr<P>, l: ptr<L>) {
+    var mt: MT
+    mt.n = 0
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {   // module.functions : les gen fn n'y sont plus
+        var f: u64 = vget(&l[0].fns, j)
+        if (gf_is_gen(p, f) || generic_fn(p, f)) {
+            continue
+        }
+        var pr: u64 = get(p, f, 4)
+        while (pr != NIL) {
+            gm_note_frame(p, l, &mt, get(p, pr, 3))
+            pr = get(p, pr, 7)
+        }
+        gm_frames_note(p, l, &mt, get(p, f, 5), 1)
+    }
+    for (var jt: u64 = 0; jt < l[0].tst.len; jt += 1) {
+        gm_frames_note(p, l, &mt, get(p, vget(&l[0].tst, jt), 5), 1)
+    }
+    for (var j2: u64 = 0; j2 < l[0].gls.len; j2 += 1) {
+        gm_note_frame(p, l, &mt, get(p, vget(&l[0].gls, j2), 3))
+    }
+    for (var j3: u64 = 0; j3 < l[0].sts.len; j3 += 1) {
+        var fd: u64 = get(p, vget(&l[0].sts, j3), 4)
+        while (fd != NIL) {
+            gm_note_frame(p, l, &mt, get(p, fd, 3))
+            fd = get(p, fd, 7)
+        }
+    }
+    if (mt.n == 0) {
+        return
+    }
+    for (var a: u64 = 0; a < mt.n; a += 1) {     // sorted(framed) : par nom
+        for (var b: u64 = a + 1; b < mt.n; b += 1) {
+            if (gm_less_text(p, mt.x[b], mt.x[a])) {
+                var tx: u64 = mt.x[a]
+                mt.x[a] = mt.x[b]
+                mt.x[b] = tx
+                var tg: u64 = mt.gen[a]
+                mt.gen[a] = mt.gen[b]
+                mt.gen[b] = tg
+            }
+        }
+    }
+    for (var i: u64 = 0; i < mt.n; i += 1) {
+        var g: u64 = mt.gen[i]
+        if (sl_elem(p, get(p, g, 3)) != NONE) {
+            unsupported("generators : next(&g) ne rend pas encore une tranche (une erreur pour Python)")
+        }
+        if (generic_fn(p, g)) {
+            unsupported("generators : next(&g) d'un générateur générique (pas encore)")
+        }
+        var en: u64 = NIL
+        gm_build(p, l, g, &en)
+        mt.ent[i] = en
+    }
+    for (var j4: u64 = 0; j4 < l[0].fns.len; j4 += 1) {
+        var f4: u64 = vget(&l[0].fns, j4)
+        if (gf_is_gen(p, f4) || generic_fn(p, f4) || gm_is_machine(p, &mt, f4)) {
+            continue
+        }
+        if (same_text(p, get(p, f4, 2), word_ref(p, "next"))) {
+            unsupported("generators : une fonction next à soi avec des frames de générateur (pas encore)")
+        }
+        var kc: KC
+        kc.n = 0
+        var pr4: u64 = get(p, f4, 4)
+        while (pr4 != NIL) {
+            kc_add(&kc, get(p, pr4, 2), get(p, pr4, 3))
+            pr4 = get(p, pr4, 7)
+        }
+        kc_collect(p, &kc, get(p, f4, 5), 1)
+        set(p, f4, 5, gm_cbody(p, &mt, &kc, get(p, f4, 5)))
+    }
+}
+
+fn gm_is_machine(p: ptr<P>, mt: ptr<MT>, f: u64) -> bool {
+    var t: slice<u8> = text_of(p, get(p, f, 2))
+    if (t.len < 7) {
+        return 0
+    }
+    var e: u64 = t.len - 6
+    if (!(t[e] == '_' && t[e + 1] == '_' && t[e + 2] == 'n' && t[e + 3] == 'e' && t[e + 4] == 'x' && t[e + 5] == 't')) {
+        return 0
+    }
+    return gm_machine(p, mt, word_ref(p, t[0..e])) != NONE
+}
+
+// _frames : le générateur que ce type nomme (X.frame), noté une fois ; une erreur s'il n'en est pas un
+fn gm_note_frame(p: ptr<P>, l: ptr<L>, mt: ptr<MT>, kind: u64) {
+    var x: u64 = gm_frame_text(p, kind)
+    if (x == NONE) {
+        return
+    }
+    if (gm_machine(p, mt, x) != NONE) {
+        return
+    }
+    var g: u64 = gf_named(p, l, x)
+    if (g == NONE) {
+        unsupported("generators : X.frame d'une fonction qui n'est pas un gen fn (une erreur pour Python, ou un async fn)")
+    }
+    if (mt[0].n == 16) {
+        unsupported("generators : plus de 16 générateurs repris par next")
+    }
+    mt[0].x[mt[0].n] = x
+    mt[0].gen[mt[0].n] = g
+    mt[0].n += 1
+}
+
+// re.findall(r"(\w+)\.frame\b", k) : le premier seulement (un type n'en nomme qu'un ici)
+fn gm_frame_text(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE || kind == NIL) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kind)
+    for (var i: u64 = 0; i + 6 <= t.len; i += 1) {
+        if (t[i] == '.' && t[i + 1] == 'f' && t[i + 2] == 'r' && t[i + 3] == 'a' && t[i + 4] == 'm' && t[i + 5] == 'e') {
+            var after: u64 = 1
+            if (i + 6 < t.len) {
+                var c: u8 = t[i + 6]
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+                    after = 0
+                }
+            }
+            var s0: u64 = i
+            var go: u64 = 1
+            while (s0 > 0 && go == 1) {
+                var c2: u8 = t[s0 - 1]
+                if ((c2 >= 'a' && c2 <= 'z') || (c2 >= 'A' && c2 <= 'Z') || (c2 >= '0' && c2 <= '9') || c2 == '_') {
+                    s0 -= 1
+                } else {
+                    go = 0
+                }
+            }
+            if (after == 1 && s0 < i) {
+                return word_ref(p, t[s0..i])
+            }
+        }
+    }
+    return NONE
+}
+
+fn gm_frames_note(p: ptr<P>, l: ptr<L>, mt: ptr<MT>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            gm_note_frame(p, l, mt, get(p, k, 3))
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                gm_frames_note(p, l, mt, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                gm_frames_note(p, l, mt, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
 }
 
 // unsafes.mark : sur chaque fonction après generics.instantiate, avant slices.rewrite (s.ptr encore écrit)
@@ -48007,14 +49170,17 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
         } else if (kd == N_CONVERT && ru_of_kind(p, rs, get(p, k, 2)) != NONE) {
             out = 1
             ru[0].bad = 1
-        } else if (kd == N_TRY || kd == N_MATCH) {
-            out = out | 2
+        } else if (kd == N_TRY || (kd == N_MATCH && ru_tag_match(p, get(p, k, 4)))) {
+            out = out | 2                      // match r.tag : niche_match, pas encore
         } else if (kd == N_FNCALL && ru_takes(p, rs, get(p, k, 2))) {
             out = 1
         }
         var rr: u64 = child_roles(kd)
         if (rr == NONE && (kd == N_MODE || kd == N_LABEL)) {
             rr = 0                             // overflow(wrap) d'un @vectorize, une étiquette : sans enfants
+        }
+        if (kd == N_GOTO) {
+            rr = 1 << 4                        // goto (v) [a, b] : la valeur ; les étiquettes, des noms
         }
         if (rr == NONE) {
             out = out | 2                      // pas encore parcouru ici
@@ -48033,6 +49199,22 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
         k = get(p, k, 7)
     }
     return out
+}
+
+// match (r.tag), match (p[i].tag) : peut-être une niche (tag_owner), pas encore
+fn ru_tag_match(p: ptr<P>, v: u64) -> bool {
+    var kd: u64 = get(p, v, 0)
+    var t: u64 = NONE
+    if (kd == N_NAME) {
+        t = get(p, v, 2)
+    } else if (kd == N_INDEX) {
+        t = get(p, v, 3)
+    }
+    if (t == NONE || t == NIL) {
+        return 0
+    }
+    var x: slice<u8> = text_of(p, t)
+    return x.len >= 3 && x[x.len - 3] == 't' && x[x.len - 2] == 'a' && x[x.len - 1] == 'g'
 }
 
 // le type rendu de la fonction nommée t (sa déclaration d'avant la récriture), ou NONE
@@ -48488,6 +49670,19 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
         return ru_return(p, l, ru, get(p, st, 4), line)
     }
     if (kd == N_MODE || kd == N_LABEL) {       // overflow(wrap) d'un @vectorize, une étiquette : rien à récrire
+        return st
+    }
+    if (kd == N_GOTO) {                        // goto (v) [a, b] : la valeur, les étiquettes des noms
+        set(p, st, 4, ru_expr(p, l, ru, get(p, st, 4)))
+        return st
+    }
+    if (kd == N_MATCH && !ru_tag_match(p, get(p, st, 4))) {   // la valeur, puis le corps de chaque bras
+        set(p, st, 4, ru_expr(p, l, ru, get(p, st, 4)))
+        var arm: u64 = get(p, st, 5)
+        while (arm != NIL && arm != NONE) {
+            set(p, arm, 5, ru_block(p, l, ru, get(p, arm, 5)))
+            arm = get(p, arm, 7)
+        }
         return st
     }
     var rr: u64 = child_roles(kd)
