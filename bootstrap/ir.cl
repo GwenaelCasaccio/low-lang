@@ -5127,7 +5127,8 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
     var target: u64 = get(p, r, 2)
     var var_name: u64 = get(p, r, 3)
     var more: u64 = get(p, r, 6)
-    var rk: slice<u8> = text_of(p, get(p, more, 4))
+    var what: u64 = get(p, more, 4)
+    var rk: slice<u8> = text_of(p, what)
     if (get(p, more, 5) != NIL) {
         if (!rd_unfold(p, decls[0], r)) {
             return NONE                        // un autre itérateur
@@ -5167,8 +5168,22 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
         }
         return rd_narrow(p, decls, r)          // _narrow_count
     }
+    var ext: u64 = 0                           // _narrow_extreme : max / min d'éléments de 8 ou 16 bits, dans leur type
     if (!word_is(rk, "sum")) {
-        return NONE                            // max, min
+        var nb: u64 = get(p, more, 3)
+        if (!(word_is(rk, "max") || word_is(rk, "min")) || get(p, nb, 0) != N_INDEX || get(p, nb, 3) != NONE) {
+            return NONE                        // max, min
+        }
+        var nk: u64 = rd_kind(p, decls[0], target)
+        var ne: u64 = rd_element(p, decls[0], nb)
+        if (nk == NONE || ne == NONE || !same_text(p, nk, ne)) {
+            return NONE
+        }
+        var nt: slice<u8> = text_of(p, nk)
+        if (!(word_is(nt, "u8") || word_is(nt, "i8") || word_is(nt, "u16") || word_is(nt, "i16"))) {
+            return NONE
+        }
+        ext = 1
     }
     var unroll: u64 = 1
     var tail: u64 = 1                          // 1 : scalar (le défaut d'un résultat scalaire), 0 : none
@@ -5234,7 +5249,12 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
             return rd_int32(p, decls, r, a64, body)
         }
     }
-    if (wide != 0 && rd_element(p, decls[0], inner) != NONE) {
+    if (wide != 0 && rd_element(p, decls[0], inner) != NONE && wb == body && inner != body) {
+        var cvk: u64 = get(p, body, 2)         // i64(a[i]) d'un i8, u64(a[i]) d'un u16 : des accumulateurs généraux
+        if (!same_text(p, cvk, tk)) {
+            return NONE                        // une autre forme élargie : pas encore
+        }
+    } else if (wide != 0 && rd_element(p, decls[0], inner) != NONE) {
         return NONE                            // une autre forme élargie : pas encore
     }
     var lo: u64 = fold_consts(p, get(p, r, 4))
@@ -5258,22 +5278,46 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
     }
     var u64k: u64 = word_ref(p, "u64")
     var ow: u64 = word_ref(p, "OverflowMode")
-    var plus: u64 = word_ref(p, "+")
+    var iplus: u64 = word_ref(p, "+")          // l'indice
+    var plus: u64 = iplus                      // les accumulateurs : +, max, min
+    if (ext == 1) {
+        plus = what
+    }
     var out: u64 = node(p, N_MODE, ln, ow, word_ref(p, "wrap"), 0, 0, 0)
     out = append(p, out, node(p, N_VARDECL, ln, var_name, u64k, lo, 0, 0))
-    out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), imm(p, 0), 0))
-    for (var k: u64 = 1; k < unroll; k += 1) {
-        out = append(p, out, node(p, N_VARDECL, ln, rd_acc(p, target, k), tk, imm(p, 0), 0, 0))
+    if (ext == 1) {                            // le premier élément, puis des copies
+        out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), rd_shift(p, body, var_name, 0), 0))
+        for (var k: u64 = 1; k < unroll; k += 1) {
+            var first: u64 = target
+            if (k > 1) {
+                first = rd_acc(p, target, 1)
+            }
+            out = append(p, out, node(p, N_VARDECL, ln, rd_acc(p, target, k), tk, rd_name(p, first), 0, 0))
+        }
+    } else {
+        out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), imm(p, 0), 0))
+        for (var k: u64 = 1; k < unroll; k += 1) {
+            out = append(p, out, node(p, N_VARDECL, ln, rd_acc(p, target, k), tk, imm(p, 0), 0, 0))
+        }
     }
     var lbody: u64 = NIL
     for (var k: u64 = 0; k < unroll; k += 1) {
         lbody = append(p, lbody, node(p, N_ASSIGN, ln, plus, 0, rd_name(p, rd_acc(p, target, k)), copies[k], 0))
     }
-    lbody = append(p, lbody, node(p, N_ASSIGN, ln, plus, 0, rd_name(p, var_name), imm(p, unroll), 0))
+    lbody = append(p, lbody, node(p, N_ASSIGN, ln, iplus, 0, rd_name(p, var_name), imm(p, unroll), 0))
     var last: u64 = NONE
+    var mname: u64 = what                      // _guarded : "sum", "max, principale", "min, reste"
+    var m1: u64 = mark(p)
+    put_ref(p, what)
+    put_str(p, ", principale")
+    var mmain: u64 = since(p, m1)
+    var m2: u64 = mark(p)
+    put_ref(p, what)
+    put_str(p, ", reste")
+    var mrest: u64 = since(p, m2)
     if (tail == 0) {
         var nc: u64 = cond(p, rd_name(p, var_name), "<", hi, ln)
-        var loop0: u64 = node(p, N_LOOP, ln, word_ref(p, "sum"), unroll << 8, nc, lbody, 0)
+        var loop0: u64 = node(p, N_LOOP, ln, mname, unroll << 8, nc, lbody, 0)
         move_expects(p, r, loop0)              // _with_expects : la boucle principale
         out = append(p, out, loop0)
     } else {
@@ -5284,7 +5328,7 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
         var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, rd_name(p, get(p, hi, 2)), imm(p, unroll), 0)
         out = append(p, out, node(p, N_VARDECL, ln, last, u64k, minus, 0, 0))
         var lc: u64 = cond(p, rd_name(p, var_name), "<=", rd_name(p, last), ln)
-        var loop: u64 = node(p, N_LOOP, ln, word_ref(p, "sum, principale"), unroll << 8, lc, lbody, 0)
+        var loop: u64 = node(p, N_LOOP, ln, mmain, unroll << 8, lc, lbody, 0)
         move_expects(p, r, loop)
         var start: u64 = get(p, lo, 2) + unroll
         var gc: u64 = cond(p, rd_name(p, get(p, hi, 2)), ">=", imm(p, start), ln)
@@ -5303,9 +5347,9 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
     }
     if (tail == 1 && unroll > 1) {             // _rest : if (i < hi) { do { s += e ; i += 1 } while (i < hi) }
         var one: u64 = node(p, N_ASSIGN, ln, plus, 0, rd_name(p, target), copies[unroll], 0)
-        set(p, one, 7, node(p, N_ASSIGN, ln, plus, 0, rd_name(p, var_name), imm(p, 1), 0))
+        set(p, one, 7, node(p, N_ASSIGN, ln, iplus, 0, rd_name(p, var_name), imm(p, 1), 0))
         var rc: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
-        var rest: u64 = node(p, N_LOOP, ln, word_ref(p, "sum, reste"), 1 << 8, rc, one, 0)
+        var rest: u64 = node(p, N_LOOP, ln, mrest, 1 << 8, rc, one, 0)
         var ic: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
         out = append(p, out, node(p, N_IF, ln, 0, 0, ic, rest, NIL))
     }
@@ -8220,14 +8264,15 @@ fn reductions_insts(p: ptr<P>, l: ptr<L>) {
     }
 }
 
-// les instances, puis les copies des schedules importés (faites sur une instance, après comptime)
+// les instances, puis les copies des schedules sur une générique (importés ou du fichier : faites
+// sur une instance, après comptime)
 fn insts_and_copies(p: ptr<P>, l: ptr<L>, out: ptr<Vec<u64>>) {
     vec_init(u64, out)
     for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
         vec_push_or_exit(u64, out, &p[0].heap, vget(&l[0].insts, j))
     }
     for (var j: u64 = 0; j < l[0].schf.len; j += 1) {
-        if (vget(&l[0].schm, j) != NONE) {
+        if (vget(&l[0].schm, j) != NONE || vget(&l[0].schi, j) != NONE) {
             vec_push_or_exit(u64, out, &p[0].heap, vget(&l[0].schf, j))
         }
     }
@@ -11963,7 +12008,20 @@ fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
             rr = 0
         }
         if (kd == N_BINOP && gen_named(p, l, get(p, k, 2)) != NONE) {
-            gen_poison(p, l, cur, 2)           // max(f32, xs) : la générique max (pas encore)
+            var bop: slice<u8> = text_of(p, get(p, k, 2))
+            if ((word_is(bop, "max") || word_is(bop, "min")) && gen_is_slice(p, cur, get(p, k, 5))) {
+                var blhs: u64 = get(p, k, 4)    // max(f32, xs) : le parser a vu l'opérateur max(x, y)
+                set(p, blhs, 7, get(p, k, 5))
+                set(p, get(p, k, 5), 7, NIL)
+                set(p, k, 0, N_FNCALL)
+                set(p, k, 3, 0)
+                set(p, k, 5, 0)
+                set(p, k, 6, 0)
+                kd = N_FNCALL
+                rr = gen_roles(kd)
+            } else {
+                gen_poison(p, l, cur, 2)       // max(x, y) d'une générique max : pas encore
+            }
         }
         var g: u64 = NONE
         if (kd == N_FNCALL) {
@@ -26142,10 +26200,10 @@ fn lower_ihsum(c: ptr<C>, st: u64) -> u64 {
     var tv: u64 = NONE
     if (get(p, st, 0) == N_VARDECL) {
         tv = vindex(c, get(p, st, 2))
-        c[0].owner[c[0].vreg[tv]] = tv
     } else {
         tv = vindex(c, get(p, get(p, st, 4), 2))
     }
+    c[0].owner[c[0].vreg[tv]] = tv             // v = hsum(v.0) : le registre écrit porte le nom de v
     c[0].origin = stmt_text(p, st)
     var q: u64 = 0
     if (ivec_elem(p, c[0].vkind[av]) == 64) {
