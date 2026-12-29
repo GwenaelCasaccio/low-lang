@@ -1655,6 +1655,10 @@ fn check_expects(p: ptr<P>, st: u64) {
 
 // une copie d'une boucle (slices.rewrite) a les @expect de l'original, qui les garde aussi
 fn copy_expects(p: ptr<P>, from: u64, to: u64) {
+    var ex: u64 = extra_of(p, from)            // les options d'un for, le registre d'un var : copiés aussi
+    if (ex != NIL && extra_of(p, to) == NIL) {
+        put_extra(p, to, ex)
+    }
     var kd: u64 = get(p, from, 0)
     if (kd != N_WHILE && kd != N_LOOP && kd != N_FOR && kd != N_FOREACH && kd != N_CFOR && kd != N_GENFOR) {
         return
@@ -6278,7 +6282,7 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
                 set(p, k, 3, NONE)             // may_be_empty, le temps de fe_expand
             }
         }
-        if (kd == N_FOREACH && (a64 & 2) == 0) {
+        if (kd == N_FOREACH && (a64 & 4) == 0) {   // les instances aussi (comptime sur leur corps), pas le passage tardif
             var fe: u64 = fe_expand(p, decls, k, a64 & 1)
             if (get(p, k, 3) == NONE) {
                 set(p, k, 3, NIL)              // pas déplié : un for i in 0..n, refusé plus loin
@@ -6480,7 +6484,7 @@ fn vectorize_insts(p: ptr<P>, l: ptr<L>, late: u64) {
         }
         rd_consts(p, get(p, f, 5), get(p, f, 5))   // unroll = U de l'instance (comptime U = 2 en tête)
         RD_OVBITS = 0
-        set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64 | 2))
+        set(p, f, 5, rd_list(p, &decls, get(p, f, 5), l[0].a64 | 2 | (late << 2)))
     }
 }
 
@@ -23534,6 +23538,16 @@ fn f_type(c: ptr<C>, e: u64) -> u64 {
     if (kd == I_SLOT) {
         return c[0].vflt[get(p, e, 2)]
     }
+    if (kd == N_INDEX && is_view(p, e) && !is_gview(p, e) && arr_index(c, get(p, e, 2)) == NONE && !f_mentions(c, get(p, e, 4))) {
+        var vt: slice<u8> = text_of(p, get(p, e, 3))   // f32@a[i * 4] (views.fold) : un f32 lu
+        if (word_is(vt, "@f32")) {
+            return 32
+        }
+        if (word_is(vt, "@f64")) {
+            return 64
+        }
+        return 0
+    }
     if (kd == N_INDEX) {
         if (arr_index(c, get(p, e, 2)) != NONE || is_view(p, e) || is_gview(p, e)) {
             return 0
@@ -36485,7 +36499,37 @@ fn il_roles(kd: u64) -> u64 {
     if (kd == N_LOOP) {
         return (1 << 4) | (1 << 13) | (1 << 14)   // le latch aussi
     }
+    if (kd == N_MODE) {
+        return 0                               // overflow(wrap) ... end : recopié tel quel
+    }
     return child_roles(kd)
+}
+
+// inline._closed : les modes overflow que la copie ouvre (à son niveau) refermés après elle,
+// l'appelant garde le sien
+fn il_closed(p: ptr<P>, head: u64) -> u64 {
+    var opened: u64 = 0
+    var line: u64 = 0
+    var k: u64 = head
+    while (k != NIL) {
+        if (get(p, k, 0) == N_MODE) {
+            var mk: slice<u8> = text_of(p, get(p, k, 2))
+            var mv: slice<u8> = text_of(p, get(p, k, 3))
+            if (word_is(mk, "OverflowMode") && word_is(mv, "end")) {
+                opened -= 1
+            } else if (word_is(mk, "OverflowMode")) {
+                opened += 1
+            }
+        }
+        line = get(p, k, 1)
+        k = get(p, k, 7)
+    }
+    var out: u64 = head
+    while ((opened >> 63) == 0 && opened > 0) {
+        out = append(p, out, node(p, N_MODE, line, word_ref(p, "OverflowMode"), word_ref(p, "end"), 0, 0, 0))
+        opened -= 1
+    }
+    return out
 }
 
 fn il_flags(p: ptr<P>, f: u64) -> u64 {
@@ -37260,8 +37304,8 @@ fn il_typed(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64, call: u64, line: 
     if (il_has(p, body, 1, N_GOTO) || il_has(p, body, 1, N_LABEL)) {
         unsupported("@inline : un corps avec des étiquettes ou un goto (pas encore)")
     }
-    if (il_has(p, body, 1, N_MODE) || il_has(p, body, 1, N_OPTMODE)) {
-        unsupported("@inline : un mode @overflow ou @opt dans le corps copié (pas encore)")
+    if (il_has(p, body, 1, N_OPTMODE)) {
+        unsupported("@inline : un mode @opt dans le corps copié (pas encore)")
     }
     var unread: u64 = NIL
     if (last == 0 && sink == NIL && get(p, f, 3) != NONE && il_acts(p, body, 1)) {
@@ -37325,7 +37369,7 @@ fn il_typed(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64, call: u64, line: 
     }
     il_rename(p, &rn, copied, 1)
     if (last == 1) {
-        return il_join(p, params, copied)
+        return il_closed(p, il_join(p, params, copied))
     }
     var tl: u64 = NIL
     if (!il_tail(p, copied, sink, &tl)) {       // _NeedJump : un saut à f.1.end (_jumps)
@@ -37335,7 +37379,7 @@ fn il_typed(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64, call: u64, line: 
         var end: u64 = since(p, em)
         tl = il_jumps(p, f, copied, sink, end)
     }
-    return il_join(p, unread, il_join(p, params, tl))
+    return il_closed(p, il_join(p, unread, il_join(p, params, tl)))
 }
 
 // _jumps_on : f finit par des appels tail que sa copie, dernier acte de l'appelant c, peut faire aussi :
