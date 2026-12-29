@@ -27457,7 +27457,14 @@ fn sys_arg_checked(c: ptr<C>, k: u64, a: u64) {
     if (k == 0 || get(p, a, 0) == N_IMM) {
         return
     }
-    if (get(p, a, 0) != N_NAME || vindex(c, get(p, a, 2)) == NONE) {
+    if (get(p, a, 0) != N_NAME) {              // _variadic_params : typé par lui-même (source_type)
+        var sk: u64 = src_kind(c, a)
+        if (float_bits(p, sk) != 0 || vec_bits(p, sk) != 0) {
+            unsupported("un argument de syscall flottant ou vecteur")
+        }
+        return
+    }
+    if (vindex(c, get(p, a, 2)) == NONE) {
         unsupported("un argument de syscall qui n'est ni une constante ni une variable")
     }
     if (int_bits(p, c[0].vkind[vindex(c, get(p, a, 2))]) == 0) {
