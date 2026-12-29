@@ -5324,7 +5324,13 @@ fn fe_spread(p: ptr<P>, decls: u64, e: u64, el: u64, vtype: u64, var_name: u64, 
     if (wide == 1 && kd == N_FLOAT) {
         return e                               // un vecteur entier dans .rodata, lu par l'opération
     }
-    if (fe_once_f(p, decls, e, el)) {
+    var once: bool = 0
+    if (fe_float(p, el)) {
+        once = fe_once_f(p, decls, e, el)
+    } else {
+        once = fe_once(p, decls, e, el)
+    }
+    if (once) {
         for (var j: u64 = 0; j < spr[0]; j += 1) {
             if (fe_same(p, spr[2 + j], e)) {
                 return rd_name(p, spr[18 + j])
@@ -5359,6 +5365,9 @@ fn fe_spread(p: ptr<P>, decls: u64, e: u64, el: u64, vtype: u64, var_name: u64, 
         var sl: u64 = fe_spread(p, decls, get(p, e, 4), el, vtype, var_name, spr, wide)
         var sr: u64 = fe_spread(p, decls, get(p, e, 5), el, vtype, var_name, spr, wide)
         return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), sl, sr, get(p, e, 6))
+    }
+    if (kd == N_CONVERT) {
+        return fe_spread(p, decls, get(p, e, 4), el, vtype, var_name, spr, wide)   // une voie s'enroule déjà à sa largeur
     }
     return e
 }
@@ -5454,23 +5463,25 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64, a64: u64) -> u64 {
     if (word_is(et, "u32") || word_is(et, "i32") || word_is(et, "u64") || word_is(et, "i64")) {
         wide = 1
     }
-    if (wide == 1 && all_lanes == 1) {
-        return NONE                            // des entiers en voies vecteur : pas encore
-    }
-    var lanes: u64 = 1                         // f32 -> f32x8, f64 -> f64x4 ; NEON : la moitié
+    var lanes: u64 = 1                         // f32 -> f32x8, f64 -> f64x4, u32 -> i32x8 ; NEON : la moitié
     var vtype: u64 = el
-    if (fe_float(p, el) && all_lanes == 1) {
+    if ((fe_float(p, el) || wide == 1) && all_lanes == 1) {
         var vbytes: u64 = 32
         if (a64 == 1) {
             vbytes = 16
         }
-        if (word_is(et, "f32")) {
+        if (word_is(et, "f32") || word_is(et, "u32") || word_is(et, "i32")) {
             lanes = vbytes / 4
         } else {
             lanes = vbytes / 8
         }
         var vm: u64 = mark(p)
-        put_str(p, et)
+        if (et[0] == 'f') {
+            put_str(p, et)
+        } else {
+            put_byte(p, 'i')
+            put_str(p, et[1..et.len])
+        }
         put_byte(p, 'x')
         put_number(p, lanes)
         vtype = since(p, vm)
