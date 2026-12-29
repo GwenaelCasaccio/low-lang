@@ -20507,6 +20507,19 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_ref(p, get(p, e, 2))
         return
     }
+    if (kd == N_RANGE) {                       // str(s.Range) : a[lo..hi], a[..], a[lo..]
+        put_ref(p, get(p, e, 2))
+        put_byte(p, '[')
+        if (get(p, e, 4) != NIL) {
+            put_expr(p, get(p, e, 4))
+        }
+        put_str(p, "..")
+        if (get(p, e, 5) != NIL) {
+            put_expr(p, get(p, e, 5))
+        }
+        put_byte(p, ']')
+        return
+    }
     if (kd == I_SLOT && get(p, e, 4) != 0) {   // qword [nom] : une globale
         put_str(p, "qword [")
         put_ref(p, get(p, e, 4) - 1)
@@ -33418,7 +33431,198 @@ fn sf_plain_slice(p: ptr<P>, l: ptr<L>, f: u64, k: u64) -> bool {
     return 0
 }
 
-// une opération qui pourrait être brute (unsafes._Raw), hors de unsafe
+// pointers._Checker.kind(e) commence par ptr< et finit par > (unsafes._Raw.pointer)
+fn sf_pointer(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> bool {
+    var k: u64 = pk_kind(p, l, f, e)
+    if (k == NONE || !kt_starts(p, k, "ptr<")) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, k)
+    return t[t.len - 1] == '>'
+}
+
+fn sf_pointer_name(p: ptr<P>, l: ptr<L>, f: u64, name: u64) -> bool {
+    return sf_pointer(p, l, f, node(p, N_NAME, 0, name, 0, 0, 0, 0))
+}
+
+// unsafes._Raw.address : déjà une adresse (ptr, ptr<, slice<, [, ?ptr ; &x, "..." )
+fn sf_already_address(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> bool {
+    if (is_kind(p, e, N_REF) || is_kind(p, e, N_STR)) {
+        return 1
+    }
+    var k: u64 = pk_kind(p, l, f, e)
+    if (k == NONE) {
+        return 0
+    }
+    var w: slice<u8> = text_of(p, k)
+    return word_is(w, "ptr") || kt_starts(p, k, "ptr<") || kt_starts(p, k, "slice<") || kt_starts(p, k, "[") || kt_starts(p, k, "?ptr")
+}
+
+// unsafes._size : un nombre, un vecteur (u8x16), une struct ; 0 : inconnue
+fn sf_elem_size(p: ptr<P>, w: slice<u8>) -> u64 {
+    var n: u64 = sf_int_size(p, w)
+    if (n != 0) {
+        return n
+    }
+    if (word_is(w, "f32")) {
+        return 4
+    }
+    if (word_is(w, "f64")) {
+        return 8
+    }
+    if (word_is(w, "bool")) {
+        return 1
+    }
+    for (var x: u64 = 2; x + 1 < w.len; x += 1) {   // ([iuf](8|16|32|64))x(\d+)
+        if (w[x] == 'x' && (w[0] == 'i' || w[0] == 'u' || w[0] == 'f')) {
+            var lane: u64 = sf_int_size(p, w[0..x])
+            if (w[0] == 'f' && (word_is(w[0..x], "f32") || word_is(w[0..x], "f64"))) {
+                lane = 4
+                if (word_is(w[0..x], "f64")) {
+                    lane = 8
+                }
+            }
+            var count: u64 = 0
+            var digits: u64 = 1
+            for (var q: u64 = x + 1; q < w.len; q += 1) {
+                if (w[q] < '0' || w[q] > '9') {
+                    digits = 0
+                } else {
+                    count = count * 10 + u64(w[q] - '0')
+                }
+            }
+            if (lane != 0 && digits == 1) {
+                return lane * count
+            }
+            return 0
+        }
+    }
+    var st: u64 = struct_named(p, word_ref(p, w))
+    if (st != NONE) {
+        return struct_size(p, st)
+    }
+    return 0
+}
+
+// unsafes._Raw.widened : ptr<U>(q), q un ptr<T>, U plus large que T (ou l'une de taille inconnue)
+fn sf_widened_kind(p: ptr<P>, l: ptr<L>, f: u64, kind: u64, arg: u64) -> bool {
+    var kw: slice<u8> = text_of(p, kind)
+    if (!kt_starts(p, kind, "ptr<") || kw[kw.len - 1] != '>') {
+        return 0
+    }
+    var were: u64 = pk_kind(p, l, f, arg)
+    if (were == NONE || !kt_starts(p, were, "ptr<")) {
+        return 0
+    }
+    var ww: slice<u8> = text_of(p, were)
+    if (ww[ww.len - 1] != '>') {
+        return 0
+    }
+    var nw: u64 = sf_elem_size(p, kw[4..kw.len - 1])
+    if (nw == 1) {
+        return 0
+    }
+    if (same_text(p, kind, were)) {
+        return 0
+    }
+    var ow: u64 = sf_elem_size(p, ww[4..ww.len - 1])
+    return nw == 0 || ow == 0 || nw > ow
+}
+
+// la règle d'avant (prudente : ses « pas brut » sont vérifiés contre Python) : 1 si k peut être brut
+fn sf_raw_old(p: ptr<P>, l: ptr<L>, f: u64, k: u64) -> bool {
+    var kd: u64 = get(p, k, 0)
+    var raw: u64 = 0
+    if (kd == N_INDEX || kd == N_CHAINED || kd == N_RANGE) {
+        raw = 1                            // &x n'est pas brut : seul p[i] dedans compte (unsafes._Raw)
+    }
+    if (kd == N_INDEX && (imm_is(p, get(p, k, 4), 0) || is_view(p, k) || !sf_ptr_name(p, f, get(p, k, 2)))) {
+        raw = 0                            // p[0], a[i] d'un tableau : jamais brut (unsafes._zero, pointer)
+    }
+    if ((kd == N_INDEX || kd == N_RANGE) && sf_root(p, l, f, get(p, k, 2))) {
+        raw = 0                            // p = &a[k], a.ptr : p[i] est a[k + i] (unsafes.root)
+    }
+    if (kd == N_RANGE && sf_not_ptr(p, f, get(p, k, 2))) {
+        raw = 0                            // t[..n] d'un tableau, d'une slice : pas un pointeur
+    }
+    if (kd == N_CHAINED && imm_is(p, get(p, k, 5), 0)) {
+        raw = 0
+    }
+    if (kd == N_CHAINED && raw == 1) {     // r[0].calm[k] : un champ tableau n'est pas un pointeur (pointer(inner))
+        var ik: u64 = pk_kind(p, l, f, get(p, k, 4))
+        if (!kt_starts(p, ik, "ptr<")) {
+            raw = 0
+        }
+    }
+    if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
+        raw = 1
+        if (imm_is(p, get(p, k, 4), 0) || (sf_address(p, l, f, get(p, k, 4)) && !sf_widened(p, f, get(p, k, 2), get(p, k, 4)))) {
+            raw = 0                        // ptr<T>(0), ptr<u8>(q) d'une adresse : pas une adresse neuve
+        }
+    }
+    if (kd == N_FNCALL && sf_call(p, l, k) && sf_call_args(p, l, f, k)) {
+        raw = 1
+        if (sf_plain_slice(p, l, f, k)) {
+            raw = 0                        // slice(&a[k], n), slice(s[0].v.data, n) : longueur connue, ou pas un ptr<T>
+        }
+    }
+    return raw == 1
+}
+
+// unsafes._Raw.visit, sans les enfants : k est-il une opération brute ? (dans l'ordre de son match)
+fn sf_raw_node(p: ptr<P>, l: ptr<L>, f: u64, k: u64) -> bool {
+    if (!sf_raw_old(p, l, f, k)) {
+        return 0
+    }
+    var kd: u64 = get(p, k, 0)
+    if ((kd == N_INDEX || kd == N_RANGE) && sf_root(p, l, f, get(p, k, 2))) {
+        return 0                               // p = &a[k], a.ptr : p[i] est a[k + i]
+    }
+    if (kd == N_RANGE) {
+        return sf_pointer_name(p, l, f, get(p, k, 2))
+    }
+    if (kd == N_FNCALL) {
+        var name: slice<u8> = text_of(p, get(p, k, 2))
+        var q: u64 = get(p, k, 4)
+        if (word_is(name, "slice") && q != NIL && get(p, q, 7) != NIL && get(p, get(p, q, 7), 7) == NIL) {
+            if (sf_pointer(p, l, f, q) && !sf_plain_slice(p, l, f, k)) {
+                return 1
+            }
+        }
+        if (!word_is(name, "slice") && sf_call(p, l, k) && sf_call_args(p, l, f, k)) {
+            return 1                           // @unsafe, ou un contrat p.len >= n sans origine
+        }
+        return 0
+    }
+    if (kd == N_INDEX) {
+        return !is_view(p, k) && !imm_is(p, get(p, k, 4), 0) && sf_pointer_name(p, l, f, get(p, k, 2))
+    }
+    if (kd == N_CHAINED) {
+        return !imm_is(p, get(p, k, 5), 0) && sf_pointer(p, l, f, get(p, k, 4))
+    }
+    if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
+        if (!imm_is(p, get(p, k, 4), 0) && !sf_already_address(p, l, f, get(p, k, 4))) {
+            return 1
+        }
+        return sf_widened_kind(p, l, f, get(p, k, 2), get(p, k, 4))
+    }
+    return 0
+}
+
+// une opération brute hors de unsafe : la première (refus), ou toutes (SF_ALL, les avertissements)
+fn sf_note(p: ptr<P>, k: u64, at: u64) -> bool {
+    if (SF_ALL == 0) {
+        SF_BAD = k
+        SF_LINE = at
+        return 1
+    }
+    var pr: u64 = node(p, N_PAIR, at, k, at, 0, 0, 0)
+    set(p, pr, 7, NIL)
+    SF_SEEN = append(p, SF_SEEN, pr)
+    return 0
+}
+
+// les opérations brutes (unsafes._Raw), hors de unsafe ; 1 à la première si SF_ALL == 0
 fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
@@ -33427,65 +33631,39 @@ fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
             at = get(p, k, 1)
         }
         var kd: u64 = get(p, k, 0)
-        var raw: u64 = 0
-        if (kd == N_INDEX || kd == N_CHAINED || kd == N_RANGE) {
-            raw = 1                            // &x n'est pas brut : seul p[i] dedans compte (unsafes._Raw)
-        }
-        if (kd == N_INDEX && (imm_is(p, get(p, k, 4), 0) || is_view(p, k) || !sf_ptr_name(p, f, get(p, k, 2)))) {
-            raw = 0                            // p[0], a[i] d'un tableau : jamais brut (unsafes._zero, pointer)
-        }
-        if ((kd == N_INDEX || kd == N_RANGE) && sf_root(p, l, f, get(p, k, 2))) {
-            raw = 0                            // p = &a[k], a.ptr : p[i] est a[k + i] (unsafes.root)
-        }
-        if (kd == N_RANGE && sf_not_ptr(p, f, get(p, k, 2))) {
-            raw = 0                            // t[..n] d'un tableau, d'une slice : pas un pointeur
-        }
-        if (kd == N_CHAINED && imm_is(p, get(p, k, 5), 0)) {
-            raw = 0
-        }
-        if (kd == N_CHAINED && raw == 1) {     // r[0].calm[k] : un champ tableau n'est pas un pointeur (pointer(inner))
-            var ik: u64 = pk_kind(p, l, f, get(p, k, 4))
-            if (!kt_starts(p, ik, "ptr<")) {
-                raw = 0
+        var ix: u64 = get(p, k, 4)
+        if (kd == N_REF && is_kind(p, ix, N_INDEX) && !sf_inside(p, f, at) && sf_raw_old(p, l, f, ix) && !sf_root(p, l, f, get(p, ix, 2)) && !imm_is(p, get(p, ix, 4), 0) && !is_view(p, ix) && sf_pointer_name(p, l, f, get(p, ix, 2))) {
+            if (sf_note(p, k, at)) {
+                return 1                       // &p[i] : une opération, puis i seulement
             }
-        }
-        if (kd == N_CONVERT && kt_starts(p, get(p, k, 2), "ptr")) {
-            raw = 1
-            if (imm_is(p, get(p, k, 4), 0) || (sf_address(p, l, f, get(p, k, 4)) && !sf_widened(p, f, get(p, k, 2), get(p, k, 4)))) {
-                raw = 0                        // ptr<T>(0), ptr<u8>(q) d'une adresse : pas une adresse neuve
+            if (sf_raw(p, l, f, get(p, ix, 4), at, 0)) {
+                return 1
             }
-        }
-        if (kd == N_FNCALL && sf_call(p, l, k) && sf_call_args(p, l, f, k)) {
-            raw = 1
-            if (sf_plain_slice(p, l, f, k)) {
-                raw = 0                        // slice(&a[k], n), slice(s[0].v.data, n) : longueur connue, ou pas un ptr<T>
+        } else {
+            if (!sf_inside(p, f, at) && sf_raw_node(p, l, f, k) && sf_note(p, k, at)) {
+                return 1
             }
-        }
-        if (raw == 1 && !sf_inside(p, f, at)) {
-            SF_BAD = k
-            SF_LINE = at
-            return 1
-        }
-        var rr: u64 = child_roles(kd)
-        if (rr == NONE) {
-            rr = 0
-        }
-        for (var fd: u64 = 2; fd < 7; fd += 1) {
-            if (((rr >> fd) & 1) != 0) {
-                if (sf_raw(p, l, f, get(p, k, fd), at, 0)) {
-                    return 1
-                }
-            } else if (((rr >> (fd + 8)) & 1) != 0) {
-                if (sf_raw(p, l, f, get(p, k, fd), at, 1)) {
-                    return 1
+            var rr: u64 = child_roles(kd)
+            if (rr == NONE) {
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0) {
+                    if (sf_raw(p, l, f, get(p, k, fd), at, 0)) {
+                        return 1
+                    }
+                } else if (((rr >> (fd + 8)) & 1) != 0) {
+                    if (sf_raw(p, l, f, get(p, k, fd), at, 1)) {
+                        return 1
+                    }
                 }
             }
-        }
-        if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, l, f, get(p, k, 6), at, 1)) {
-            return 1
-        }
-        if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, l, f, get(p, k, 4), at, 1)) {
-            return 1
+            if ((kd == N_FOREACH || kd == N_CFOR) && sf_raw(p, l, f, get(p, k, 6), at, 1)) {
+                return 1
+            }
+            if ((kd == N_SCOPE || kd == N_DEFER) && sf_raw(p, l, f, get(p, k, 4), at, 1)) {
+                return 1
+            }
         }
         if (chain == 0) {
             return 0
@@ -33578,6 +33756,8 @@ global BL_FIELDS: u64 = 0                      // bool_all : les noms des champs
 global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
 global SF_LINE: u64 = 0
+global SF_ALL: u64 = 0                         // 1 : sf_raw les garde toutes (SF_SEEN), sans s'arrêter
+global SF_SEEN: u64 = 0                        // (ligne, nœud) des opérations brutes hors de unsafe (N_PAIR a, b)
 
 // --- generators.fuse : for (x in g(a)) { corps } -> le corps de g recopié, celui de la boucle à
 // chaque yield ; les gen fn ensuite oubliées (rien ne les appelle). next(&g) et les frames : pas encore
@@ -35647,7 +35827,7 @@ fn safety_all(p: ptr<P>, l: ptr<L>) {
         var f: u64 = vget(&l[0].fns, j)
         var fa: u64 = get(p, f, 6)
         if (!generic_fn(p, f) && !(fa != NIL && fa != NONE && (get(p, fa, 5) & F_GEN) != 0)) {
-            safety_check(p, l, f)              // une gen fn : fondue dans sa boucle (generators.fuse) avant sema
+            safety_check(p, l, f, vget(&l[0].fmod, j))   // une gen fn : fondue dans sa boucle (generators.fuse) avant sema
         }
     }
 }
@@ -35663,10 +35843,22 @@ fn sf_fn_named(p: ptr<P>, l: ptr<L>, r: u64) -> u64 {
     return NONE
 }
 
-fn safety_check(p: ptr<P>, l: ptr<L>, f: u64) {
+fn safety_check(p: ptr<P>, l: ptr<L>, f: u64, fm: u64) {
     var a: u64 = get(p, f, 6)
     if ((get(p, a, 5) & F_SAFE_PTR) == 0 || (get(p, a, 5) & F_UNSAFE) != 0 || get(p, get(p, a, 6), 4) != NONE) {
         return                                 // pas sous @safety, ou admise (@unsafe, @trusted)
+    }
+    if (fm == NONE) {                          // une fonction du fichier : ses avertissements (unsafes.warnings)
+        SF_ALL = 1
+        SF_SEEN = NIL
+        sf_raw(p, l, f, get(p, f, 5), get(p, f, 1), 1)
+        SF_ALL = 0
+        var w: u64 = SF_SEEN
+        while (w != NIL) {
+            sf_warn(p, l, get(p, w, 1), get(p, w, 2))
+            w = get(p, w, 7)
+        }
+        return
     }
     if (sf_raw(p, l, f, get(p, f, 5), get(p, f, 1), 1)) {
         var sm: u64 = mark(p)
@@ -35680,6 +35872,76 @@ fn safety_check(p: ptr<P>, l: ptr<L>, f: u64) {
         var st: slice<u8> = text_of(p, since(p, sm))
         unsupported(st)
     }
+}
+
+// unsafes.warnings : « {texte} hors de unsafe : {pourquoi}, rien ne le vérifie ; écris-le dans
+// unsafe { } », une fois par (ligne, message) ; pourquoi : unsafes._why sur le texte
+fn sf_warn(p: ptr<P>, l: ptr<L>, line: u64, k: u64) {
+    var tm: u64 = mark(p)
+    put_expr(p, k)
+    var text: u64 = since(p, tm)
+    var t: slice<u8> = text_of(p, text)
+    var dots: u64 = 0
+    for (var j: u64 = 0; j + 1 < t.len; j += 1) {
+        if (t[j] == '.' && t[j + 1] == '.') {
+            dots = 1
+        }
+    }
+    var word: u64 = 0                          // re.match(r"(\w+)\(", text)
+    while (word < t.len && ((t[word] >= 'a' && t[word] <= 'z') || (t[word] >= 'A' && t[word] <= 'Z') || (t[word] >= '0' && t[word] <= '9') || t[word] == '_')) {
+        word += 1
+    }
+    var name: u64 = NONE                       // avant la marque du message : word_ref écrit
+    var contract: u64 = 0
+    if (word > 0 && word < t.len && t[word] == '(') {
+        name = word_ref(p, t[0..word])
+        if (sf_contract_fn(p, l, name)) {
+            contract = 1
+        }
+    }
+    var mm: u64 = mark(p)
+    put_ref(p, text)
+    put_str(p, " hors de unsafe : ")
+    if (t.len >= 4 && t[0] == 'p' && t[1] == 't' && t[2] == 'r' && t[3] == '<') {
+        put_str(p, "une adresse faite d'un nombre")
+    } else if ((t.len >= 6 && word_is(t[0..6], "slice(")) || dots == 1) {
+        put_str(p, "une longueur crue sur parole")
+    } else if (name != NONE) {
+        if (contract == 1) {
+            put_ref(p, name)
+            put_str(p, " veut un pointeur de longueur connue (p.len >= n), venu d'une tranche")
+        } else {
+            put_ref(p, name)
+            put_str(p, " est @unsafe")
+        }
+    } else {
+        put_str(p, "un ptr<T> ne porte pas de longueur")
+    }
+    put_str(p, ", rien ne le vérifie ; écris-le dans unsafe { }")
+    var msg: u64 = since(p, mm)
+    for (var j: u64 = 0; j < l[0].sfw.len; j += 1) {
+        var old: u64 = vget(&l[0].sfw, j)
+        if (get(p, old, 2) == line && same_text(p, get(p, old, 3), msg)) {
+            return                             // une instance d'une générique : ses lignes une fois
+        }
+    }
+    vec_push_or_exit(u64, &l[0].sfw, &p[0].heap, node(p, N_PAIR, line, line, msg, 0, 0, 0))
+}
+
+// unsafes._contracts : une fonction qui a un paramètre p: ptr<T> { p.len >= n }
+fn sf_contract_fn(p: ptr<P>, l: ptr<L>, name: u64) -> bool {
+    var gf: u64 = sf_fn_named(p, l, name)
+    if (gf == NONE) {
+        return 0
+    }
+    var prm: u64 = get(p, gf, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 6) != NIL && kt_starts(p, get(p, prm, 3), "ptr")) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return 0
 }
 
 // un break au niveau de la boucle : dans ses if et ses match, pas dans les boucles internes
@@ -48207,6 +48469,7 @@ struct L {
     vwl: Vec<u64>           // les avertissements de variants.select : ligne
     vwm: Vec<u64>           //   et message
     sch: Vec<u64>           // les schedules du fichier (N_SCHED), gardés avant que ses imports relisent p
+    sfw: Vec<u64>           // unsafes.warnings : (ligne, message) en N_PAIR a, b, avant l'IR
     isch: Vec<u64>          // les schedules des imports, sur une générique : leurs instances (generics)
     schf: Vec<u64>          // la copie de chacun : une fonction de plus (comptime.expand)
     names: Vec<u64>         // ce que nomme une fonction (mentions)
@@ -53301,6 +53564,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.alpre)
     vec_init(u64, &ld.gen)
     vec_init(u64, &ld.sch)
+    vec_init(u64, &ld.sfw)
     vec_init(u64, &ld.isch)
     vec_init(u64, &ld.vwl)
     vec_init(u64, &ld.vwm)
@@ -53470,6 +53734,16 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     m[0].n = fns.len
     m[0].ne = fns.len + exs.len
     m[0].nmw = 0
+    for (var j: u64 = 0; j < ld.sfw.len; j += 1) {     // sema.front : avant ceux des fonctions
+        var sw: u64 = vget(&ld.sfw, j)
+        if (m[0].nmw == 512) {
+            unsupported("plus de 512 avertissements")
+        }
+        m[0].mwl[m[0].nmw] = get(&p, sw, 2)
+        m[0].mwm[m[0].nmw] = get(&p, sw, 3)
+        m[0].mwf[m[0].nmw] = 0
+        m[0].nmw += 1
+    }
     for (var j: u64 = 0; j < exs.len; j += 1) {
         prepare_extern(&p, m, fns.len + j, exs[j])
     }
