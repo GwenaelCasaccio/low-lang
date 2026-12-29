@@ -399,6 +399,9 @@ struct C {
     onlycold: u64           // exprs.cold_calls : sans durées de vie, tous les appels dans des blocs @cold
     clobbered: u64          // les registres que ses appels écrivent (bits)
     caller: [u64; 9]        // les registres caller-saved, ceux qu'aucun appel n'écrit d'abord
+    npool: u64              // combien : sans les registres nommés dans le code
+    named: u64              // exprs.named_registers : les registres que le code nomme (bits)
+    nbody: u64              // le corps où named_regs cherche les déclarations (variables)
     spare: u64              // le registre de la variable qui reçoit le résultat, prêtable pendant les arguments
     a64: u64                // 1 : la cible aarch64 (aarch64.lower)
     afree: [u64; 8]         // aarch64 : les temporaires libres (x9..x15), le premier pris d'abord
@@ -5071,7 +5074,10 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
         if (a64 == 1 && rd_fcompare(p, decls[0], get(p, more, 3), &cv[0])) {
             return rd_count(p, decls, r, a64, &cv[0])   // comptime._count, NEON
         }
-        return rd_narrow(p, decls, r)          // _narrow_count ; _count x86 (vcmpps) : pas encore
+        if (a64 == 0 && rd_fcompare(p, decls[0], get(p, more, 3), &cv[0])) {
+            return rd_fcount(p, decls, r, &cv[0])       // comptime._count, vcmpps
+        }
+        return rd_narrow(p, decls, r)          // _narrow_count
     }
     if (!word_is(rk, "sum")) {
         return NONE                            // max, min
@@ -6083,6 +6089,205 @@ fn rd_fcompare(p: ptr<P>, decls: u64, e: u64, cv: ptr<u64>) -> bool {
     cv[2] = get(p, e, 2)
     cv[3] = get(p, e, 5)
     return 1
+}
+
+// comptime._count x86 : k = count(i in lo..hi) a[i] > b[i] sur des f32 / f64, vcmpps ; via = lanes :
+// le masque (-1) retranché de compteurs i32x8 / i64x4 sommés à la fin ; via = popcnt : popcount du
+// masque ajouté à k ; un côté nommé du type de l'élément : splat avant la boucle (k.lhs, k.rhs)
+fn rd_fcount(p: ptr<P>, decls: ptr<u64>, r: u64, cv: ptr<u64>) -> u64 {
+    var ln: u64 = get(p, r, 1)
+    var target: u64 = get(p, r, 2)
+    var var_name: u64 = get(p, r, 3)
+    var more: u64 = get(p, r, 6)
+    var what: u64 = get(p, more, 4)
+    var body: u64 = get(p, more, 3)
+    var tk: u64 = rd_kind(p, decls[0], target)
+    if (tk == NONE) {
+        return NONE
+    }
+    var tkt: slice<u8> = text_of(p, tk)
+    if (!(word_is(tkt, "u64") || word_is(tkt, "i64"))) {
+        return NONE                            // une erreur pour comptime
+    }
+    if (rd_kind(p, decls[0], var_name) != NONE) {
+        return NONE
+    }
+    var elem: u64 = cv[0]
+    var f64: u64 = 0
+    var elt: slice<u8> = text_of(p, elem)
+    if (word_is(elt, "f64")) {
+        f64 = 1
+    }
+    var lanes: u64 = 8 >> f64
+    var unroll: u64 = 1
+    var tail: u64 = 1
+    var popc: u64 = 0
+    var op: u64 = get(p, more, 2)
+    while (op != NIL) {
+        var on: slice<u8> = text_of(p, get(p, op, 2))
+        var ov: u64 = get(p, op, 3)
+        if (word_is(on, "unroll") && get(p, ov, 0) == N_IMM && get(p, ov, 3) == 0 && get(p, ov, 2) >= 1 && get(p, ov, 2) <= 32) {
+            unroll = get(p, ov, 2)
+        } else if (word_is(on, "tail") && get(p, ov, 0) == N_NAME) {
+            var tv: slice<u8> = text_of(p, get(p, ov, 2))
+            if (word_is(tv, "none")) {
+                tail = 0
+            } else if (word_is(tv, "scalar")) {
+                tail = 1
+            } else {
+                return NONE
+            }
+        } else if (word_is(on, "via") && get(p, ov, 0) == N_NAME) {
+            var vv: slice<u8> = text_of(p, get(p, ov, 2))
+            if (word_is(vv, "popcnt")) {
+                popc = 1
+            } else if (!word_is(vv, "lanes")) {
+                return NONE                    // une erreur pour comptime
+            }
+        } else {
+            return NONE
+        }
+        op = get(p, op, 7)
+    }
+    var lo: u64 = fold_consts(p, get(p, r, 4))
+    var hi: u64 = fold_consts(p, get(p, r, 5))
+    if ((get(p, lo, 0) != N_IMM && get(p, lo, 0) != N_NAME) || (get(p, hi, 0) != N_IMM && get(p, hi, 0) != N_NAME)) {
+        return NONE
+    }
+    if (tail == 1 && (get(p, lo, 0) != N_IMM || get(p, lo, 3) != 0 || get(p, hi, 0) != N_NAME)) {
+        return NONE
+    }
+    var vtype: u64 = word_ref(p, "f32x8")
+    var itype: u64 = word_ref(p, "i32x8")
+    if (f64 == 1) {
+        vtype = word_ref(p, "f64x4")
+        itype = word_ref(p, "i64x4")
+    }
+    var u64k: u64 = word_ref(p, "u64")
+    var step: u64 = lanes * unroll
+    var ow: u64 = word_ref(p, "OverflowMode")
+    var out: u64 = node(p, N_MODE, ln, ow, word_ref(p, "wrap"), 0, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, var_name, u64k, lo, 0, 0))
+    var lbody: u64 = node(p, N_BINOP, 0, get(p, body, 2), get(p, body, 3), get(p, body, 4), get(p, body, 5), 0)
+    for (var sd: u64 = 0; sd < 2; sd += 1) {   // a[i] > lim : lim dans chaque voie, avant la boucle
+        var side: u64 = get(p, body, 4 + sd)
+        var snk: u64 = NONE
+        if (get(p, side, 0) == N_NAME) {
+            snk = rd_kind(p, decls[0], get(p, side, 2))
+        }
+        if (snk != NONE && same_text(p, snk, elem)) {
+            var sv: u64 = rd_sub(p, target, "lhs")
+            if (sd == 1) {
+                sv = rd_sub(p, target, "rhs")
+            }
+            var splv: u64 = node(p, N_BUILTIN, 0, word_ref(p, "splat"), 0, rd_name(p, get(p, side, 2)), 0, 0)
+            out = append(p, out, node(p, N_VARDECL, ln, sv, vtype, splv, 0, 0))
+            rd_decl(p, decls, sv, vtype)
+            set(p, lbody, 4 + sd, rd_name(p, sv))
+        }
+    }
+    var mk: u64 = rd_sub(p, var_name, "m")
+    var lb: u64 = NIL
+    if (popc == 0) {
+        for (var k: u64 = 0; k < unroll; k += 1) {
+            out = append(p, out, node(p, N_VARDECL, ln, rd_fcounter(p, target, k), itype, imm(p, 0), 0, 0))
+        }
+        out = append(p, out, node(p, N_VARDECL, ln, mk, itype, NIL, 0, 0))
+    } else {
+        out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), imm(p, 0), 0))
+        out = append(p, out, node(p, N_VARDECL, ln, mk, vtype, NIL, 0, 0))
+    }
+    for (var k: u64 = 0; k < unroll; k += 1) {
+        var ck: u64 = rd_shift(p, lbody, var_name, k * lanes)
+        if (ck == NONE) {
+            return NONE
+        }
+        lb = append(p, lb, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, mk), ck, 0))
+        if (popc == 0) {
+            lb = append(p, lb, node(p, N_ASSIGN, ln, word_ref(p, "-"), 0, rd_name(p, rd_fcounter(p, target, k)), rd_name(p, mk), 0))
+        } else {
+            var pc: u64 = node(p, N_BUILTIN, 0, word_ref(p, "popcount"), 0, rd_name(p, mk), 0, 0)
+            lb = append(p, lb, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, target), pc, 0))
+        }
+    }
+    lb = append(p, lb, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, var_name), imm(p, step), 0))
+    var last: u64 = NONE
+    var loop: u64 = NONE
+    if (tail == 0) {
+        var nc: u64 = cond(p, rd_name(p, var_name), "<", hi, ln)
+        loop = node(p, N_LOOP, ln, what, step << 8, nc, lb, 0)
+        out = append(p, out, loop)
+    } else {
+        last = rd_sub(p, var_name, "last")
+        var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, rd_name(p, get(p, hi, 2)), imm(p, step), 0)
+        out = append(p, out, node(p, N_VARDECL, ln, last, u64k, minus, 0, 0))
+        var lc: u64 = cond(p, rd_name(p, var_name), "<=", rd_name(p, last), ln)
+        var pm: u64 = mark(p)
+        put_ref(p, what)
+        put_str(p, ", principale")
+        loop = node(p, N_LOOP, ln, since(p, pm), step << 8, lc, lb, 0)
+        var gc: u64 = cond(p, rd_name(p, get(p, hi, 2)), ">=", imm(p, get(p, lo, 2) + step), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, gc, loop, NIL))
+    }
+    move_expects(p, r, loop)                   // _with_expects : la boucle principale
+    if (popc == 0) {
+        var width: u64 = 1                     // l'arbre, puis les voies dans le résultat
+        while (width < unroll) {
+            for (var k: u64 = 0; k < unroll; k += 2 * width) {
+                if (k + width < unroll) {
+                    var ka: u64 = rd_fcounter(p, target, k)
+                    var kb: u64 = rd_fcounter(p, target, k + width)
+                    out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, ka), rd_name(p, kb), 0))
+                }
+            }
+            width = width * 2
+        }
+        var hz: u64 = node(p, N_BUILTIN, 0, word_ref(p, "hsum"), 0, rd_name(p, rd_fcounter(p, target, 0)), 0, 0)
+        out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), hz, 0))
+    }
+    var one: u64 = NONE
+    if (tail == 1) {                           // _rest : vcmpss, le bit de la voie 0
+        one = rd_sub(p, var_name, "e")
+        out = append(p, out, node(p, N_VARDECL, ln, one, elem, NIL, 0, 0))
+        var b0: u64 = rd_shift(p, body, var_name, 0)
+        var rs: u64 = node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, one), b0, 0)
+        var p1: u64 = node(p, N_BUILTIN, 0, word_ref(p, "popcount"), 0, rd_name(p, one), 0, 0)
+        rs = append(p, rs, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, target), p1, 0))
+        rs = append(p, rs, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, var_name), imm(p, 1), 0))
+        var rc: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        var rm: u64 = mark(p)
+        put_ref(p, what)
+        put_str(p, ", reste")
+        var rest: u64 = node(p, N_LOOP, ln, since(p, rm), 1 << 8, rc, rs, 0)
+        var ic: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, ic, rest, NIL))
+    }
+    out = append(p, out, node(p, N_MODE, ln, ow, word_ref(p, "end"), 0, 0, 0))
+    rd_decl(p, decls, var_name, u64k)
+    if (popc == 0) {
+        for (var k: u64 = 0; k < unroll; k += 1) {
+            rd_decl(p, decls, rd_fcounter(p, target, k), itype)
+        }
+        rd_decl(p, decls, mk, itype)
+    } else {
+        rd_decl(p, decls, mk, vtype)
+    }
+    if (last != NONE) {
+        rd_decl(p, decls, last, u64k)
+    }
+    if (one != NONE) {
+        rd_decl(p, decls, one, elem)
+    }
+    return out
+}
+
+// k.vN : un compteur vectoriel de comptime._count
+fn rd_fcounter(p: ptr<P>, target: u64, k: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, target)
+    put_str(p, ".v")
+    put_number(p, k)
+    return since(p, m)
 }
 
 // u64 i64 u32 i32 : les éléments de INT_COUNT
@@ -7787,10 +7992,25 @@ fn reductions_all(p: ptr<P>, l: ptr<L>) {
 
 // les réductions des instances (comptime.expand vient après generics chez Python)
 fn reductions_insts(p: ptr<P>, l: ptr<L>) {
-    for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
-        var f: u64 = vget(&l[0].insts, j)
+    var both: Vec<u64>
+    insts_and_copies(p, l, &both)
+    for (var j: u64 = 0; j < both.len; j += 1) {
+        var f: u64 = vget(&both, j)
         if (rd_any(p, get(p, f, 5), 1)) {
             rd_one(p, l, f)
+        }
+    }
+}
+
+// les instances, puis les copies des schedules importés (faites sur une instance, après comptime)
+fn insts_and_copies(p: ptr<P>, l: ptr<L>, out: ptr<Vec<u64>>) {
+    vec_init(u64, out)
+    for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
+        vec_push_or_exit(u64, out, &p[0].heap, vget(&l[0].insts, j))
+    }
+    for (var j: u64 = 0; j < l[0].schf.len; j += 1) {
+        if (vget(&l[0].schm, j) != NONE) {
+            vec_push_or_exit(u64, out, &p[0].heap, vget(&l[0].schf, j))
         }
     }
 }
@@ -7811,7 +8031,9 @@ fn rd_one(p: ptr<P>, l: ptr<L>, f: u64) {
 // late = 1 : après slices.rewrite, ceux qui restent (une recherche dans une slice : a_ptr, a_len,
 // comme Python qui récrit les slices avant comptime)
 fn vectorize_insts(p: ptr<P>, l: ptr<L>, late: u64) {
-    var fl: ptr<Vec<u64>> = &l[0].insts
+    var both: Vec<u64>
+    insts_and_copies(p, l, &both)
+    var fl: ptr<Vec<u64>> = &both
     if (late == 1) {
         fl = &l[0].fns
     }
@@ -7855,6 +8077,98 @@ fn comptime_all(p: ptr<P>, l: ptr<L>) {
 // des nombres seulement, ni variante (for golden_cove), ni choix de planification, ni flottant, ni
 // vs_c ; un schedule d'un module importé : refusé.
 
+// comptime.expand : la copie de f (une fonction, ou l'instance d'une générique g pour un schedule
+// importé) dont les constantes comptime de tête prennent les valeurs du schedule sc, nommée sc
+fn sched_copy(p: ptr<P>, l: ptr<L>, f: u64, sc: u64, g: u64) -> u64 {
+    var e: u64 = loop_expects(p, sc)
+    while (e != NIL) {
+        if (get(p, e, 0) != N_EXPECT) {
+            unsupported("schedule : un attribut autre que @expect (pas encore)")
+        }
+        e = get(p, e, 7)
+    }
+    var a: u64 = get(p, sc, 4)              // chaque argument : une constante comptime de tête, un nombre
+    while (a != NIL) {
+        if (sched_generic_arg(p, g, get(p, a, 2))) {
+            a = get(p, a, 7)                   // T = f32 : fait par generics (l'instance)
+            continue
+        }
+        if (!is_kind(p, get(p, a, 3), N_IMM) || get(p, get(p, a, 3), 3) != 0) {
+            unsupported("schedule : un choix de planification ou un flottant (pas encore)")
+        }
+        var found: u64 = 0
+        var st: u64 = get(p, f, 5)
+        while (st != NIL && get(p, st, 0) == N_CLET) {
+            if (same_text(p, get(p, st, 2), get(p, a, 2))) {
+                if (get(p, st, 5) != NONE || !is_kind(p, get(p, st, 4), N_IMM)) {
+                    unsupported("schedule : une constante typée ou calculée (pas encore)")
+                }
+                found = 1
+            }
+            st = get(p, st, 7)
+        }
+        if (found == 0) {
+            unsupported("schedule : pas une constante comptime en tête (une erreur pour comptime)")
+        }
+        a = get(p, a, 7)
+    }
+    var attrs: u64 = get(p, f, 6)           // sans @same_as (dataclasses.replace(..., same_as=None))
+    var nattrs: u64 = attrs
+    if (attrs != NIL && attrs != 0) {
+        nattrs = node(p, get(p, attrs, 0), get(p, attrs, 1), get(p, attrs, 2), get(p, attrs, 3), get(p, attrs, 4), get(p, attrs, 5), get(p, attrs, 6))
+        var more: u64 = get(p, attrs, 6)
+        if (more != NIL && more != 0) {
+            var nmore: u64 = node(p, get(p, more, 0), get(p, more, 1), get(p, more, 2), NONE, get(p, more, 4), get(p, more, 5), get(p, more, 6))
+            set(p, nattrs, 6, nmore)
+        }
+        var fx: u64 = loop_expects(p, attrs)
+        if (fx != NIL) {
+            var pair: u64 = node(p, N_PAIR, 0, nattrs, fx, 0, 0, 0)
+            set(p, pair, 7, p[0].expects)
+            p[0].expects = pair
+        }
+    }
+    l[0].gbad = 0
+    var body: u64 = gen_copy(p, l, get(p, f, 5), 1)
+    var params: u64 = NIL                   // les paramètres : des nœuds à part (une passe les récrit)
+    var pr: u64 = get(p, f, 4)
+    while (pr != NIL) {
+        params = append(p, params, node(p, N_PARAM, get(p, pr, 1), get(p, pr, 2), get(p, pr, 3), get(p, pr, 4), get(p, pr, 5), get(p, pr, 6)))
+        pr = get(p, pr, 7)
+    }
+    if (l[0].gbad != 0) {
+        unsupported("schedule : une instruction pas encore copiée")
+    }
+    var st2: u64 = body                     // les valeurs données
+    while (st2 != NIL && get(p, st2, 0) == N_CLET) {
+        var a2: u64 = get(p, sc, 4)
+        while (a2 != NIL) {
+            if (same_text(p, get(p, st2, 2), get(p, a2, 2))) {
+                set(p, st2, 4, imm(p, get(p, get(p, a2, 3), 2)))
+            }
+            a2 = get(p, a2, 7)
+        }
+        st2 = get(p, st2, 7)
+    }
+    var nf: u64 = node(p, N_FUNCTION, get(p, f, 1), get(p, sc, 2), get(p, f, 3), params, body, nattrs)
+    return nf
+}
+
+// un paramètre comptime de la générique g (NONE : aucune) nommé w
+fn sched_generic_arg(p: ptr<P>, g: u64, w: u64) -> bool {
+    if (g == NONE) {
+        return 0
+    }
+    var pr: u64 = get(p, g, 4)
+    while (pr != NIL) {
+        if (get(p, pr, 4) == 1 && same_text(p, get(p, pr, 2), w)) {
+            return 1
+        }
+        pr = get(p, pr, 7)
+    }
+    return 0
+}
+
 fn schedules_all(p: ptr<P>, l: ptr<L>, km: u64) {
     for (var j: u64 = 0; j < l[0].sch.len; j += 1) {
         var sc: u64 = vget(&l[0].sch, j)
@@ -7874,78 +8188,13 @@ fn schedules_all(p: ptr<P>, l: ptr<L>, km: u64) {
         if (f == NONE || generic_fn(p, f)) {
             unsupported("schedule : une fonction inconnue, importée ou générique")
         }
-        var sx: u64 = loop_expects(p, sc)
-        var e: u64 = sx
-        while (e != NIL) {
-            var mt: slice<u8> = text_of(p, get(p, e, 2))
-            if (get(p, e, 0) != N_EXPECT || word_is(mt, "vs_c")) {
-                unsupported("schedule : un @expect(vs_c) (pas encore)")
-            }
-            e = get(p, e, 7)
-        }
-        var a: u64 = get(p, sc, 4)              // chaque argument : une constante comptime de tête, un nombre
-        while (a != NIL) {
-            if (!is_kind(p, get(p, a, 3), N_IMM) || get(p, get(p, a, 3), 3) != 0) {
-                unsupported("schedule : un choix de planification ou un flottant (pas encore)")
-            }
-            var found: u64 = 0
-            var st: u64 = get(p, f, 5)
-            while (st != NIL && get(p, st, 0) == N_CLET) {
-                if (same_text(p, get(p, st, 2), get(p, a, 2))) {
-                    if (get(p, st, 5) != NONE || !is_kind(p, get(p, st, 4), N_IMM)) {
-                        unsupported("schedule : une constante typée ou calculée (pas encore)")
-                    }
-                    found = 1
-                }
-                st = get(p, st, 7)
-            }
-            if (found == 0) {
-                unsupported("schedule : pas une constante comptime en tête (une erreur pour comptime)")
-            }
-            a = get(p, a, 7)
-        }
-        var attrs: u64 = get(p, f, 6)           // sans @same_as (dataclasses.replace(..., same_as=None))
-        var nattrs: u64 = attrs
-        if (attrs != NIL && attrs != 0) {
-            nattrs = node(p, get(p, attrs, 0), get(p, attrs, 1), get(p, attrs, 2), get(p, attrs, 3), get(p, attrs, 4), get(p, attrs, 5), get(p, attrs, 6))
-            var more: u64 = get(p, attrs, 6)
-            if (more != NIL && more != 0) {
-                var nmore: u64 = node(p, get(p, more, 0), get(p, more, 1), get(p, more, 2), NONE, get(p, more, 4), get(p, more, 5), get(p, more, 6))
-                set(p, nattrs, 6, nmore)
-            }
-            var fx: u64 = loop_expects(p, attrs)
-            if (fx != NIL) {
-                var pair: u64 = node(p, N_PAIR, 0, nattrs, fx, 0, 0, 0)
-                set(p, pair, 7, p[0].expects)
-                p[0].expects = pair
-            }
-        }
-        l[0].gbad = 0
-        var body: u64 = gen_copy(p, l, get(p, f, 5), 1)
-        var params: u64 = NIL                   // les paramètres : des nœuds à part (une passe les récrit)
-        var pr: u64 = get(p, f, 4)
-        while (pr != NIL) {
-            params = append(p, params, node(p, N_PARAM, get(p, pr, 1), get(p, pr, 2), get(p, pr, 3), get(p, pr, 4), get(p, pr, 5), get(p, pr, 6)))
-            pr = get(p, pr, 7)
-        }
-        if (l[0].gbad != 0) {
-            unsupported("schedule : une instruction pas encore copiée")
-        }
-        var st2: u64 = body                     // les valeurs données
-        while (st2 != NIL && get(p, st2, 0) == N_CLET) {
-            var a2: u64 = get(p, sc, 4)
-            while (a2 != NIL) {
-                if (same_text(p, get(p, st2, 2), get(p, a2, 2))) {
-                    set(p, st2, 4, imm(p, get(p, get(p, a2, 3), 2)))
-                }
-                a2 = get(p, a2, 7)
-            }
-            st2 = get(p, st2, 7)
-        }
-        var nf: u64 = node(p, N_FUNCTION, get(p, f, 1), get(p, sc, 2), get(p, f, 3), params, body, nattrs)
+        var nf: u64 = sched_copy(p, l, f, sc, NONE)
         vec_push_or_exit(u64, &l[0].fns, &p[0].heap, nf)
         vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, NONE)
         vec_push_or_exit(u64, &l[0].schf, &p[0].heap, nf)
+        vec_push_or_exit(u64, &l[0].schn, &p[0].heap, sc)
+        vec_push_or_exit(u64, &l[0].schm, &p[0].heap, NONE)
+        vec_push_or_exit(u64, &l[0].schi, &p[0].heap, NONE)
         l[0].f1[km] = l[0].fns.len
     }
     if (l[0].sch.len > 0) {
@@ -8002,7 +8251,15 @@ fn role_has(s: slice<u8>, w: slice<u8>) -> bool {
 
 fn sched_expects(p: ptr<P>, l: ptr<L>) {
     for (var j: u64 = 0; j < l[0].schf.len; j += 1) {
-        var list: u64 = loop_expects(p, vget(&l[0].sch, j))
+        var list: u64 = NIL                    // loops : ceux qui ne sont pas vs_c (le rapport de tout l'appel)
+        var e: u64 = loop_expects(p, vget(&l[0].schn, j))
+        while (e != NIL) {
+            var mt: slice<u8> = text_of(p, get(p, e, 2))
+            if (!word_is(mt, "vs_c")) {
+                list = append(p, list, node(p, get(p, e, 0), get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6)))
+            }
+            e = get(p, e, 7)
+        }
         if (list != NIL) {
             var f: u64 = vget(&l[0].schf, j)
             sched_replace(p, get(p, f, 5), list)
@@ -8037,7 +8294,7 @@ fn sched_tail(p: ptr<P>, l: ptr<L>, km: u64) {
     }
     for (var i: u64 = 0; i < l[0].schf.len; i += 1) {
         vec_push_or_exit(u64, &nfns, &p[0].heap, vget(&l[0].schf, i))
-        vec_push_or_exit(u64, &nmod, &p[0].heap, NONE)
+        vec_push_or_exit(u64, &nmod, &p[0].heap, vget(&l[0].schm, i))
     }
     @copy
     l[0].fns = nfns
@@ -9176,6 +9433,42 @@ fn sl_expr_list(s: ptr<SL>, p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
     return out
 }
 
+// slices.fills_a_pair : moins d'arguments que de paramètres, et une slice parmi eux
+fn sl_fills_pair(s: ptr<SL>, p: ptr<P>, callee: u64, args: u64) -> bool {
+    if (count(p, args) >= count(p, get(p, callee, 4))) {
+        return 0
+    }
+    var a: u64 = args
+    while (a != NIL) {
+        if (sl_is_slice(s, p, a)) {
+            return 1
+        }
+        a = get(p, a, 7)
+    }
+    return 0
+}
+
+// a..b, "texte", slice(p, n), ou une variable slice
+fn sl_is_slice(s: ptr<SL>, p: ptr<P>, a: u64) -> bool {
+    var ak: u64 = get(p, a, 0)
+    if (ak == N_RANGE || ak == N_STR) {
+        return 1
+    }
+    if (ak == N_FNCALL && op_is(p, a, "slice")) {
+        return 1
+    }
+    return ak == N_NAME && sl_index(s, p, get(p, a, 2)) != NONE
+}
+
+// le paramètre q et le suivant : a: ptr<T>, n: u64
+fn sl_pair_at(p: ptr<P>, q: u64) -> bool {
+    if (q == NIL || get(p, q, 7) == NIL) {
+        return 0
+    }
+    var nk: slice<u8> = text_of(p, get(p, get(p, q, 7), 3))
+    return kt_starts(p, get(p, q, 3), "ptr<") && word_is(nk, "u64")
+}
+
 // expr : les expressions de e récrites (un appel qui prend des slices : chacune en ses deux parties)
 fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
     if (e == NIL || e == NONE) {
@@ -9237,6 +9530,34 @@ fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
             }
             set(p, call, 4, out)
             return call
+        }
+        if (callee != NIL && get(p, e, 4) != NIL && inst_shown(p, l, callee) != NONE && sl_fills_pair(s, p, callee, get(p, e, 4))) {
+            var pout: u64 = NIL                // slices.pairs : chaque slice en ses deux parties, où les paramètres sont ptr<T>, u64
+            var pq: u64 = get(p, callee, 4)    // le paramètre en face (len(out))
+            var pa: u64 = get(p, e, 4)
+            while (pa != NIL) {
+                var pnx: u64 = get(p, pa, 7)
+                if (sl_pair_at(p, pq) && sl_is_slice(s, p, pa)) {
+                    var pln: u64 = NIL
+                    var ppv: u64 = sl_value(s, p, l, pa, &pln)
+                    pout = append(p, pout, sl_expr(s, p, l, sl_copy1(p, ppv)))
+                    pout = append(p, pout, sl_expr(s, p, l, sl_copy1(p, pln)))
+                    pq = get(p, get(p, pq, 7), 7)
+                } else {
+                    var px: u64 = sl_expr(s, p, l, pa)
+                    if (px == pa) {
+                        px = sl_copy1(p, pa)
+                    }
+                    pout = append(p, pout, px)
+                    if (pq != NIL) {
+                        pq = get(p, pq, 7)
+                    }
+                }
+                pa = pnx
+            }
+            var pcall: u64 = sl_copy1(p, e)
+            set(p, pcall, 4, pout)
+            return pcall
         }
         if (callee != NIL && get(p, e, 4) != NIL) {    // une instance générique, une slice pour une paire : pas encore
             var nps: u64 = 0
@@ -10824,6 +11145,29 @@ fn gen_decl_in(p: ptr<P>, e: u64, chain: u64, r: u64) -> u64 {
     return NONE
 }
 
+// le paramètre après celui de l'argument a : deux plus loin pour une slice qui remplit ptr<T>, u64
+fn gen_next_param(p: ptr<P>, cur: u64, pr: u64, a: u64, aligned: u64) -> u64 {
+    if (aligned == 1 && get(p, pr, 4) != 1 && sl_pair_at(p, pr) && gen_is_slice(p, cur, a)) {
+        return get(p, get(p, pr, 7), 7)
+    }
+    return get(p, pr, 7)
+}
+
+// generics.is_slice : a..b, "texte", slice(p, n), une variable slice<T> de cur
+fn gen_is_slice(p: ptr<P>, cur: u64, a: u64) -> bool {
+    var ak: u64 = get(p, a, 0)
+    if (ak == N_RANGE || ak == N_STR) {
+        return 1
+    }
+    if (ak == N_FNCALL && op_is(p, a, "slice")) {
+        return 1
+    }
+    if (ak != N_NAME || cur == NONE) {
+        return 0
+    }
+    return kt_starts(p, gen_scope_kind(p, cur, get(p, a, 2)), "slice<")
+}
+
 // le type de r dans la fonction (ou le test) cur : un paramètre, une variable ; NONE sinon (scope)
 fn gen_scope_kind(p: ptr<P>, cur: u64, r: u64) -> u64 {
     if (get(p, cur, 0) == N_FUNCTION) {
@@ -11140,6 +11484,10 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64, cur: u64, first: u64) -> u6
     var na: u64 = 0
     var fns: [u64; 4]                          // comptime f: fn(...) : le nom d'une fonction donné
     var nfn: u64 = 0
+    var aligned: u64 = 0                       // generics.aligned : moins d'arguments que de paramètres
+    if (count(p, a) < count(p, pr)) {
+        aligned = 1
+    }
     while (pr != NIL) {
         if (a == NIL) {
             return NONE                        // une slice pour ptr<T>, u64 (aligned), ou trop peu
@@ -11200,6 +11548,10 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64, cur: u64, first: u64) -> u6
                 args[na] = get(p, a, 2)
                 na += 1
             }
+        }
+        if (get(p, pr, 4) != 1 && aligned == 1 && sl_pair_at(p, pr) && gen_is_slice(p, cur, a)) {
+            pr = get(p, pr, 7)                 // une slice remplit a: ptr<T>, n: u64 (slices.pairs écrit n)
+            np += 1
         }
         np += 1
         pr = get(p, pr, 7)
@@ -11404,13 +11756,17 @@ fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
             var keep: u64 = NIL                // les arguments qui ne sont pas des types, récrits d'abord
             var pr: u64 = get(p, g, 4)
             var a: u64 = get(p, k, 4)
+            var aligned: u64 = 0               // generics.aligned : une slice pour ptr<T>, u64
+            if (count(p, a) < count(p, pr)) {
+                aligned = 1
+            }
             while (a != NIL) {
                 var nx: u64 = get(p, a, 7)
                 if (pr == NIL || get(p, pr, 4) != 1) {
                     gen_walk(p, l, cur, a, 0)
                 }
                 if (pr != NIL) {
-                    pr = get(p, pr, 7)
+                    pr = gen_next_param(p, cur, pr, a, aligned)
                 }
                 a = nx
             }
@@ -11426,7 +11782,7 @@ fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
                     if (get(p, pr, 4) != 1) {
                         keep = append(p, keep, a)
                     }
-                    pr = get(p, pr, 7)
+                    pr = gen_next_param(p, cur, pr, a, aligned)
                     a = nx2
                 }
                 var cp: u64 = l[0].gcaps      // les captures des closures : des arguments de plus
@@ -11520,6 +11876,8 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
     }
     var sbase: Vec<u64>                        // les instances faites par un schedule importé
     vec_init(u64, &sbase)
+    var snames: Vec<u64>                       // l'instance de chaque schedule importé (son nom)
+    vec_init(u64, &snames)
     for (var j: u64 = 0; j < l[0].isch.len; j += 1) {
         var sc: u64 = vget(&l[0].isch, j)
         var sg: u64 = gen_named(p, l, get(p, sc, 3))
@@ -11527,9 +11885,11 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
             unsupported("schedule importé : une générique hors de la vue (pas encore)")
         }
         var nb: u64 = l[0].insts.len
-        if (gen_call(p, l, sg, gen_sched_call(p, sg, sc), sg, 0) == NONE) {
+        var sin: u64 = gen_call(p, l, sg, gen_sched_call(p, sg, sc), sg, 0)
+        if (sin == NONE) {
             unsupported("schedule importé : une instance qu'on ne sait pas faire (pas encore)")
         }
+        vec_push_or_exit(u64, &snames, &p[0].heap, sin)
         if (l[0].insts.len > nb) {
             vec_push_or_exit(u64, &sbase, &p[0].heap, vget(&l[0].insts, nb))
         }
@@ -11552,31 +11912,34 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
             in_reductions(p, l, vget(&l[0].insts, j))
         }
     }
+    var scopies: Vec<u64>                      // comptime.expand : la copie de chaque schedule importé
+    var smods: Vec<u64>
+    var sshown: Vec<u64>
+    vec_init(u64, &scopies)
+    vec_init(u64, &smods)
+    vec_init(u64, &sshown)
+    for (var j: u64 = 0; j < l[0].isch.len; j += 1) {
+        var sc: u64 = vget(&l[0].isch, j)
+        var sin: u64 = vget(&snames, j)
+        var base: u64 = NONE
+        var bmod: u64 = NONE
+        var bshown: u64 = NONE
+        for (var q: u64 = 0; q < l[0].insts.len; q += 1) {
+            if (same_text(p, get(p, vget(&l[0].insts, q), 2), sin)) {
+                base = vget(&l[0].insts, q)
+                bmod = vget(&l[0].imods, q)
+                bshown = vget(&l[0].ishown, q)
+            }
+        }
+        if (base == NONE) {
+            unsupported("schedule importé : son instance introuvable")
+        }
+        vec_push_or_exit(u64, &scopies, &p[0].heap, sched_copy(p, l, base, sc, gen_named(p, l, get(p, sc, 3))))
+        vec_push_or_exit(u64, &smods, &p[0].heap, bmod)
+        vec_push_or_exit(u64, &sshown, &p[0].heap, bshown)
+    }
     if (sbase.len > 0) {                       // base_only : une instance qu'aucun appel ne nomme, ôtée
         gen_drop_bases(p, l, km, &sbase)
-    }
-    for (var j: u64 = 0; j < l[0].isch.len; j += 1) {
-        var sname: u64 = get(p, vget(&l[0].isch, j), 2)
-        var named: u64 = 0                     // sum_f32(a, n) : la copie du schedule (comptime.expand)
-        for (var q: u64 = 0; q < l[0].fns.len; q += 1) {
-            var qf: u64 = vget(&l[0].fns, q)
-            if (!generic_fn(p, qf) && (gen_calls_named(p, get(p, qf, 5), 1, sname) || gen_names_named(p, get(p, qf, 5), sname))) {
-                named = 1
-            }
-        }
-        for (var q: u64 = l[0].t0[km]; q < l[0].t1[km]; q += 1) {
-            if (gen_calls_named(p, get(p, vget(&l[0].tst, q), 5), 1, sname) || gen_names_named(p, get(p, vget(&l[0].tst, q), 5), sname)) {
-                named = 1
-            }
-        }
-        for (var q: u64 = 0; q < l[0].insts.len; q += 1) {
-            if (gen_calls_named(p, get(p, vget(&l[0].insts, q), 5), 1, sname) || gen_names_named(p, get(p, vget(&l[0].insts, q), 5), sname)) {
-                named = 1
-            }
-        }
-        if (named == 1) {
-            unsupported("un schedule d'un module importé appelé par son nom (comptime.expand : pas encore)")
-        }
     }
     // l.fns : les génériques ôtées de chaque vue, les instances au bout de celle du fichier
     var nfns: Vec<u64>
@@ -11626,6 +11989,19 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
             gen_kill(p, get(p, f, 5), 1)
             set(p, f, 0, N_BREAK)
         }
+    }
+    if (scopies.len > 0 && l[0].f1[km] != nfns.len) {
+        unsupported("schedule importé : le fichier n'est pas la dernière vue (pas encore)")
+    }
+    for (var j: u64 = 0; j < scopies.len; j += 1) {
+        var nf: u64 = vget(&scopies, j)        // au bout du fichier (sched_tail les remet après les closures)
+        vec_push_or_exit(u64, &nfns, &p[0].heap, nf)
+        vec_push_or_exit(u64, &nmod, &p[0].heap, vget(&smods, j))
+        vec_push_or_exit(u64, &l[0].schf, &p[0].heap, nf)
+        vec_push_or_exit(u64, &l[0].schn, &p[0].heap, vget(&l[0].isch, j))
+        vec_push_or_exit(u64, &l[0].schm, &p[0].heap, vget(&smods, j))
+        vec_push_or_exit(u64, &l[0].schi, &p[0].heap, vget(&sshown, j))
+        l[0].f1[km] = nfns.len
     }
     @copy
     l[0].fns = nfns
@@ -12175,6 +12551,11 @@ fn inst_shown(p: ptr<P>, l: ptr<L>, f: u64) -> u64 {
     for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
         if (vget(&l[0].insts, j) == f) {
             return vget(&l[0].ishown, j)
+        }
+    }
+    for (var j: u64 = 0; j < l[0].schf.len; j += 1) {   // la copie d'un schedule importé : celui de son instance
+        if (vget(&l[0].schf, j) == f) {
+            return vget(&l[0].schi, j)
         }
     }
     return NONE
@@ -19722,7 +20103,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         // moins utilisés quittent leur registre d'arrivée (copiés à l'entrée)
         var spare: u64 = 0
         for (var k: u64 = 0; k < NPOOL; k += 1) {
-            if ((params_regs & (1 << pool_reg(k))) == 0) {
+            if (((params_regs | c[0].named) & (1 << pool_reg(k))) == 0) {
                 spare += 1
             }
         }
@@ -19757,7 +20138,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         }
     }
     var free: u64 = 0
-    for (var k: u64 = 0; k < NPOOL; k += 1) {
+    for (var k: u64 = 0; k < c[0].npool; k += 1) {
         var r: u64 = c[0].caller[k]
         if ((params_regs & (1 << r)) == 0 && !(calling_now(c) && (c[0].clobbered & (1 << r)) != 0)) {
             free += 1
@@ -19771,7 +20152,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     c[0].nregional = 0
     if (wanted > free || (c[0].held > 1 && wanted + need > free)) {
         var got: u64 = 0
-        var k: u64 = NPOOL
+        var k: u64 = c[0].npool
         var first: u64 = NONE
         while (k > 0 && got < need) {
             k -= 1
@@ -19803,7 +20184,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         }
     }
     var pool: [u64; 9]
-    for (var k: u64 = 0; k < NPOOL; k += 1) {
+    for (var k: u64 = 0; k < c[0].npool; k += 1) {
         pool[k] = c[0].caller[k]
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -19811,11 +20192,142 @@ fn allocate(c: ptr<C>, free_params: u64) {
     }
     c[0].saved = 0
     c[0].frame = 0
-    if (color(c, &order[0], n, kept, &holders[0], &pool[0], NPOOL) != 0) {
+    if (color(c, &order[0], n, kept, &holders[0], &pool[0], c[0].npool) != 0) {
         place_failed(c, &order[0], n, kept, &holders[0], &pool[0])
     }
     f_allocate(c, free_params)                 // la classe vecteur
     place_memory(c)
+}
+
+// exprs.named_registers : les registres que le code nomme directement (les paramètres, var x: rax,
+// les instructions écrites, les affectations, les conditions, les appels seuls), en bits
+fn named_regs(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    c[0].nbody = body
+    var out: u64 = 0
+    var fp: u64 = get(p, c[0].f, 4)
+    while (fp != NIL) {
+        out = out | named_word(c, get(p, fp, 3))
+        fp = get(p, fp, 7)
+    }
+    return out | named_stmts(c, body)
+}
+
+// un nom de registre qui n'est pas une variable de la fonction (un paramètre, un VarDecl : var ax: u64,
+// var cl: [u64; 8] ; rcx d'une condition écrite n'en est pas)
+fn named_word(c: ptr<C>, w: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (w == NONE || w == NIL) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, w)
+    var rc: u64 = x86_reg(t)
+    if (rc == NONE || (rc & 0xFF) >= 64) {
+        return 0
+    }
+    var fp: u64 = get(p, c[0].f, 4)
+    while (fp != NIL) {
+        if (same_text(p, get(p, fp, 2), w)) {
+            return 0
+        }
+        fp = get(p, fp, 7)
+    }
+    if (named_declared(p, c[0].nbody, w)) {
+        return 0
+    }
+    return 1 << (rc & 0xFF)
+}
+
+// un VarDecl de w dans les instructions de head (à toute profondeur)
+fn named_declared(p: ptr<P>, head: u64, w: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), w)) {
+            return 1
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr != NONE) {
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0 && named_declared(p, get(p, k, fd), w)) {
+                    return 1
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn named_stmts(c: ptr<C>, head: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = 0
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            out = out | named_word(c, get(p, k, 3)) | named_expr(c, get(p, k, 4))
+        } else if (kd == N_INSTR) {
+            out = out | named_list(c, get(p, k, 4))
+        } else if (kd == N_ASSIGN) {
+            out = out | named_expr(c, get(p, k, 4)) | named_expr(c, get(p, k, 5))
+        } else if (kd == N_LOOP || kd == N_IF || kd == N_CALLSTMT) {
+            out = out | named_expr(c, get(p, k, 4))
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr != NONE) {
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0) {
+                    out = out | named_stmts(c, get(p, k, fd))
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+fn named_list(c: ptr<C>, head: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = 0
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        out = out | named_expr(c, k)
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// exprs._names : les noms qu'une expression lit (Index : sa base ; Mem : ses termes)
+fn named_expr(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || e == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        return named_word(c, get(p, e, 2))
+    }
+    if (kd == N_MTERM) {
+        return named_word(c, get(p, e, 2))
+    }
+    var out: u64 = 0
+    if (kd == N_INDEX) {
+        out = named_word(c, get(p, e, 2))
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        return out
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            out = out | named_expr(c, get(p, e, fd))
+        }
+        if (((rr >> (fd + 8)) & 1) != 0) {
+            out = out | named_list(c, get(p, e, fd))
+        }
+    }
+    return out
 }
 
 // allocate : raw, les variables qu'une instruction écrite nomme (ses registres, ses adresses)
@@ -19885,7 +20397,7 @@ fn hot_recolor(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>,
         }
         order[j] = x
     }
-    color(c, order, n, kept, holders, pool, NPOOL)
+    color(c, order, n, kept, holders, pool, c[0].npool)
 }
 
 fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>, pool: ptr<u64>) {
@@ -19904,7 +20416,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
         }
         order[j] = x
     }
-    if (color(c, order, n, kept, holders, pool, NPOOL) == 0) {
+    if (color(c, order, n, kept, holders, pool, c[0].npool) == 0) {
         return
     }
     // les autres : un registre callee-saved si elles servent dans une boucle (un push et un pop par
@@ -19932,6 +20444,14 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
         callee[4] = 15
         ncallee = 5
     }
+    var nk: u64 = 0                            // SAVED_GPR sans les registres nommés (reserved)
+    for (var j: u64 = 0; j < ncallee; j += 1) {
+        if ((c[0].named & (1 << callee[j])) == 0) {
+            callee[nk] = callee[j]
+            nk += 1
+        }
+    }
+    ncallee = nk
     if (ne > 0) {
         var none: [u64; 6]
         vs_zero(&none[0])
@@ -22802,6 +23322,29 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
         if (is_kind(p, pa, N_NAME)) {
             pv = vindex(c, get(p, pa, 2))
         }
+        if (pv != NONE && c[0].vreg[pv] != NONE && c[0].vreg[pv] >= 16 && c[0].valias[pv] == 0) {
+            var mkind: u64 = c[0].vkind[pv]    // un masque : vmovmskps (un bit par voie), puis popcnt ; un scalaire : le bit de la voie 0
+            var mbits: u64 = vec_bits(p, mkind)
+            var mel: u64 = vec_elem(p, mkind)
+            if (mbits == 0) {
+                mbits = 128
+                mel = c[0].vflt[pv]
+            }
+            if (mel != 32 && mel != 64) {
+                unsupported("popcount d'un vecteur entier (pas encore)")
+            }
+            var mmn: slice<u8> = "vmovmskps"
+            if (mel == 64) {
+                mmn = "vmovmskpd"
+            }
+            emit2(c, mmn, reg_op(p, t, 32), reg_op(p, c[0].vreg[pv], mbits))
+            if (vec_bits(p, mkind) == 0) {
+                emit2(c, "and", reg_op(p, t, 32), imm_op(p, 1, 0))
+            } else {
+                emit2(c, "popcnt", reg_op(p, t, 32), reg_op(p, t, 32))
+            }
+            return
+        }
         if (pv == NONE || c[0].vreg[pv] == NONE || c[0].vreg[pv] >= 16 || c[0].vflt[pv] != 0) {
             unsupported("popcount d'autre chose qu'une variable entière en registre")
         }
@@ -25082,6 +25625,23 @@ fn lower_ivec(c: ptr<C>, st: u64, target: u64, value: u64, tv: u64) {
         emit2(c, bc, reg_op(p, t, fw(c)), reg_op(p, t, 128))
         return
     }
+    var cpo: u64 = NONE
+    if (is_kind(p, value, N_BINOP)) {
+        var cvt: slice<u8> = text_of(p, get(p, value, 2))
+        cpo = vcmp_pred(cvt)
+    }
+    if (aop == 0 && is_kind(p, target, N_NAME) && cpo != NONE && (ib == 32 || ib == 64) && c[0].fvec == 256) {
+        var fk: u64 = word_ref(p, "f32x8")     // vec_binop : les opérandes sont des flottants (f32x8 / f64x4)
+        if (ib == 64) {
+            fk = word_ref(p, "f64x4")
+        }
+        if (!v_ok(c, get(p, value, 4), fk) || !v_ok(c, get(p, value, 5), fk)) {
+            refuse_in(c, "un masque de comparaison d'une autre forme", c[0].vname[tv])
+        }
+        var ce: u64 = f_indexed(c, value)
+        gen_f(c, ce, reg_of(c, target))
+        return
+    }
     // exprs.Lowerer.vec_binop en voies entières : vpaddq / vpaddd / vpaddb, vpsub, vpand / vpor / vpxor,
     // vpmulld (i32), vpsll / vpsrl d'une constante ; gen_vec dans le registre de la cible
     if (!is_kind(p, target, N_NAME) || !iv_ok(c, value, kind, ib, 1)) {
@@ -25278,7 +25838,14 @@ fn lower_vec(c: ptr<C>, st: u64) -> u64 {
     if (word_is(ot, "copy") || (ot.len > 0 && !(word_is(ot, "+") || word_is(ot, "-") || word_is(ot, "*") || word_is(ot, "/") || word_is(ot, "&") || word_is(ot, "|") || word_is(ot, "^") || is_minmax(ot)))) {
         unsupported("une affectation vecteur d'une autre forme")
     }
-    if (!v_ok(c, value, kind) || (is_kind(p, target, N_INDEX) && !v_ok(c, target, kind))) {
+    var vcmp: u64 = 0                          // m = a > b : le masque de vcmpps, en haut seulement
+    if (ot.len == 0 && is_kind(p, target, N_NAME) && is_kind(p, value, N_BINOP)) {
+        var vct: slice<u8> = text_of(p, get(p, value, 2))
+        if (vcmp_pred(vct) != NONE && v_ok(c, get(p, value, 4), kind) && v_ok(c, get(p, value, 5), kind)) {
+            vcmp = 1
+        }
+    }
+    if (vcmp == 0 && (!v_ok(c, value, kind) || (is_kind(p, target, N_INDEX) && !v_ok(c, target, kind)))) {
         unsupported("un calcul vecteur d'une autre forme (types mêlés, appel, constante)")
     }
     var tg: u64 = f_indexed(c, target)
@@ -26030,6 +26597,17 @@ fn f_binop(c: ptr<C>, e: u64, t: u64) {
         a = f_source(c, lhs, 0, &temps[0], &nt)
     }
     var b: u64 = f_source(c, rhs, 1, &temps[0], &nt)
+    var pred: u64 = vcmp_pred(o)
+    if (pred != NONE) {                        // s.COMPARISONS : vcmpps t, a, b, le prédicat
+        var cm: u64 = mark(p)
+        put_str(p, "vcmp")
+        put_str(p, f_suffix(c))
+        var cmn: slice<u8> = text_of(p, since(p, cm))
+        set(p, b, 7, imm_op(p, pred, 0))
+        emit3(c, cmn, reg_op(p, t, fw(c)), a, b)
+        f_release(c, &temps[0], nt)
+        return
+    }
     var mk: u64 = mark(p)
     if (c[0].fint != 0) {                      // INT_BITWISE, vpmulld, vpadd / vpsub + b / d / q
         if (word_is(o, "&")) {
@@ -26089,6 +26667,29 @@ fn f_binop(c: ptr<C>, e: u64, t: u64) {
     var mn: slice<u8> = text_of(p, since(p, mk))
     emit3(c, mn, reg_op(p, t, fw(c)), a, b)
     f_release(c, &temps[0], nt)
+}
+
+// syntax.COMPARISONS : le prédicat de vcmpps (sémantique de C) ; NONE pour un autre opérateur
+fn vcmp_pred(o: slice<u8>) -> u64 {
+    if (word_is(o, "==")) {
+        return 0
+    }
+    if (word_is(o, "<")) {
+        return 1
+    }
+    if (word_is(o, "<=")) {
+        return 2
+    }
+    if (word_is(o, "!=")) {
+        return 4
+    }
+    if (word_is(o, ">=")) {
+        return 13
+    }
+    if (word_is(o, ">")) {
+        return 14
+    }
+    return NONE
 }
 
 fn f_fma(c: ptr<C>, prod: u64, add: u64, t: u64) {
@@ -26162,7 +26763,14 @@ fn lower_fassign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
     if (word_is(o, "copy") || (o.len > 0 && !(word_is(o, "+") || word_is(o, "-") || word_is(o, "*") || word_is(o, "/") || is_minmax(o)))) {
         unsupported("une affectation flottante d'une autre forme")
     }
-    if (zero == 0 && !f_ok(c, value, t)) {
+    var fcmp: u64 = 0                          // x = a > b : le masque de vcmpss, en haut seulement
+    if (o.len == 0 && is_kind(p, value, N_BINOP)) {
+        var fvt: slice<u8> = text_of(p, get(p, value, 2))
+        if (vcmp_pred(fvt) != NONE && f_ok(c, get(p, value, 4), t) && f_ok(c, get(p, value, 5), t)) {
+            fcmp = 1
+        }
+    }
+    if (zero == 0 && fcmp == 0 && !f_ok(c, value, t)) {
         unsupported("un calcul flottant d'une autre forme (types mêlés, appel, constante entière)")
     }
     var tg: u64 = f_indexed(c, target)
@@ -26540,7 +27148,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
     for (var pass: u64 = 0; pass < 2; pass += 1) {
         for (var k: u64 = 0; k < 16; k += 1) {
             var hit: u64 = (c[0].clobbered >> (XR + k)) & 1
-            if (hit == pass) {
+            if (hit == pass && ((c[0].named >> (XR + k)) & 1) == 0) {   // sans les registres nommés (reserved)
                 pool[np] = XR + k
                 np += 1
             }
@@ -26548,13 +27156,13 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
     }
     var kept: u64 = 0
     var free: u64 = 0                          // allocate : ni registre de paramètre, ni écrit par un appel
-    for (var k: u64 = 0; k < 16; k += 1) {
+    for (var k: u64 = 0; k < np; k += 1) {
         if ((pregs & (1 << pool[k])) == 0 && !(calling_now(c) && (c[0].clobbered & (1 << pool[k])) != 0)) {
             free += 1
         }
     }
     if (n > free) {
-        var k: u64 = 16
+        var k: u64 = np
         while (k > 0) {
             k -= 1
             if ((pregs & (1 << pool[k])) == 0) {
@@ -26566,7 +27174,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
     var saved_regional: u64 = c[0].nregional
     c[0].nregional = 0
     c[0].vecpass = 1
-    if (color(c, &order[0], n, kept, &holders[0], &pool[0], 16) != 0) {
+    if (color(c, &order[0], n, kept, &holders[0], &pool[0], np) != 0) {
         for (var i: u64 = 1; i < n; i += 1) {  // les plus utilisées d'abord
             var x: u64 = order[i]
             var j: u64 = i
@@ -26576,7 +27184,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
             }
             order[j] = x
         }
-        color(c, &order[0], n, kept, &holders[0], &pool[0], 16)   // les autres : en mémoire (to_callee : {} pour les vecteurs)
+        color(c, &order[0], n, kept, &holders[0], &pool[0], np)   // les autres : en mémoire (to_callee : {} pour les vecteurs)
     }
     c[0].vecpass = 0
     c[0].nregional = saved_regional
@@ -26727,12 +27335,45 @@ fn advance_by(c: ptr<C>, target: u64, count: u64, size: u64) {
     if (int_bits(p, c[0].vkind[nv]) == 0 || ptr_elem(p, c[0].vkind[nv]) != NONE) {
         unsupported("un pointeur avance d'un entier (nombre d'éléments)")
     }
-    if (c[0].slot[tv] != NONE || c[0].slot[nv] != NONE || !(size == 1 || size == 2 || size == 4 || size == 8)) {
-        refuse_in(c, "un pointeur en mémoire, ou des éléments d'une taille hors de 1, 2, 4, 8, avancé d'une variable", get(p, target, 2))
+    if (!(size == 1 || size == 2 || size == 4 || size == 8)) {
+        refuse_in(c, "des éléments d'une taille hors de 1, 2, 4, 8, avancé d'une variable", get(p, target, 2))
     }
-    var ra: u64 = c[0].vreg[tv]
-    var rn: u64 = c[0].vreg[nv]
-    emit2(c, "lea", reg_op(p, ra, 64), mem_op(p, ra, rn, size, 0, 0))
+    var amem: u64 = 0
+    if (c[0].vreg[tv] == NONE) {
+        amem = 1
+    }
+    var nmem: u64 = 0
+    if (c[0].vreg[nv] == NONE) {
+        nmem = 1
+    }
+    if (amem == 0 && nmem == 0) {
+        var ra: u64 = c[0].vreg[tv]
+        var rn: u64 = c[0].vreg[nv]
+        emit2(c, "lea", reg_op(p, ra, 64), mem_op(p, ra, rn, size, 0, 0))
+        return
+    }
+    var tmp: u64 = temp(c)                     // une variable en mémoire : lea lit des registres, par un temporaire
+    if (c[0].short == 1) {
+        return                                 // sema recommence avec un registre de plus gardé
+    }
+    if (amem == 0) {                           // mov t, n ; lea a, [a + t*4]
+        var ra2: u64 = c[0].vreg[tv]
+        emit2(c, "mov", reg_op(p, tmp, 64), slot_op(c, nv))
+        emit2(c, "lea", reg_op(p, ra2, 64), mem_op(p, ra2, tmp, size, 0, 0))
+    } else {                                   // t = n*4 ; add a, t (en mémoire)
+        if (nmem == 1) {
+            emit2(c, "mov", reg_op(p, tmp, 64), slot_op(c, nv))
+            var sh: u64 = 0
+            while ((1 << (sh + 1)) <= size) {
+                sh += 1
+            }
+            emit2(c, "shl", reg_op(p, tmp, 64), imm_op(p, sh, 0))
+        } else {
+            emit2(c, "lea", reg_op(p, tmp, 64), mem_op(p, NONE, c[0].vreg[nv], size, 0, 0))
+        }
+        emit2(c, "add", slot_op(c, tv), reg_op(p, tmp, 64))
+    }
+    release(c, tmp)
 }
 
 // @copy a = b : l'affectation d'une struct entière
@@ -36592,7 +37233,7 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     if (c[0].debug == 1) {
         debug_alloc(c)
     }
-    c[0].reserved = 0
+    c[0].reserved = c[0].named
     for (var r: u64 = 0; r < 32; r += 1) {
         c[0].owner[r] = NONE
     }
@@ -37956,6 +38597,10 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         c[0].aligned = 1
     }
     var nc: u64 = 0                            // ceux qu'aucun appel n'écrit d'abord (allocate : caller)
+    c[0].named = 0                             // sans ceux que le code nomme (reserved)
+    if (m[0].a64 == 0) {
+        c[0].named = named_regs(c, body)
+    }
     for (var pass: u64 = 0; pass < 2; pass += 1) {
         for (var k: u64 = 0; k < NPOOL; k += 1) {
             var r: u64 = pool_reg(k)
@@ -37963,12 +38608,13 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             if ((c[0].clobbered & (1 << r)) != 0) {
                 hit = 1
             }
-            if (hit == pass) {
+            if (hit == pass && (c[0].named & (1 << r)) == 0) {
                 c[0].caller[nc] = r
                 nc += 1
             }
         }
     }
+    c[0].npool = nc
     var start: u64 = flow(c, body, NONE, NONE, NONE)
     edge(c, 0, start)
     liveness(c)
@@ -48711,6 +49357,9 @@ struct L {
     sfw: Vec<u64>           // unsafes.warnings : (ligne, message) en N_PAIR a, b, avant l'IR
     isch: Vec<u64>          // les schedules des imports, sur une générique : leurs instances (generics)
     schf: Vec<u64>          // la copie de chacun : une fonction de plus (comptime.expand)
+    schn: Vec<u64>          // le schedule de chaque copie (ses @expect)
+    schm: Vec<u64>          // le module de chaque copie (NONE : du fichier, toujours gardée)
+    schi: Vec<u64>          // instance="sum(T = f32)" de chaque copie (celui de son instance), ou NONE
     names: Vec<u64>         // ce que nomme une fonction (mentions)
     calls: Vec<u64>
     locals: Vec<u64>
@@ -54812,6 +55461,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.vwl)
     vec_init(u64, &ld.vwm)
     vec_init(u64, &ld.schf)
+    vec_init(u64, &ld.schn)
+    vec_init(u64, &ld.schm)
+    vec_init(u64, &ld.schi)
     vec_init(u64, &ld.sps)
     ld.nm = 0
     ld.ns = 0
@@ -54902,7 +55554,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             if (vget(&ld.gpoison, q) == rf[j]) {
                 var why: u64 = vget(&ld.gpwhy, q)
                 if (why == 1) {
-                    unsupported("generics : une instruction que la récriture des appels ne parcourt pas encore")
+                    var gm: u64 = mark(&p)
+                    put_str(&p, "generics : une instruction que la récriture des appels ne parcourt pas encore, dans ")
+                    put_ref(&p, get(&p, rf[j], 2))
+                    var gt: slice<u8> = text_of(&p, since(&p, gm))
+                    unsupported(gt)
                 } else if (why == 2) {
                     unsupported("generics : max ou min d'une générique (max(T, xs))")
                 } else if (why == 8) {
