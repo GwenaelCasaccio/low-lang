@@ -7697,6 +7697,16 @@ fn reductions_all(p: ptr<P>, l: ptr<L>) {
     }
 }
 
+// les réductions des instances (comptime.expand vient après generics chez Python)
+fn reductions_insts(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
+        var f: u64 = vget(&l[0].insts, j)
+        if (rd_any(p, get(p, f, 5), 1)) {
+            rd_one(p, l, f)
+        }
+    }
+}
+
 fn rd_one(p: ptr<P>, l: ptr<L>, f: u64) {
     rd_consts(p, get(p, f, 5), get(p, f, 5))
     var decls: u64 = NIL
@@ -11417,6 +11427,22 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
         var t: u64 = vget(&l[0].tst, j)
         gen_walk(p, l, t, get(p, t, 5), 1)
     }
+    var sbase: Vec<u64>                        // les instances faites par un schedule importé
+    vec_init(u64, &sbase)
+    for (var j: u64 = 0; j < l[0].isch.len; j += 1) {
+        var sc: u64 = vget(&l[0].isch, j)
+        var sg: u64 = gen_named(p, l, get(p, sc, 3))
+        if (sg == NONE) {
+            unsupported("schedule importé : une générique hors de la vue (pas encore)")
+        }
+        var nb: u64 = l[0].insts.len
+        if (gen_call(p, l, sg, gen_sched_call(p, sg, sc), sg, 0) == NONE) {
+            unsupported("schedule importé : une instance qu'on ne sait pas faire (pas encore)")
+        }
+        if (l[0].insts.len > nb) {
+            vec_push_or_exit(u64, &sbase, &p[0].heap, vget(&l[0].insts, nb))
+        }
+    }
     for (var j: u64 = 0; j < l[0].insts.len; j += 1) {   // une instance appelle d'autres génériques
         var f: u64 = vget(&l[0].insts, j)
         gen_walk(p, l, f, get(p, f, 5), 1)
@@ -11433,6 +11459,32 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
         }
         for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
             in_reductions(p, l, vget(&l[0].insts, j))
+        }
+    }
+    if (sbase.len > 0) {                       // base_only : une instance qu'aucun appel ne nomme, ôtée
+        gen_drop_bases(p, l, km, &sbase)
+    }
+    for (var j: u64 = 0; j < l[0].isch.len; j += 1) {
+        var sname: u64 = get(p, vget(&l[0].isch, j), 2)
+        var named: u64 = 0                     // sum_f32(a, n) : la copie du schedule (comptime.expand)
+        for (var q: u64 = 0; q < l[0].fns.len; q += 1) {
+            var qf: u64 = vget(&l[0].fns, q)
+            if (!generic_fn(p, qf) && (gen_calls_named(p, get(p, qf, 5), 1, sname) || gen_names_named(p, get(p, qf, 5), sname))) {
+                named = 1
+            }
+        }
+        for (var q: u64 = l[0].t0[km]; q < l[0].t1[km]; q += 1) {
+            if (gen_calls_named(p, get(p, vget(&l[0].tst, q), 5), 1, sname) || gen_names_named(p, get(p, vget(&l[0].tst, q), 5), sname)) {
+                named = 1
+            }
+        }
+        for (var q: u64 = 0; q < l[0].insts.len; q += 1) {
+            if (gen_calls_named(p, get(p, vget(&l[0].insts, q), 5), 1, sname) || gen_names_named(p, get(p, vget(&l[0].insts, q), 5), sname)) {
+                named = 1
+            }
+        }
+        if (named == 1) {
+            unsupported("un schedule d'un module importé appelé par son nom (comptime.expand : pas encore)")
         }
     }
     // l.fns : les génériques ôtées de chaque vue, les instances au bout de celle du fichier
@@ -11489,6 +11541,157 @@ fn generic_fns_all(p: ptr<P>, l: ptr<L>, km: u64) {
     @copy
     l[0].fmod = nmod
     merged_view(p, l, km)
+}
+
+// l'appel g(f32, _, _) d'un schedule importé (schedule sum_f32 = sum(T = f32, U = 4)) : ses
+// paramètres comptime pris de ses arguments, les autres des noms sans valeur
+fn gen_sched_call(p: ptr<P>, g: u64, sc: u64) -> u64 {
+    var args: u64 = NIL
+    var pr: u64 = get(p, g, 4)
+    while (pr != NIL) {
+        var a: u64 = NONE
+        if (get(p, pr, 4) == 1) {
+            if (gen_fn_param(p, get(p, pr, 3))) {
+                unsupported("schedule importé : une fonction comptime (une erreur pour generics)")
+            }
+            var q: u64 = get(p, sc, 4)
+            while (q != NIL) {
+                if (same_text(p, get(p, q, 2), get(p, pr, 2))) {
+                    a = get(p, q, 3)
+                }
+                q = get(p, q, 7)
+            }
+            if (a == NONE) {
+                unsupported("schedule importé : un paramètre comptime sans valeur (une erreur pour generics)")
+            }
+            a = node(p, get(p, a, 0), get(p, a, 1), get(p, a, 2), get(p, a, 3), get(p, a, 4), get(p, a, 5), get(p, a, 6))
+        } else {
+            a = node(p, N_NAME, 0, word_ref(p, "_"), 0, 0, 0, 0)
+        }
+        args = append(p, args, a)
+        pr = get(p, pr, 7)
+    }
+    return node(p, N_FNCALL, get(p, sc, 1), get(p, g, 2), 0, args, 0, 0)
+}
+
+// un appel nommé name dans e
+fn gen_calls_named(p: ptr<P>, e: u64, chain: u64, name: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL && same_text(p, get(p, k, 2), name)) {
+            return 1
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && gen_calls_named(p, get(p, k, fd), 0, name)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && gen_calls_named(p, get(p, k, fd), 1, name)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// un nom (N_NAME) qui est name dans la liste e : &f, une variable fn(...)
+fn gen_names_named(p: ptr<P>, e: u64, name: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (gen_names_one(p, k, name)) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn gen_names_one(p: ptr<P>, e: u64, name: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME && same_text(p, get(p, e, 2), name)) {
+        return 1
+    }
+    var rr: u64 = walk_roles(kd)
+    if (rr == NONE) {
+        rr = 0
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            var c: u64 = get(p, e, fd)
+            if (c != NIL && c != NONE && gen_names_one(p, c, name)) {
+                return 1
+            }
+        } else if (((rr >> (fd + 8)) & 1) != 0 && gen_names_named(p, get(p, e, fd), name)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// comptime.expand : les instances faites pour un schedule seul (base_only) ôtées ; appelée, gardée
+fn gen_drop_bases(p: ptr<P>, l: ptr<L>, km: u64, sbase: ptr<Vec<u64>>) {
+    var drop: Vec<u64>
+    vec_init(u64, &drop)
+    for (var b: u64 = 0; b < sbase[0].len; b += 1) {
+        var x: u64 = get(p, vget(sbase, b), 2)
+        var called: u64 = 0
+        for (var j: u64 = l[0].f0[km]; j < l[0].f1[km] && called == 0; j += 1) {
+            var f: u64 = vget(&l[0].fns, j)
+            if (!generic_fn(p, f) && gen_calls_named(p, get(p, f, 5), 1, x)) {
+                called = 1
+            }
+        }
+        for (var j: u64 = 0; j < l[0].mfns.len && called == 0; j += 1) {
+            if (gen_calls_named(p, get(p, vget(&l[0].mfns, j), 5), 1, x)) {
+                called = 1
+            }
+        }
+        for (var j: u64 = l[0].t0[km]; j < l[0].t1[km] && called == 0; j += 1) {
+            if (gen_calls_named(p, get(p, vget(&l[0].tst, j), 5), 1, x)) {
+                called = 1
+            }
+        }
+        for (var j: u64 = 0; j < l[0].insts.len && called == 0; j += 1) {
+            if (gen_calls_named(p, get(p, vget(&l[0].insts, j), 5), 1, x)) {
+                called = 1
+            }
+        }
+        if (called == 0) {
+            vec_push_or_exit(u64, &drop, &p[0].heap, vget(sbase, b))
+        }
+    }
+    var ni: Vec<u64>
+    var nm: Vec<u64>
+    var nsh: Vec<u64>
+    vec_init(u64, &ni)
+    vec_init(u64, &nm)
+    vec_init(u64, &nsh)
+    for (var j: u64 = 0; j < l[0].insts.len; j += 1) {
+        var gone: u64 = 0
+        for (var d: u64 = 0; d < drop.len; d += 1) {
+            if (vget(&drop, d) == vget(&l[0].insts, j)) {
+                gone = 1
+            }
+        }
+        if (gone == 0) {
+            vec_push_or_exit(u64, &ni, &p[0].heap, vget(&l[0].insts, j))
+            vec_push_or_exit(u64, &nm, &p[0].heap, vget(&l[0].imods, j))
+            vec_push_or_exit(u64, &nsh, &p[0].heap, vget(&l[0].ishown, j))
+        }
+    }
+    @copy
+    l[0].insts = ni
+    @copy
+    l[0].imods = nm
+    @copy
+    l[0].ishown = nsh
 }
 
 // l'interface nommée r (Hash ; Iterator<u64> : Iterator), ou NONE
@@ -47883,6 +48086,7 @@ struct L {
     vwl: Vec<u64>           // les avertissements de variants.select : ligne
     vwm: Vec<u64>           //   et message
     sch: Vec<u64>           // les schedules du fichier (N_SCHED), gardés avant que ses imports relisent p
+    isch: Vec<u64>          // les schedules des imports, sur une générique : leurs instances (generics)
     schf: Vec<u64>          // la copie de chacun : une fonction de plus (comptime.expand)
     names: Vec<u64>         // ce que nomme une fonction (mentions)
     calls: Vec<u64>
@@ -48528,14 +48732,25 @@ fn from_lib(p: ptr<P>, l: ptr<L>, path: u64) -> bool {
 }
 
 fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
-    if (p[0].schedules.len != 0 && l[0].ns != 0) {
-        unsupported("des schedules dans un module importé (pas encore)")
+    for (var j: u64 = 0; j < p[0].schedules.len && l[0].ns != 0; j += 1) {
+        var isc: u64 = vget(&p[0].schedules, j)  // d'un import : sur une générique seulement (std.reduce)
+        var ibase: u64 = NONE
+        for (var q: u64 = 0; q < p[0].functions.len; q += 1) {
+            var qf: u64 = vget(&p[0].functions, q)
+            if (get(p, qf, 0) == N_FUNCTION && same_text(p, get(p, qf, 2), get(p, isc, 3))) {
+                ibase = qf
+            }
+        }
+        if (ibase == NONE || !generic_fn(p, ibase) || get(p, isc, 5) != NIL) {
+            unsupported("des schedules dans un module importé (pas encore)")
+        }
+        vec_push_or_exit(u64, &l[0].isch, &p[0].heap, isc)
     }
     if (l[0].ns == 0) {
         l[0].core = machine_core(p, l[0].a64)
     }
     select_variants(p, l)
-    for (var j: u64 = 0; j < p[0].schedules.len; j += 1) {
+    for (var j: u64 = 0; j < p[0].schedules.len && l[0].ns == 0; j += 1) {
         vec_push_or_exit(u64, &l[0].sch, &p[0].heap, vget(&p[0].schedules, j))
     }
     // les interfaces et les impls d'un import : leurs méthodes renommées Type__f (generics._impls,
@@ -52965,6 +53180,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     vec_init(u64, &ld.alpre)
     vec_init(u64, &ld.gen)
     vec_init(u64, &ld.sch)
+    vec_init(u64, &ld.isch)
     vec_init(u64, &ld.vwl)
     vec_init(u64, &ld.vwm)
     vec_init(u64, &ld.schf)
@@ -53004,6 +53220,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     reductions_all(&p, &ld)                   // comptime.reduction : s = sum(i in lo..hi) e
     generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
     vectorize_insts(&p, &ld, 0)                // comptime.vectorized_while dans les instances
+    reductions_insts(&p, &ld)                  // comptime.reduction dans les instances
     binds_all(&p, &ld)                         // bindings.expand : while (var x = f(a)), à la fin de generics
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
