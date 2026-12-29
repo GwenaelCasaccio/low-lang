@@ -395,6 +395,8 @@ struct C {
     aligned: u64            // 1 : un appel qui n'est pas un syscall (rsp aligné sur 16 : un cadre)
     kernel: u64             // 1 : la fonction fait un syscall (aarch64 : x8 en dernier, il y va)
     nolive: u64             // 1 : un goto, pas de durées de vie (live_ranges None) : toutes vivantes partout
+    nrf: u64                // no_ranges de la fonction, connu avant visit (dead_end_calls : rien sans durées)
+    onlycold: u64           // exprs.cold_calls : sans durées de vie, tous les appels dans des blocs @cold
     clobbered: u64          // les registres que ses appels écrivent (bits)
     caller: [u64; 9]        // les registres caller-saved, ceux qu'aucun appel n'écrit d'abord
     spare: u64              // le registre de la variable qui reçoit le résultat, prêtable pendant les arguments
@@ -16273,7 +16275,7 @@ fn visit(c: ptr<C>, head: u64) {
             ov_mode(c, k)
         }
         var call: u64 = call_of(p, k)
-        if (call != NIL && c[0].m[0].a64 == 0 && nr_dead(c, head, k)) {   // dead_end_calls (x86-64)
+        if (call != NIL && c[0].m[0].a64 == 0 && c[0].nrf == 0 && nr_dead(c, head, k)) {   // dead_end_calls (x86-64)
             vec_push_or_exit(u64, &c[0].dcalls, &p[0].heap, at)
             vec_push_or_exit(u64, &c[0].dcalls, &p[0].heap, fn_index(c[0].m, p, get(p, call, 2)))
             call = NIL                         // abort() et ce qui y mène : rien ne le traverse
@@ -17064,6 +17066,11 @@ fn overlap(c: ptr<C>, a: u64, b: u64) -> bool {
     return !source_has(c, then, first)         // la copie lit la source, puis écrit le même registre
 }
 
+// exprs.allocate : calling (strict, sauf quand tous les appels sont froids, sans durées de vie)
+fn calling_now(c: ptr<C>) -> bool {
+    return c[0].calling == 1 && c[0].onlycold == 0
+}
+
 fn at_call(c: ptr<C>, at: u64) -> bool {
     var s: slice<u64> = vec_slice(u64, &c[0].calls)
     for (var j: u64 = 0; j < s.len; j += 2) {
@@ -17168,7 +17175,7 @@ fn at_div(c: ptr<C>, v: u64) -> u64 {
 fn crossed(c: ptr<C>, v: u64) -> u64 {
     var out: u64 = 0
     if (c[0].nolive == 1) {                    // vivante partout : à travers chaque appel
-        if (c[0].calling == 1) {
+        if (calling_now(c)) {
             return c[0].clobbered | (1 << 63)
         }
         return 0
@@ -18163,7 +18170,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     var free: u64 = 0
     for (var k: u64 = 0; k < NPOOL; k += 1) {
         var r: u64 = c[0].caller[k]
-        if ((params_regs & (1 << r)) == 0 && !(c[0].calling == 1 && (c[0].clobbered & (1 << r)) != 0)) {
+        if ((params_regs & (1 << r)) == 0 && !(calling_now(c) && (c[0].clobbered & (1 << r)) != 0)) {
             free += 1
         }
     }
@@ -18316,7 +18323,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
     var eligible: [u64; 384]
     var ne: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
-        if (c[0].vreg[order[i]] == NONE && (c[0].calling == 1 || c[0].weight[order[i]] >= 8 * c[0].wscale || vs_has(&raw[0], order[i]) || vs_has(&c[0].hot[0], order[i]))) {
+        if (c[0].vreg[order[i]] == NONE && (calling_now(c) || c[0].weight[order[i]] >= 8 * c[0].wscale || vs_has(&raw[0], order[i]) || vs_has(&c[0].hot[0], order[i]))) {
             eligible[ne] = order[i]
             ne += 1
         }
@@ -18363,7 +18370,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
                 if (!vs_has(&raw[0], v)) {
                     key += 1
                 }
-                if (key == pass && (c[0].calling == 1 || c[0].weight[v] >= 8 * c[0].wscale || vs_has(&raw[0], v) || vs_has(&c[0].hot[0], v))) {
+                if (key == pass && (calling_now(c) || c[0].weight[v] >= 8 * c[0].wscale || vs_has(&raw[0], v) || vs_has(&c[0].hot[0], v))) {
                     eligible[ne] = v
                     ne += 1
                 }
@@ -18426,6 +18433,28 @@ fn reg_name_less(a: u64, b: u64) -> bool {
     return x.len < y.len
 }
 
+// _cold_saves : sorted par (pas un entier, le nom du registre) : xmm10 avant xmm2
+fn save_less(a: u64, b: u64) -> bool {
+    if (a < NREG && b >= NREG) {
+        return 1
+    }
+    if (a >= NREG && b < NREG) {
+        return 0
+    }
+    if (a < NREG) {
+        return reg_name_less(a, b)
+    }
+    var x: u64 = a - XR
+    var y: u64 = b - XR
+    if ((x < 10 && y < 10) || (x >= 10 && y >= 10)) {
+        return x < y
+    }
+    if (x < 10) {
+        return x <= y / 10                     // "1" < "10", "1" < "2x"
+    }
+    return x / 10 < y
+}
+
 // exprs._cold_saves : pour chaque appel d'un bloc @cold, les variables vivantes avant et après dans
 // un registre qu'il écrit, sauf celle qu'il affecte ; leurs cases après end (8 octets chacune, les
 // mêmes pour tous les appels) ; rend la fin
@@ -18436,10 +18465,9 @@ fn cold_saves(c: ptr<C>, end0: u64) -> u64 {
     if (ccl.len == 0) {
         return end0
     }
-    if (c[0].nolive == 1) {
-        unsupported("un appel dans un bloc @cold sans durées de vie (goto, étiquettes)")
+    if (c[0].nolive == 1 && c[0].onlycold == 0) {
+        return end0                            // cold_calls None : aucune sauvegarde (calling : tout traverse)
     }
-    var base: u64 = (end0 + 7) / 8 * 8
     var most: u64 = end0
     for (var j: u64 = 0; j < ccl.len; j += 3) {
         var at: u64 = ccl[j]
@@ -18456,12 +18484,22 @@ fn cold_saves(c: ptr<C>, end0: u64) -> u64 {
         var nvs: u64 = 0
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
             var r: u64 = c[0].vreg[v]
-            if (r == NONE || r >= NREG || c[0].vglob[v] != NONE) {
+            if (r == NONE || c[0].vglob[v] != NONE) {
                 continue
             }
-            if ((writes & (1 << r)) != 0 && pv_has(&c[0].came, at, v) && pv_has(&c[0].goes, at, v) && !vs_has(&assigned[0], v)) {
-                var at2: u64 = nvs                 // trié par le nom du registre
-                while (at2 > 0 && reg_name_less(r, c[0].vreg[vs[at2 - 1]])) {
+            var across: u64 = 1                // sans durées de vie : toutes (held)
+            if (c[0].nolive == 0 && !(pv_has(&c[0].came, at, v) && pv_has(&c[0].goes, at, v))) {
+                across = 0
+            }
+            if (r >= 64) {
+                continue
+            }
+            if (r >= NREG && (writes & (1 << r)) != 0 && across == 1 && !vs_has(&assigned[0], v) && (c[0].vflt[v] == 0 || r >= XR + 16)) {
+                unsupported("une sauvegarde @cold d'un registre vecteur plus large qu'un flottant")
+            }
+            if ((writes & (1 << r)) != 0 && across == 1 && !vs_has(&assigned[0], v)) {
+                var at2: u64 = nvs                 // (vecteur après, le nom du registre) : sorted
+                while (at2 > 0 && save_less(r, c[0].vreg[vs[at2 - 1]])) {
                     vs[at2] = vs[at2 - 1]
                     at2 -= 1
                 }
@@ -18473,10 +18511,15 @@ fn cold_saves(c: ptr<C>, end0: u64) -> u64 {
             continue
         }
         var list: u64 = NIL
-        var off: u64 = base
+        var off: u64 = end0
         for (var i: u64 = 0; i < nvs; i += 1) {
+            var sz: u64 = 8                    // un entier : 8 octets ; un xmm : 32 (alignés sur leur taille)
+            if (c[0].vreg[vs[i]] >= NREG) {
+                sz = 32
+            }
+            off = (off + sz - 1) / sz * sz
             list = append(p, list, node(p, N_PAIR, 0, vs[i], c[0].vreg[vs[i]], off, 0, 0))
-            off += 8
+            off += sz
         }
         if (off > most) {
             most = off
@@ -18507,21 +18550,35 @@ fn cold_save_code(c: ptr<C>, st: u64, restore: u64) -> u64 {
         var disp: u64 = get(p, e, 4)
         var slot: u64 = mem_op(p, R_SP, NONE, 1, disp, 1)    // qword
         var regop: u64 = reg_op(p, r, 64)
+        var smn: slice<u8> = "mov"
+        if (r >= NREG) {
+            slot = mem_op(p, R_SP, NONE, 1, disp, 7)       // xmmword : vmovups (sema._cold_save)
+            regop = reg_op(p, r, 128)
+            smn = "vmovups"
+        }
         var tm: u64 = mark(p)
+        put_str(p, smn)
         if (restore == 1) {
-            put_str(p, "mov ")
+            put_str(p, " ")
             put_ref(p, c[0].vname[v])
             put_str(p, ", [rsp + ")
             put_number(p, disp)
             put_byte(p, ']')
         } else {
-            put_str(p, "mov [rsp + ")
+            put_str(p, " [rsp + ")
             put_number(p, disp)
             put_str(p, "], ")
             put_ref(p, c[0].vname[v])
         }
         var text: u64 = since(p, tm)
-        var rn: slice<u8> = reg64(r)
+        var rm: u64 = mark(p)
+        if (r >= NREG) {
+            put_str(p, "xmm")
+            put_number(p, r - XR)
+        } else {
+            put_str(p, reg64(r))
+        }
+        var rnt: u64 = since(p, rm)
         var om: u64 = mark(p)
         put_str(p, "@cold : ")
         if (restore == 1) {
@@ -18534,7 +18591,7 @@ fn cold_save_code(c: ptr<C>, st: u64, restore: u64) -> u64 {
             put_str(p, "' gardé dans le cadre pendant l'appel")
         }
         put_str(p, " (il vit dans ")
-        put_str(p, rn)
+        put_ref(p, rnt)
         put_str(p, ", que l'appel écrit)")
         var origin: u64 = since(p, om)
         var ops: u64 = NIL
@@ -18545,7 +18602,7 @@ fn cold_save_code(c: ptr<C>, st: u64, restore: u64) -> u64 {
             set(p, slot, 7, regop)
             ops = slot
         }
-        out = append(p, out, node(p, I_INSTR, get(p, st, 1), word_ref(p, "mov"), text, ops, origin, P_NONE))
+        out = append(p, out, node(p, I_INSTR, get(p, st, 1), word_ref(p, smn), text, ops, origin, P_NONE))
         e = get(p, e, 7)
     }
     return out
@@ -18562,6 +18619,7 @@ fn cold_lend(c: ptr<C>, st: u64) -> u64 {
         return 0
     }
     var abi: u64 = (1 << R_DI) | (1 << R_SI) | (1 << R_DX) | (1 << R_CX) | (1 << 8) | (1 << 9) | (1 << R_AX)
+    abi = abi | (0xFF << XR)                   // X86_64.arg_regs : xmm0..7 aussi (zmm0 : un résultat)
     var out: u64 = 0
     var e: u64 = get(p, q, 3)
     while (e != NIL) {
@@ -24855,7 +24913,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
     var kept: u64 = 0
     var free: u64 = 0                          // allocate : ni registre de paramètre, ni écrit par un appel
     for (var k: u64 = 0; k < 16; k += 1) {
-        if ((pregs & (1 << pool[k])) == 0 && !(c[0].calling == 1 && (c[0].clobbered & (1 << pool[k])) != 0)) {
+        if ((pregs & (1 << pool[k])) == 0 && !(calling_now(c) && (c[0].clobbered & (1 << pool[k])) != 0)) {
             free += 1
         }
     }
@@ -27265,6 +27323,74 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
     return c[0].out
 }
 
+// Lowerer.source_type : le type où e se calcule quand rien ne l'impose (un argument variadique)
+fn src_kind(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, e, 2))
+        if (v == NONE || c[0].valias[v] != 0) {
+            unsupported("un argument variadique qui nomme autre chose qu'une variable typée")
+        }
+        return c[0].vkind[v]
+    }
+    if (kd == N_INDEX) {
+        return index_elem(c, e)
+    }
+    if (kd == N_MASKED) {
+        return src_kind(c, get(p, e, 4))
+    }
+    if (kd == N_CONVERT) {
+        return get(p, e, 2)
+    }
+    if (kd == N_FLOAT) {
+        return word_ref(p, "f64")
+    }
+    if (kd == N_REF || kd == N_MEM) {
+        unsupported("un argument variadique &x ou [adresse] (pas encore)")
+    }
+    if (kd == N_BINOP) {
+        var lc: bool = is_kind(p, get(p, e, 4), N_IMM)
+        if (is_kind(p, get(p, e, 4), N_FLOAT)) {
+            lc = 1
+        }
+        var rc: bool = is_kind(p, get(p, e, 5), N_IMM)
+        if (is_kind(p, get(p, e, 5), N_FLOAT)) {
+            rc = 1
+        }
+        if (lc && !rc) {
+            return src_kind(c, get(p, e, 5))
+        }
+        if (rc && !lc) {
+            return src_kind(c, get(p, e, 4))
+        }
+        var a: u64 = src_kind(c, get(p, e, 4))
+        var b: u64 = src_kind(c, get(p, e, 5))
+        if (float_bits(p, a) != 0 || vec_bits(p, a) != 0) {
+            return a
+        }
+        if (float_bits(p, b) != 0 || vec_bits(p, b) != 0) {
+            return b
+        }
+        if (kind_width(p, a) >= kind_width(p, b)) {
+            return a
+        }
+        return b
+    }
+    return word_ref(p, "u64")                  // un appel, le reste : u64
+}
+
+fn kind_width(p: ptr<P>, k: u64) -> u64 {
+    if (int_bits(p, k) != 0) {
+        return int_bits(p, k)
+    }
+    if (ptr_elem(p, k) != NONE) {
+        return 64
+    }
+    unsupported("un argument variadique d'un type ni entier ni pointeur")
+    return 0
+}
+
 // un argument après le ... d'un extern : une constante (i64), une variable entière ou f64 (1) ;
 // f32 : une erreur pour exprs (un flottant variadique est un double) ; le reste : pas encore
 fn variadic_float(c: ptr<C>, a: u64) -> u64 {
@@ -27279,7 +27405,15 @@ fn variadic_float(c: ptr<C>, a: u64) -> u64 {
         return 1                               // f64(x) : un double
     }
     if (get(p, a, 0) != N_NAME || vindex(c, get(p, a, 2)) == NONE) {
-        unsupported("un argument variadique qui n'est ni une constante ni une variable")
+        var sk: u64 = src_kind(c, a)           // une expression : son type à elle (_variadic_params)
+        if (vec_bits(p, sk) != 0 || float_bits(p, sk) == 32) {
+            unsupported("un argument variadique f32 ou vecteur (une erreur pour exprs)")
+        }
+        if (float_bits(p, sk) == 64) {
+            return 1
+        }
+        kind_width(p, sk)
+        return 0
     }
     var v: u64 = vindex(c, get(p, a, 2))
     if (c[0].vflt[v] == 32) {
@@ -27359,7 +27493,7 @@ fn arg_typed(c: ptr<C>, fname: u64, k: u64, a: u64, d: u64) {
         } else if (get(p, a, 0) == N_CONVERT) {
             kind = get(p, a, 2)
         } else {
-            kind = c[0].vkind[vindex(c, get(p, a, 2))]
+            kind = src_kind(c, a)
         }
     }
     if (is_via(c[0].m, ag) && k == c[0].m[0].nparams[ag]) {
@@ -32750,6 +32884,9 @@ fn x_jump(c: ptr<C>, st: u64, mn: slice<u8>) -> u64 {
         unsupported("un saut écrit sans nom de label (une erreur pour sema)")
     }
     var name: u64 = get(p, o, 2)
+    if (word_is(mn, "call") && c[0].raw == 0) {
+        unsupported("un call écrit dans une fonction typée (clobbered, cold_calls)")
+    }
     if (word_is(mn, "call")) {
         var g: u64 = NONE
         for (var j: u64 = 0; j < c[0].m[0].ne; j += 1) {
@@ -33569,6 +33706,10 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         }
     }
     c[0].ovbits = 0
+    c[0].nrf = 0
+    if (no_ranges(p, c[0].f, body)) {
+        c[0].nrf = 1
+    }
     visit(c, body)
     c[0].ovbits = 0
     var cl: slice<u64> = vec_slice(u64, &c[0].calls)
@@ -33614,11 +33755,12 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (cl.len / 2 + ccl.len / 3 + dcl.len / 2 > c[0].tails) {   // strict : un appel qui n'est pas un return tail
         c[0].calling = 1
     }
+    c[0].onlycold = 0                          // only_cold : calling = strict and only_cold is None
+    if (c[0].nrf == 1 && c[0].calling == 1 && cl.len == 0 && dcl.len == 0 && ccl.len > 0 && m[0].a64 == 0) {
+        c[0].onlycold = 1
+    }
     if (plain > c[0].tails) {
         c[0].aligned = 1
-    }
-    if (c[0].floats == 1 && no_ranges(p, c[0].f, body)) {
-        unsupported("des flottants avec un goto ou un saut écrit")
     }
     var nc: u64 = 0                            // ceux qu'aucun appel n'écrit d'abord (allocate : caller)
     for (var pass: u64 = 0; pass < 2; pass += 1) {
