@@ -34889,6 +34889,11 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
 
 global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
 global FE_FN: u64 = 0xFFFFFFFFFFFFFFFF          // la fonction dépliée (rd_one, sl_function) : fe_shortest_ok
+global GM_ASYNC: u64 = 0                       // asyncs.lower : la machine d'un async fn (sinon d'un générateur)
+global GM_RET: u64 = 0                         // son type rendu ; NONE : aucun
+global VIAS: u64 = 0                           // fnptrs : la liste des appels indirects (mx.vias)
+global AW_N: u64 = 0                           // asyncs._awaits : les frames attendues, champs await1.. de la sienne
+global AW_K: [u64; 64]
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
 global SV_WHY: u64 = 0                         // structvars : le cas refusé (le message)
@@ -36206,7 +36211,7 @@ fn gm_marks(p: ptr<P>, gm: ptr<GM>, e: u64, chain: u64, what: u64) -> u64 {
 
 // gen.frame[0].v
 fn gm_at(p: ptr<P>, v: u64) -> u64 {
-    var n: u64 = node(p, N_INDEX, 0, word_ref(p, "gen.frame"), v, imm_node(p, 0, 0), 0, 0)
+    var n: u64 = node(p, N_INDEX, 0, gm_frame_word(p), v, imm_node(p, 0, 0), 0, 0)
     set(p, n, 7, NIL)
     return n
 }
@@ -36237,10 +36242,40 @@ fn gm_loads(p: ptr<P>, gm: ptr<GM>, order: ptr<u64>, no: u64, bits: u64, line: u
     return out
 }
 
-// done : l'état au-delà de la table, Option.None rendu
-fn gm_done(p: ptr<P>, gm: ptr<GM>, line: u64) -> u64 {
+// le paramètre de la machine : gen.frame, async.frame
+fn gm_frame_word(p: ptr<P>) -> u64 {
+    if (GM_ASYNC == 1) {
+        return word_ref(p, "async.frame")
+    }
+    return word_ref(p, "gen.frame")
+}
+
+// Kind.past (et Kind.suspend d'un async fn) : Option.None ; 0 pour un async fn sans valeur
+fn gm_past(p: ptr<P>, line: u64) -> u64 {
+    if (GM_ASYNC == 1 && GM_RET == NONE) {
+        return imm_node(p, 0, 0)
+    }
+    return gm_name(p, word_ref(p, "Option.None"), line)
+}
+
+// Kind.finish : Option.None (générateur) ; Option.Some(v), Option.None, 1 (async fn)
+fn gm_finish(p: ptr<P>, value: u64, line: u64) -> u64 {
+    if (GM_ASYNC == 1 && GM_RET == NONE) {
+        return imm_node(p, 1, 0)
+    }
+    if (GM_ASYNC == 1 && value != NIL && value != NONE) {
+        set(p, value, 7, NIL)
+        var some: u64 = node(p, N_FNCALL, line, word_ref(p, "Option.Some"), 0, value, 0, 0)
+        set(p, some, 7, NIL)
+        return some
+    }
+    return gm_name(p, word_ref(p, "Option.None"), line)
+}
+
+// done : l'état au-delà de la table, Kind.finish rendu
+fn gm_done(p: ptr<P>, gm: ptr<GM>, line: u64, value: u64) -> u64 {
     var st: u64 = gm_assign(p, gm_at(p, word_ref(p, "state")), imm_node(p, gm[0].ny + 1, 0), line)
-    var r: u64 = node(p, N_RETURN, line, 0, 0, gm_name(p, word_ref(p, "Option.None"), line), 0, 0)
+    var r: u64 = node(p, N_RETURN, line, 0, 0, gm_finish(p, value, line), 0, 0)
     set(p, r, 7, NIL)
     return append(p, st, r)
 }
@@ -36276,7 +36311,10 @@ fn gm_lower(p: ptr<P>, gm: ptr<GM>, x: u64, order: ptr<u64>, no: u64, written: u
             out = append(p, out, gm_assign(p, gm_at(p, word_ref(p, "state")), imm_node(p, k, 0), line))
             var value: u64 = get(p, st, 4)
             set(p, value, 7, NIL)
-            var some: u64 = node(p, N_FNCALL, line, word_ref(p, "Option.Some"), 0, value, 0, 0)
+            var some: u64 = gm_past(p, line)  // async fn : en attente
+            if (GM_ASYNC == 0) {
+                some = node(p, N_FNCALL, line, word_ref(p, "Option.Some"), 0, value, 0, 0)
+            }
             set(p, some, 7, NIL)
             var r: u64 = node(p, N_RETURN, line, 0, 0, some, 0, 0)
             set(p, r, 7, NIL)
@@ -36290,7 +36328,7 @@ fn gm_lower(p: ptr<P>, gm: ptr<GM>, x: u64, order: ptr<u64>, no: u64, written: u
             out = append(p, out, lab)
             out = append(p, out, gm_loads(p, gm, order, no, keep, line))
         } else if (kd == N_RETURN) {
-            out = append(p, out, gm_done(p, gm, line))
+            out = append(p, out, gm_done(p, gm, line, get(p, st, 4)))
         } else {
             var init: u64 = get(p, st, 2)
             if (kd == N_FOR && init != NIL && init != NONE && get(p, init, 0) == N_VARDECL && get(p, init, 4) != NIL) {
@@ -36318,7 +36356,7 @@ fn gm_lower(p: ptr<P>, gm: ptr<GM>, x: u64, order: ptr<u64>, no: u64, written: u
 }
 
 // generators._machine : X__next et X.frame d'un générateur ; ent[0] : ce que le début lit
-fn gm_build(p: ptr<P>, l: ptr<L>, g: u64, ent: ptr<u64>) {
+fn gm_build(p: ptr<P>, l: ptr<L>, mt: ptr<MT>, g: u64, ent: ptr<u64>) {
     var x: u64 = get(p, g, 2)
     var gm: GM
     gm.nv = 0
@@ -36337,6 +36375,18 @@ fn gm_build(p: ptr<P>, l: ptr<L>, g: u64, ent: ptr<u64>) {
         pr = get(p, pr, 7)
     }
     gm.np = gm.nv
+    if (GM_ASYNC == 1) {                       // asyncs._awaits : chaque await écrit avec un yield
+        AW_N = 0
+        var kca: KC
+        kca.n = 0
+        var pra: u64 = get(p, g, 4)
+        while (pra != NIL) {
+            kc_add(&kca, get(p, pra, 2), get(p, pra, 3))
+            pra = get(p, pra, 7)
+        }
+        kc_collect(p, &kca, get(p, g, 5), 1)
+        set(p, g, 5, as_awaits(p, mt, &kca, get(p, g, 5)))
+    }
     var body: u64 = gf_copy(p, get(p, g, 5), 1)
     if (gf_count(p, body, 1, N_GENFOR) != 0) {
         unsupported("generators : un for (x in g(...)) dans un générateur repris par next (pas encore)")
@@ -36422,7 +36472,7 @@ fn gm_build(p: ptr<P>, l: ptr<L>, g: u64, ent: ptr<u64>) {
     var gt: u64 = node(p, N_GOTO, line, 0, 0, gm_at(p, word_ref(p, "state")), tbl, 0)
     set(p, gt, 7, NIL)
     head = append(p, head, gt)
-    var past: u64 = node(p, N_RETURN, line, 0, 0, gm_name(p, word_ref(p, "Option.None"), line), 0, 0)
+    var past: u64 = node(p, N_RETURN, line, 0, 0, gm_past(p, line), 0, 0)
     set(p, past, 7, NIL)
     head = append(p, head, past)
     var ld: u64 = node(p, N_LABEL, line, debut, 0, 0, 0, 0)
@@ -36430,7 +36480,7 @@ fn gm_build(p: ptr<P>, l: ptr<L>, g: u64, ent: ptr<u64>) {
     head = append(p, head, ld)
     head = append(p, head, gm_loads(p, &gm, &order[0], no, entm, line))
     var fbody: u64 = append(p, head, lowered)
-    fbody = append(p, fbody, gm_done(p, &gm, end))
+    fbody = append(p, fbody, gm_done(p, &gm, end, NIL))
     var m3: u64 = mark(p)
     put_ref(p, x)
     put_str(p, ".frame")
@@ -36440,16 +36490,23 @@ fn gm_build(p: ptr<P>, l: ptr<L>, g: u64, ent: ptr<u64>) {
     put_ref(p, frame)
     put_byte(p, '>')
     var pk: u64 = since(p, m4)
-    var param: u64 = node(p, N_PARAM, line, word_ref(p, "gen.frame"), pk, 0, 1, NIL)
+    var param: u64 = node(p, N_PARAM, line, gm_frame_word(p), pk, 0, 1, NIL)
     set(p, param, 7, NIL)
-    var m5: u64 = mark(p)
-    put_str(p, "Option<")
-    put_ref(p, get(p, g, 3))
-    put_byte(p, '>')
-    var ret: u64 = since(p, m5)
+    var ret: u64 = word_ref(p, "bool")        // un async fn sans valeur : poll(&t) -> bool
+    if (GM_ASYNC == 0 || GM_RET != NONE) {
+        var m5: u64 = mark(p)
+        put_str(p, "Option<")
+        put_ref(p, get(p, g, 3))
+        put_byte(p, '>')
+        ret = since(p, m5)
+    }
     var m6: u64 = mark(p)
     put_ref(p, x)
-    put_str(p, "__next")
+    if (GM_ASYNC == 1) {
+        put_str(p, "__poll")
+    } else {
+        put_str(p, "__next")
+    }
     var fname: u64 = since(p, m6)
     var fa: u64 = get(p, g, 6)
     var nattrs: u64 = fa
@@ -36482,6 +36539,17 @@ fn gm_build(p: ptr<P>, l: ptr<L>, g: u64, ent: ptr<u64>) {
     var fs: u64 = node(p, N_PARAM, 0, word_ref(p, "state"), word_ref(p, "u8"), 0, 0, NIL)
     set(p, fs, 7, NIL)
     fields = append(p, fields, fs)
+    if (GM_ASYNC == 1) {                       // les frames attendues, dans la sienne
+        for (var ia: u64 = 0; ia < AW_N; ia += 1) {
+            var m7: u64 = mark(p)
+            put_str(p, "await")
+            put_number(p, ia + 1)
+            var fwn: u64 = since(p, m7)
+            var fw: u64 = node(p, N_PARAM, 0, fwn, AW_K[ia], 0, 0, NIL)
+            set(p, fw, 7, NIL)
+            fields = append(p, fields, fw)
+        }
+    }
     var sn: u64 = node(p, N_STRUCT, line, frame, 0, fields, 0, 0)
     set(p, sn, 7, NIL)
     var olds: u64 = l[0].sts.len
@@ -36671,7 +36739,11 @@ fn gm_calls(p: ptr<P>, mt: ptr<MT>, kc: ptr<KC>, e: u64, chain: u64) {
         }
         if (kd == N_FNCALL) {
             var nt: slice<u8> = text_of(p, get(p, k, 2))
-            if (word_is(nt, "next")) {
+            var verb: slice<u8> = "next"
+            if (GM_ASYNC == 1) {
+                verb = "poll"
+            }
+            if (word_is(nt, verb)) {
                 var a: u64 = get(p, k, 4)
                 if (a == NIL || get(p, a, 7) != NIL) {
                     unsupported("generators : next prend l'adresse d'une frame, next(&g) (une erreur pour Python)")
@@ -36682,7 +36754,11 @@ fn gm_calls(p: ptr<P>, mt: ptr<MT>, kc: ptr<KC>, e: u64, chain: u64) {
                 }
                 var m1: u64 = mark(p)
                 put_ref(p, mt[0].x[m])
-                put_str(p, "__next")
+                if (GM_ASYNC == 1) {
+                    put_str(p, "__poll")
+                } else {
+                    put_str(p, "__next")
+                }
                 set(p, k, 2, since(p, m1))
             }
         }
@@ -36856,7 +36932,7 @@ fn gm_all(p: ptr<P>, l: ptr<L>) {
             unsupported("generators : next(&g) d'un générateur générique (pas encore)")
         }
         var en: u64 = NIL
-        gm_build(p, l, g, &en)
+        gm_build(p, l, &mt, g, &en)
         mt.ent[i] = en
     }
     for (var j4: u64 = 0; j4 < l[0].fns.len; j4 += 1) {
@@ -36879,14 +36955,568 @@ fn gm_all(p: ptr<P>, l: ptr<L>) {
     }
 }
 
+fn as_is(p: ptr<P>, f: u64) -> bool {
+    var fa: u64 = get(p, f, 6)
+    if (fa == NIL || fa == NONE) {
+        return 0
+    }
+    return (get(p, fa, 5) & F_ASYNC) != 0
+}
+
+fn as_none(r: u64) -> bool {
+    return r == NONE || r == NIL
+}
+
+// la frame d'un async fn ajoutée à la liste des fonctions, dans le module de g
+fn as_push(p: ptr<P>, l: ptr<L>, g: u64, nf: u64) {
+    var gmod: u64 = NONE
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        if (vget(&l[0].fns, j) == g) {
+            gmod = vget(&l[0].fmod, j)
+        }
+    }
+    var oldf: u64 = l[0].fns.len
+    vec_push_or_exit(u64, &l[0].fns, &p[0].heap, nf)
+    vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, gmod)
+    for (var i: u64 = 0; i < l[0].nm; i += 1) {
+        if (l[0].f1[i] == oldf) {
+            l[0].f1[i] = l[0].fns.len
+        }
+    }
+}
+
+// asyncs._order : visit(x)
+fn as_visit(p: ptr<P>, mt: ptr<MT>, i: u64, st: ptr<u64>, ord: ptr<u64>, no: ptr<u64>) {
+    if (st[i] == 2) {
+        return
+    }
+    if (st[i] == 1) {
+        unsupported("asyncs : un async fn s'attend lui-même (une erreur pour Python)")
+    }
+    st[i] = 1
+    as_deps(p, mt, get(p, mt[0].gen[i], 5), 1, st, ord, no)
+    st[i] = 2
+    ord[no[0]] = i
+    no[0] += 1
+}
+
+// les async fn attendus dans ce corps, visités dans l'ordre du texte
+fn as_deps(p: ptr<P>, mt: ptr<MT>, e: u64, chain: u64, st: ptr<u64>, ord: ptr<u64>, no: ptr<u64>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_AWAIT) {
+            var c: u64 = get(p, k, 4)
+            if (!as_none(c)) {
+                var j: u64 = gm_machine(p, mt, get(p, c, 2))
+                if (j != NONE) {
+                    as_visit(p, mt, j, st, ord, no)
+                }
+            }
+        }
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                as_deps(p, mt, get(p, k, fd), 0, st, ord, no)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                as_deps(p, mt, get(p, k, fd), 1, st, ord, no)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// kind est exactement x.frame
+fn as_frame_is(p: ptr<P>, kind: u64, x: u64) -> bool {
+    if (as_none(kind)) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    var xt: slice<u8> = text_of(p, x)
+    if (kt.len != xt.len + 6) {
+        return 0
+    }
+    for (var i: u64 = 0; i < xt.len; i += 1) {
+        if (kt[i] != xt[i]) {
+            return 0
+        }
+    }
+    var e: u64 = xt.len
+    return kt[e] == '.' && kt[e + 1] == 'f' && kt[e + 2] == 'r' && kt[e + 3] == 'a' && kt[e + 4] == 'm' && kt[e + 5] == 'e'
+}
+
+// asyncs._no_plain_call : X(...) d'un async fn, seulement pour créer sa frame ou après await
+fn as_plain(p: ptr<P>, mt: ptr<MT>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var skip: u64 = NONE                   // l'appel permis : ses arguments seulement
+        if (kd == N_VARDECL) {
+            var init: u64 = get(p, k, 4)
+            if (!as_none(init) && get(p, init, 0) == N_FNCALL && as_frame_is(p, get(p, k, 3), get(p, init, 2))) {
+                skip = init
+            }
+        } else if (kd == N_ASSIGN) {
+            var tg: u64 = get(p, k, 4)
+            var vl: u64 = get(p, k, 5)
+            if (!as_none(tg) && !as_none(vl) && get(p, tg, 0) == N_NAME && get(p, vl, 0) == N_FNCALL) {
+                skip = vl
+            }
+        } else if (kd == N_AWAIT) {
+            if (!as_none(get(p, k, 4))) {
+                skip = get(p, k, 4)
+            }
+        } else if (kd == N_FNCALL && gm_machine(p, mt, get(p, k, 2)) != NONE) {
+            unsupported("asyncs : un async fn appelé hors de var t: X.frame = X(...) et de await (une erreur pour Python)")
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            var sub: u64 = get(p, k, fd)
+            if (skip != NONE && sub == skip) {
+                as_plain(p, mt, get(p, skip, 4), 1)
+            } else if (((rr >> fd) & 1) != 0) {
+                as_plain(p, mt, sub, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                as_plain(p, mt, sub, 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn as_pending(p: ptr<P>, line: u64) -> u64 {
+    var y: u64 = node(p, N_YIELD, line, 0, 0, imm_node(p, 0, 0), 0, 0)
+    set(p, y, 7, NIL)
+    return y
+}
+
+// G__poll(&async.frame[0].awaitK)
+fn as_poll(p: ptr<P>, pf: u64, fld: u64) -> u64 {
+    var ix: u64 = gm_at(p, fld)
+    var rf: u64 = node(p, N_REF, 0, 0, 0, ix, 0, 0)
+    set(p, rf, 7, NIL)
+    var c: u64 = node(p, N_FNCALL, 0, pf, 0, rf, 0, 0)
+    set(p, c, 7, NIL)
+    return c
+}
+
+// asyncs._awaits.lower : await until(c), [y =] await g(x)
+fn as_await(p: ptr<P>, mt: ptr<MT>, kc: ptr<KC>, st: u64) -> u64 {
+    var line: u64 = get(p, st, 1)
+    var cond: u64 = get(p, st, 5)
+    if (!as_none(cond)) {                      // while (!(c)) { yield }
+        set(p, cond, 7, NIL)
+        var nt: u64 = node(p, N_NOT, 0, 0, 0, cond, 0, 0)
+        set(p, nt, 7, NIL)
+        var w: u64 = node(p, N_WHILE, line, 0, 0, nt, as_pending(p, line), 0)
+        set(p, w, 7, NIL)
+        return w
+    }
+    var call: u64 = get(p, st, 4)
+    var m: u64 = gm_machine(p, mt, get(p, call, 2))
+    if (m == NONE) {
+        unsupported("asyncs : await d'autre chose qu'un async fn (une erreur pour Python)")
+    }
+    var g: u64 = mt[0].gen[m]
+    var np: u64 = 0
+    var pr: u64 = get(p, g, 4)
+    while (pr != NIL) {
+        np += 1
+        pr = get(p, pr, 7)
+    }
+    var na: u64 = 0
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        na += 1
+        a = get(p, a, 7)
+    }
+    if (na != np) {
+        unsupported("asyncs : await avec un nombre d'arguments faux (une erreur pour Python)")
+    }
+    var ret: u64 = get(p, g, 3)
+    var into: u64 = get(p, st, 2)
+    if (!as_none(into)) {
+        if (as_none(ret)) {
+            unsupported("asyncs : y = await g(x), g ne rend rien (une erreur pour Python)")
+        }
+        var ik: u64 = kc_kind(p, kc, into)
+        if (ik == NONE || !same_text(p, ik, ret)) {
+            unsupported("asyncs : y = await g(x), y n'est pas du type que rend g (une erreur pour Python)")
+        }
+    }
+    if (AW_N == 64) {
+        unsupported("asyncs : plus de 64 await d'un async fn dans un async fn")
+    }
+    var k: u64 = AW_N + 1
+    var m0: u64 = mark(p)
+    put_str(p, "await")
+    put_number(p, k)
+    var fld: u64 = since(p, m0)
+    var m1: u64 = mark(p)
+    put_ref(p, get(p, g, 2))
+    put_str(p, ".frame")
+    AW_K[AW_N] = since(p, m1)
+    AW_N += 1
+    var m2: u64 = mark(p)
+    put_ref(p, fld)
+    put_str(p, ".state")
+    var stf: u64 = since(p, m2)
+    var out: u64 = gm_assign(p, gm_at(p, stf), imm_node(p, 0, 0), line)
+    var en: u64 = mt[0].ent[m]
+    while (en != NIL) {
+        var pn: u64 = get(p, en, 2)
+        var arg: u64 = NONE
+        pr = get(p, g, 4)
+        a = get(p, call, 4)
+        while (pr != NIL) {
+            if (same_text(p, get(p, pr, 2), pn)) {
+                arg = a
+            }
+            pr = get(p, pr, 7)
+            a = get(p, a, 7)
+        }
+        if (arg == NONE) {
+            unsupported("asyncs : le début lit une variable qui n'est pas un paramètre (pas encore)")
+        }
+        var m3: u64 = mark(p)
+        put_ref(p, fld)
+        put_byte(p, '.')
+        put_ref(p, pn)
+        var fp: u64 = since(p, m3)
+        out = append(p, out, gm_assign(p, gm_at(p, fp), gf_copy(p, arg, 0), line))
+        en = get(p, en, 7)
+    }
+    var m4: u64 = mark(p)
+    put_str(p, "await__")
+    put_number(p, k)
+    var rn: u64 = since(p, m4)
+    var m5: u64 = mark(p)
+    put_ref(p, get(p, g, 2))
+    put_str(p, "__poll")
+    var pf: u64 = since(p, m5)
+    var kind: u64 = NONE
+    var waiting: u64 = NONE
+    var eqw: u64 = word_ref(p, "==")
+    if (as_none(ret)) {
+        kind = word_ref(p, "bool")
+        waiting = node(p, N_COND, line, eqw, 0, gm_name(p, rn, 0), imm_node(p, 0, 0), 0)
+    } else {
+        var nonew: u64 = word_ref(p, "Option.None")
+        var m6: u64 = mark(p)
+        put_str(p, "Option<")
+        put_ref(p, ret)
+        put_byte(p, '>')
+        kind = since(p, m6)
+        var m7: u64 = mark(p)
+        put_ref(p, rn)
+        put_str(p, ".tag")
+        var tagn: u64 = since(p, m7)
+        waiting = node(p, N_COND, line, eqw, 0, gm_name(p, tagn, 0), gm_name(p, nonew, 0), 0)
+    }
+    set(p, waiting, 7, NIL)
+    var decl: u64 = node(p, N_VARDECL, line, rn, kind, as_poll(p, pf, fld), 0, 0)
+    set(p, decl, 7, NIL)
+    out = append(p, out, decl)
+    var again: u64 = gm_assign(p, gm_name(p, rn, line), as_poll(p, pf, fld), line)
+    var w2: u64 = node(p, N_WHILE, line, 0, 0, waiting, append(p, as_pending(p, line), again), 0)
+    set(p, w2, 7, NIL)
+    out = append(p, out, w2)
+    if (!as_none(into)) {
+        var m8: u64 = mark(p)
+        put_ref(p, rn)
+        put_str(p, ".Some")
+        var sn: u64 = since(p, m8)
+        out = append(p, out, gm_assign(p, gm_name(p, into, line), gm_name(p, sn, line), line))
+    }
+    return out
+}
+
+// asyncs._awaits.block
+fn as_awaits(p: ptr<P>, mt: ptr<MT>, kc: ptr<KC>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL && st != NONE) {
+        var nx: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        var kd: u64 = get(p, st, 0)
+        if (kd == N_AWAIT) {
+            out = append(p, out, as_await(p, mt, kc, st))
+        } else {
+            if (kd == N_MATCH) {
+                var arm: u64 = get(p, st, 5)
+                while (arm != NIL && arm != NONE) {
+                    set(p, arm, 5, as_awaits(p, mt, kc, get(p, arm, 5)))
+                    arm = get(p, arm, 7)
+                }
+            } else {
+                var blk: u64 = gf_blocks(kd)
+                for (var fd: u64 = 2; fd < 7; fd += 1) {
+                    if (((blk >> fd) & 1) != 0) {
+                        set(p, st, fd, as_awaits(p, mt, kc, get(p, st, fd)))
+                    }
+                }
+            }
+            out = append(p, out, st)
+        }
+        st = nx
+    }
+    return out
+}
+
+// asyncs._task_calls : task_add(&ts, &t), t la frame de X -> task_add(&ts, &X__task, u64(&t))
+fn as_tasks(p: ptr<P>, mt: ptr<MT>, kc: ptr<KC>, e: u64, chain: u64, tk: ptr<u64>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                as_tasks(p, mt, kc, get(p, k, fd), 0, tk)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                as_tasks(p, mt, kc, get(p, k, fd), 1, tk)
+            }
+        }
+        var istask: u64 = 0
+        if (kd == N_FNCALL) {
+            var ktx: slice<u8> = text_of(p, get(p, k, 2))
+            if (word_is(ktx, "task_add")) {
+                istask = 1
+            }
+        }
+        if (istask == 1) {
+            var a1: u64 = get(p, k, 4)
+            var a2: u64 = NONE
+            if (!as_none(a1)) {
+                a2 = get(p, a1, 7)
+            }
+            if (!as_none(a2) && get(p, a2, 7) == NIL && get(p, a2, 0) == N_REF && get(p, get(p, a2, 4), 0) == N_NAME) {
+                var m: u64 = gm_machine(p, mt, gm_frame_of(p, kc_kind(p, kc, get(p, get(p, a2, 4), 2))))
+                if (m != NONE) {
+                    if (!as_none(get(p, mt[0].gen[m], 3))) {
+                        unsupported("asyncs : une tâche de std.task qui rend une valeur (une erreur pour Python)")
+                    }
+                    tk[m] = 1
+                    var u64w: u64 = word_ref(p, "u64")
+                    var m1: u64 = mark(p)
+                    put_ref(p, mt[0].x[m])
+                    put_str(p, "__task")
+                    var tn: u64 = gm_name(p, since(p, m1), 0)
+                    var rf: u64 = node(p, N_REF, 0, 0, 0, tn, 0, 0)
+                    var cv: u64 = node(p, N_CONVERT, 0, u64w, 0, a2, 0, 0)
+                    set(p, a2, 7, NIL)
+                    set(p, cv, 7, NIL)
+                    set(p, rf, 7, cv)
+                    set(p, a1, 7, rf)
+                }
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// asyncs._task : fn X__task(frame: u64) -> bool { return X__poll(ptr<X.frame>(frame)) }
+fn as_task(p: ptr<P>, l: ptr<L>, g: u64) {
+    var line: u64 = get(p, g, 1)
+    var x: u64 = get(p, g, 2)
+    var framew: u64 = word_ref(p, "frame")
+    var param: u64 = node(p, N_PARAM, line, framew, word_ref(p, "u64"), 0, 0, NIL)
+    set(p, param, 7, NIL)
+    var m1: u64 = mark(p)
+    put_str(p, "ptr<")
+    put_ref(p, x)
+    put_str(p, ".frame>")
+    var pk: u64 = since(p, m1)
+    var cv: u64 = node(p, N_CONVERT, 0, pk, 0, gm_name(p, framew, 0), 0, 0)
+    set(p, cv, 7, NIL)
+    var m2: u64 = mark(p)
+    put_ref(p, x)
+    put_str(p, "__poll")
+    var pf: u64 = since(p, m2)
+    var call: u64 = node(p, N_FNCALL, 0, pf, 0, cv, 0, 0)
+    set(p, call, 7, NIL)
+    var r: u64 = node(p, N_RETURN, line, 0, 0, call, 0, 0)
+    set(p, r, 7, NIL)
+    var m3: u64 = mark(p)
+    put_ref(p, x)
+    put_str(p, "__task")
+    var fname: u64 = since(p, m3)
+    var fa: u64 = get(p, g, 6)
+    var nattrs: u64 = fa
+    if (fa != NIL && fa != NONE) {
+        nattrs = node(p, N_FATTR, get(p, fa, 1), get(p, fa, 2), get(p, fa, 3), get(p, fa, 4), get(p, fa, 5) & ((F_GEN | F_INLINE | F_ASYNC) ^ 0xFFFFFFFFFFFFFFFF), get(p, fa, 6))
+        set(p, nattrs, 7, NIL)
+    }
+    var nf: u64 = node(p, N_FUNCTION, line, fname, word_ref(p, "bool"), param, r, nattrs)
+    set(p, nf, 7, NIL)
+    as_push(p, l, g, nf)
+}
+
+// asyncs.lower : chaque async fn remplacé par X__poll (sa machine) et X.frame ; les appelants,
+// les tâches de std.task
+fn as_all(p: ptr<P>, l: ptr<L>) {
+    var mt: MT
+    mt.n = 0
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var inside: bool = as_is(p, f)
+        if (inside && gm_machine(p, &mt, get(p, f, 2)) != NONE) {
+            continue                           // la même fonction deux fois dans l.fns
+        }
+        if (inside) {
+            if (generic_fn(p, f)) {
+                unsupported("asyncs : un async fn générique (pas encore)")
+            }
+            if (mt.n == 16) {
+                unsupported("asyncs : plus de 16 async fn")
+            }
+            mt.x[mt.n] = get(p, f, 2)
+            mt.gen[mt.n] = f
+            mt.n += 1
+            if (gf_count(p, get(p, f, 5), 1, N_YIELD) != 0) {
+                unsupported("asyncs : yield dans un async fn (une erreur pour Python)")
+            }
+        } else if (gf_count(p, get(p, f, 5), 1, N_AWAIT) != 0) {
+            unsupported("asyncs : await hors d'un async fn (une erreur pour Python)")
+        }
+    }
+    for (var jt: u64 = 0; jt < l[0].tst.len; jt += 1) {
+        if (gf_count(p, get(p, vget(&l[0].tst, jt), 5), 1, N_AWAIT) != 0) {
+            unsupported("asyncs : await dans un test (une erreur pour Python)")
+        }
+    }
+    if (mt.n == 0) {
+        return
+    }
+    for (var i0: u64 = 0; i0 < mt.n; i0 += 1) {
+        var rk: u64 = get(p, mt.gen[i0], 3)
+        if (!as_none(rk)) {
+            var rt: slice<u8> = text_of(p, rk)
+            if ((rt.len > 0 && rt[0] == '[') || sl_elem(p, rk) != NONE || gf_struct_kind(p, l, rk)) {
+                unsupported("asyncs : un async fn qui rend un tableau, une tranche ou une struct (une erreur pour Python)")
+            }
+        }
+    }
+    for (var j1: u64 = 0; j1 < l[0].fns.len; j1 += 1) {
+        as_plain(p, &mt, get(p, vget(&l[0].fns, j1), 5), 1)
+    }
+    for (var jt1: u64 = 0; jt1 < l[0].tst.len; jt1 += 1) {
+        as_plain(p, &mt, get(p, vget(&l[0].tst, jt1), 5), 1)
+    }
+    for (var a: u64 = 0; a < mt.n; a += 1) {     // sorted(asyncs) : par nom
+        for (var b: u64 = a + 1; b < mt.n; b += 1) {
+            if (gm_less_text(p, mt.x[b], mt.x[a])) {
+                var tx: u64 = mt.x[a]
+                mt.x[a] = mt.x[b]
+                mt.x[b] = tx
+                var tg: u64 = mt.gen[a]
+                mt.gen[a] = mt.gen[b]
+                mt.gen[b] = tg
+            }
+        }
+    }
+    var st: [u64; 16]
+    var ord: [u64; 16]
+    var tk: [u64; 16]
+    for (var i1: u64 = 0; i1 < 16; i1 += 1) {
+        st[i1] = 0
+        tk[i1] = 0
+        mt.ent[i1] = NIL
+    }
+    var no: u64 = 0
+    for (var i2: u64 = 0; i2 < mt.n; i2 += 1) {
+        as_visit(p, &mt, i2, &st[0], &ord[0], &no)
+    }
+    GM_ASYNC = 1
+    for (var o: u64 = 0; o < no; o += 1) {
+        var g: u64 = mt.gen[ord[o]]
+        GM_RET = get(p, g, 3)
+        if (GM_RET == NIL) {
+            GM_RET = NONE
+        }
+        var en: u64 = NIL
+        gm_build(p, l, &mt, g, &en)
+        mt.ent[ord[o]] = en
+    }
+    var nf0: u64 = l[0].fns.len
+    for (var j4: u64 = 0; j4 < nf0; j4 += 1) {
+        var f4: u64 = vget(&l[0].fns, j4)
+        if (gf_is_gen(p, f4) || generic_fn(p, f4) || as_is(p, f4) || gm_is_machine(p, &mt, f4)) {
+            continue
+        }
+        var twice: u64 = 0                     // la même fonction deux fois dans l.fns : récrite une fois
+        for (var k4: u64 = 0; k4 < j4; k4 += 1) {
+            if (vget(&l[0].fns, k4) == f4) {
+                twice = 1
+            }
+        }
+        if (twice == 1) {
+            continue
+        }
+        if (same_text(p, get(p, f4, 2), word_ref(p, "poll"))) {
+            unsupported("asyncs : une fonction poll à soi avec des frames d'async fn (pas encore)")
+        }
+        var kc: KC
+        kc.n = 0
+        var pr4: u64 = get(p, f4, 4)
+        while (pr4 != NIL) {
+            kc_add(&kc, get(p, pr4, 2), get(p, pr4, 3))
+            pr4 = get(p, pr4, 7)
+        }
+        kc_collect(p, &kc, get(p, f4, 5), 1)
+        set(p, f4, 5, gm_cbody(p, &mt, &kc, get(p, f4, 5)))
+        as_tasks(p, &mt, &kc, get(p, f4, 5), 1, &tk[0])
+    }
+    for (var jt2: u64 = 0; jt2 < l[0].tst.len; jt2 += 1) {
+        var t2: u64 = vget(&l[0].tst, jt2)
+        var kct: KC
+        kct.n = 0
+        kc_collect(p, &kct, get(p, t2, 5), 1)
+        set(p, t2, 5, gm_cbody(p, &mt, &kct, get(p, t2, 5)))
+        as_tasks(p, &mt, &kct, get(p, t2, 5), 1, &tk[0])
+    }
+    GM_ASYNC = 0
+    for (var i3: u64 = 0; i3 < mt.n; i3 += 1) {
+        if (tk[i3] == 1) {
+            as_task(p, l, mt.gen[i3])
+        }
+    }
+    for (var i4: u64 = 0; i4 < mt.n; i4 += 1) {
+        set(p, mt.gen[i4], 5, NIL)            // oubliée : reached_only ne la garde pas
+    }
+}
+
 fn gm_is_machine(p: ptr<P>, mt: ptr<MT>, f: u64) -> bool {
     var t: slice<u8> = text_of(p, get(p, f, 2))
     if (t.len < 7) {
         return 0
     }
     var e: u64 = t.len - 6
-    if (!(t[e] == '_' && t[e + 1] == '_' && t[e + 2] == 'n' && t[e + 3] == 'e' && t[e + 4] == 'x' && t[e + 5] == 't')) {
-        return 0
+    var sfx: slice<u8> = "__next"
+    if (GM_ASYNC == 1) {
+        sfx = "__poll"
+    }
+    for (var i: u64 = 0; i < 6; i += 1) {
+        if (t[e + i] != sfx[i]) {
+            return 0
+        }
     }
     return gm_machine(p, mt, word_ref(p, t[0..e])) != NONE
 }
@@ -36900,9 +37530,15 @@ fn gm_note_frame(p: ptr<P>, l: ptr<L>, mt: ptr<MT>, kind: u64) {
     if (gm_machine(p, mt, x) != NONE) {
         return
     }
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {   // la frame d'un async fn : laissée à asyncs
+        var fa: u64 = vget(&l[0].fns, j)
+        if (as_is(p, fa) && same_text(p, get(p, fa, 2), x)) {
+            return
+        }
+    }
     var g: u64 = gf_named(p, l, x)
     if (g == NONE) {
-        unsupported("generators : X.frame d'une fonction qui n'est pas un gen fn (une erreur pour Python, ou un async fn)")
+        unsupported("generators : X.frame d'une fonction qui n'est pas un gen fn (une erreur pour Python)")
     }
     if (mt[0].n == 16) {
         unsupported("generators : plus de 16 générateurs repris par next")
@@ -42356,11 +42992,31 @@ fn il_declared(p: ptr<P>, rn: ptr<IR>, e: u64, chain: u64) {
 }
 
 // _renamed, en place sur une copie
+// fnptrs : le nom neuf d'un appel indirect renommé (inline) mène à la même fonction (call.via)
+fn il_via_alias(p: ptr<P>, old: u64, nw: u64) {
+    var k: u64 = VIAS
+    while (k != NIL) {
+        if (get(p, k, 2) == old) {
+            var a: u64 = node(p, N_PAIR, 0, nw, get(p, k, 3), get(p, k, 4), get(p, k, 5), 0)
+            set(p, k, 4, a)
+            return
+        }
+        k = get(p, k, 4)
+    }
+}
+
 fn il_rename(p: ptr<P>, rn: ptr<IR>, e: u64, chain: u64) {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_NAME || kd == N_VARDECL || kd == N_LABEL || kd == N_INDEX || kd == N_RANGE || kd == N_FNCALL) {
+        if (kd == N_FNCALL) {                  // h(x), h une variable fn(...) : l'appel indirect garde sa fonction
+            var old: u64 = get(p, k, 2)
+            var nw: u64 = il_renamed(p, rn, old)
+            set(p, k, 2, nw)
+            if (nw != old) {
+                il_via_alias(p, old, nw)
+            }
+        } else if (kd == N_NAME || kd == N_VARDECL || kd == N_LABEL || kd == N_INDEX || kd == N_RANGE) {
             set(p, k, 2, il_renamed(p, rn, get(p, k, 2)))
         } else if (kd == N_MTERM && get(p, k, 2) != NONE) {
             set(p, k, 2, il_renamed(p, rn, get(p, k, 2)))
@@ -55782,7 +56438,7 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
     vec_init(u64, &p[0].functions)
     vec_init(u64, fm)
     for (var j: u64 = 0; j < nf; j += 1) {
-        if (seen[j] == 1 && !gf_is_gen(p, vget(&l[0].fns, f0 + j))) {   // generators.fuse : oubliées
+        if (seen[j] == 1 && !gf_is_gen(p, vget(&l[0].fns, f0 + j)) && !as_is(p, vget(&l[0].fns, f0 + j))) {   // generators.fuse : oubliées
             vec_push_or_exit(u64, &p[0].functions, &p[0].heap, vget(&l[0].fns, f0 + j))
             vec_push_or_exit(u64, fm, &p[0].heap, vget(&l[0].fmod, f0 + j))
         }
@@ -55913,6 +56569,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
     fuse_all(&p, &ld, km)                      // generators.fuse : for (x in g(a)), le corps de g recopié
+    as_all(&p, &ld)                            // asyncs.lower : X__poll, sa machine, et sa frame
     parallel_all(&p, &ld)                      // parallel.rewrite : parallel for, avant threads
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     sstack_all(&p, &ld)                        // sstacks.rewrite : sstack { }, une marque et un defer
@@ -56109,6 +56766,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         vk = get(&p, vk, 4)
     }
     mx.vias = ld.vias
+    VIAS = ld.vias
     m[0].a64 = 0
     if (p.target != NONE) {
         var tt: slice<u8> = text_of(&p, p.target)
