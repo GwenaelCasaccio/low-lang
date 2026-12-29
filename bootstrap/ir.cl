@@ -7537,6 +7537,9 @@ fn gen_copy(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) -> u64 {
         if (kd == N_CFOR && extra_of(p, k) != NIL) {
             put_extra(p, n, extra_of(p, k))    // comptime for f in fields(T) : son T
         }
+        if (kd == N_CLOSURE) {                 // |x| [k] e : paramètres, corps, captures recopiés
+            rr = (1 << 12) | (1 << 5) | (1 << 14)
+        }
         if (rr == NONE) {
             l[0].gbad = 1
             rr = 0
@@ -7964,7 +7967,7 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
                 }
             }
         }
-        var rr: u64 = gen_roles(kd)
+        var rr: u64 = walk_roles(kd)           // une closure : son corps aussi (generics._substituted)
         if (rr == NONE) {
             rr = 0
         }
@@ -45655,6 +45658,8 @@ fn a_statement(c: ptr<C>, st: u64) {
         a_emit(c, "b", a_lab(c, user_label(c, get(p, get(p, st, 4), 2))))   // @inline : un return, vers la fin de la copie
     } else if (kd == N_INSTR && op_is(p, st, "ud2") && get(p, st, 4) == NIL) {
         a_emit(c, "brk", a_imm(c, 1))         // le piège d'une vérification (SIGTRAP)
+    } else if (kd == N_INSTR && op_is(p, st, "prfm")) {
+        a_prfm(c, st)
     } else if (kd == N_INSTR && c[0].mixed == 1) {
         a_raw_spilled(c, st)
     } else if (kd == N_MODE) {
@@ -45808,6 +45813,36 @@ fn a_isplat(c: ptr<C>, v: u64, e: u64) {
     } else {
         a_emit2(c, "dup", reg_op(p, c[0].vreg[v], lk), reg_op(p, a & 0xFFFF, 32))
     }
+}
+
+// prfm pldl1keep, [p] (pldl2keep, pldl1strm) : p une variable dans un registre (aarch64 : homes)
+fn a_prfm(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var o0: u64 = get(p, st, 4)
+    var ok: u64 = 0
+    var reg: u64 = NONE
+    if (o0 != NIL && get(p, o0, 0) == N_NAME && get(p, o0, 7) != NIL) {
+        var o1: u64 = get(p, o0, 7)
+        var kt: slice<u8> = text_of(p, get(p, o0, 2))
+        var known: u64 = 0
+        if (word_is(kt, "pldl1keep") || word_is(kt, "pldl2keep") || word_is(kt, "pldl1strm")) {
+            known = 1
+        }
+        if (known == 1 && get(p, o1, 7) == NIL && get(p, o1, 0) == N_MEM && get(p, o1, 2) == NONE) {
+            var t: u64 = get(p, o1, 4)
+            if (t != NIL && get(p, t, 7) == NIL && get(p, t, 2) != NONE && get(p, t, 3) == 1 && get(p, t, 4) == 0 && get(p, t, 5) == 0) {
+                var v: u64 = vindex(c, get(p, t, 2))
+                if (v != NONE && c[0].vglob[v] == NONE && c[0].vaddr[v] == 0 && c[0].vflt[v] == 0 && c[0].vreg[v] != NONE) {
+                    reg = c[0].vreg[v]
+                    ok = 1
+                }
+            }
+        }
+    }
+    if (ok == 0) {
+        unsupported("aarch64 : prfm pldl1keep, [p] (ou pldl2keep, pldl1strm), p une variable (une erreur pour aarch64)")
+    }
+    a_emit2(c, "prfm", a_lab(c, get(p, o0, 2)), a_mem(c, reg, 0, 0))
 }
 
 // aarch64.raw_spilled : rbit / clz / rev sur des variables entières ; celles du cadre chargées avant
@@ -52506,7 +52541,15 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     var gws: slice<u8> = text_of(&p, gw_text)
                     unsupported(gws)
                 }
-                unsupported("generics : une instance dont le corps a une instruction pas encore copiée, T.f(...)")
+                var gim: u64 = mark(&p)
+                put_str(&p, "generics : une instance dont le corps a une instruction pas encore copiée, T.f(...) (")
+                put_ref(&p, get(&p, rf[j], 2))
+                put_str(&p, ", ")
+                put_number(&p, why)
+                put_str(&p, ")")
+                var gi_text: u64 = since(&p, gim)
+                var gis: slice<u8> = text_of(&p, gi_text)
+                unsupported(gis)
             }
         }
     }
