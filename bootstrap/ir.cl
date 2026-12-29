@@ -25890,7 +25890,7 @@ fn f_type(c: ptr<C>, e: u64) -> u64 {
     if (kd == I_SLOT) {
         return c[0].vflt[get(p, e, 2)]
     }
-    if (kd == N_INDEX && is_view(p, e) && !is_gview(p, e) && arr_index(c, get(p, e, 2)) == NONE && !f_mentions(c, get(p, e, 4))) {
+    if (kd == N_INDEX && is_view(p, e) && arr_index(c, get(p, e, 2)) == NONE && !f_mentions(c, get(p, e, 4))) {
         var vt: slice<u8> = text_of(p, get(p, e, 3))   // f32@a[i * 4] (views.fold) : un f32 lu
         if (word_is(vt, "@f32")) {
             return 32
@@ -33199,7 +33199,7 @@ fn ga_block(p: ptr<P>, f: u64, head: u64) -> u64 {
             put_byte(p, '@')
             put_ref(p, elem)
             var field: u64 = since(p, fm)
-            ga_moved(p, next, get(p, k, 2), root, field, int_bits(p, elem) >> 3, 1)
+            ga_moved(p, next, get(p, k, 2), root, field, ga_size(p, elem), 1)
             if (prev == NIL) {
                 out = next
             } else {
@@ -33222,7 +33222,19 @@ fn ga_block(p: ptr<P>, f: u64, head: u64) -> u64 {
     return out
 }
 
-// views.globals_at : X = &G, G un tableau global d'entiers ; X déclarée une seule fois dans la
+// la taille d'un élément de nombres (views._scalar : entiers, f32, f64) ; 0 sinon
+fn ga_size(p: ptr<P>, elem: u64) -> u64 {
+    if (fe_float(p, elem)) {
+        var et: slice<u8> = text_of(p, elem)
+        if (word_is(et, "f32")) {
+            return 4
+        }
+        return 8
+    }
+    return int_bits(p, elem) >> 3
+}
+
+// views.globals_at : X = &G, G un tableau global de nombres ; X déclarée une seule fois dans la
 // fonction, jamais écrite ni nommée ailleurs (pas un paramètre), lue seulement à des indices constants
 fn ga_foldable(p: ptr<P>, f: u64, k: u64) -> bool {
     var x: u64 = get(p, k, 2)
@@ -33231,7 +33243,7 @@ fn ga_foldable(p: ptr<P>, f: u64, k: u64) -> bool {
         return 0                               // pas un tableau global
     }
     var elem: u64 = ptr_elem(p, get(p, k, 3))
-    if (elem == NONE || int_bits(p, elem) == 0) {
+    if (elem == NONE || ga_size(p, elem) == 0) {
         return 0
     }
     var prm: u64 = get(p, f, 4)
@@ -41701,6 +41713,33 @@ fn il_closed(p: ptr<P>, head: u64) -> u64 {
         opened -= 1
     }
     return out
+}
+
+// p.functions (et leurs modules) : les closures au bout, dans leur ordre ; rien d'elles ne s'écrit,
+// mais l'abaissement s'arrête à la première (les schedules, après elles chez Python, les suivent)
+fn closures_last(p: ptr<P>, fmods: ptr<Vec<u64>>) {
+    var n: u64 = p[0].functions.len
+    var keep: Vec<u64>
+    var kmod: Vec<u64>
+    vec_init(u64, &keep)
+    vec_init(u64, &kmod)
+    for (var round: u64 = 0; round < 2; round += 1) {
+        for (var j: u64 = 0; j < n; j += 1) {
+            var f: u64 = vget(&p[0].functions, j)
+            var isc: u64 = 0
+            if ((il_flags(p, f) & F_CLOSURE) != 0) {
+                isc = 1
+            }
+            if (isc == round) {
+                vec_push_or_exit(u64, &keep, &p[0].heap, f)
+                vec_push_or_exit(u64, &kmod, &p[0].heap, vget(fmods, j))
+            }
+        }
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        vput(&p[0].functions, j, vget(&keep, j))
+        vput(fmods, j, vget(&kmod, j))
+    }
 }
 
 fn il_flags(p: ptr<P>, f: u64) -> u64 {
@@ -51799,7 +51838,8 @@ struct RS {
     n: u64
     st: [u64; 64]           // les unions (N_STRUCT)
     ok: [u64; 64]           // 1 : dans des registres, d'une forme portée ; 2 : pas encore
-    carrier: [u64; 64]      // le type du porteur i
+    carrier: [u64; 64]      // le type du porteur i (ou f)
+    fc: [u64; 64]           // 1 : le porteur est f, les variantes des flottants
     prefix: [u64; 64]       // Option (Option.None), le nom de l'union sinon
     empty: [u64; 64]        // une niche : la variante vide (sa valeur : 0, un pointeur nul) ; NONE sinon
     upar: u64               // N_PAIR (nom, 0) : les fonctions qui prennent une union
@@ -51872,18 +51912,25 @@ fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
         var mixed: u64 = 0
         var ptrs: u64 = 0
         var structs: u64 = 0
+        var floats: u64 = 0                    // des variantes flottantes (le porteur f)
+        var others: u64 = 0                    // et d'autres (i) : deux porteurs, pas encore
         var f: u64 = get(p, get(p, st, 4), 7)
         if (f == NIL) {
             ok = 2
         }
         while (f != NIL) {
             var k: u64 = get(p, f, 3)
+            if (fe_float(p, k)) {
+                floats = 1
+            } else {
+                others = 1
+            }
             if (ru_ptr_kind(p, k)) {
                 ptrs = 1
             } else if (mu_is_struct(p, l, k)) {
                 structs = 1                    // une struct : en mémoire (memunions)
-            } else if (!ru_int_kind(p, k)) {
-                ok = 2                         // un flottant, un bool, une slice : pas encore
+            } else if (!ru_int_kind(p, k) && !fe_float(p, k)) {
+                ok = 2                         // un bool, une slice : pas encore
             }
             if (carrier == NONE) {
                 carrier = k
@@ -51898,7 +51945,12 @@ fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
         if (structs == 1 && ok == 1) {
             ok = 3
         }
-        if (mixed == 1) {
+        if (floats == 1 && others == 1) {
+            ok = 2                             // un flottant et un entier : (tag, i, f), pas encore
+        }
+        if (mixed == 1 && floats == 1) {
+            carrier = word_ref(p, "f64")
+        } else if (mixed == 1) {
             carrier = word_ref(p, "u64")
         }
         if (ru_tags(p, l, prefix) == NONE) {
@@ -51910,6 +51962,7 @@ fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
         rs[0].st[rs[0].n] = st
         rs[0].ok[rs[0].n] = ok
         rs[0].carrier[rs[0].n] = carrier
+        rs[0].fc[rs[0].n] = floats
         rs[0].prefix[rs[0].n] = prefix
         rs[0].empty[rs[0].n] = empty
         rs[0].n += 1
@@ -52176,8 +52229,8 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
             out = 1
         }
         var rr: u64 = child_roles(kd)
-        if (rr == NONE && (kd == N_MODE || kd == N_LABEL)) {
-            rr = 0                             // overflow(wrap) d'un @vectorize, une étiquette : sans enfants
+        if (rr == NONE && (kd == N_MODE || kd == N_LABEL || kd == N_CLET)) {
+            rr = 0                             // overflow(wrap) d'un @vectorize, une étiquette, comptime U = 8 : sans union
         }
         if (kd == N_GOTO || kd == N_TRY) {
             rr = 1 << 4                        // goto (v) [a, b] : la valeur ; f(a)? : l'appel
@@ -52227,9 +52280,25 @@ fn ru_ret_of(p: ptr<P>, l: ptr<L>, t: u64) -> u64 {
     return vget(&l[0].urets, at)
 }
 
+// r.i, ou r.f pour une union de flottants
+fn ru_cpart(p: ptr<P>, rs: ptr<RS>, u: u64, var_name: u64) -> u64 {
+    if (rs[0].fc[u] == 1) {
+        return ru_part(p, var_name, "f")
+    }
+    return ru_part(p, var_name, "i")
+}
+
+// le zéro du porteur de u : 0, 0.0 pour des flottants (regunions.zero)
+fn ru_zero(p: ptr<P>, rs: ptr<RS>, u: u64) -> u64 {
+    if (rs[0].fc[u] == 1) {
+        return node(p, N_FLOAT, 0, word_ref(p, "0.0"), 0, 0, 0, 0)
+    }
+    return imm_node(p, 0, 0)
+}
+
 // regunions._Function.read : le porteur, converti au type de la variante
 fn ru_read(p: ptr<P>, ru: ptr<RU>, u: u64, var_name: u64, kind: u64) -> u64 {
-    var carrier: u64 = ru_named(p, ru_part(p, var_name, "i"))
+    var carrier: u64 = ru_named(p, ru_cpart(p, ru[0].rs, u, var_name))
     if (same_text(p, ru[0].rs[0].carrier[u], kind)) {
         return carrier
     }
@@ -52268,7 +52337,11 @@ fn ru_variant_name(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64, out: ptr<u64>) -> 
     while (head < rest.len && rest[head] != '.') {
         head += 1
     }
-    if (word_is(rest, "tag") || word_is(rest[0..head], "i")) {
+    var cn: slice<u8> = "i"
+    if (ru[0].rs[0].fc[u] == 1) {
+        cn = "f"
+    }
+    if (word_is(rest, "tag") || word_is(rest[0..head], cn)) {
         return NONE
     }
     var rm: u64 = mark(p)
@@ -52302,7 +52375,7 @@ fn ru_tag_owner(p: ptr<P>, ru: ptr<RU>, e: u64, out: ptr<u64>) -> u64 {
     if (u == NONE || ru[0].rs[0].empty[u] == NONE) {
         return NONE
     }
-    out[0] = ru_named(p, ru_part(p, vname, "i"))
+    out[0] = ru_named(p, ru_cpart(p, ru[0].rs, u, vname))
     return u
 }
 
@@ -52437,12 +52510,12 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
                 ru_refuse("une union d'un autre type")
             }
             if (rs[0].empty[u] != NONE) {      // une niche : le porteur seul
-                out[0] = ru_named(p, ru_part(p, get(p, v, 2), "i"))
+                out[0] = ru_named(p, ru_cpart(p, rs, u, get(p, v, 2)))
                 out[1] = NIL
                 return 0
             }
             out[0] = ru_named(p, ru_part(p, get(p, v, 2), "tag"))
-            out[1] = ru_named(p, ru_part(p, get(p, v, 2), "i"))
+            out[1] = ru_named(p, ru_cpart(p, rs, u, get(p, v, 2)))
             return 0
         }
         var variant: u64 = ru_after(p, get(p, v, 2), rs[0].prefix[u])
@@ -52461,7 +52534,7 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
                 return 0
             }
             out[0] = v
-            out[1] = imm_node(p, 0, 0)
+            out[1] = ru_zero(p, rs, u)
             return 0
         }
     }
@@ -52520,6 +52593,14 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
 
 fn ru_assign_node(p: ptr<P>, target: u64, value: u64, line: u64) -> u64 {
     set(p, value, 7, NIL)
+    if (get(p, value, 0) == N_FLOAT && get(p, value, 3) == 0) {   // x = 0.0 : x = 0 (comptime._literals, après)
+        var zt: slice<u8> = text_of(p, get(p, value, 2))
+        if (word_is(zt, "0.0")) {
+            set(p, value, 0, N_IMM)
+            set(p, value, 2, 0)
+            set(p, value, 4, 0)
+        }
+    }
     return node(p, N_ASSIGN, line, word_ref(p, ""), 0, target, value, 0)
 }
 
@@ -52529,7 +52610,7 @@ fn ru_assign(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, var_name: u64, v: u64, l
     two[0] = NIL
     two[1] = NIL
     var tag: u64 = ru_named(p, ru_part(p, var_name, "tag"))
-    var carrier: u64 = ru_named(p, ru_part(p, var_name, "i"))
+    var carrier: u64 = ru_named(p, ru_cpart(p, ru[0].rs, u, var_name))
     if (ru[0].rs[0].empty[u] != NONE) {        // une niche : r.i seul
         if (ru_parts(p, l, ru, u, v, &two[0]) == 1) {
             return ru_assign_node(p, carrier, ru_expr(p, l, ru, v), line)
@@ -52549,10 +52630,10 @@ fn ru_assign(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, var_name: u64, v: u64, l
 fn ru_decl(p: ptr<P>, ru: ptr<RU>, u: u64, name: u64, line: u64) -> u64 {
     ru_declare(p, ru, name, get(p, ru[0].rs[0].st[u], 2), 0)
     if (ru[0].rs[0].empty[u] != NONE) {
-        return node(p, N_VARDECL, line, ru_part(p, name, "i"), ru[0].rs[0].carrier[u], NIL, 0, 0)
+        return node(p, N_VARDECL, line, ru_cpart(p, ru[0].rs, u, name), ru[0].rs[0].carrier[u], NIL, 0, 0)
     }
     var a: u64 = node(p, N_VARDECL, line, ru_part(p, name, "tag"), word_ref(p, "u8"), NIL, 0, 0)
-    return append(p, a, node(p, N_VARDECL, line, ru_part(p, name, "i"), ru[0].rs[0].carrier[u], NIL, 0, 0))
+    return append(p, a, node(p, N_VARDECL, line, ru_cpart(p, ru[0].rs, u, name), ru[0].rs[0].carrier[u], NIL, 0, 0))
 }
 
 // regunions._Function.return_
@@ -52657,7 +52738,7 @@ fn ru_try(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64, line: u64, value: ptr<u64>)
     }
     var cond: u64 = NONE
     if (rs[0].empty[callee] != NONE) {         // une niche : le porteur contre sa valeur vide
-        cond = ru_tag_cond(p, ru, callee, ru_named(p, ru_part(p, tmp, "i")), word_ref(p, "=="), failn, N_COND)
+        cond = ru_tag_cond(p, ru, callee, ru_named(p, ru_cpart(p, ru[0].rs, callee, tmp)), word_ref(p, "=="), failn, N_COND)
     } else {
         var tm: u64 = mark(p)
         put_ref(p, rs[0].prefix[callee])
@@ -52778,7 +52859,7 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
         got[1] = 0
         var vu: u64 = ru_variant_name(p, l, ru, target, &got[0])
         if (vu != NONE) {
-            var carrier: u64 = ru_named(p, ru_part(p, got[0], "i"))
+            var carrier: u64 = ru_named(p, ru_cpart(p, ru[0].rs, vu, got[0]))
             var value: u64 = ru_expr(p, l, ru, get(p, st, 5))
             if (plain == 1) {
                 return ru_assign_node(p, carrier, ru_to_carrier(p, ru, vu, got[1], value), line)
@@ -52793,7 +52874,7 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
     if (kd == N_RETURN && ru[0].ret != NONE && get(p, st, 4) != NIL) {
         return ru_return(p, l, ru, get(p, st, 4), line)
     }
-    if (kd == N_MODE || kd == N_LABEL) {       // overflow(wrap) d'un @vectorize, une étiquette : rien à récrire
+    if (kd == N_MODE || kd == N_LABEL || kd == N_CLET) {   // overflow(wrap), une étiquette, comptime U = 8 : rien à récrire
         return st
     }
     if (kd == N_GOTO) {                        // goto (v) [a, b] : la valeur, les étiquettes des noms
@@ -53730,10 +53811,10 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
             if (pu == NONE) {
                 params = append(p, params, pr)
             } else if (rs[0].empty[pu] != NONE) {  // une niche : le porteur seul
-                params = append(p, params, node(p, N_PARAM, get(p, pr, 1), ru_part(p, get(p, pr, 2), "i"), rs[0].carrier[pu], get(p, pr, 4), get(p, pr, 5), get(p, pr, 6)))
+                params = append(p, params, node(p, N_PARAM, get(p, pr, 1), ru_cpart(p, rs, pu, get(p, pr, 2)), rs[0].carrier[pu], get(p, pr, 4), get(p, pr, 5), get(p, pr, 6)))
             } else {
                 var a: u64 = node(p, N_PARAM, get(p, pr, 1), ru_part(p, get(p, pr, 2), "tag"), word_ref(p, "u8"), get(p, pr, 4), get(p, pr, 5), get(p, pr, 6))
-                var b: u64 = node(p, N_PARAM, get(p, pr, 1), ru_part(p, get(p, pr, 2), "i"), rs[0].carrier[pu], get(p, pr, 4), get(p, pr, 5), get(p, pr, 6))
+                var b: u64 = node(p, N_PARAM, get(p, pr, 1), ru_cpart(p, rs, pu, get(p, pr, 2)), rs[0].carrier[pu], get(p, pr, 4), get(p, pr, 5), get(p, pr, 6))
                 params = append(p, params, a)
                 params = append(p, params, b)
             }
@@ -55533,6 +55614,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var fmods: Vec<u64>
     var gmods: Vec<u64>
     reached_only(&p, &ld, km, &fmods, &gmods)
+    closures_last(&p, &fmods)                 // les copies des schedules viennent après les closures
     for (var tq: u64 = 0; tq < ld.tst.len; tq += 1) {   // un test empoisonné : ses instances manqueraient
         var tn: u64 = vget(&ld.tst, tq)
         for (var q: u64 = 0; q < ld.gpoison.len; q += 1) {
