@@ -307,6 +307,9 @@ struct C {
     goes: Vec<u64>          // ... qui en repartent vivantes
     seg: [u64; 384]          // par variable : ses morceaux, en liste (N_PAIR a début, b fin)
     declared: [u64; 384]     // par variable : la position de sa déclaration sans valeur, ou NONE
+    vdecl: [u64; 384]        // var t: r10 : son N_VARDECL (sema.bind à cet endroit), NONE : un paramètre
+    tpos: u64                // _Fn.track : la position de l'instruction suivie (P_NONE : sans)
+    tmax: u64                // la plus grande position déjà suivie
     owner: [u64; 32]        // par registre : la variable qui l'occupe (pour le texte), ou NONE
     temps: u64              // registres de temporaires pris (bits)
     lent: u64               // ... dans le registre d'une variable morte ici
@@ -910,6 +913,7 @@ fn add_alias(c: ptr<C>, name: u64, rc: u64, param: u64) {
     c[0].vkind[c[0].nv] = word_ref(p, "u64")
     c[0].vflt[c[0].nv] = 0
     c[0].valias[c[0].nv] = rc | (1 << 24)
+    c[0].vdecl[c[0].nv] = NONE
     c[0].slot[c[0].nv] = NONE
     c[0].vmoved[c[0].nv] = 0
     c[0].seg[c[0].nv] = NIL
@@ -30086,7 +30090,11 @@ fn collect(c: ptr<C>, head: u64) {
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
         if (kd == N_VARDECL) {
+            var before: u64 = c[0].nv
             add_var(c, get(p, k, 2), get(p, k, 3), 0)
+            if (c[0].nv > before && c[0].valias[before] != 0) {
+                c[0].vdecl[before] = k
+            }
         } else if (kd == N_IF) {
             collect(c, get(p, k, 5))
             collect(c, get(p, k, 6))
@@ -32846,6 +32854,18 @@ fn track_read(c: ptr<C>, line: u64, r: u64) {
             who = v
         }
     }
+    if (who != NONE && c[0].vdecl[who] != NONE) {   // sema.owner : lié à sa déclaration, pas avant
+        var dpos: u64 = vget(&c[0].pos, c[0].vdecl[who])
+        if (dpos == NONE) {
+            unsupported("une variable en registre sans position, lue avant d'avoir une valeur")
+        }
+        if (c[0].tpos == P_NONE && dpos > c[0].tmax) {
+            unsupported("une variable en registre déclarée plus loin, lue avant d'avoir une valeur")
+        }
+        if (c[0].tpos != P_NONE && dpos > c[0].tpos) {
+            who = NONE
+        }
+    }
     if (who != NONE) {
         put_ref(p, c[0].vname[who])
     } else {
@@ -32859,6 +32879,8 @@ fn track_read(c: ptr<C>, line: u64, r: u64) {
 // fonction typée, dont sema ajoute l'entrée après coup
 fn track_function(c: ptr<C>, ir: u64, typed: u64) {
     c[0].defined = (1 << R_SP)
+    c[0].tpos = P_NONE
+    c[0].tmax = 0
     c[0].warned = 0
     c[0].warned_cs = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -32927,6 +32949,10 @@ fn raw_track(c: ptr<C>, head: u64) {
             var sem: u64 = isa_sem(mn)
             if (sem == NONE) {
                 sem = S_DR | (1 << 9)
+            }
+            c[0].tpos = get(p, k, 6)
+            if (c[0].tpos != P_NONE && c[0].tpos > c[0].tmax) {
+                c[0].tmax = c[0].tpos
             }
             var line: u64 = get(p, k, 1)
             var nops: u64 = 0
@@ -36491,6 +36517,7 @@ struct IS {
 
 struct IR {
     names: [u64; 128]       // les noms renommés dans une copie
+    to: [u64; 128]          // leur nouveau nom, NONE : tag.nom (x: rdi -> rdi d'une copie en registres)
     n: u64
     tag: u64                // f.3
 }
@@ -36661,6 +36688,9 @@ fn il_copy(p: ptr<P>, e: u64, chain: u64) -> u64 {
 
 fn il_renamed(p: ptr<P>, rn: ptr<IR>, r: u64) -> u64 {
     for (var i: u64 = 0; i < rn[0].n; i += 1) {
+        if (same_text(p, rn[0].names[i], r) && rn[0].to[i] != NONE) {
+            return rn[0].to[i]
+        }
         if (same_text(p, rn[0].names[i], r)) {
             var mk: u64 = mark(p)
             put_ref(p, rn[0].tag)
@@ -36682,7 +36712,112 @@ fn il_add(p: ptr<P>, rn: ptr<IR>, r: u64) {
         unsupported("@inline : plus de 128 noms dans un corps copié")
     }
     rn[0].names[rn[0].n] = r
+    rn[0].to[rn[0].n] = NONE
     rn[0].n += 1
+}
+
+// un nom vers un autre (pas un tag.nom) ; un nom déjà là garde le sien (_declared passe après)
+fn il_add_to(p: ptr<P>, rn: ptr<IR>, r: u64, to: u64) {
+    for (var i: u64 = 0; i < rn[0].n; i += 1) {
+        if (same_text(p, rn[0].names[i], r)) {
+            return
+        }
+    }
+    il_add(p, rn, r)
+    rn[0].to[rn[0].n - 1] = to
+}
+
+// _raw_copy : un nom rsp, esp, sp dans e (inline._names : les Name seulement)
+fn il_stack_named(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME) {
+            var t: slice<u8> = text_of(p, get(p, k, 2))
+            if (word_is(t, "rsp") || word_is(t, "esp") || word_is(t, "sp")) {
+                return 1
+            }
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            unsupported("@inline : un corps avec une instruction pas encore copiée")
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (il_stack_named(p, get(p, k, fd), 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (il_stack_named(p, get(p, k, fd), 1)) {
+                    return 1
+                }
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// inline._raw_copy : call f, f @inline écrite en registres : son corps sans le ret de la fin, ses
+// paramètres par leurs registres (x: rdi -> rdi), ses variables et étiquettes renommées (f.1.i)
+fn il_raw_copy(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64) -> u64 {
+    var f: u64 = m[0].fnode[j]
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        var pk: slice<u8> = text_of(p, get(p, prm, 3))
+        if (x86_reg(pk) == NONE) {
+            unsupported("@inline : call f d'une fonction typée (une erreur pour inline.py)")
+        }
+        prm = get(p, prm, 7)
+    }
+    var body: u64 = il_own(p, m, st, j)
+    var k: u64 = body
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_INSTR) {
+            var mn: slice<u8> = text_of(p, get(p, k, 2))
+            if (word_is(mn, "ret") && get(p, k, 7) != NIL) {
+                unsupported("@inline : un ret avant la fin du corps (une erreur pour inline.py)")
+            }
+            if (word_is(mn, "push") || word_is(mn, "pop")) {
+                unsupported("@inline : un corps qui touche à la pile (une erreur pour inline.py)")
+            }
+        }
+        if (get(p, k, 7) == NIL && (kd != N_INSTR || !mnemonic_is(p, k, "ret"))) {
+            unsupported("@inline : un corps en registres qui ne finit pas par ret (une erreur pour inline.py)")
+        }
+        if (il_stack_named(p, k, 0) || il_has(p, k, 0, N_GOTO)) {
+            unsupported("@inline : un corps qui touche à la pile ou une table de sauts (une erreur pour inline.py)")
+        }
+        k = get(p, k, 7)
+    }
+    if (body == NIL) {
+        unsupported("@inline : un corps en registres qui ne finit pas par ret (une erreur pour inline.py)")
+    }
+    var tag: u64 = il_fresh(p, st, c, get(p, f, 2), 0)
+    var copied: u64 = il_copy(p, body, 1)
+    var kept: u64 = NIL                        // body[:-1]
+    k = copied
+    while (k != NIL && get(p, k, 7) != NIL) {
+        var nx: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        kept = append(p, kept, k)
+        k = nx
+    }
+    var rn: IR
+    rn.n = 0
+    rn.tag = tag
+    il_declared(p, &rn, kept, 1)
+    prm = get(p, f, 4)
+    while (prm != NIL) {
+        il_add_to(p, &rn, get(p, prm, 2), get(p, prm, 3))
+        prm = get(p, prm, 7)
+    }
+    il_rename(p, &rn, kept, 1)
+    return il_closed(p, kept)
 }
 
 // _declared : les variables et étiquettes que le corps déclare
@@ -37474,7 +37609,7 @@ fn il_statement(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, k: u64) -> u64 {
         if (word_is(mn, "call") && o0 != NIL && get(p, o0, 0) == N_NAME) {
             var rj: u64 = il_index(p, m, get(p, o0, 2))
             if (rj != NONE && (il_mode(p, k) == 1 || ((il_flags(p, m[0].fnode[rj]) & F_INLINE) != 0 && il_mode(p, k) != 2))) {
-                unsupported("@inline : call f d'une fonction en registres (pas encore)")
+                return il_raw_copy(p, m, st, c, rj)
             }
         }
     }
