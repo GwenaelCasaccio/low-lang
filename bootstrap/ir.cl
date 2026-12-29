@@ -45035,9 +45035,9 @@ fn a_raw_vec(c: ptr<C>, st: u64) {
     var o: u64 = get(p, st, 4)
     var imm_v: u64 = NONE
     while (o != NIL) {
-        if (n == 2 && word_is(mn, "shrn")) {
-            if (!is_kind(p, o, N_IMM)) {
-                unsupported("aarch64 : shrn d, a, #k (une erreur pour aarch64.raw)")
+        if ((n == 2 && (word_is(mn, "shrn") || word_is(mn, "ushr"))) || (n == 3 && word_is(mn, "ext"))) {
+            if (!is_kind(p, o, N_IMM) || get(p, o, 3) != 0 || (word_is(mn, "ext") && get(p, o, 2) > 15)) {
+                unsupported("aarch64 : shrn / ushr d, a, #k, ext d, a, b, #n (une erreur pour aarch64.raw)")
             }
             imm_v = get(p, o, 2)
         } else {
@@ -45059,11 +45059,25 @@ fn a_raw_vec(c: ptr<C>, st: u64) {
     if (lk == 0) {
         unsupported("aarch64 : une instruction vecteur écrite d'une autre forme")
     }
-    if (word_is(mn, "mvn")) {
+    if (word_is(mn, "mvn") || word_is(mn, "cnt")) {   // cnt : les bits de chaque octet
         if (n != 2) {
-            unsupported("aarch64 : mvn d, a")
+            unsupported("aarch64 : mvn / cnt d, a")
         }
-        a_emit2(c, "mvn", reg_op(p, regs[0], AV_16B), reg_op(p, regs[1], AV_16B))
+        a_emit2(c, mn, reg_op(p, regs[0], AV_16B), reg_op(p, regs[1], AV_16B))
+        return
+    }
+    if (word_is(mn, "ushr")) {                 // chaque voie décalée, des zéros entrent
+        if (n != 3 || imm_v == NONE) {
+            unsupported("aarch64 : ushr d, a, #k")
+        }
+        a_emit3(c, "ushr", reg_op(p, regs[0], lk), reg_op(p, regs[1], lk), a_imm(c, imm_v))
+        return
+    }
+    if (word_is(mn, "ext")) {                  // 16 octets de a puis b, à partir de l'octet n
+        if (n != 4 || imm_v == NONE) {
+            unsupported("ext d, a, b, n : n, une constante de 0 à 15 (une erreur pour aarch64.raw)")
+        }
+        a_emit4(c, "ext", reg_op(p, regs[0], AV_16B), reg_op(p, regs[1], AV_16B), reg_op(p, regs[2], AV_16B), a_imm(c, imm_v))
         return
     }
     if (n != 3) {
@@ -45080,6 +45094,26 @@ fn a_raw_vec(c: ptr<C>, st: u64) {
             narrow = AV_2S
         }
         a_emit3(c, "shrn", reg_op(p, regs[0], narrow), reg_op(p, regs[1], wide), a_imm(c, imm_v))
+        return
+    }
+    if (word_is(mn, "udot")) {                 // chaque voie 32 bits de d plus les produits de ses 4 octets
+        a_emit3(c, "udot", reg_op(p, regs[0], AV_4S), reg_op(p, regs[1], AV_16B), reg_op(p, regs[2], AV_16B))
+        return
+    }
+    if (word_is(mn, "tbl")) {                  // tbl d.16b, {a.16b}, m.16b : l'octet de a que m[k] nomme
+        var t0: u64 = reg_op(p, regs[0], AV_16B)
+        var t1: u64 = reg_op(p, regs[1], AV_16B)
+        var t2: u64 = reg_op(p, regs[2], AV_16B)
+        var ti: u64 = a_instr(c, I_INSTR, "tbl", a_ops(p, t0, t1, t2, NIL))
+        var tm: u64 = mark(p)
+        put_str(p, "tbl ")
+        a_put_operand(p, t0)
+        put_str(p, ", {")
+        a_put_operand(p, t1)
+        put_str(p, "}, ")
+        a_put_operand(p, t2)
+        set(p, ti, 3, since(p, tm))
+        c[0].out = append(p, c[0].out, ti)
         return
     }
     if (word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "bit")) {
@@ -45120,7 +45154,7 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var mn: slice<u8> = text_of(p, get(p, st, 2))
     var fm: bool = word_is(mn, "fmov")         // fmov x <- d, ou retour (les 64 bits bas d'un vecteur)
-    if (word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge") || word_is(mn, "uaddw") || word_is(mn, "saddw") || word_is(mn, "uaddw2") || word_is(mn, "saddw2") || word_is(mn, "bit") || word_is(mn, "smax") || word_is(mn, "smin") || word_is(mn, "umax") || word_is(mn, "umin")) {
+    if (word_is(mn, "ushr") || word_is(mn, "cnt") || word_is(mn, "udot") || word_is(mn, "tbl") || word_is(mn, "ext") || word_is(mn, "addp") || word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge") || word_is(mn, "uaddw") || word_is(mn, "saddw") || word_is(mn, "uaddw2") || word_is(mn, "saddw2") || word_is(mn, "bit") || word_is(mn, "smax") || word_is(mn, "smin") || word_is(mn, "umax") || word_is(mn, "umin")) {
         a_raw_vec(c, st)
         return
     }
