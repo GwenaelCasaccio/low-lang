@@ -2939,7 +2939,7 @@ fn bl_names(p: ptr<P>, head: u64, names: u64, any: ptr<u64>) -> u64 {
 fn bool_all(p: ptr<P>, l: ptr<L>, km: u64) {
     // les fonctions qu'on n'atteint pas (modules.reached) ne sont pas abaissées : leurs bool non plus ;
     // un scope ou un spawn appellera std.thread plus tard (threads.rewrite) : alors toutes
-    var seen: [u64; 2048]
+    var seen: [u64; 4096]
     var all: Vec<u64>
     vec_init(u64, &all)
     reach_marks(p, l, km, &seen[0], &all)
@@ -4137,6 +4137,492 @@ fn fieldloops_all(p: ptr<P>, l: ptr<L>) {
         var tn: u64 = vget(&l[0].tst, i)
         if (fl_any(p, get(p, tn, 5), 1)) {
             set(p, tn, 5, fl_body(p, l, NIL, get(p, tn, 5)))
+        }
+    }
+}
+
+// --- bindings.expand : while (var x = next(&it)) { }, if (var x = find(a, k)) { } (#358) ---------
+//
+// L'appel rend un Option<T> ; écrit à la main, comme Python (bindings.py) :
+//     var x__o1: Option<T>
+//     for (x__o1 = next(&it); x__o1.tag == Option.Some; x__o1 = next(&it)) { var x: T = x__o1.Some ... }
+// x n'est pas recopié quand le bloc le lit seulement, ni quand T est une struct : c'est x__o1.Some.
+// Un nom que la fonction emploie ailleurs prend un numéro (x__2). Après generics, sur l.fns et les tests.
+
+global BD_USES: u64 = 0                        // les noms écrits dans la fonction (N_PAIR a nom, b fois)
+global BD_PARAMS: u64 = 0
+global BD_BODY: u64 = 0
+
+fn bd_roles(kd: u64) -> u64 {
+    if (kd == N_CLOSURE) {                     // _walk : ses paramètres, son corps, ses captures
+        return (1 << 12) | (1 << 5) | (1 << 14)
+    }
+    return gen_roles(kd)
+}
+
+// le texte jusqu'au premier point
+fn bd_head(p: ptr<P>, r: u64) -> u64 {
+    var t: slice<u8> = text_of(p, r)
+    for (var i: u64 = 0; i < t.len; i += 1) {
+        if (t[i] == '.') {
+            return text_ref(r >> 24, i)
+        }
+    }
+    return r
+}
+
+// _named : la variable qu'un nœud écrit lui-même (sa tête), ou NONE
+fn bd_named(p: ptr<P>, n: u64) -> u64 {
+    var kd: u64 = get(p, n, 0)
+    if (kd == N_NAME || kd == N_INDEX || kd == N_RANGE || kd == N_VARDECL || kd == N_BIND || kd == N_FNCALL || kd == N_MASKED || kd == N_MTERM) {
+        var r: u64 = get(p, n, 2)
+        if (r == NONE || r == NIL || r == 0) {
+            return NONE
+        }
+        return bd_head(p, r)
+    }
+    return NONE
+}
+
+fn bd_use(p: ptr<P>, r: u64) -> u64 {
+    var u: u64 = BD_USES
+    while (u != NIL) {
+        if (same_text(p, get(p, u, 2), r)) {
+            return u
+        }
+        u = get(p, u, 7)
+    }
+    return NONE
+}
+
+fn bd_add(p: ptr<P>, r: u64, k: u64) {
+    var u: u64 = bd_use(p, r)
+    if (u == NONE) {
+        var nu: u64 = node(p, N_PAIR, 0, r, k, 0, 0, 0)
+        set(p, nu, 7, BD_USES)
+        BD_USES = nu
+    } else {
+        set(p, u, 3, get(p, u, 3) + k)
+    }
+}
+
+// le parcours de _walk : chaque nœud ; what 0 : compter les noms (uses), 1 : y a-t-il un Bind,
+// 2 : combien de fois x est nommé
+fn bd_walk(p: ptr<P>, e: u64, chain: u64, what: u64, x: u64) -> u64 {
+    var out: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var nm: u64 = bd_named(p, k)
+        if (what == 0 && nm != NONE) {
+            bd_add(p, nm, 1)
+        }
+        if (what == 1 && kd == N_BIND) {
+            return 1
+        }
+        if (what == 2 && nm != NONE && same_text(p, nm, x)) {
+            out += 1
+        }
+        var rr: u64 = bd_roles(kd)
+        if (rr == NONE && what == 1) {
+            rr = 0                             // la recherche d'un Bind : un nœud inconnu est passé
+        }
+        if (rr == NONE) {
+            unsupported("bindings : une instruction que le parcours ne connaît pas encore")
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                out += bd_walk(p, get(p, k, fd), 0, what, x)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                out += bd_walk(p, get(p, k, fd), 1, what, x)
+            }
+            if (what == 1 && out != 0) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// _only_read : x n'est ni écrit, ni pris par adresse, ni la base d'un accès
+fn bd_only_read(p: ptr<P>, e: u64, chain: u64, x: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            var tg: u64 = get(p, k, 4)
+            if (get(p, tg, 0) == N_NAME && same_text(p, get(p, tg, 2), x)) {
+                return 0
+            }
+            if (get(p, tg, 0) == N_VALUES) {
+                var vv: u64 = get(p, tg, 4)
+                while (vv != NIL) {
+                    if (get(p, vv, 0) == N_NAME && same_text(p, get(p, vv, 2), x)) {
+                        return 0
+                    }
+                    vv = get(p, vv, 7)
+                }
+            }
+        }
+        if (kd == N_REF && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), x)) {
+            return 0
+        }
+        if (kd == N_INSTR && bd_walk(p, get(p, k, 4), 1, 2, x) != 0) {
+            return 0
+        }
+        if (kd != N_NAME) {
+            var nm: u64 = bd_named(p, k)
+            if (nm != NONE && same_text(p, nm, x)) {
+                return 0
+            }
+        }
+        var rr: u64 = bd_roles(kd)
+        if (rr == NONE) {
+            unsupported("bindings : une instruction que le parcours ne connaît pas encore")
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (!bd_only_read(p, get(p, k, fd), 0, x)) {
+                    return 0
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (!bd_only_read(p, get(p, k, fd), 1, x)) {
+                    return 0
+                }
+            }
+        }
+        if (chain == 0) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 1
+}
+
+// _renamed : x, x.len, x[i] écrits new ; un bloc qui nomme son propre x le garde
+fn bd_rename(p: ptr<P>, e: u64, chain: u64, old: u64, new_: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME || kd == N_INDEX || kd == N_RANGE || kd == N_VARDECL || kd == N_FNCALL || kd == N_MASKED || kd == N_MTERM) {
+            var r: u64 = get(p, k, 2)
+            if (r != NONE && r != NIL && r != 0 && same_text(p, bd_head(p, r), old)) {
+                var t: slice<u8> = text_of(p, r)
+                var h: slice<u8> = text_of(p, bd_head(p, r))
+                var m: u64 = mark(p)
+                put_ref(p, new_)
+                put_str(p, t[h.len..t.len])
+                set(p, k, 2, since(p, m))
+            }
+        }
+        var own: u64 = 0
+        if ((kd == N_WHILE || kd == N_IF) && get(p, get(p, k, 4), 0) == N_BIND && same_text(p, get(p, get(p, k, 4), 2), old)) {
+            own = 1                            // son corps (then) garde son x
+        }
+        var rr: u64 = bd_roles(kd)
+        if (rr == NONE) {
+            unsupported("bindings : une instruction que le parcours ne connaît pas encore")
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (own == 1 && fd == 5) {
+                continue
+            }
+            if (((rr >> fd) & 1) != 0) {
+                bd_rename(p, get(p, k, fd), 0, old, new_)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                bd_rename(p, get(p, k, fd), 1, old, new_)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn bd_fresh(p: ptr<P>, name: u64, mk: slice<u8>) -> u64 {
+    var k: u64 = 2
+    if (mk.len == 3) {
+        k = 1                                  // __o1 ; x__2
+    }
+    while (1) {
+        var m: u64 = mark(p)
+        put_ref(p, name)
+        put_str(p, mk)
+        put_number(p, k)
+        var c: u64 = since(p, m)
+        if (bd_use(p, c) == NONE) {
+            bd_add(p, c, 1)
+            return c
+        }
+        k += 1
+    }
+    return NONE
+}
+
+// le type d'une variable (kinds : la dernière déclaration, puis les paramètres, puis les globales)
+fn bd_kind(p: ptr<P>, l: ptr<L>, e: u64, chain: u64, v: u64) -> u64 {
+    var found: u64 = NONE
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), v)) {
+            found = get(p, k, 3)
+        }
+        var rr: u64 = bd_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            var got: u64 = NONE
+            if (((rr >> fd) & 1) != 0) {
+                got = bd_kind(p, l, get(p, k, fd), 0, v)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                got = bd_kind(p, l, get(p, k, fd), 1, v)
+            }
+            if (got != NONE) {
+                found = got
+            }
+        }
+        if (chain == 0) {
+            return found
+        }
+        k = get(p, k, 7)
+    }
+    return found
+}
+
+// bindings.result : le type que rend l'appel ; de next(&g), g le cadre d'un générateur, un Option de ce qu'il donne
+fn bd_result(p: ptr<P>, l: ptr<L>, call: u64) -> u64 {
+    var fname: slice<u8> = text_of(p, get(p, call, 2))
+    var at: u64 = 0
+    var args: u64 = get(p, call, 4)
+    var nf: u64 = l_fn(p, l, word_ref(p, "next"), &at)
+    if (!word_is(fname, "next") || nf != NONE || args == NIL || get(p, args, 7) != NIL) {
+        var f: u64 = l_fn(p, l, get(p, call, 2), &at)
+        if (f == NONE) {
+            return NONE
+        }
+        return get(p, f, 3)
+    }
+    var a: u64 = args
+    var v: u64 = NONE
+    if (get(p, a, 0) == N_REF && (get(p, get(p, a, 4), 0) == N_NAME || get(p, get(p, a, 4), 0) == N_INDEX)) {
+        v = get(p, get(p, a, 4), 2)
+    } else if (get(p, a, 0) == N_NAME) {
+        v = get(p, a, 2)
+    }
+    if (v == NONE) {
+        return NONE
+    }
+    var kind: u64 = bd_kind(p, l, BD_BODY, 1, v)
+    if (kind == NONE) {
+        var pr: u64 = BD_PARAMS
+        while (pr != NIL) {
+            if (same_text(p, get(p, pr, 2), v)) {
+                kind = get(p, pr, 3)
+            }
+            pr = get(p, pr, 7)
+        }
+    }
+    if (kind == NONE) {
+        for (var j: u64 = 0; j < l[0].gls.len; j += 1) {
+            var g: u64 = vget(&l[0].gls, j)
+            if (same_text(p, get(p, g, 2), v) && get(p, g, 3) != NONE) {
+                kind = get(p, g, 3)
+            }
+        }
+    }
+    if (kind == NONE) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kind)        // (\w+)\.frame\b : la première
+    for (var i: u64 = 0; i + 6 <= t.len; i += 1) {
+        if (fl_starts(t, i, ".frame") && (i + 6 == t.len || !word_char(t[i + 6]))) {
+            var s0: u64 = i
+            while (s0 > 0 && word_char(t[s0 - 1])) {
+                s0 -= 1
+            }
+            if (s0 < i) {
+                var gf: u64 = l_fn(p, l, text_ref((kind >> 24) + s0, i - s0), &at)
+                if (gf == NONE || get(p, gf, 3) == NONE) {
+                    return NONE
+                }
+                var m: u64 = mark(p)
+                put_str(p, "Option<")
+                put_ref(p, get(p, gf, 3))
+                put_str(p, ">")
+                return since(p, m)
+            }
+        }
+    }
+    return NONE
+}
+
+fn bd_memory(p: ptr<P>, l: ptr<L>, kind: u64) -> bool {
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].sts, j), 2), kind)) {
+            return 1
+        }
+    }
+    for (var g: u64 = 0; g < l[0].gen.len; g += 1) {
+        if (same_text(p, get(p, vget(&l[0].gen, g), 2), kind)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// _Body.bound : la déclaration de l'option (out[0]), son appel (out[1]), son test (out[2]), le bloc (out[3])
+fn bd_bound(p: ptr<P>, l: ptr<L>, b: u64, body: u64, out: ptr<u64>) {
+    var ln: u64 = get(p, b, 1)
+    var call: u64 = get(p, b, 4)
+    var ret: u64 = bd_result(p, l, call)
+    var rt: slice<u8> = ""
+    if (ret != NONE) {
+        rt = text_of(p, ret)
+    }
+    if (ret == NONE || !fl_starts(rt, 0, "Option<") || rt[rt.len - 1] != '>') {
+        unsupported("bindings : un appel qui ne rend pas un Option<T> (une erreur pour bindings)")
+    }
+    var kind: u64 = text_ref((ret >> 24) + 7, rt.len - 8)
+    var x: u64 = get(p, b, 2)
+    var inside: u64 = 1 + bd_walk(p, body, 1, 2, x)
+    var name: u64 = x
+    var xu: u64 = bd_use(p, x)
+    if (xu != NONE && get(p, xu, 3) > inside) {
+        name = bd_fresh(p, x, "__")
+    }
+    var option: u64 = bd_fresh(p, x, "__o")
+    var vm: u64 = mark(p)
+    put_ref(p, option)
+    put_str(p, ".Some")
+    var value: u64 = since(p, vm)
+    var kt: slice<u8> = text_of(p, kind)
+    var angle: u64 = 0
+    for (var i: u64 = 0; i < kt.len; i += 1) {
+        if (kt[i] == '<') {
+            angle = 1
+        }
+    }
+    var inner: u64 = body
+    var generic_kind: u64 = 0
+    if (angle == 1 && !fl_starts(kt, 0, "ptr<") && !fl_starts(kt, 0, "slice<") && !fl_starts(kt, 0, "index<")) {
+        generic_kind = 1
+    }
+    if (bd_memory(p, l, kind) || generic_kind == 1) {
+        bd_rename(p, inner, 1, x, value)       // une struct : en place
+    } else if (!fl_starts(kt, 0, "slice<") && bd_only_read(p, body, 1, x)) {
+        bd_rename(p, inner, 1, x, value)       // le registre que l'appel a donné : pas de copie
+    } else {
+        bd_rename(p, inner, 1, x, name)
+        var vd: u64 = node(p, N_VARDECL, ln, name, kind, node(p, N_NAME, 0, value, 0, 0, 0, 0), 0, 0)
+        set(p, vd, 7, inner)
+        inner = vd
+    }
+    var tm: u64 = mark(p)
+    put_ref(p, option)
+    put_str(p, ".tag")
+    var tag: u64 = since(p, tm)
+    out[0] = node(p, N_VARDECL, ln, option, ret, NIL, 0, 0)
+    out[1] = node(p, N_ASSIGN, ln, word_ref(p, ""), 0, node(p, N_NAME, 0, option, 0, 0, 0, 0), call, 0)
+    out[2] = node(p, N_COND, ln, word_ref(p, "=="), 0, node(p, N_NAME, 0, tag, 0, 0, 0, 0), node(p, N_NAME, 0, word_ref(p, "Option.Some"), 0, 0, 0, 0), 0)
+    out[3] = inner
+}
+
+fn bd_block(p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var nx: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        out = append(p, out, bd_stmt(p, l, k))
+        k = nx
+    }
+    return out
+}
+
+fn bd_stmt(p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
+    var kd: u64 = get(p, st, 0)
+    var bnd: [u64; 4]
+    if ((kd == N_WHILE || kd == N_IF) && get(p, get(p, st, 4), 0) == N_BIND) {
+        bd_bound(p, l, get(p, st, 4), get(p, st, 5), &bnd[0])
+        if (kd == N_WHILE) {
+            var saved: u64 = l[0].gbad
+            l[0].gbad = 0
+            var again: u64 = gen_copy(p, l, bnd[1], 0)   // le même appel au bout du tour
+            if (l[0].gbad != 0) {
+                unsupported("bindings : un appel que la copie ne connaît pas (pas encore)")
+            }
+            l[0].gbad = saved
+            var fr: u64 = node(p, N_FOR, get(p, st, 1), bnd[1], 0, bnd[2], again, bd_block(p, l, bnd[3]))
+            copy_expects(p, st, fr)
+            set(p, bnd[0], 7, fr)
+            return bnd[0]
+        }
+        set(p, st, 4, bnd[2])
+        set(p, st, 5, bd_block(p, l, bnd[3]))
+        set(p, st, 6, bd_block(p, l, get(p, st, 6)))
+        set(p, bnd[1], 7, st)
+        set(p, bnd[0], 7, bnd[1])
+        return bnd[0]
+    }
+    var rr: u64 = gen_roles(kd)
+    if (rr == NONE) {
+        rr = 0
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> (fd + 8)) & 1) != 0) {
+            set(p, st, fd, bd_block(p, l, get(p, st, fd)))
+        }
+    }
+    return st
+}
+
+fn bd_body(p: ptr<P>, l: ptr<L>, params: u64, body: u64) -> u64 {
+    BD_USES = NIL
+    BD_PARAMS = params
+    BD_BODY = body
+    for (var j: u64 = 0; j < l[0].gls.len; j += 1) {
+        var g: u64 = vget(&l[0].gls, j)
+        if (get(p, g, 3) != NONE && bd_use(p, get(p, g, 2)) == NONE) {
+            bd_add(p, get(p, g, 2), 1)         // dict.fromkeys(kinds, 1)
+        }
+    }
+    var pr: u64 = params
+    while (pr != NIL) {
+        if (bd_use(p, get(p, pr, 2)) == NONE) {
+            bd_add(p, get(p, pr, 2), 1)
+        }
+        pr = get(p, pr, 7)
+    }
+    bd_walk(p, body, 1, 0, NONE)
+    return bd_block(p, l, body)
+}
+
+// bindings.expand : les fonctions (les instances faites) et les tests
+fn binds_all(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(&l[0].fns, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1 || generic_fn(p, f) || bd_walk(p, get(p, f, 5), 1, 1, NONE) == 0) {
+            continue
+        }
+        set(p, f, 5, bd_body(p, l, get(p, f, 4), get(p, f, 5)))
+    }
+    for (var i: u64 = 0; i < l[0].tst.len; i += 1) {
+        var tn: u64 = vget(&l[0].tst, i)
+        if (bd_walk(p, get(p, tn, 5), 1, 1, NONE) != 0) {
+            set(p, tn, 5, bd_body(p, l, NIL, get(p, tn, 5)))
         }
     }
 }
@@ -10700,7 +11186,24 @@ fn gen_called(p: ptr<P>, l: ptr<L>, cur: u64, k: u64) {
     }
     if (dot == NONE) {
         if ((word_is(t, "next") || word_is(t, "next_chunk")) && gen_plain(p, l, name) == NONE) {
-            gen_poison(p, l, cur, 3)           // next(&it) : la méthode du type de it (generics.ADVANCE)
+            var m0: u64 = NONE                 // next(&it) : la méthode du type de it (generics.ADVANCE)
+            var a0: u64 = get(p, k, 4)
+            if (a0 != NIL && get(p, a0, 7) == NIL) {
+                var pk: u64 = gen_pointed(p, l, cur, a0)
+                if (pk != NONE) {
+                    var km: u64 = mark(p)
+                    put_ref(p, pk)
+                    put_str(p, ".")
+                    put_ref(p, name)
+                    var key: u64 = since(p, km)
+                    m0 = gen_method(p, l, key)
+                }
+            }
+            if (m0 != NONE) {
+                set(p, k, 2, m0)
+            } else {
+                gen_poison(p, l, cur, 3)       // un impl générique, ou une erreur pour generics
+            }
         }
         return
     }
@@ -10713,6 +11216,37 @@ fn gen_called(p: ptr<P>, l: ptr<L>, cur: u64, k: u64) {
     if (type_arg(p, l, owner) && gen_suffixed(p, l, t[dot + 1..t.len])) {
         gen_poison(p, l, cur, 3)               // une méthode d'un impl générique, ou une erreur pour generics
     }                                          // aucune f__x : method rend None, l'appel reste (Option.Some(v))
+}
+
+// generics._pointed : Merge pour &it (it : Merge), &its[i], &z[0].left, ou it (it : ptr<Merge>) ; NONE sinon
+fn gen_pointed(p: ptr<P>, l: ptr<L>, cur: u64, arg: u64) -> u64 {
+    FL_PARAMS = NIL
+    if (get(p, cur, 0) == N_FUNCTION) {
+        FL_PARAMS = get(p, cur, 4)
+    }
+    FL_BODY = get(p, cur, 5)
+    FL_DEPTH = 0
+    if (get(p, arg, 0) == N_REF) {
+        var e: u64 = get(p, arg, 4)
+        var ek: u64 = get(p, e, 0)
+        if (ek == N_NAME || ek == N_INDEX || ek == N_CHAINED) {
+            return fl_kind(p, l, e)
+        }
+        return NONE
+    }
+    var ak: u64 = get(p, arg, 0)
+    if (ak != N_NAME && ak != N_INDEX && ak != N_CHAINED) {
+        return NONE
+    }
+    var kind: u64 = fl_kind(p, l, arg)
+    if (kind == NONE) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kind)
+    if (fl_starts(t, 0, "ptr<") && t[t.len - 1] == '>') {
+        return text_ref((kind >> 24) + 4, t.len - 5)
+    }
+    return NONE
 }
 
 // une fonction (générique ou non) dont le nom finit par __x (generics.method : f.name.endswith)
@@ -39696,7 +40230,7 @@ fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
 // le corps, plusieurs résultats, des étiquettes ou un goto, une récursion. Des instructions écrites sur
 // des variables typées : acceptées (fields.promote ôte ensuite les copies, prepare_views).
 
-const FMAX = 2048                       // les fonctions d'un programme (les tables par fonction)
+const FMAX = 4096                       // les fonctions d'un programme (les tables par fonction)
 
 struct IS {
     done: ptr<u64>          // le corps de la fonction, ses propres appels copiés (NONE : pas encore)
@@ -41237,7 +41771,7 @@ fn copies_all(p: ptr<P>, m: ptr<M>) {
         return
     }
     var sts: IS
-    var isbuf: [u64; 6144]                     // 3 * FMAX
+    var isbuf: [u64; 12288]                    // 3 * FMAX
     sts.done = &isbuf[0]
     sts.active = &isbuf[FMAX]
     sts.copies = &isbuf[2 * FMAX]
@@ -52291,9 +52825,9 @@ fn reach_marks(p: ptr<P>, l: ptr<L>, k: u64, seen: ptr<u64>, all: ptr<Vec<u64>>)
     var f0: u64 = l[0].f0[k]
     var nf: u64 = l[0].f1[k] - f0
     if (nf > FMAX) {
-        unsupported("plus de 2048 fonctions")
+        unsupported("plus de 4096 fonctions")
     }
-    var todo: [u64; 2048]
+    var todo: [u64; 4096]
     var nt: u64 = 0
     for (var j: u64 = 0; j < nf; j += 1) {
         seen[j] = 0
@@ -52344,7 +52878,7 @@ fn reach_marks(p: ptr<P>, l: ptr<L>, k: u64, seen: ptr<u64>, all: ptr<Vec<u64>>)
 fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64>>) {
     var f0: u64 = l[0].f0[k]
     var nf: u64 = l[0].f1[k] - f0
-    var seen: [u64; 2048]
+    var seen: [u64; 4096]
     var all: Vec<u64>
     vec_init(u64, &all)
     reach_marks(p, l, k, &seen[0], &all)
@@ -52470,6 +53004,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     reductions_all(&p, &ld)                   // comptime.reduction : s = sum(i in lo..hi) e
     generic_fns_all(&p, &ld, km)               // generics.instantiate : sum(u32, a, n) -> sum__u32
     vectorize_insts(&p, &ld, 0)                // comptime.vectorized_while dans les instances
+    binds_all(&p, &ld)                         // bindings.expand : while (var x = f(a)), à la fin de generics
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
@@ -52569,7 +53104,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var m: ptr<M> = &ms
     var mx: MX
     m[0].x = &mx
-    var ftab: [u64; 30720]                     // 15 * FMAX : les tables par fonction de M et MX
+    var ftab: [u64; 61440]                     // 15 * FMAX : les tables par fonction de M et MX
     m[0].fnode = &ftab[0]
     m[0].fmod = &ftab[1 * FMAX]
     m[0].body = &ftab[2 * FMAX]
