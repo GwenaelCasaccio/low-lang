@@ -2745,6 +2745,23 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
         bl_block(p, l, names, ret, get(p, st, 4))
         return
     }
+    if (kd == N_GENFOR) {                      // for (x in g(a)) : g(a) comme un appel, puis le corps
+        var gcall: u64 = get(p, st, 4)
+        var gf: u64 = gf_named(p, l, get(p, gcall, 2))
+        if (gf != NONE && bl_kind(p, get(p, gf, 3))) {
+            unsupported("un gen fn qui rend un bool (pas encore)")
+        }
+        bl_args(p, l, names, gcall)
+        bl_block(p, l, names, ret, get(p, st, 5))
+        return
+    }
+    if (kd == N_YIELD) {
+        if (bl_kind(p, ret)) {
+            unsupported("un gen fn qui rend un bool (pas encore)")
+        }
+        bl_none(p, l, names, get(p, st, 4))
+        return
+    }
     if (kd == N_BREAK || kd == N_CONTINUE || kd == N_MODE || kd == N_OPTMODE || kd == N_CLET) {
         return                                 // comptime k = 8 : un nombre, pas un bool
     }
@@ -31902,6 +31919,892 @@ global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règ
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
 global SF_LINE: u64 = 0
 
+// --- generators.fuse : for (x in g(a)) { corps } -> le corps de g recopié, celui de la boucle à
+// chaque yield ; les gen fn ensuite oubliées (rien ne les appelle). next(&g) et les frames : pas encore
+
+struct GS {
+    gname: [u64; 64]        // les générateurs déjà fondus, et combien de fois (le k de g.k)
+    gcount: [u64; 64]
+    ng: u64
+    stack: [u64; 16]        // ceux en cours de fusion : un générateur n'est pas récursif
+    ns: u64
+}
+
+struct FZ {
+    grn: ptr<IR>            // les noms du générateur, en tag.nom
+    fin: u64                // tag.fin : après le générateur (break, return)
+    xvar: u64               // tag.x : la variable de la boucle, quand un yield la calcule
+    loopvar: u64
+    lbody: u64              // le corps de la boucle, recopié à chaque yield
+    tag: u64
+    nyields: u64
+    yn: u64                 // le yield en cours
+    aft: u64                // tag.suiteN : juste après lui (continue)
+    used_fin: u64
+    used_aft: u64
+    state_fin: u64
+    state_var: u64
+    written: u64            // x affectée ou son adresse prise dans la boucle
+    sret: u64               // 1 : le générateur rend une slice (x.ptr, x.len)
+}
+
+struct FC {
+    names: [u64; 16]        // un paramètre jamais affecté, donné par une constante : la constante
+    vals: [u64; 16]
+    n: u64
+}
+
+fn gf_is_gen(p: ptr<P>, f: u64) -> bool {
+    var fa: u64 = get(p, f, 6)
+    if (fa == NIL || fa == NONE) {
+        return 0
+    }
+    return (get(p, fa, 5) & F_GEN) != 0
+}
+
+// les champs à parcourir dans un corps fondu ; NONE : une forme pas encore recopiée
+fn gf_roles(kd: u64) -> u64 {
+    if (kd == N_LOOP) {
+        return (1 << 4) | (1 << 13) | (1 << 14)
+    }
+    if (kd == N_CLOSURE || kd == N_GOTO || kd == N_BIND || kd == N_SPAWN || kd == N_AWAIT) {
+        return NONE
+    }
+    if (kd == N_RED || kd == N_RED2 || kd == N_PARALLEL || kd == N_CLET) {
+        return NONE
+    }
+    return gen_roles(kd)
+}
+
+// les blocs d'instructions d'une instruction (generators._map_bodies), sauf les bras d'un match
+fn gf_blocks(kd: u64) -> u64 {
+    if (kd == N_IF) {
+        return (1 << 5) | (1 << 6)
+    }
+    if (kd == N_WHILE || kd == N_LOOP || kd == N_GENFOR) {
+        return 1 << 5
+    }
+    if (kd == N_FOR || kd == N_FOREACH || kd == N_CFOR) {
+        return 1 << 6
+    }
+    if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+        return 1 << 4
+    }
+    return 0
+}
+
+// generators.LOOPS : un break ou continue là-dedans est à une autre boucle
+fn gf_loop_kind(kd: u64) -> bool {
+    return kd == N_WHILE || kd == N_FOR || kd == N_LOOP || kd == N_FOREACH || kd == N_GENFOR || kd == N_DEFER
+}
+
+fn gf_ok(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            return 0
+        }
+        if (kd == N_FOREACH && get(p, k, 3) != NIL) {
+            return 0                           // un Iter : ses suites sont des noms
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (!gf_ok(p, get(p, k, fd), 0)) {
+                    return 0
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (!gf_ok(p, get(p, k, fd), 1)) {
+                    return 0
+                }
+            }
+        }
+        if (chain == 0) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 1
+}
+
+fn gf_copy(p: ptr<P>, e: u64, chain: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            unsupported("generators : un corps avec une instruction pas encore recopiée")
+        }
+        var n: u64 = node(p, kd, get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
+        set(p, n, 7, NIL)
+        copy_expects(p, k, n)
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            var kid: u64 = get(p, k, fd)
+            if (kid != NONE && ((rr >> fd) & 1) != 0) {
+                set(p, n, fd, gf_copy(p, kid, 0))
+            } else if (kid != NONE && ((rr >> (fd + 8)) & 1) != 0) {
+                set(p, n, fd, gf_copy(p, kid, 1))
+            }
+        }
+        out = append(p, out, n)
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// inline._renamed, en place (et le masque d'un masked)
+fn gf_rename(p: ptr<P>, rn: ptr<IR>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME || kd == N_VARDECL || kd == N_LABEL || kd == N_INDEX || kd == N_RANGE || kd == N_FNCALL || kd == N_MASKED) {
+            set(p, k, 2, il_renamed(p, rn, get(p, k, 2)))
+        } else if (kd == N_MTERM && get(p, k, 2) != NONE) {
+            set(p, k, 2, il_renamed(p, rn, get(p, k, 2)))
+        }
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                gf_rename(p, rn, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                gf_rename(p, rn, get(p, k, fd), 1)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// inline._declared : les variables et étiquettes du corps ; parts : x.ptr, x.len d'une slice aussi
+fn gf_declared(p: ptr<P>, rn: ptr<IR>, e: u64, chain: u64, parts: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (parts == 0 && (kd == N_VARDECL || kd == N_LABEL)) {
+            il_add(p, rn, get(p, k, 2))
+        }
+        if (parts == 1 && kd == N_VARDECL && sl_elem(p, get(p, k, 3)) != NONE) {
+            gf_add_parts(p, rn, get(p, k, 2), NONE)
+        }
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                gf_declared(p, rn, get(p, k, fd), 0, parts)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                gf_declared(p, rn, get(p, k, fd), 1, parts)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// a.ptr, a.len : vers b.ptr, b.len (b NONE : tag.a.ptr, par le tag de rn)
+fn gf_add_parts(p: ptr<P>, rn: ptr<IR>, a: u64, b: u64) {
+    var m1: u64 = mark(p)
+    put_ref(p, a)
+    put_str(p, ".ptr")
+    var ptra: u64 = since(p, m1)
+    var m2: u64 = mark(p)
+    put_ref(p, a)
+    put_str(p, ".len")
+    var lenl: u64 = since(p, m2)
+    if (b == NONE) {
+        il_add(p, rn, ptra)
+        il_add(p, rn, lenl)
+        return
+    }
+    var m3: u64 = mark(p)
+    put_ref(p, b)
+    put_str(p, ".ptr")
+    var ptrb: u64 = since(p, m3)
+    var m4: u64 = mark(p)
+    put_ref(p, b)
+    put_str(p, ".len")
+    var blk: u64 = since(p, m4)
+    il_add_to(p, rn, ptra, ptrb)
+    il_add_to(p, rn, lenl, blk)
+}
+
+// own : chaque nom déclaré dans la boucle vers nom.n (un corps par yield), ses parts de slice aussi
+fn gf_own(p: ptr<P>, rn: ptr<IR>, e: u64, chain: u64, n: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL || kd == N_LABEL) {
+            var m1: u64 = mark(p)
+            put_ref(p, get(p, k, 2))
+            put_byte(p, '.')
+            put_number(p, n)
+            var to: u64 = since(p, m1)
+            il_add_to(p, rn, get(p, k, 2), to)
+            if (kd == N_VARDECL && sl_elem(p, get(p, k, 3)) != NONE) {
+                gf_add_parts(p, rn, get(p, k, 2), to)
+            }
+        }
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                gf_own(p, rn, get(p, k, fd), 0, n)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                gf_own(p, rn, get(p, k, fd), 1, n)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// combien de nœuds de ce genre, partout dans e
+fn gf_count(p: ptr<P>, e: u64, chain: u64, kind: u64) -> u64 {
+    var out: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == kind) {
+            out += 1
+        }
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                out += gf_count(p, get(p, k, fd), 0, kind)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                out += gf_count(p, get(p, k, fd), 1, kind)
+            }
+        }
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// what 1 : r = ..., r += ... ; 2 : r[i], r[a..b] (une base) ; 3 : affectée ou &r (written)
+fn gf_uses(p: ptr<P>, e: u64, chain: u64, r: u64, what: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var t: u64 = get(p, k, 4)
+        if (what != 2 && kd == N_ASSIGN && get(p, t, 0) == N_NAME && same_text(p, get(p, t, 2), r)) {
+            return 1
+        }
+        if (what == 3 && kd == N_REF && get(p, t, 0) == N_NAME && same_text(p, get(p, t, 2), r)) {
+            return 1
+        }
+        if (what == 2 && (kd == N_INDEX || kd == N_RANGE) && same_text(p, get(p, k, 2), r)) {
+            return 1
+        }
+        var rr: u64 = gf_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (gf_uses(p, get(p, k, fd), 0, r, what)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (gf_uses(p, get(p, k, fd), 1, r, what)) {
+                    return 1
+                }
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// r est un nom du générateur renommé (une valeur de names) : tag.nom
+fn gf_in_values(p: ptr<P>, rn: ptr<IR>, r: u64) -> bool {
+    var t: slice<u8> = text_of(p, r)
+    var a: slice<u8> = text_of(p, rn[0].tag)
+    for (var i: u64 = 0; i < rn[0].n; i += 1) {
+        var b: slice<u8> = text_of(p, rn[0].names[i])
+        if (t.len == a.len + 1 + b.len && t[a.len] == '.') {
+            var same: u64 = 1
+            for (var j: u64 = 0; j < a.len; j += 1) {
+                if (t[j] != a[j]) {
+                    same = 0
+                }
+            }
+            for (var j2: u64 = 0; j2 < b.len; j2 += 1) {
+                if (t[a.len + 1 + j2] != b[j2]) {
+                    same = 0
+                }
+            }
+            if (same == 1) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+fn gf_jump(p: ptr<P>, label: u64, line: u64) -> u64 {
+    var o: u64 = node(p, N_NAME, line, label, 0, 0, 0, 0)
+    set(p, o, 7, NIL)
+    var j: u64 = node(p, N_INSTR, line, word_ref(p, "jmp"), 0, o, 0, 0)
+    set(p, j, 7, NIL)
+    return j
+}
+
+fn gf_is_jump(p: ptr<P>, k: u64, label: u64) -> bool {
+    if (get(p, k, 0) != N_INSTR) {
+        return 0
+    }
+    var mn: slice<u8> = text_of(p, get(p, k, 2))
+    var o: u64 = get(p, k, 4)
+    if (!word_is(mn, "jmp") || o == NIL || get(p, o, 7) != NIL || get(p, o, 0) != N_NAME) {
+        return 0
+    }
+    return same_text(p, get(p, o, 2), label)
+}
+
+fn gf_jumps_to(p: ptr<P>, e: u64, chain: u64, label: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (gf_is_jump(p, k, label)) {
+            return 1
+        }
+        var rr: u64 = gf_roles(get(p, k, 0))
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (gf_jumps_to(p, get(p, k, fd), 0, label)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (gf_jumps_to(p, get(p, k, fd), 1, label)) {
+                    return 1
+                }
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// generators._rebuilt : un nom de paramètre constant -> sa constante
+fn gf_subst_list(p: ptr<P>, head: u64, fc: ptr<FC>) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var nx: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        out = append(p, out, gf_subst_one(p, k, fc))
+        k = nx
+    }
+    return out
+}
+
+fn gf_subst_one(p: ptr<P>, k: u64, fc: ptr<FC>) -> u64 {
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_NAME) {
+        for (var i: u64 = 0; i < fc[0].n; i += 1) {
+            if (same_text(p, fc[0].names[i], get(p, k, 2))) {
+                var c: u64 = fc[0].vals[i]
+                var n: u64 = node(p, N_IMM, get(p, c, 1), get(p, c, 2), get(p, c, 3), get(p, c, 4), get(p, c, 5), get(p, c, 6))
+                set(p, n, 7, NIL)
+                return n
+            }
+        }
+        return k
+    }
+    var rr: u64 = gf_roles(kd)
+    if (rr == NONE) {
+        rr = 0
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        var kid: u64 = get(p, k, fd)
+        if (kid != NIL && kid != NONE && ((rr >> fd) & 1) != 0) {
+            set(p, k, fd, gf_subst_one(p, kid, fc))
+        } else if (kid != NONE && ((rr >> (fd + 8)) & 1) != 0) {
+            set(p, k, fd, gf_subst_list(p, kid, fc))
+        }
+    }
+    return k
+}
+
+// mode 0 : _Fuser.body (les for ... in fondus) ; 1 : at_yields ; 2 : leave (break, continue)
+fn gf_chain(p: ptr<P>, l: ptr<L>, gs: ptr<GS>, z: ptr<FZ>, mode: u64, head: u64) -> u64 {
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL && st != NONE) {
+        var nx: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        var kd: u64 = get(p, st, 0)
+        var line: u64 = get(p, st, 1)
+        if (mode == 0 && kd == N_GENFOR) {
+            out = append(p, out, gf_fuse(p, l, gs, st))
+        } else if (mode == 1 && kd == N_YIELD) {
+            out = append(p, out, gf_yield(p, l, gs, z, st))
+        } else if (mode == 1 && kd == N_RETURN) {
+            z[0].state_fin = 1
+            out = append(p, out, gf_jump(p, z[0].fin, line))
+        } else if (mode == 2 && kd == N_BREAK) {
+            z[0].used_fin = 1
+            out = append(p, out, gf_jump(p, z[0].fin, line))
+        } else if (mode == 2 && kd == N_CONTINUE) {
+            z[0].used_aft = 1
+            out = append(p, out, gf_jump(p, z[0].aft, line))
+        } else {
+            if (mode != 2 || !gf_loop_kind(kd)) {
+                gf_map(p, l, gs, z, mode, st)
+            }
+            out = append(p, out, st)
+        }
+        st = nx
+    }
+    return out
+}
+
+fn gf_map(p: ptr<P>, l: ptr<L>, gs: ptr<GS>, z: ptr<FZ>, mode: u64, st: u64) {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_MATCH) {
+        var arm: u64 = get(p, st, 5)
+        while (arm != NIL && arm != NONE) {
+            set(p, arm, 5, gf_chain(p, l, gs, z, mode, get(p, arm, 5)))
+            arm = get(p, arm, 7)
+        }
+        return
+    }
+    var blk: u64 = gf_blocks(kd)
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((blk >> fd) & 1) != 0) {
+            set(p, st, fd, gf_chain(p, l, gs, z, mode, get(p, st, fd)))
+        }
+    }
+}
+
+// yield e : x = e, puis une copie du corps de la boucle (x renommée, ses break et continue des sauts)
+fn gf_yield(p: ptr<P>, l: ptr<L>, gs: ptr<GS>, z: ptr<FZ>, st: u64) -> u64 {
+    z[0].yn += 1
+    var n: u64 = z[0].yn
+    var line: u64 = get(p, st, 1)
+    var m1: u64 = mark(p)
+    put_ref(p, z[0].tag)
+    put_str(p, ".suite")
+    put_number(p, n)
+    var aft: u64 = since(p, m1)
+    var rl: IR
+    rl.n = 0
+    rl.tag = NONE
+    var value: u64 = get(p, st, 4)
+    var x: u64 = z[0].xvar
+    var setx: u64 = NIL
+    var plain: u64 = 0
+    if (get(p, value, 0) == N_NAME && z[0].written == 0) {
+        if (gf_in_values(p, z[0].grn, get(p, value, 2))) {
+            plain = 1
+        }
+    }
+    if (plain == 1) {
+        x = get(p, value, 2)                   // x est cette variable du générateur : pas de copie
+    } else {
+        set(p, value, 7, NIL)
+        var target: u64 = node(p, N_NAME, line, z[0].xvar, 0, 0, 0, 0)
+        set(p, target, 7, NIL)
+        setx = node(p, N_ASSIGN, line, word_ref(p, ""), 0, target, value, 0)
+        set(p, setx, 7, NIL)
+        z[0].state_var = 1
+    }
+    il_add_to(p, &rl, z[0].loopvar, x)
+    if (z[0].sret == 1) {
+        gf_add_parts(p, &rl, z[0].loopvar, x)
+    }
+    var copy: u64 = gf_copy(p, z[0].lbody, 1)
+    if (z[0].nyields > 1) {
+        gf_own(p, &rl, copy, 1, n)
+    }
+    gf_rename(p, &rl, copy, 1)
+    z[0].aft = aft
+    z[0].used_fin = 0
+    z[0].used_aft = 0
+    copy = gf_chain(p, l, gs, z, 2, copy)
+    if (z[0].used_fin == 1) {
+        z[0].state_fin = 1
+    }
+    var out: u64 = append(p, setx, copy)
+    if (z[0].used_aft == 1) {
+        var lab: u64 = node(p, N_LABEL, line, aft, 0, 0, 0, 0)
+        set(p, lab, 7, NIL)
+        out = append(p, out, lab)
+    }
+    return out
+}
+
+fn gf_named(p: ptr<P>, l: ptr<L>, r: u64) -> u64 {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (gf_is_gen(p, f) && same_text(p, get(p, f, 2), r)) {
+            return f
+        }
+    }
+    return NONE
+}
+
+// _Fuser.fuse : for (x in g(a, b)) { corps }
+fn gf_fuse(p: ptr<P>, l: ptr<L>, gs: ptr<GS>, loop: u64) -> u64 {
+    var line: u64 = get(p, loop, 1)
+    var call: u64 = get(p, loop, 4)
+    var name: u64 = get(p, call, 2)
+    var g: u64 = gf_named(p, l, name)
+    if (g == NONE) {
+        unsupported("generators : for (x in f(...)) sur une fonction qui n'est pas un gen fn (une erreur pour Python)")
+    }
+    for (var i: u64 = 0; i < gs[0].ns; i += 1) {
+        if (same_text(p, gs[0].stack[i], name)) {
+            unsupported("generators : un générateur fondu dans lui-même (une erreur pour Python)")
+        }
+    }
+    if (loop_expects(p, loop) != NIL) {
+        unsupported("generators : @expect devant for (x in g(...)) (une erreur pour Python)")
+    }
+    var av: [u64; 16]
+    var na: u64 = 0
+    var a: u64 = get(p, call, 4)
+    while (a != NIL) {
+        if (na == 16) {
+            unsupported("generators : plus de 16 arguments")
+        }
+        av[na] = a
+        na += 1
+        a = get(p, a, 7)
+    }
+    var np: u64 = 0
+    var pr: u64 = get(p, g, 4)
+    while (pr != NIL) {
+        np += 1
+        pr = get(p, pr, 7)
+    }
+    if (np != na) {
+        unsupported("generators : un nombre d'arguments faux (une erreur pour Python)")
+    }
+    var gbody: u64 = get(p, g, 5)
+    var lbody: u64 = get(p, loop, 5)
+    if (!gf_ok(p, gbody, 1) || !gf_ok(p, lbody, 1)) {
+        unsupported("generators : une instruction pas encore parcourue dans le générateur ou la boucle")
+    }
+    var k: u64 = NONE
+    for (var i2: u64 = 0; i2 < gs[0].ng; i2 += 1) {
+        if (same_text(p, gs[0].gname[i2], name)) {
+            gs[0].gcount[i2] += 1
+            k = gs[0].gcount[i2]
+        }
+    }
+    if (k == NONE) {
+        if (gs[0].ng == 64) {
+            unsupported("generators : plus de 64 générateurs")
+        }
+        gs[0].gname[gs[0].ng] = name
+        gs[0].gcount[gs[0].ng] = 1
+        gs[0].ng += 1
+        k = 1
+    }
+    var m1: u64 = mark(p)
+    put_ref(p, name)
+    put_byte(p, '.')
+    put_number(p, k)
+    var tag: u64 = since(p, m1)
+    var rn: IR
+    rn.n = 0
+    rn.tag = tag
+    gf_declared(p, &rn, gbody, 1, 0)
+    pr = get(p, g, 4)
+    while (pr != NIL) {
+        il_add(p, &rn, get(p, pr, 2))
+        pr = get(p, pr, 7)
+    }
+    gf_declared(p, &rn, gbody, 1, 1)           // x.ptr, x.len d'une slice : un nom chacun
+    pr = get(p, g, 4)
+    while (pr != NIL) {
+        if (sl_elem(p, get(p, pr, 3)) != NONE) {
+            gf_add_parts(p, &rn, get(p, pr, 2), NONE)
+        }
+        pr = get(p, pr, 7)
+    }
+    var m2: u64 = mark(p)
+    put_ref(p, tag)
+    put_str(p, ".fin")
+    var fin: u64 = since(p, m2)
+    var m3: u64 = mark(p)
+    put_ref(p, tag)
+    put_byte(p, '.')
+    put_ref(p, get(p, loop, 2))
+    var xvar: u64 = since(p, m3)
+    var fc: FC
+    fc.n = 0
+    var params: u64 = NIL
+    pr = get(p, g, 4)
+    for (var i3: u64 = 0; i3 < np; i3 += 1) {
+        var pname: u64 = get(p, pr, 2)
+        var arg: u64 = av[i3]
+        set(p, arg, 7, NIL)
+        var tagged: u64 = il_renamed(p, &rn, pname)
+        var fixed: u64 = 0
+        if (get(p, arg, 0) == N_IMM && !gf_uses(p, gbody, 1, pname, 1) && !gf_uses(p, gbody, 1, pname, 2)) {
+            fixed = 1
+        }
+        if (fixed == 1) {
+            fc.names[fc.n] = tagged
+            fc.vals[fc.n] = arg
+            fc.n += 1
+        } else {
+            var d: u64 = node(p, N_VARDECL, line, tagged, get(p, pr, 3), arg, 0, 0)
+            set(p, d, 7, NIL)
+            params = append(p, params, d)
+        }
+        pr = get(p, pr, 7)
+    }
+    var body: u64 = gf_copy(p, gbody, 1)
+    gf_rename(p, &rn, body, 1)
+    if (fc.n > 0) {
+        body = gf_subst_list(p, body, &fc)
+    }
+    var z: FZ
+    z.grn = &rn
+    z.fin = fin
+    z.xvar = xvar
+    z.loopvar = get(p, loop, 2)
+    z.lbody = lbody
+    z.tag = tag
+    z.nyields = gf_count(p, gbody, 1, N_YIELD)
+    z.yn = 0
+    z.aft = NONE
+    z.used_fin = 0
+    z.used_aft = 0
+    z.state_fin = 0
+    z.state_var = 0
+    z.written = 0
+    if (gf_uses(p, lbody, 1, z.loopvar, 3)) {
+        z.written = 1
+    }
+    z.sret = 0
+    if (sl_elem(p, get(p, g, 3)) != NONE) {
+        z.sret = 1
+    }
+    if (gs[0].ns == 16) {
+        unsupported("generators : plus de 16 générateurs imbriqués")
+    }
+    var copied: u64 = gf_chain(p, l, gs, &z, 1, body)
+    gs[0].stack[gs[0].ns] = name
+    gs[0].ns += 1
+    copied = gf_chain(p, l, gs, &z, 0, copied)
+    gs[0].ns -= 1
+    if (copied != NIL) {
+        var last: u64 = last_of(p, copied)
+        if (gf_is_jump(p, last, fin)) {        // le dernier return : la fin suit
+            if (last == copied) {
+                copied = NIL
+            } else {
+                var q: u64 = copied
+                while (get(p, q, 7) != last) {
+                    q = get(p, q, 7)
+                }
+                set(p, q, 7, NIL)
+            }
+            z.state_fin = 0
+            if (gf_jumps_to(p, copied, 1, fin)) {
+                z.state_fin = 1
+            }
+        }
+    }
+    var out: u64 = params
+    if (z.state_var == 1) {
+        var kind: u64 = get(p, g, 3)
+        if (kind == NONE || kind == NIL) {
+            kind = word_ref(p, "u64")
+        }
+        var dv: u64 = node(p, N_VARDECL, line, xvar, kind, NIL, 0, 0)
+        set(p, dv, 7, NIL)
+        out = append(p, out, dv)
+    }
+    out = append(p, out, copied)
+    if (z.state_fin == 1) {
+        var lab: u64 = node(p, N_LABEL, line, fin, 0, 0, 0, 0)
+        set(p, lab, 7, NIL)
+        out = append(p, out, lab)
+    }
+    return out
+}
+
+// une frame de générateur (range.frame) nommée dans ce type : next(&g), pas encore
+fn gf_frame_kind(p: ptr<P>, kind: u64) -> bool {
+    if (kind == NONE || kind == NIL) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, kind)
+    if (t.len < 6) {
+        return 0
+    }
+    for (var i: u64 = 0; i + 6 <= t.len; i += 1) {
+        if (t[i] == '.' && t[i + 1] == 'f' && t[i + 2] == 'r' && t[i + 3] == 'a' && t[i + 4] == 'm' && t[i + 5] == 'e') {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn gf_frames_in(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && gf_frame_kind(p, get(p, k, 3))) {
+            return 1
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (gf_frames_in(p, get(p, k, fd), 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (gf_frames_in(p, get(p, k, fd), 1)) {
+                    return 1
+                }
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// generators.fuse sur chaque fonction (pas les gen fn, pas les génériques) ; les gen fn vidées
+fn fuse_all(p: ptr<P>, l: ptr<L>) {
+    var ng: u64 = 0
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (gf_is_gen(p, f)) {
+            ng += 1
+            var rk: u64 = get(p, f, 3)
+            if (rk != NONE && rk != NIL) {
+                var rt: slice<u8> = text_of(p, rk)
+                if ((rt.len > 0 && rt[0] == '[') || gf_struct_kind(p, l, rk)) {
+                    unsupported("generators : un gen fn qui rend un tableau ou une struct (une erreur pour Python)")
+                }
+            }
+            if (gf_count(p, get(p, f, 5), 1, N_RETURN) != 0 && gf_ret_value(p, get(p, f, 5), 1)) {
+                unsupported("generators : return v dans un gen fn (une erreur pour Python)")
+            }
+        }
+    }
+    if (ng == 0) {
+        return
+    }
+    for (var j2: u64 = 0; j2 < l[0].fns.len; j2 += 1) {
+        var f2: u64 = vget(&l[0].fns, j2)
+        var pr: u64 = get(p, f2, 4)
+        while (pr != NIL) {
+            if (gf_frame_kind(p, get(p, pr, 3))) {
+                unsupported("generators : une frame de générateur (next(&g), pas encore)")
+            }
+            pr = get(p, pr, 7)
+        }
+        if (gf_frames_in(p, get(p, f2, 5), 1)) {
+            unsupported("generators : une frame de générateur (next(&g), pas encore)")
+        }
+    }
+    for (var j3: u64 = 0; j3 < l[0].gls.len; j3 += 1) {
+        if (gf_frame_kind(p, get(p, vget(&l[0].gls, j3), 3))) {
+            unsupported("generators : une frame de générateur (next(&g), pas encore)")
+        }
+    }
+    var gs: GS
+    gs.ng = 0
+    gs.ns = 0
+    var nz: FZ
+    nz.fin = NONE
+    for (var j4: u64 = 0; j4 < l[0].fns.len; j4 += 1) {
+        var f4: u64 = vget(&l[0].fns, j4)
+        if (!gf_is_gen(p, f4) && !generic_fn(p, f4)) {
+            set(p, f4, 5, gf_chain(p, l, &gs, &nz, 0, get(p, f4, 5)))
+        }
+    }
+    for (var j5: u64 = 0; j5 < l[0].fns.len; j5 += 1) {
+        var f5: u64 = vget(&l[0].fns, j5)
+        if (gf_is_gen(p, f5)) {
+            set(p, f5, 5, NIL)                 // oubliée : reached_only ne la garde pas
+        }
+    }
+}
+
+fn gf_ret_value(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_RETURN && get(p, k, 4) != NIL) {
+            return 1
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (gf_ret_value(p, get(p, k, fd), 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (gf_ret_value(p, get(p, k, fd), 1)) {
+                    return 1
+                }
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn gf_struct_kind(p: ptr<P>, l: ptr<L>, kind: u64) -> bool {
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].sts, j), 2), kind)) {
+            return 1
+        }
+    }
+    return 0
+}
+
 // unsafes.mark : sur chaque fonction après generics.instantiate, avant slices.rewrite (s.ptr encore écrit)
 fn safety_all(p: ptr<P>, l: ptr<L>) {
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
@@ -49333,7 +50236,7 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
     vec_init(u64, &p[0].functions)
     vec_init(u64, fm)
     for (var j: u64 = 0; j < nf; j += 1) {
-        if (seen[j] == 1) {
+        if (seen[j] == 1 && !gf_is_gen(p, vget(&l[0].fns, f0 + j))) {   // generators.fuse : oubliées
             vec_push_or_exit(u64, &p[0].functions, &p[0].heap, vget(&l[0].fns, f0 + j))
             vec_push_or_exit(u64, fm, &p[0].heap, vget(&l[0].fmod, f0 + j))
         }
@@ -49454,6 +50357,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
+    fuse_all(&p, &ld)                          // generators.fuse : for (x in g(a)), le corps de g recopié
     parallel_all(&p, &ld)                      // parallel.rewrite : parallel for, avant threads
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     sstack_all(&p, &ld)                        // sstacks.rewrite : sstack { }, une marque et un defer
