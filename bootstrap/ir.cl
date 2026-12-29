@@ -21264,6 +21264,22 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
         emit2(c, "lea", reg_op(p, t, 64), mem_op(p, 4, NONE, 1, c[0].slot[xv], 0))
         return
     }
+    if (kd == N_BUILTIN && op_is(p, e, "popcount")) {   // exprs.Lowerer.popcount : popcnt, 32 ou 64 bits
+        var pa: u64 = get(p, e, 4)
+        var pv: u64 = NONE
+        if (is_kind(p, pa, N_NAME)) {
+            pv = vindex(c, get(p, pa, 2))
+        }
+        if (pv == NONE || c[0].vreg[pv] == NONE || c[0].vreg[pv] >= 16 || c[0].vflt[pv] != 0) {
+            unsupported("popcount d'autre chose qu'une variable entière en registre")
+        }
+        var pw: u64 = int_bits(p, c[0].vkind[pv])
+        if ((pw != 32 && pw != 64) || ptr_elem(p, c[0].vkind[pv]) != NONE) {
+            unsupported("popcount d'un entier qui n'a pas 32 ou 64 bits (une erreur pour check)")
+        }
+        raw2(c, "popcnt", reg_op(p, t, pw), reg_op(p, c[0].vreg[pv], pw))
+        return
+    }
     unsupported("une expression hors du premier jalon (gen_int)")
 }
 
@@ -40929,6 +40945,8 @@ fn a64_reg(r: u64, bits: u64) -> slice<u8> {
         var qs: slice<u8> = "q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10q11q12q13q14q15q16q17q18q19q20q21q22q23q24q25q26q27q28q29q30q31"
         if (bits == 65) {                      // un f64 : d<k> ; un f32 : s<k> ; le registre : v<k>
             qs = "d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 d10d11d12d13d14d15d16d17d18d19d20d21d22d23d24d25d26d27d28d29d30d31"
+        } else if (bits == 12) {               // b<k> : addv b16, v16.8b (popcount)
+            qs = "b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10b11b12b13b14b15b16b17b18b19b20b21b22b23b24b25b26b27b28b29b30b31"
         } else if (bits == 33) {
             qs = "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10s11s12s13s14s15s16s17s18s19s20s21s22s23s24s25s26s27s28s29s30s31"
         } else if (bits >= 1 && bits <= 11) {  // v<k>, et ses voies (a64_lanes)
@@ -42006,6 +42024,9 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
         if (hv != NONE && a_vlk(p, c[0].vkind[hv]) == 0 && a_any_lk(p, c[0].vkind[hv]) != AV_16B) {
             return a_int_hsum(c, hv, dest)
         }
+    }
+    if (is_kind(p, e, N_BUILTIN) && op_is(p, e, "popcount")) {
+        return a_popcount(c, get(p, e, 4), dest)
     }
     if (get(p, e, 0) == N_BINOP && is_cmp(p, e)) {   // un bool : cmp, puis cset
         cmp_simple(c, e)
@@ -44120,6 +44141,36 @@ fn a_vhorizontal(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
 }
 
 // aarch64.int_hsum : les voies entières ajoutées, dans un registre général (w : le haut effacé)
+// aarch64.popcount : pas de popcount scalaire sur N2 : fmov d16, x9 ; cnt v16.8b ; addv b16, v16.8b ; fmov w9, s16
+fn a_popcount(c: ptr<C>, arg: u64, dest: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var pv: u64 = NONE
+    if (is_kind(p, arg, N_NAME)) {
+        pv = vindex(c, get(p, arg, 2))
+    }
+    if (pv == NONE || c[0].vflt[pv] != 0 || a_vec_name(c, arg) != NONE) {
+        unsupported("aarch64 : popcount d'autre chose qu'une variable entière (un masque : pas encore)")
+    }
+    var pw: u64 = int_bits(p, c[0].vkind[pv])
+    if ((pw != 32 && pw != 64) || ptr_elem(p, c[0].vkind[pv]) != NONE) {
+        unsupported("aarch64 : popcount d'un entier qui n'a pas 32 ou 64 bits (une erreur pour check)")
+    }
+    var a: u64 = a_value(c, arg, c[0].vkind[pv], NONE)
+    a_release(c, a)
+    var v: u64 = a_ftemp(c)
+    if (pw == 64) {
+        a_emit2(c, "fmov", reg_op(p, v, 65), a_reg(c, a & 0xFFFF))
+    } else {
+        a_emit2(c, "fmov", reg_op(p, v, 33), reg_op(p, a & 0xFFFF, 32))
+    }
+    a_emit2(c, "cnt", reg_op(p, v, AV_8B), reg_op(p, v, AV_8B))
+    a_emit2(c, "addv", reg_op(p, v, 12), reg_op(p, v, AV_8B))
+    var out: u64 = a_dest(c, dest)
+    a_emit2(c, "fmov", reg_op(p, out, 32), reg_op(p, v, 33))
+    a_release(c, v | A_T)
+    return a_val(out, dest)
+}
+
 fn a_int_hsum(c: ptr<C>, v: u64, dest: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var home: u64 = c[0].vreg[v]
