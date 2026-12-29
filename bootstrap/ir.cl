@@ -45135,6 +45135,9 @@ fn a_isplat(c: ptr<C>, v: u64, e: u64) {
     var p: ptr<P> = c[0].p
     var arg: u64 = get(p, e, 4)
     var at: u64 = a_type(c, arg)
+    if (at == NONE && is_kind(p, arg, N_IMM) && get(p, arg, 3) == 0) {
+        at = c[0].m[0].x[0].u64_kind           // splat(1) : type_of(arg) or U64
+    }
     if (at == NONE || float_bits(p, at) != 0 || c[0].vreg[v] == NONE || int_bits(p, at) == 0) {
         unsupported("aarch64 : splat d'autre chose qu'un entier (une erreur pour aarch64)")
     }
