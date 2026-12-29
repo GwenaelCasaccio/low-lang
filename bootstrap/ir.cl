@@ -32832,7 +32832,7 @@ fn gf_frames_in(p: ptr<P>, e: u64, chain: u64) -> bool {
 }
 
 // generators.fuse sur chaque fonction (pas les gen fn, pas les génériques) ; les gen fn vidées
-fn fuse_all(p: ptr<P>, l: ptr<L>) {
+fn fuse_all(p: ptr<P>, l: ptr<L>, km: u64) {
     var ng: u64 = 0
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
         var f: u64 = vget(&l[0].fns, j)
@@ -32858,10 +32858,23 @@ fn fuse_all(p: ptr<P>, l: ptr<L>) {
     gs.ns = 0
     var nz: FZ
     nz.fin = NONE
-    for (var j4: u64 = 0; j4 < l[0].fns.len; j4 += 1) {
-        var f4: u64 = vget(&l[0].fns, j4)
-        if (!gf_is_gen(p, f4) && !generic_fn(p, f4)) {
-            set(p, f4, 5, gf_chain(p, l, &gs, &nz, 0, get(p, f4, 5)))
+    // un seul _Fuser : g.k compté dans l'ordre de module.functions (le fichier, puis ses imports :
+    // la vue km) ; les fonctions hors de la vue (pas dans le module de Python) ensuite
+    var mf0: u64 = l[0].f0[km]
+    var mf1: u64 = l[0].f1[km]
+    for (var pass: u64 = 0; pass < 2; pass += 1) {
+        for (var j4: u64 = 0; j4 < l[0].fns.len; j4 += 1) {
+            var inview: u64 = 0
+            if (j4 >= mf0 && j4 < mf1) {
+                inview = 1
+            }
+            if ((pass == 0 && inview == 0) || (pass == 1 && inview == 1)) {
+                continue
+            }
+            var f4: u64 = vget(&l[0].fns, j4)
+            if (!gf_is_gen(p, f4) && !generic_fn(p, f4)) {
+                set(p, f4, 5, gf_chain(p, l, &gs, &nz, 0, get(p, f4, 5)))
+            }
         }
     }
     gm_all(p, l)                               // next(&g) : les machines, puis leurs appelants
@@ -38973,6 +38986,7 @@ fn promote_copies(p: ptr<P>, f: u64) {
 // views.fold, après inline.py (sema.front, puis l'abaissement)
 fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
     if (m[0].x[0].sraw[j] == 1) {
+        promote_copies(p, m[0].fnode[j])       // fields.promote passe sur toutes les fonctions (les jmp de generators.fuse)
         if (m[0].a64 == 0) {
             globals_at(p, m[0].fnode[j])       // views.globals_at, après views.fold (sema.lower_function)
         }
@@ -51676,7 +51690,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
-    fuse_all(&p, &ld)                          // generators.fuse : for (x in g(a)), le corps de g recopié
+    fuse_all(&p, &ld, km)                      // generators.fuse : for (x in g(a)), le corps de g recopié
     parallel_all(&p, &ld)                      // parallel.rewrite : parallel for, avant threads
     threads_all(&p, &ld)                       // threads.rewrite : scope, avant les defers
     sstack_all(&p, &ld)                        // sstacks.rewrite : sstack { }, une marque et un defer
