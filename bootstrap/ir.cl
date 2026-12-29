@@ -892,6 +892,55 @@ fn add_alias(c: ptr<C>, name: u64, rc: u64, param: u64) {
     if (x86_reg(nt) != NONE) {
         unsupported("une variable qui porte le nom d'un registre")
     }
+    add_alias_named(c, name, rc, param)
+}
+
+// while (rcx < k) d'une fonction écrite : rcx, un nom du registre lui-même (_Fn.resolve_reg),
+// comme une variable sur rcx qui s'appelle rcx (son propriétaire se montre sous ce nom)
+fn raw_regnames(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_LOOP || kd == N_IF) {
+            raw_cond_regs(c, get(p, k, 4))
+            raw_regnames(c, get(p, k, 5))
+            raw_regnames(c, get(p, k, 6))
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn raw_cond_regs(c: ptr<C>, e: u64) {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || e == NONE) {
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var t: slice<u8> = text_of(p, get(p, e, 2))
+        var rc: u64 = x86_reg(t)
+        if (vindex(c, get(p, e, 2)) == NONE && rc != NONE) {
+            if ((rc & 0xFF) >= 16 || ((rc >> 8) & 0xFFF) != 64) {
+                unsupported("un registre de moins de 64 bits dans une condition")
+            }
+            add_alias_named(c, get(p, e, 2), rc, 0)
+        }
+        return
+    }
+    var rr: u64 = il_roles(kd)
+    if (rr == NONE) {
+        return
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            raw_cond_regs(c, get(p, e, fd))
+        }
+    }
+}
+
+fn add_alias_named(c: ptr<C>, name: u64, rc: u64, param: u64) {
+    var p: ptr<P> = c[0].p
     if (vindex(c, name) != NONE) {
         unsupported("une variable déclarée deux fois")
     }
@@ -22746,6 +22795,38 @@ fn lower_goto(c: ptr<C>, st: u64) -> u64 {
 }
 
 // une instruction goto quelque part dans ces instructions
+// live_ranges : None, aucune position : un goto, ou un saut écrit autre qu'un jmp vers plus bas
+// (un jcc, un jmp en arrière : visit rend False)
+fn no_ranges(p: ptr<P>, f: u64, head: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_GOTO) {
+            return 1
+        }
+        if (kd == N_INSTR) {
+            var mn: slice<u8> = text_of(p, get(p, k, 2))
+            if (mn.len > 0 && mn[0] == 'j' && !(word_is(mn, "jmp") && jump_label(p, f, k))) {
+                return 1
+            }
+        }
+        if ((kd == N_IF || kd == N_LOOP) && (no_ranges(p, f, get(p, k, 5)) || no_ranges(p, f, get(p, k, 6)))) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                if (no_ranges(p, f, get(p, am, 5))) {
+                    return 1
+                }
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
 fn has_goto(p: ptr<P>, head: u64) -> bool {
     var k: u64 = head
     while (k != NIL) {
@@ -32436,7 +32517,7 @@ fn raw_visit(c: ptr<C>, head: u64) {
             c[0].npos += 1
             raw_visit(c, get(p, k, 5))
             raw_visit(c, get(p, k, 6))
-        } else if (kd != N_INSTR && kd != N_VARDECL && kd != N_BREAK && kd != N_CONTINUE) {
+        } else if (kd != N_INSTR && kd != N_VARDECL && kd != N_BREAK && kd != N_CONTINUE && kd != N_LABEL) {
             unsupported("une instruction hors du premier jalon (fonction écrite)")
         }
         c[0].npos += 1
@@ -32649,6 +32730,42 @@ fn jump_label(p: ptr<P>, f: u64, st: u64) -> bool {
     return jump_target(p, f, st) != NONE
 }
 
+// sema._lower_jump : call f, jmp L, jcc L écrits ; une étiquette de la fonction, ou une fonction
+fn x_jump(c: ptr<C>, st: u64, mn: slice<u8>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var o: u64 = get(p, st, 4)
+    if (o == NIL || get(p, o, 7) != NIL || get(p, o, 0) != N_NAME) {
+        unsupported("un saut écrit sans nom de label (une erreur pour sema)")
+    }
+    var name: u64 = get(p, o, 2)
+    if (word_is(mn, "call")) {
+        var g: u64 = NONE
+        for (var j: u64 = 0; j < c[0].m[0].ne; j += 1) {
+            if (g == NONE && same_text(p, get(p, c[0].m[0].fnode[j], 2), name)) {
+                g = j
+            }
+        }
+        if (g == NONE) {
+            unsupported("call d'une fonction inconnue (une erreur pour sema)")
+        }
+        var lab: u64 = node(p, O_LABEL, 0, name, 0, 0, 0, 0)
+        if (g >= c[0].m[0].n && g != c[0].m[0].cloneg) {
+            set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
+        }
+        return node(p, I_INSTR, get(p, st, 1), get(p, st, 2), instr_text(p, st), lab, NONE, P_NONE)
+    }
+    var seen: u64 = 0
+    if (label_seek(p, get(p, c[0].f, 5), name, st, &seen) == NONE) {
+        unsupported("un saut vers une étiquette inconnue (une erreur pour sema)")
+    }
+    var lop: u64 = node(p, O_LABEL, 0, user_label(c, name), 0, 0, 0, 0)
+    var kind: u64 = I_INSTR
+    if (!word_is(mn, "jmp")) {
+        kind = I_BR1                           // BranchInfo(None, True)
+    }
+    return node(p, kind, get(p, st, 1), get(p, st, 2), instr_text(p, st), lop, NONE, P_NONE)
+}
+
 // une instruction écrite (sema._lower_instr) : ses opérandes résolus, son texte tel qu'écrit
 fn x_instr(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
@@ -32662,7 +32779,7 @@ fn x_instr(c: ptr<C>, st: u64) -> u64 {
         return node(p, I_INSTR, get(p, st, 1), get(p, st, 2), instr_text(p, st), lop, NONE, P_NONE)
     }
     if ((sem & S_BRANCH) != 0 && !word_is(mn, "ret")) {
-        unsupported("un saut ou un appel écrit")
+        return x_jump(c, st, mn)
     }
     var n: u64 = 0
     var o: u64 = get(p, st, 4)
@@ -32951,6 +33068,11 @@ fn raw_track(c: ptr<C>, head: u64) {
                 sem = S_DR | (1 << 9)
             }
             c[0].tpos = get(p, k, 6)
+            if (c[0].tpos >= P_LOOP_D) {       // -1, sans : aucune position ; D_BIT : un aiguillage
+                c[0].tpos = P_NONE
+            } else {
+                c[0].tpos = c[0].tpos & (D_BIT - 1)
+            }
             if (c[0].tpos != P_NONE && c[0].tpos > c[0].tmax) {
                 c[0].tmax = c[0].tpos
             }
@@ -33390,7 +33512,12 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         c[0].raw = 1
         pos_reset(c)
         c[0].npos = 1
+        raw_regnames(c, body)
         raw_visit(c, body)
+        c[0].nolive = 0
+        if (no_ranges(p, c[0].f, body)) {      // un jcc écrit : live_ranges None, pos -1 partout
+            c[0].nolive = 1
+        }
         var rir: u64 = raw_attempt(c, body)
         if (shown == 0) {
             c[0].defined = (1 << R_SP)         // l'entrée : rsp, les paramètres
@@ -33467,8 +33594,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (plain > c[0].tails) {
         c[0].aligned = 1
     }
-    if (c[0].floats == 1 && has_goto(p, body)) {
-        unsupported("des flottants avec un goto")
+    if (c[0].floats == 1 && no_ranges(p, c[0].f, body)) {
+        unsupported("des flottants avec un goto ou un saut écrit")
     }
     var nc: u64 = 0                            // ceux qu'aucun appel n'écrit d'abord (allocate : caller)
     for (var pass: u64 = 0; pass < 2; pass += 1) {
@@ -33488,7 +33615,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     edge(c, 0, start)
     liveness(c)
     c[0].nolive = 0
-    if (has_goto(p, body)) {                   // live_ranges : None (un goto), plus de positions
+    if (no_ranges(p, c[0].f, body)) {          // live_ranges : None (un goto, un jcc), plus de positions
         c[0].nolive = 1
         var pt: slice<u64> = vec_slice(u64, &c[0].m[0].x[0].ptouch)
         for (var j: u64 = 0; j < pt.len; j += 1) {
