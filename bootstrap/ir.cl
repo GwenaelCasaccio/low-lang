@@ -19462,15 +19462,18 @@ fn put_operand(c: ptr<C>, o: u64) {
     }
     var who: u64 = c[0].owner[r]
     if (kd == O_MEM) {
-        if (get(p, o, 4) == 1) {
+        var osz: u64 = get(p, o, 4)
+        if (osz == 1) {
             put_str(p, "qword ")
-        } else if (get(p, o, 4) == 3) {
+        } else if (osz == 3) {
             put_str(p, "dword ")
+        } else if (osz == 5) {                 // splat d'un u8 en mémoire : vpbroadcastb t, byte [rsp + k]
+            put_str(p, "byte ")
         }
         put_byte(p, '[')
         put_operand(c, reg_op(p, r, 64))
         var d: u64 = get(p, o, 3)
-        if (d == 0 && (get(p, o, 4) == 1 || get(p, o, 4) == 3)) {
+        if (d == 0 && (osz == 1 || osz == 3 || osz == 5)) {
             put_byte(p, ']')
             return
         }
@@ -23485,8 +23488,11 @@ fn lower_ivec(c: ptr<C>, st: u64, target: u64, value: u64, tv: u64) {
         if (is_kind(p, arg, N_NAME)) {
             av = vindex(c, get(p, arg, 2))
         }
-        if (av == NONE || c[0].vreg[av] == NONE || c[0].vreg[av] >= 16 || c[0].vflt[av] != 0) {
-            unsupported("splat d'autre chose qu'une variable entière en registre")
+        if (av == NONE || c[0].vflt[av] != 0 || (c[0].vreg[av] != NONE && c[0].vreg[av] >= 16)) {
+            unsupported("splat d'autre chose qu'une variable entière")
+        }
+        if (c[0].vreg[av] == NONE && (c[0].slot[av] == NONE || c[0].vglob[av] != NONE)) {
+            unsupported("splat d'une globale ou d'une variable sans registre ni case")
         }
         var aw: u64 = int_bits(p, c[0].vkind[av])
         var ptrk: u64 = ptr_elem(p, c[0].vkind[av])
@@ -23511,6 +23517,18 @@ fn lower_ivec(c: ptr<C>, st: u64, target: u64, value: u64, tv: u64) {
             bc = "vpbroadcastq"
         } else if (ib == 8) {
             bc = "vpbroadcastb"
+        }
+        if (c[0].vreg[av] == NONE) {           // en mémoire : vpbroadcastb t, byte [rsp + k] (le port de chargement)
+            var so: u64 = slot_op(c, av)
+            var sz: u64 = 1
+            if (ib == 32) {
+                sz = 3
+            } else if (ib == 8) {
+                sz = 5
+            }
+            set(p, so, 4, sz)
+            emit2(c, bc, reg_op(p, t, fw(c)), so)
+            return
         }
         emit2(c, mv, reg_op(p, t, 128), reg_op(p, c[0].vreg[av], sw))
         emit2(c, bc, reg_op(p, t, fw(c)), reg_op(p, t, 128))
@@ -30121,6 +30139,8 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
             write_str(w, " size=\"!\"")
         } else if (get(p, o, 4) == 3) {
             write_str(w, " size=\"dword\"")
+        } else if (get(p, o, 4) == 5) {
+            write_str(w, " size=\"byte\"")
         }
     }
     write_byte(w, ')')
