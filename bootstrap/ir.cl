@@ -16339,9 +16339,18 @@ fn union_field(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
     var largest: u64 = 0
     var f: u64 = get(p, tagf, 7)
     while (f != NIL) {
-        var sz: u64 = field_size(p, get(p, f, 3))
-        if (sz > align) {
-            align = sz
+        var vin: u64 = struct_named(p, get(p, f, 3))
+        var sz: u64 = 0
+        var va: u64 = 0
+        if (vin != NONE && vin != st && get(p, vin, 3) != 1) {   // une struct par valeur (#392, memunions)
+            sz = struct_size(p, vin)
+            va = struct_align(p, vin)
+        } else {
+            sz = field_size(p, get(p, f, 3))
+            va = sz
+        }
+        if (va > align) {
+            align = va
         }
         if (sz > largest) {
             largest = sz
@@ -16359,6 +16368,19 @@ fn union_field(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
             if (same_text(p, get(p, f, 2), name)) {
                 off[0] = at
                 return get(p, f, 3)
+            }
+            var vst: u64 = struct_named(p, get(p, f, 3))
+            if (vst != NONE && vst != st && get(p, vst, 3) != 1) {
+                var vrest: u64 = dotted_rest(p, name, get(p, f, 2))
+                if (vrest != NONE) {           // Some.value : le champ de la struct, après le tag
+                    var vo: u64 = 0
+                    var vgot: u64 = field_of(p, vst, vrest, &vo)
+                    if (vgot == NONE) {
+                        return NONE
+                    }
+                    off[0] = at + vo
+                    return vgot
+                }
             }
             f = get(p, f, 7)
         }
@@ -33887,6 +33909,10 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
 global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
+global SV_WHY: u64 = 0                         // structvars : le cas refusé (le message)
+global MU_MEM: u64 = 0                         // memunions : les unions en mémoire (N_PAIR a nom, c suivante)
+global MU_REN: u64 = 0                         // memunions : x -> __oN.Ok (N_PAIR a, b, c suivante)
+global MU_COPY: u64 = 0                        // memunions : la valeur d'une struct copiée (@copy, return)
 global IL_FN: u64 = 0                          // @inline : la fonction vérifiée par il_raw_walk
 global IL_REG: u64 = 0                         // @inline : le registre nommé, pour le refus
 global RU_FN: u64 = 0                          // regunions : la fonction récrite, pour les refus
@@ -51193,6 +51219,7 @@ fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
         var carrier: u64 = NONE
         var mixed: u64 = 0
         var ptrs: u64 = 0
+        var structs: u64 = 0
         var f: u64 = get(p, get(p, st, 4), 7)
         if (f == NIL) {
             ok = 2
@@ -51201,8 +51228,10 @@ fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
             var k: u64 = get(p, f, 3)
             if (ru_ptr_kind(p, k)) {
                 ptrs = 1
+            } else if (mu_is_struct(p, l, k)) {
+                structs = 1                    // une struct : en mémoire (memunions)
             } else if (!ru_int_kind(p, k)) {
-                ok = 2                         // un flottant, un bool, une struct, une slice : pas encore
+                ok = 2                         // un flottant, un bool, une slice : pas encore
             }
             if (carrier == NONE) {
                 carrier = k
@@ -51211,8 +51240,11 @@ fn ru_unions(p: ptr<P>, l: ptr<L>, rs: ptr<RS>) {
             }
             f = get(p, f, 7)
         }
-        if (mixed == 1 && ptrs == 1) {
-            ok = 2                             // un pointeur et un entier : en mémoire chez Python
+        if (mixed == 1 && ptrs == 1 && ok == 1) {
+            ok = 3                             // un pointeur et un entier : en mémoire (memunions)
+        }
+        if (structs == 1 && ok == 1) {
+            ok = 3
         }
         if (mixed == 1) {
             carrier = word_ref(p, "u64")
@@ -51238,8 +51270,8 @@ fn ru_of_kind(p: ptr<P>, rs: ptr<RS>, k: u64) -> u64 {
         return NONE
     }
     for (var j: u64 = 0; j < rs[0].n; j += 1) {
-        if (same_text(p, get(p, rs[0].st[j], 2), k)) {
-            return j
+        if (rs[0].ok[j] != 3 && same_text(p, get(p, rs[0].st[j], 2), k)) {
+            return j                           // une union en mémoire : memunions, plus regunions
         }
     }
     return NONE
@@ -52164,6 +52196,791 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
 }
 
 // regunions.rewrite : chaque fonction (pas les génériques), puis leurs paramètres et résultats
+// --- memunions.rewrite : une union en mémoire (Option d'une struct, un pointeur et un entier) ----
+// ses valeurs écrites à la main avant regunions : r = U.X(e) -> r.X = e puis r.tag = U.X ; return
+// U.X(e) -> ret_out[0].X = e, ret_out[0].tag = U.X, return ret_out ; g(U.X(e)) -> dans __oN d'abord ;
+// var x: T = f(a)? -> __oN = f(a), l'échec rendu, puis x = __oN.Ok (une struct : x renommée __oN.Ok)
+
+// l'union en mémoire de type k (son rang), ou NONE
+fn mu_of_kind(p: ptr<P>, rs: ptr<RS>, k: u64) -> u64 {
+    if (k == NONE || k == NIL) {
+        return NONE
+    }
+    for (var j: u64 = 0; j < rs[0].n; j += 1) {
+        if (rs[0].ok[j] == 3 && same_text(p, get(p, rs[0].st[j], 2), k)) {
+            return j
+        }
+    }
+    return NONE
+}
+
+// une union de type k, en registres ou en mémoire (memunions._all_unions), ou NONE
+fn mu_any_of_kind(p: ptr<P>, rs: ptr<RS>, k: u64) -> u64 {
+    if (k == NONE || k == NIL) {
+        return NONE
+    }
+    for (var j: u64 = 0; j < rs[0].n; j += 1) {
+        if (same_text(p, get(p, rs[0].st[j], 2), k)) {
+            return j
+        }
+    }
+    return NONE
+}
+
+// k est une struct du programme (structs : les unions aussi)
+fn mu_is_struct(p: ptr<P>, l: ptr<L>, k: u64) -> bool {
+    if (k == NONE || k == NIL) {
+        return 0
+    }
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].sts, j), 2), k)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// _Function.kind_at : le type de r, r.f, p[i], p[i].f (par les structs imbriquées), ou NONE
+fn mu_kind_at(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
+    if (is_kind(p, e, N_INDEX)) {
+        return ru_kind_at(p, l, ru, e)
+    }
+    if (!is_kind(p, e, N_NAME)) {
+        return NONE
+    }
+    var r: u64 = get(p, e, 2)
+    var t: slice<u8> = text_of(p, r)
+    var dot: u64 = 0
+    while (dot < t.len && t[dot] != '.') {
+        dot += 1
+    }
+    var base: u64 = text_ref(r >> 24, dot)
+    var k: u64 = ru_env_kind(p, ru, base)
+    if (k == NONE) {
+        var g: u64 = global_named(p, base)
+        if (g == NONE || get(p, g, 4) != NONE) {
+            return NONE
+        }
+        k = get(p, g, 3)
+    }
+    while (dot < t.len) {
+        var at: u64 = dot + 1
+        var end: u64 = at
+        while (end < t.len && t[end] != '.') {
+            end += 1
+        }
+        k = ru_field_kind(p, l, k, text_ref((r >> 24) + at, end - at))
+        if (k == NONE) {
+            return NONE
+        }
+        dot = end
+    }
+    return k
+}
+
+fn mu_union_at(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
+    return mu_of_kind(p, ru[0].rs, mu_kind_at(p, l, ru, e))
+}
+
+// _Function.built : U.X, U.X(e) -> 1, made[0] la variante, made[1] sa valeur (NONE : rien) ; 0 sinon
+fn mu_built(p: ptr<P>, l: ptr<L>, rs: ptr<RS>, u: u64, value: u64, made: ptr<u64>) -> bool {
+    var nm: u64 = NONE
+    var args: u64 = NONE
+    if (is_kind(p, value, N_NAME)) {
+        nm = get(p, value, 2)
+    } else if (is_kind(p, value, N_FNCALL)) {
+        nm = get(p, value, 2)
+        args = get(p, value, 4)
+    } else {
+        return 0
+    }
+    var pt: slice<u8> = text_of(p, rs[0].prefix[u])
+    var t: slice<u8> = text_of(p, nm)
+    if (t.len <= pt.len + 1 || t[pt.len] != '.' || !word_is(t[0..pt.len], pt)) {
+        return 0
+    }
+    var variant: u64 = text_ref((nm >> 24) + pt.len + 1, t.len - pt.len - 1)
+    var vk: u64 = ru_variant(p, l, rs, u, variant)
+    if (vk == NONE) {
+        ru_refuse("memunions : une variante que l'union n'a pas")
+    }
+    made[0] = variant
+    made[1] = NONE
+    if (args == NONE) {
+        if (vk != NIL) {
+            ru_refuse("memunions : U.X porte une valeur, écris U.X(x)")
+        }
+        return 1
+    }
+    if (vk == NIL) {
+        ru_refuse("memunions : U.X(x) d'une variante qui ne porte rien")
+    }
+    if (args == NIL || get(p, args, 7) != NIL) {
+        ru_refuse("memunions : U.X(x) prend une valeur")
+    }
+    made[1] = args
+    return 1
+}
+
+// _Function.given : une struct ou une union en mémoire vient d'une variable, d'un élément ou d'un
+// appel de son type
+fn mu_given(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, kind: u64, value: u64) {
+    var got: u64 = NONE
+    if (is_kind(p, value, N_FNCALL)) {
+        var at: u64 = 0
+        var f: u64 = l_fn(p, l, get(p, value, 2), &at)
+        got = kind
+        if (f != NONE) {
+            got = get(p, f, 3)
+        }
+    } else {
+        got = mu_kind_at(p, l, ru, value)
+    }
+    if (got == NONE || got == NIL || !same_text(p, got, kind)) {
+        ru_refuse("memunions : une struct ou une union en mémoire d'un autre type")
+    }
+}
+
+// _Function.field : where.name (un nom à point, ou le champ d'un élément)
+fn mu_field(p: ptr<P>, where: u64, name: u64) -> u64 {
+    var m: u64 = mark(p)
+    if (is_kind(p, where, N_NAME)) {
+        put_ref(p, get(p, where, 2))
+        put_byte(p, '.')
+        put_ref(p, name)
+        return ru_named(p, since(p, m))
+    }
+    var fl: u64 = get(p, where, 3)
+    if (fl != NONE && fl != NIL && fl != 0) {
+        put_ref(p, fl)
+        put_byte(p, '.')
+    }
+    put_ref(p, name)
+    var nf: u64 = since(p, m)
+    var cp: u64 = dcopy(p, where)
+    set(p, cp, 3, nf)
+    return cp
+}
+
+fn mu_tag_name(p: ptr<P>, rs: ptr<RS>, u: u64, variant: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, rs[0].prefix[u])
+    put_byte(p, '.')
+    put_ref(p, variant)
+    return ru_named(p, since(p, m))
+}
+
+// _Function.store : where.X = valeur (@copy pour une struct), puis where.tag = U.X
+// MU_COPY : la valeur d'une struct copiée (@copy, return)
+fn mu_store(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, where: u64, variant: u64, value: u64, line: u64) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    var out: u64 = NIL
+    if (value != NONE) {
+        var vkind: u64 = ru_variant(p, l, rs, u, variant)
+        var target: u64 = mu_field(p, where, variant)
+        var inner: u64 = mu_of_kind(p, rs, vkind)
+        var deep: [u64; 2]
+        deep[0] = NONE
+        deep[1] = NONE
+        var nested: u64 = 0
+        if (inner != NONE) {
+            if (mu_built(p, l, rs, inner, value, &deep[0])) {
+                nested = 1
+            }
+        }
+        if (nested == 1) {
+            out = append(p, out, mu_store(p, l, ru, inner, target, deep[0], deep[1], line))
+        } else {
+            if (mu_any_of_kind(p, rs, vkind) != NONE && inner == NONE) {
+                unsupported("memunions : une union en registres dans une union en mémoire (pas encore)")
+            }
+            var isst: u64 = 0
+            if (mu_is_struct(p, l, vkind)) {
+                isst = 1
+                mu_given(p, l, ru, vkind, value)
+                if (MU_COPY == 0 && !is_kind(p, value, N_FNCALL)) {
+                    ru_refuse("memunions : U.X(s) copie une struct : écris @copy sur la ligne d'avant")
+                }
+            }
+            var a: u64 = ru_assign_node(p, target, value, line)
+            if (isst == 1) {
+                set(p, a, 2, word_ref(p, "copy"))
+            }
+            out = append(p, out, a)
+        }
+    }
+    var tagn: u64 = mu_tag_name(p, rs, u, variant)
+    return append(p, out, ru_assign_node(p, mu_field(p, where, word_ref(p, "tag")), tagn, line))
+}
+
+// _Function.stores : la valeur d'abord (ses arguments rangés), puis store
+fn mu_stores(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, where: u64, variant: u64, value: u64, line: u64) -> u64 {
+    var bf: [u64; 1]
+    bf[0] = NIL
+    var v: u64 = value
+    if (v != NONE) {
+        v = mu_args(p, l, ru, v, line, &bf[0], 1)
+    }
+    return append(p, bf[0], mu_store(p, l, ru, u, where, variant, v, line))
+}
+
+// _Function.fresh : __oN, déclarée de l'union u
+fn mu_fresh(p: ptr<P>, ru: ptr<RU>, u: u64) -> u64 {
+    ru[0].count += 1
+    var m: u64 = mark(p)
+    put_str(p, "__o")
+    put_number(p, ru[0].count)
+    var t: u64 = since(p, m)
+    ru_declare(p, ru, t, get(p, ru[0].rs[0].st[u], 2), 0)
+    return t
+}
+
+// _Function.args : g(U.X(x)) d'un paramètre union en mémoire : l'argument dans __oN d'abord
+// (before ; room 0 : pas de place, le test d'une boucle)
+fn mu_args(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, line: u64, before: ptr<u64>, room: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return e
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_TRY) {
+        return e
+    }
+    if (kd == N_FNCALL) {
+        var at: u64 = 0
+        var f: u64 = l_fn(p, l, get(p, e, 2), &at)
+        if (f != NONE) {
+            var pr: u64 = get(p, f, 4)
+            var outl: u64 = NIL
+            var a: u64 = get(p, e, 4)
+            while (a != NIL) {
+                var an: u64 = get(p, a, 7)
+                set(p, a, 7, NIL)
+                var u: u64 = NONE
+                if (pr != NIL) {
+                    u = mu_of_kind(p, ru[0].rs, get(p, pr, 3))
+                }
+                var made: [u64; 2]
+                var hit: u64 = 0
+                if (u != NONE) {
+                    if (mu_built(p, l, ru[0].rs, u, a, &made[0])) {
+                        hit = 1
+                    }
+                }
+                if (hit == 0) {
+                    outl = append(p, outl, mu_args(p, l, ru, a, line, before, room))
+                } else {
+                    if (room == 0) {
+                        ru_refuse("memunions : dans le test d'une boucle, range d'abord U.X(x) dans une variable")
+                    }
+                    var tmp: u64 = mu_fresh(p, ru, u)
+                    before[0] = append(p, before[0], node(p, N_VARDECL, line, tmp, get(p, ru[0].rs[0].st[u], 2), NIL, 0, 0))
+                    var saved: u64 = MU_COPY
+                    MU_COPY = 0
+                    before[0] = append(p, before[0], mu_stores(p, l, ru, u, ru_named(p, tmp), made[0], made[1], line))
+                    MU_COPY = saved
+                    outl = append(p, outl, ru_named(p, tmp))
+                }
+                if (pr != NIL) {
+                    pr = get(p, pr, 7)
+                }
+                a = an
+            }
+            set(p, e, 4, outl)
+            return e
+        }
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        ru[0].bad = 1
+        return e
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            set(p, e, fd, mu_args(p, l, ru, get(p, e, fd), line, before, room))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            var ol: u64 = NIL
+            var x: u64 = get(p, e, fd)
+            while (x != NIL) {
+                var xn: u64 = get(p, x, 7)
+                set(p, x, 7, NIL)
+                ol = append(p, ol, mu_args(p, l, ru, x, line, before, room))
+                x = xn
+            }
+            set(p, e, fd, ol)
+        }
+    }
+    return e
+}
+
+// _Function.mine : l'une des deux unions, celle de l'appel ou la nôtre, est en mémoire
+fn mu_mine(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64) -> bool {
+    var call: u64 = get(p, t, 4)
+    if (!is_kind(p, call, N_FNCALL)) {
+        return 0
+    }
+    var at: u64 = 0
+    var f: u64 = l_fn(p, l, get(p, call, 2), &at)
+    if (f == NONE) {
+        return 0
+    }
+    var callee: u64 = mu_any_of_kind(p, ru[0].rs, get(p, f, 3))
+    if (callee == NONE) {
+        return 0
+    }
+    return ru[0].rs[0].ok[callee] == 3 || ru[0].ret != NONE
+}
+
+// _Function.try_ : __oN = f(a), l'échec rendu (@branch(taken = 0.01)), value[0] le succès (NONE : rien)
+fn mu_try(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64, line: u64, value: ptr<u64>) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    if (get(p, t, 2) != 0 || get(p, t, 3) != 0) {
+        unsupported("memunions : un ? profilé (@branch) (pas encore)")
+    }
+    var call: u64 = get(p, t, 4)
+    var at: u64 = 0
+    var f: u64 = l_fn(p, l, get(p, call, 2), &at)
+    var callee: u64 = mu_any_of_kind(p, rs, get(p, f, 3))
+    var pt: slice<u8> = text_of(p, rs[0].prefix[callee])
+    var okn: u64 = NONE
+    var failn: u64 = NONE
+    if (word_is(pt, "Option")) {
+        okn = word_ref(p, "Some")
+        failn = word_ref(p, "None")
+    } else if (word_is(pt, "Result")) {
+        okn = word_ref(p, "Ok")
+        failn = word_ref(p, "Err")
+    } else {
+        ru_refuse("? suit l'appel d'une fonction qui rend Option ou Result")
+    }
+    var mine: u64 = mu_any_of_kind(p, rs, get(p, RU_FN, 3))
+    if (mine == NONE || !same_text(p, rs[0].prefix[mine], rs[0].prefix[callee])) {
+        ru_refuse("? : la fonction ne rend pas la même sorte d'union, rien où renvoyer l'échec")
+    }
+    var mk: u64 = ru_variant(p, l, rs, mine, failn)
+    var ck: u64 = ru_variant(p, l, rs, callee, failn)
+    var same: u64 = 0
+    if (mk == NIL && ck == NIL) {
+        same = 1
+    } else if (mk != NIL && ck != NIL && mk != NONE && ck != NONE) {
+        if (same_text(p, mk, ck)) {
+            same = 1
+        }
+    }
+    if (same == 0) {
+        ru_refuse("? : l'erreur de l'appel n'est pas celle de la fonction : convertis-la, avec un match")
+    }
+    var bf: [u64; 1]
+    bf[0] = NIL
+    var call2: u64 = mu_args(p, l, ru, call, line, &bf[0], 1)
+    var tmp: u64 = mu_fresh(p, ru, callee)
+    set(p, call2, 7, NIL)
+    bf[0] = append(p, bf[0], node(p, N_VARDECL, line, tmp, get(p, rs[0].st[callee], 2), call2, 0, 0))
+    var failure: u64 = mu_tag_name(p, rs, mine, failn)
+    if (mk != NIL) {
+        var fm: u64 = mark(p)
+        put_ref(p, tmp)
+        put_byte(p, '.')
+        put_ref(p, failn)
+        var arg: u64 = ru_named(p, since(p, fm))
+        failure = node(p, N_FNCALL, 0, get(p, failure, 2), 0, arg, 0, 0)
+    }
+    var tm: u64 = mark(p)
+    put_ref(p, tmp)
+    put_str(p, ".tag")
+    var tagv: u64 = ru_named(p, since(p, tm))
+    var tcond: u64 = node(p, N_COND, line, word_ref(p, "=="), 0, tagv, mu_tag_name(p, rs, callee, failn), 0)
+    var profile: u64 = node(p, N_PROFILE, 0, word_ref(p, "0.01"), NONE, 0, 0, 0)   // TRY_TAKEN
+    var back: u64 = mu_stmt(p, l, ru, node(p, N_RETURN, line, 0, 0, failure, 0, 0))
+    bf[0] = append(p, bf[0], node(p, N_IF, line, profile, 0, tcond, back, NIL))
+    var okk: u64 = ru_variant(p, l, rs, callee, okn)
+    value[0] = NONE
+    if (okk != NIL && okk != NONE) {
+        var om: u64 = mark(p)
+        put_ref(p, tmp)
+        put_byte(p, '.')
+        put_ref(p, okn)
+        value[0] = ru_named(p, since(p, om))
+    }
+    return bf[0]
+}
+
+fn mu_block(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var st: u64 = head
+    while (st != NIL) {
+        var nxt: u64 = get(p, st, 7)
+        set(p, st, 7, NIL)
+        var got: u64 = mu_stmt(p, l, ru, st)
+        if (got != NIL) {
+            out = append(p, out, got)
+        }
+        st = nxt
+    }
+    return out
+}
+
+// _Function.stmt : la suite d'instructions qui remplace st
+fn mu_stmt(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    var kd: u64 = get(p, st, 0)
+    var line: u64 = get(p, st, 1)
+    var made: [u64; 2]
+    var tv: [u64; 1]
+    if (kd == N_VARDECL && is_kind(p, get(p, st, 4), N_TRY) && mu_mine(p, l, ru, get(p, st, 4))) {
+        var ts: u64 = mu_try(p, l, ru, get(p, st, 4), line, &tv[0])
+        if (tv[0] == NONE) {
+            ru_refuse("? : la variante de succès ne porte rien")
+        }
+        if (mu_is_struct(p, l, get(p, st, 3)) && is_kind(p, tv[0], N_NAME) && mu_union_at(p, l, ru, tv[0]) == NONE) {
+            MU_REN = node(p, N_PAIR, 0, get(p, st, 2), get(p, tv[0], 2), MU_REN, 0, 0)
+            return ts
+        }
+        set(p, st, 4, tv[0])
+        return append(p, ts, st)
+    }
+    if (kd == N_ASSIGN && is_kind(p, get(p, st, 5), N_TRY)) {
+        var top: slice<u8> = text_of(p, get(p, st, 2))
+        if ((top.len == 0 || word_is(top, "copy")) && mu_mine(p, l, ru, get(p, st, 5))) {
+            var asg: u64 = mu_try(p, l, ru, get(p, st, 5), line, &tv[0])
+            var tg: u64 = get(p, st, 4)
+            if (is_kind(p, tg, N_NAME)) {
+                var tt: slice<u8> = text_of(p, get(p, tg, 2))
+                if (word_is(tt, "_")) {
+                    return asg
+                }
+            }
+            if (tv[0] == NONE) {
+                ru_refuse("? : la variante de succès ne porte rien")
+            }
+            set(p, st, 5, tv[0])
+            return append(p, asg, st)
+        }
+    }
+    if (kd == N_VARDECL && get(p, st, 4) != NIL && get(p, st, 4) != NONE) {
+        var vu: u64 = mu_of_kind(p, rs, get(p, st, 3))
+        if (vu != NONE) {
+            if (mu_built(p, l, rs, vu, get(p, st, 4), &made[0])) {
+                set(p, st, 4, NIL)
+                MU_COPY = 0
+                return append(p, st, mu_stores(p, l, ru, vu, ru_named(p, get(p, st, 2)), made[0], made[1], line))
+            }
+        }
+    }
+    if (kd == N_ASSIGN && (is_kind(p, get(p, st, 4), N_NAME) || is_kind(p, get(p, st, 4), N_INDEX))) {
+        var aop: slice<u8> = text_of(p, get(p, st, 2))
+        var au: u64 = NONE
+        if (aop.len == 0 || word_is(aop, "copy")) {
+            au = mu_union_at(p, l, ru, get(p, st, 4))
+        }
+        if (au != NONE) {
+            if (mu_built(p, l, rs, au, get(p, st, 5), &made[0])) {
+                MU_COPY = 0
+                if (word_is(aop, "copy")) {
+                    MU_COPY = 1
+                }
+                return mu_stores(p, l, ru, au, get(p, st, 4), made[0], made[1], line)
+            }
+        }
+    }
+    if (kd == N_RETURN && get(p, st, 4) != NIL && get(p, st, 4) != NONE && ru[0].ret != NONE) {
+        var ru0: u64 = ru[0].ret
+        if (mu_built(p, l, rs, ru0, get(p, st, 4), &made[0])) {
+            var pm: u64 = mark(p)
+            put_str(p, "ptr<")
+            put_ref(p, get(p, rs[0].st[ru0], 2))
+            put_byte(p, '>')
+            var pk: u64 = since(p, pm)
+            var rname: u64 = word_ref(p, "ret_out")
+            ru_declare(p, ru, rname, pk, 0)
+            var outx: u64 = node(p, N_INDEX, 0, rname, NONE, imm_node(p, 0, 0), 0, 0)
+            MU_COPY = 1
+            var rst: u64 = mu_stores(p, l, ru, ru0, outx, made[0], made[1], line)
+            set(p, st, 4, ru_named(p, rname))
+            return append(p, rst, st)
+        }
+        mu_given(p, l, ru, get(p, rs[0].st[ru0], 2), get(p, st, 4))
+    }
+    if (kd == N_MODE || kd == N_LABEL) {
+        return st
+    }
+    var bfr: [u64; 1]
+    bfr[0] = NIL
+    if (kd == N_MATCH) {
+        set(p, st, 4, mu_args(p, l, ru, get(p, st, 4), line, &bfr[0], 1))
+        var arm: u64 = get(p, st, 5)
+        while (arm != NIL && arm != NONE) {
+            set(p, arm, 5, mu_block(p, l, ru, get(p, arm, 5)))
+            arm = get(p, arm, 7)
+        }
+        return append(p, bfr[0], st)
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE || kd == N_ARM) {
+        ru[0].bad = 1
+        return st
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            if (kd == N_FOR && (fd == 2 || fd == 5)) {
+                continue                       // For.init, For.step : laissés
+            }
+            if ((kd == N_WHILE || kd == N_LOOP) && fd == 4) {
+                var nob: [u64; 1]
+                nob[0] = NIL
+                mu_args(p, l, ru, get(p, st, fd), line, &nob[0], 0)
+                continue
+            }
+            set(p, st, fd, mu_args(p, l, ru, get(p, st, fd), line, &bfr[0], 1))
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            if (fd == 4) {
+                var outl: u64 = NIL
+                var x: u64 = get(p, st, fd)
+                while (x != NIL) {
+                    var xn: u64 = get(p, x, 7)
+                    set(p, x, 7, NIL)
+                    outl = append(p, outl, mu_args(p, l, ru, x, line, &bfr[0], 1))
+                    x = xn
+                }
+                set(p, st, fd, outl)
+            } else {
+                set(p, st, fd, mu_block(p, l, ru, get(p, st, fd)))
+            }
+        }
+    }
+    return append(p, bfr[0], st)
+}
+
+// _renamed : x -> __oN.Ok (et x.a -> __oN.Ok.a), les noms seuls
+fn mu_rename(p: ptr<P>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME) {
+            var r: u64 = get(p, k, 2)
+            var t: slice<u8> = text_of(p, r)
+            var dot: u64 = 0
+            while (dot < t.len && t[dot] != '.') {
+                dot += 1
+            }
+            var q: u64 = MU_REN
+            while (q != NIL) {
+                var qt: slice<u8> = text_of(p, get(p, q, 2))
+                if (qt.len == dot && word_is(t[0..dot], qt)) {
+                    var m: u64 = mark(p)
+                    put_ref(p, get(p, q, 3))
+                    var t2: slice<u8> = text_of(p, r)
+                    put_str(p, t2[dot..t2.len])
+                    set(p, k, 2, since(p, m))
+                    q = NIL
+                } else {
+                    q = get(p, q, 4)
+                }
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            unsupported("memunions : un renommage dans une instruction que ce parcours ne connaît pas")
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                mu_rename(p, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                mu_rename(p, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_MATCH) {
+            mu_rename(p, get(p, k, 5), 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// _decls : chaque déclaration du corps, la première de chaque nom
+fn mu_decls(p: ptr<P>, ru: ptr<RU>, e: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && ru_env_kind(p, ru, get(p, k, 2)) == NONE) {
+            ru[0].env = node(p, N_PAIR, 0, get(p, k, 2), get(p, k, 3), ru[0].env, 0, 0)
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            ru[0].bad = 1
+            return
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                mu_decls(p, ru, get(p, k, fd), 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                mu_decls(p, ru, get(p, k, fd), 1)
+            }
+        }
+        if (kd == N_MATCH) {
+            mu_decls(p, ru, get(p, k, 5), 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// le type k nomme-t-il une union en mémoire, ou une struct qui en tient une (ptr<Option__Token>) ?
+fn mu_mentions(p: ptr<P>, k: u64) -> bool {
+    if (k == NONE || k == NIL) {
+        return 0
+    }
+    var q: u64 = MU_MEM
+    while (q != NIL) {
+        if (text_has(p, k, get(p, q, 2))) {
+            return 1
+        }
+        q = get(p, q, 4)
+    }
+    return 0
+}
+
+// la fonction touche-t-elle une union en mémoire (une déclaration, un appel qui en prend ou en rend une) ?
+fn mu_touches(p: ptr<P>, l: ptr<L>, rs: ptr<RS>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && mu_mentions(p, get(p, k, 3))) {
+            return 1
+        }
+        if (kd == N_FNCALL) {
+            var at: u64 = 0
+            var f: u64 = l_fn(p, l, get(p, k, 2), &at)
+            if (f != NONE) {
+                if (mu_of_kind(p, rs, get(p, f, 3)) != NONE) {
+                    return 1
+                }
+                var pr: u64 = get(p, f, 4)
+                while (pr != NIL) {
+                    if (mu_of_kind(p, rs, get(p, pr, 3)) != NONE) {
+                        return 1
+                    }
+                    pr = get(p, pr, 7)
+                }
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            return 1                           // pas parcouru : récrit, et refusé s'il le faut
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (mu_touches(p, l, rs, get(p, k, fd), 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (mu_touches(p, l, rs, get(p, k, fd), 1)) {
+                    return 1
+                }
+            }
+        }
+        if (kd == N_MATCH && mu_touches(p, l, rs, get(p, k, 5), 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn memunions_all(p: ptr<P>, l: ptr<L>) {
+    var rsv: RS
+    rsv.n = 0
+    rsv.upar = NIL
+    var rs: ptr<RS> = &rsv
+    ru_unions(p, l, rs)
+    MU_MEM = NIL
+    for (var j: u64 = 0; j < rs[0].n; j += 1) {
+        if (rs[0].ok[j] == 3) {
+            MU_MEM = node(p, N_PAIR, 0, get(p, rs[0].st[j], 2), 0, MU_MEM, 0, 0)
+        }
+    }
+    if (MU_MEM == NIL) {
+        return
+    }
+    for (var round: u64 = 0; round < 4; round += 1) {   // les structs qui tiennent une union en mémoire aussi
+        for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+            var hs: u64 = vget(&l[0].sts, j)
+            if (in_names(p, MU_MEM, get(p, hs, 2))) {
+                continue
+            }
+            var hf: u64 = get(p, hs, 4)
+            while (hf != NIL) {
+                if (mu_mentions(p, get(p, hf, 3))) {
+                    MU_MEM = node(p, N_PAIR, 0, get(p, hs, 2), 0, MU_MEM, 0, 0)
+                    hf = NIL
+                } else {
+                    hf = get(p, hf, 7)
+                }
+            }
+        }
+    }
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (generic_fn(p, f)) {
+            continue
+        }
+        var twice: u64 = 0
+        for (var i: u64 = 0; i < j; i += 1) {
+            if (vget(&l[0].fns, i) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1) {
+            continue
+        }
+        var touched: u64 = 0
+        var ret: u64 = mu_of_kind(p, rs, get(p, f, 3))
+        if (ret != NONE) {
+            touched = 1
+        }
+        var pr: u64 = get(p, f, 4)
+        while (pr != NIL) {
+            if (mu_mentions(p, get(p, pr, 3))) {
+                touched = 1
+            }
+            pr = get(p, pr, 7)
+        }
+        if (touched == 0 && !mu_touches(p, l, rs, get(p, f, 5), 1)) {
+            continue
+        }
+        var ru: RU
+        RU_FN = f
+        ru.rs = rs
+        ru.env = NIL
+        ru.count = 0
+        ru.bad = 0
+        ru.line = 0
+        ru.ret = ret
+        mu_decls(p, &ru, get(p, f, 5), 1)
+        pr = get(p, f, 4)
+        while (pr != NIL) {
+            ru.env = node(p, N_PAIR, 0, get(p, pr, 2), get(p, pr, 3), ru.env, 1, 0)
+            pr = get(p, pr, 7)
+        }
+        MU_REN = NIL
+        MU_COPY = 0
+        var body: u64 = mu_block(p, l, &ru, get(p, f, 5))
+        if (MU_REN != NIL) {
+            mu_rename(p, body, 1)
+        }
+        set(p, f, 5, body)
+        if (ru.bad == 1) {
+            gen_poison(p, l, f, 7)
+        }
+    }
+}
+
 fn regunions_all(p: ptr<P>, l: ptr<L>) {
     var rsv: RS
     rsv.n = 0
@@ -52304,8 +53121,8 @@ struct SC {
 
 fn sc_union(p: ptr<P>, kind: u64) -> u64 {
     var st: u64 = struct_named(p, kind)
-    if (st != NONE && get(p, st, 3) == 1) {
-        return 1
+    if (st != NONE && get(p, st, 3) == 1 && !in_names(p, MU_MEM, kind)) {
+        return 1                               // une union en mémoire : une struct comme une autre
     }
     return 0
 }
@@ -52584,13 +53401,9 @@ fn sc_block(p: ptr<P>, sc: ptr<SC>, head: u64, ret: u64) -> u64 {
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> (fd + 8)) & 1) != 0 && fd != 4) {
                 set(p, st, fd, sc_block(p, sc, get(p, st, fd), ret))
-            } else if (kd == N_FOR && (fd == 2 || fd == 5) && get(p, st, fd) != NIL && get(p, st, fd) != NONE) {
-                if (sc_any_sret(p, sc, get(p, st, fd), 0)) {
-                    sc[0].bad = 1
-                }
             }
         }
-        out = sc_stmt(p, sc, st, ret, out)
+        out = sc_stmt(p, sc, st, ret, out)     // For.init, For.step : récrits là, une instruction chacun
         st = nxt
     }
     return out
@@ -52661,6 +53474,18 @@ fn sc_stmt(p: ptr<P>, sc: ptr<SC>, st: u64, ret: u64, out0: u64) -> u64 {
         set(p, st, 4, NIL)
         return append(p, out, st)
     }
+    if (kd == N_FOR) {                         // For.init, For.step (le latch d'une Loop) : des instructions
+        for (var fs: u64 = 2; fs < 6; fs += 3) {
+            var one: u64 = get(p, st, fs)
+            if (one != NIL && one != NONE && sc_any_sret(p, sc, one, 0)) {
+                var got1: u64 = sc_stmt(p, sc, one, ret, NIL)
+                if (got1 == NIL || get(p, got1, 7) != NIL) {
+                    unsupported("structcalls : l'init ou le pas d'un for en plusieurs instructions (pas encore)")
+                }
+                set(p, st, fs, got1)
+            }
+        }
+    }
     var rr: u64 = sc_roles(p, st)
     if (rr == NONE) {
         rr = 0
@@ -52671,13 +53496,25 @@ fn sc_stmt(p: ptr<P>, sc: ptr<SC>, st: u64, ret: u64, out0: u64) -> u64 {
         if (((rr >> (fd + 8)) & 1) != 0 && fd != 4) {
             isblock = 1
         }
+        if (kd == N_FOR && (fd == 2 || fd == 5)) {
+            isblock = 1                        // récrits plus haut, comme des instructions
+        }
         if (isblock == 0 && (((rr >> fd) & 1) != 0 || ((rr >> (fd + 8)) & 1) != 0)) {
             var chain: u64 = 0
             if (((rr >> (fd + 8)) & 1) != 0) {
                 chain = 1
             }
             if (sc_any_sret(p, sc, x, chain)) {
-                unsupported("un appel qui rend une struct dans une expression : range-la d'abord (une erreur pour Python)")
+                var xm: u64 = mark(p)
+                put_str(p, "un appel qui rend une struct dans une expression : range-la d'abord (une erreur pour Python ; nœud ")
+                put_number(p, kd)
+                put_str(p, ", champ ")
+                put_number(p, fd)
+                put_str(p, ", ligne ")
+                put_number(p, line)
+                put_str(p, ")")
+                var xt: slice<u8> = text_of(p, since(p, xm))
+                unsupported(xt)
             }
         }
     }
@@ -52865,6 +53702,7 @@ fn sv_expr(p: ptr<P>, sv: ptr<SV>, e: u64) -> u64 {
         }
         if (head == NONE && sv_held(p, sv, get(p, e, 2)) != NONE && !sc_has(p, sv[0].params, get(p, e, 2))) {
             sv[0].bad = 1                      // la struct entière ailleurs (un appel, un return)
+            SV_WHY = 1
         }
         return e
     }
@@ -53586,6 +54424,7 @@ fn structvars_all(p: ptr<P>, l: ptr<L>) {
             q = get(p, q, 4)
         }
         if (mine == 1 || (byval != NIL && sv_calls(p, byval, get(p, f, 5), 1))) {
+            SV_WHY = 4
             gen_poison(p, l, f, 8)
             continue
         }
@@ -53605,6 +54444,7 @@ fn structvars_all(p: ptr<P>, l: ptr<L>) {
         if (scv.sigs != NIL) {
             sc_function(p, &scv, f)
             if (scv.bad == 1) {
+                SV_WHY = 5
                 gen_poison(p, l, f, 8)
                 continue
             }
@@ -53651,6 +54491,7 @@ fn structvars_all(p: ptr<P>, l: ptr<L>) {
         }
         if ((seen & 4) != 0) {
             sv.bad = 1
+            SV_WHY = 8
         }
         if (sv.bad == 1) {
             gen_poison(p, l, f, 8)
@@ -54023,6 +54864,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     pointers_all(&p, &ld)                      // pointers.check : après generics.instantiate, avant unsafes.mark
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
+    memunions_all(&p, &ld)                     // memunions.rewrite : Option d'une struct, champ par champ
     regunions_all(&p, &ld)                     // regunions.rewrite : Option, Result en registres
     probes_all(&p, &ld)                        // probes.insert : au-delà de la garde, sondé (#375)
     arrayfields_all(&p, &ld)                   // arrayfields.rewrite : r[0].data[i] un seul accès
@@ -54036,6 +54878,18 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var fmods: Vec<u64>
     var gmods: Vec<u64>
     reached_only(&p, &ld, km, &fmods, &gmods)
+    for (var tq: u64 = 0; tq < ld.tst.len; tq += 1) {   // un test empoisonné : ses instances manqueraient
+        var tn: u64 = vget(&ld.tst, tq)
+        for (var q: u64 = 0; q < ld.gpoison.len; q += 1) {
+            if (vget(&ld.gpoison, q) == tn && (vget(&ld.gpwhy, q) == 1 || vget(&ld.gpwhy, q) == 3)) {
+                var tm: u64 = mark(&p)
+                put_str(&p, "generics : un appel de générique d'une autre forme (interface, nombre, fonction comptime, slice) dans le test ")
+                put_ref(&p, get(&p, tn, 2))
+                var tt: slice<u8> = text_of(&p, since(&p, tm))
+                unsupported(tt)
+            }
+        }
+    }
     var rf: slice<u64> = vec_slice(u64, &p.functions)
     for (var j: u64 = 0; j < rf.len; j += 1) {
         if (generic_fn(&p, rf[j])) {
@@ -54052,6 +54906,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     var wm: u64 = mark(&p)
                     put_str(&p, "structvars : une forme pas encore portée (un résultat struct en argument, une union en mémoire, une instruction écrite) dans ")
                     put_ref(&p, get(&p, rf[j], 2))
+                    if (SV_WHY != 0) {
+                        put_str(&p, " (cas ")
+                        put_number(&p, SV_WHY)
+                        put_str(&p, ")")
+                    }
                     var wt: slice<u8> = text_of(&p, since(&p, wm))
                     unsupported(wt)
                 } else if (why == 7) {
