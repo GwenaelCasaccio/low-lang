@@ -12465,8 +12465,16 @@ fn th_lends(p: ptr<P>, scope_body: u64, head: u64) {
                 } else if (get(p, a, 0) == N_REF && get(p, get(p, a, 4), 0) == N_INDEX) {
                     x = get(p, get(p, a, 4), 2)
                 }
+                if (x != NONE && th_dotted(p, x)) {   // s.ptr, &v.f : la variable s (ident.partition("."))
+                    var xt: slice<u8> = text_of(p, x)
+                    var dot: u64 = 0
+                    while (xt[dot] != '.') {
+                        dot += 1
+                    }
+                    x = word_ref(p, xt[0..dot])
+                }
                 if (x != NONE) {
-                    if (th_dotted(p, x) || th_nested_decl(p, scope_body, x, 0)) {
+                    if (th_nested_decl(p, scope_body, x, 0)) {
                         unsupported("spawn : il prête une variable d'un bloc du scope (threads._lends)")
                     }
                     if (th_has(p, scope_body, N_DEFER)) {
@@ -33752,6 +33760,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
 global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
+global RU_FN: u64 = 0                          // regunions : la fonction récrite, pour les refus
 global BL_FIELDS: u64 = 0                      // bool_all : les noms des champs bool des structs (NIL : aucun)
 global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
@@ -51223,7 +51232,9 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
         } else if (kd == N_CONVERT && ru_of_kind(p, rs, get(p, k, 2)) != NONE) {
             out = 1
             ru[0].bad = 1
-        } else if (kd == N_TRY || (kd == N_MATCH && ru_tag_match(p, get(p, k, 4)))) {
+        } else if (kd == N_TRY) {
+            out = out | 1                      // f(a)? : regunions._Function.try_
+        } else if (kd == N_MATCH && ru_tag_match(p, get(p, k, 4))) {
             out = out | 2                      // match r.tag : niche_match, pas encore
         } else if (kd == N_FNCALL && ru_takes(p, rs, get(p, k, 2))) {
             out = 1
@@ -51232,8 +51243,8 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
         if (rr == NONE && (kd == N_MODE || kd == N_LABEL)) {
             rr = 0                             // overflow(wrap) d'un @vectorize, une étiquette : sans enfants
         }
-        if (kd == N_GOTO) {
-            rr = 1 << 4                        // goto (v) [a, b] : la valeur ; les étiquettes, des noms
+        if (kd == N_GOTO || kd == N_TRY) {
+            rr = 1 << 4                        // goto (v) [a, b] : la valeur ; f(a)? : l'appel
         }
         if (rr == NONE) {
             out = out | 2                      // pas encore parcouru ici
@@ -51556,7 +51567,18 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
         out[1] = imm_node(p, 0, 0)
         return 0
     }
-    ru_refuse("une valeur d'union qui n'est ni une variable, ni U.X, ni U.X(v), ni un appel")
+    var vm: u64 = mark(p)
+    put_str(p, "une valeur d'union qui n'est ni une variable, ni U.X, ni U.X(v), ni un appel (nœud ")
+    put_number(p, kd)
+    if (RU_FN != NONE) {
+        put_str(p, ", ")
+        put_ref(p, get(p, RU_FN, 2))
+        put_str(p, ", ligne ")
+        put_number(p, ru[0].line)
+    }
+    put_str(p, ")")
+    var vt: slice<u8> = text_of(p, since(p, vm))
+    ru_refuse(vt)
     return 0
 }
 
@@ -51633,6 +51655,93 @@ fn ru_return(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, v: u64, line: u64) -> u64 {
     return node(p, N_RETURN, line, 0, 0, vals, 0, 0)
 }
 
+// regunions._Function.try_ : var tryN de l'union de l'appel, l'échec rendu (@branch(taken = 0.01)),
+// puis dans value[0] la valeur du succès (NONE : sa variante ne porte rien)
+fn ru_try(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64, line: u64, value: ptr<u64>) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    var call: u64 = get(p, t, 4)
+    if (get(p, t, 2) != 0 || get(p, t, 3) != 0) {
+        unsupported("regunions : un ? profilé (@branch) (pas encore)")
+    }
+    if (!is_kind(p, call, N_FNCALL)) {
+        ru_refuse("? suit l'appel d'une fonction qui rend Option ou Result")
+    }
+    var callee: u64 = ru_of_kind(p, rs, ru_ret_of(p, l, get(p, call, 2)))
+    if (callee == NONE) {
+        ru_refuse("? suit l'appel d'une fonction qui rend Option ou Result")
+    }
+    var pt: slice<u8> = text_of(p, rs[0].prefix[callee])
+    var okn: u64 = NONE
+    var failn: u64 = NONE
+    if (word_is(pt, "Option")) {
+        okn = word_ref(p, "Some")
+        failn = word_ref(p, "None")
+    } else if (word_is(pt, "Result")) {
+        okn = word_ref(p, "Ok")
+        failn = word_ref(p, "Err")
+    } else {
+        ru_refuse("? suit l'appel d'une fonction qui rend Option ou Result")
+    }
+    var mine: u64 = ru[0].ret
+    if (mine == NONE || !same_text(p, rs[0].prefix[mine], rs[0].prefix[callee])) {
+        ru_refuse("? : la fonction ne rend pas la même sorte d'union, rien où renvoyer l'échec")
+    }
+    if (rs[0].ok[callee] != 1) {
+        ru[0].bad = 1                          // une union en mémoire (memunions) : pas encore
+        return NIL
+    }
+    ru[0].count += 1
+    var m: u64 = mark(p)
+    put_str(p, "try")
+    put_number(p, ru[0].count)
+    var tmp: u64 = since(p, m)
+    var stmts: u64 = ru_decl(p, ru, callee, tmp, line)
+    stmts = append(p, stmts, ru_assign(p, l, ru, callee, tmp, call, line))
+    var fkind: u64 = ru_variant(p, l, rs, callee, failn)
+    var failure: u64 = NONE
+    if (same_text(p, get(p, rs[0].st[mine], 2), get(p, rs[0].st[callee], 2))) {
+        failure = ru_named(p, tmp)             // la même union : passée telle quelle
+    } else if (fkind == NIL) {
+        var fm: u64 = mark(p)
+        put_ref(p, rs[0].prefix[mine])
+        put_byte(p, '.')
+        put_ref(p, failn)
+        failure = ru_named(p, since(p, fm))
+    } else {
+        var mk: u64 = ru_variant(p, l, rs, mine, failn)
+        if (mk == NIL || mk == NONE || !same_text(p, mk, fkind)) {
+            ru_refuse("? : l'erreur de l'appel n'est pas celle de la fonction : convertis-la, avec un match")
+        }
+        var cm: u64 = mark(p)
+        put_ref(p, rs[0].prefix[mine])
+        put_byte(p, '.')
+        put_ref(p, failn)
+        var cname: u64 = since(p, cm)
+        failure = node(p, N_FNCALL, 0, cname, 0, ru_read(p, ru, callee, tmp, fkind), 0, 0)
+    }
+    var cond: u64 = NONE
+    if (rs[0].empty[callee] != NONE) {         // une niche : le porteur contre sa valeur vide
+        cond = ru_tag_cond(p, ru, callee, ru_named(p, ru_part(p, tmp, "i")), word_ref(p, "=="), failn, N_COND)
+    } else {
+        var tm: u64 = mark(p)
+        put_ref(p, rs[0].prefix[callee])
+        put_byte(p, '.')
+        put_ref(p, failn)
+        var tagc: u64 = ru_named(p, since(p, tm))
+        cond = node(p, N_COND, line, word_ref(p, "=="), 0, ru_named(p, ru_part(p, tmp, "tag")), tagc, 0)
+    }
+    var profile: u64 = node(p, N_PROFILE, 0, word_ref(p, "0.01"), NONE, 0, 0, 0)   // TRY_TAKEN
+    var back: u64 = ru_return(p, l, ru, failure, line)
+    stmts = append(p, stmts, node(p, N_IF, line, profile, 0, cond, back, NIL))
+    var okk: u64 = ru_variant(p, l, rs, callee, okn)
+    if (okk == NIL || okk == NONE) {
+        value[0] = NONE
+    } else {
+        value[0] = ru_read(p, ru, callee, tmp, okk)
+    }
+    return stmts
+}
+
 fn ru_block(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, head: u64) -> u64 {
     var out: u64 = NIL
     var st: u64 = head
@@ -51689,6 +51798,32 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
                 decls = append(p, decls, ru_assign(p, l, ru, u, get(p, st, 2), get(p, st, 4), line))
             }
             return decls
+        }
+    }
+    if (kd == N_VARDECL && is_kind(p, get(p, st, 4), N_TRY)) {
+        var tv: [u64; 1]
+        tv[0] = NONE
+        var tstmts: u64 = ru_try(p, l, ru, get(p, st, 4), line, &tv[0])
+        if (tv[0] == NONE) {
+            ru_refuse("? : la variante de succès ne porte rien, rien à mettre dans la variable")
+        }
+        set(p, st, 4, tv[0])                   // déclarée avec sa valeur : une copie
+        return append(p, tstmts, st)
+    }
+    if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_NAME && is_kind(p, get(p, st, 5), N_TRY)) {
+        var topt: slice<u8> = text_of(p, get(p, st, 2))
+        if (topt.len == 0) {
+            var av: [u64; 1]
+            av[0] = NONE
+            var astmts: u64 = ru_try(p, l, ru, get(p, st, 5), line, &av[0])
+            var tt: slice<u8> = text_of(p, get(p, get(p, st, 4), 2))
+            if (word_is(tt, "_")) {
+                return astmts                  // f(a)? seul : la valeur laissée
+            }
+            if (av[0] == NONE) {
+                ru_refuse("? : la variante de succès ne porte rien")
+            }
+            return append(p, astmts, ru_assign_node(p, get(p, st, 4), av[0], line))
         }
     }
     if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_NAME) {
@@ -51806,7 +51941,17 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
         if (generic_fn(p, f)) {
             continue
         }
+        var twice: u64 = 0                     // l.fns tient une fonction deux fois (deux vues) : récrite une fois
+        for (var i: u64 = 0; i < j; i += 1) {
+            if (vget(&l[0].fns, i) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1) {
+            continue
+        }
         var ru: RU
+        RU_FN = f
         ru.rs = rs
         ru.env = NIL
         ru.count = 0
