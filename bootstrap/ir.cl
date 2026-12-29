@@ -1363,7 +1363,32 @@ fn is_size_call(p: ptr<P>, e: u64) -> bool {
         return 0
     }
     var nm: slice<u8> = text_of(p, get(p, e, 2))
-    return word_is(nm, "size_of") || word_is(nm, "align_of")
+    return word_is(nm, "size_of") || word_is(nm, "align_of") || word_is(nm, "offset_of")
+}
+
+// offset_of(P.x) (fieldloops) : la place du champ x, un champ simple de la struct P ; NONE sinon
+fn offset_named(p: ptr<P>, r: u64) -> u64 {
+    var t: slice<u8> = text_of(p, r)
+    var dot: u64 = NONE
+    for (var i: u64 = 0; i < t.len; i += 1) {
+        if (t[i] == '.' && dot == NONE) {
+            dot = i
+        } else if (t[i] == '.' || t[i] == '[') {
+            return NONE
+        }
+    }
+    if (dot == NONE) {
+        return NONE
+    }
+    var sn: u64 = struct_named(p, text_ref(r >> 24, dot))
+    if (sn == NONE || get(p, sn, 3) == 1) {
+        return NONE
+    }
+    var off: u64 = 0
+    if (field_of(p, sn, text_ref((r >> 24) + dot + 1, t.len - dot - 1), &off) == NONE) {
+        return NONE
+    }
+    return off
 }
 
 // un size_of(T) ou align_of(T) dans cette expression
@@ -1521,6 +1546,15 @@ fn fold_consts(p: ptr<P>, e: u64) -> u64 {
         }
         p[0].fn_sized += 1
         var sname: slice<u8> = text_of(p, get(p, e, 2))
+        if (word_is(sname, "offset_of")) {
+            var ov: u64 = offset_named(p, get(p, ty, 2))
+            if (ov == NONE) {
+                unsupported("offset_of d'autre chose qu'un champ simple d'une struct (pas encore)")
+            }
+            var on: u64 = imm_node(p, ov, 0)
+            set(p, on, 6, 1)
+            return on
+        }
         var sv: u64 = imm_node(p, size_align(p, get(p, ty, 2), word_is(sname, "align_of")), 0)
         set(p, sv, 6, 1)                       // venu d'un size_of : exprs.fold_constant seulement
         return sv
@@ -3001,11 +3035,59 @@ fn ct_number(p: ptr<P>, l: ptr<L>, e: u64, neg: ptr<u64>) -> u64 {
     p[0].sized += 1                            // comptime if (size_of(T) == 8) : un nombre (comptime.holds)
     var v: u64 = fold_consts(p, sub)
     p[0].sized -= 1
+    if (get(p, v, 0) != N_IMM && CT_FN != NONE) {
+        var cm: u64 = mark(p)
+        put_str(p, "comptime if : une condition que les const ne décident pas (")
+        put_ref(p, get(p, CT_FN, 2))
+        put_str(p, ")")
+        var ct: slice<u8> = text_of(p, since(p, cm))
+        unsupported(ct)
+    }
     if (get(p, v, 0) != N_IMM) {
         unsupported("comptime if : une condition que les const ne décident pas")
     }
     neg[0] = get(p, v, 3)
     return get(p, v, 2)
+}
+
+// comptime.holds is_type : un nom de type (exprs.TYPES, ptr<, slice<, une struct, une enum, une instance)
+fn ct_is_type(p: ptr<P>, l: ptr<L>, e: u64) -> bool {
+    if (get(p, e, 0) != N_NAME) {
+        return 0
+    }
+    var r: u64 = get(p, e, 2)
+    var t: slice<u8> = text_of(p, r)
+    var builtin: slice<u8> = " bool f32 f32x4 f32x8 f64 f64x2 f64x4 i16 i32 i32x4 i32x8 i64 i64x2 i64x4 i8 ptr u16 u32 u64 u8 u8x16 u8x32 "
+    for (var i: u64 = 0; i + t.len + 2 <= builtin.len; i += 1) {
+        if (t.len > 0 && builtin[i] == ' ' && builtin[i + t.len + 1] == ' ' && bytes_same(builtin[i + 1..i + 1 + t.len], t)) {
+            return 1
+        }
+    }
+    if (fl_starts(t, 0, "ptr<") || fl_starts(t, 0, "slice<")) {
+        return 1
+    }
+    var head: u64 = r
+    for (var q: u64 = 0; q < t.len; q += 1) {
+        if (t[q] == '<' && head == r) {
+            head = text_ref(r >> 24, q)        // Option<u64> : une instance si Option est un type
+        }
+    }
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        if (same_text(p, get(p, vget(&l[0].sts, j), 2), head)) {
+            return 1
+        }
+    }
+    for (var g: u64 = 0; g < l[0].gen.len; g += 1) {
+        if (same_text(p, get(p, vget(&l[0].gen, g), 2), head)) {
+            return 1
+        }
+    }
+    for (var k: u64 = 0; k < l[0].ens.len; k += 1) {
+        if (same_text(p, get(p, vget(&l[0].ens, k), 2), head)) {
+            return 1
+        }
+    }
+    return 0
 }
 
 // a < b sur des nombres signés ou non (comptime : des entiers Python)
@@ -3043,6 +3125,19 @@ fn ct_holds(p: ptr<P>, l: ptr<L>, c: u64) -> bool {
     }
     var lhs: u64 = get(p, c, 4)
     var rhs: u64 = get(p, c, 5)
+    var lt: bool = ct_is_type(p, l, lhs)
+    var rt: bool = ct_is_type(p, l, rhs)
+    if (lt || rt) {                            // T == f32 : le même type ou non (comptime.holds)
+        var top: slice<u8> = text_of(p, get(p, c, 2))
+        if (!(lt && rt) || !(word_is(top, "==") || word_is(top, "!="))) {
+            unsupported("comptime if : un type se compare à un type, par == ou != (une erreur pour comptime)")
+        }
+        var same: bool = same_text(p, get(p, lhs, 2), get(p, rhs, 2))
+        if (word_is(top, "==")) {
+            return same
+        }
+        return !same
+    }
     var an: u64 = 0
     var bn: u64 = 0
     var a: u64 = ct_number(p, l, lhs, &an)
@@ -3493,6 +3588,557 @@ fn cf_any(p: ptr<P>, e: u64, chain: u64) -> bool {
         k = get(p, k, 7)
     }
     return 0
+}
+
+// --- fieldloops : comptime for f in fields(P) { }, le corps recopié une fois par champ de P (#473) ---
+//
+// Comme Python (fieldloops.py) : dans une copie, field(p, f) est p[0].x (p : ptr<P>) ou p.x (une
+// struct par valeur), type_of(f) son type, name_of(f) son nom, offset_of(f) offset_of(P.x), acc#f
+// devient acc#k. Avant comptime if (qui peut demander type_of(f)) ; dans une générique, à l'instance.
+// Les types des noms : ceux déclarés dans les copies (la plus intérieure d'abord), puis dans le
+// corps, puis les paramètres, puis les globales. Une struct générique, une union : refusées.
+
+global FL_PARAMS: u64 = 0                      // les paramètres de la fonction (N_PARAM)
+global FL_BODY: u64 = 0                        // son corps (les déclarations)
+global FL_DEPTH: u64 = 0                       // les copies ouvertes
+global FL_SC0: u64 = 0
+global FL_SC1: u64 = 0
+global FL_SC2: u64 = 0
+global FL_SC3: u64 = 0
+
+fn fl_starts(s: slice<u8>, at: u64, w: slice<u8>) -> bool {
+    if (at + w.len > s.len) {
+        return 0
+    }
+    return bytes_same(s[at..at + w.len], w)
+}
+
+// le type pointé par ptr<T>, slice<T>, [T; n] ; NONE sinon
+fn fl_pointee(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kind)
+    var st: u64 = kind >> 24
+    if (fl_starts(t, 0, "ptr<") && t[t.len - 1] == '>') {
+        return text_ref(st + 4, t.len - 5)
+    }
+    if (fl_starts(t, 0, "slice<") && t[t.len - 1] == '>') {
+        return text_ref(st + 6, t.len - 7)
+    }
+    if (t.len >= 2 && t[0] == '[') {
+        var semi: u64 = NONE
+        for (var i: u64 = 1; i + 1 < t.len; i += 1) {
+            if (t[i] == ';') {
+                semi = i
+            }
+        }
+        var lo: u64 = 1
+        var hi: u64 = t.len - 1
+        if (semi != NONE) {
+            hi = semi
+        } else {
+            hi = 1                             // rpartition sans ';' : le texte vide
+        }
+        while (lo < hi && (t[lo] == ' ' || t[lo] == '\t')) {
+            lo += 1
+        }
+        while (hi > lo && (t[hi - 1] == ' ' || t[hi - 1] == '\t')) {
+            hi -= 1
+        }
+        return text_ref(st + lo, hi - lo)
+    }
+    return NONE
+}
+
+// la struct nommée kind (pas une union, pas une générique) ; NONE sinon
+fn fl_struct(p: ptr<P>, l: ptr<L>, kind: u64) -> u64 {
+    if (kind == NONE) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kind)
+    for (var i: u64 = 0; i < t.len; i += 1) {
+        if (t[i] == '<') {
+            unsupported("comptime for f in fields(T) : une struct générique (pas encore)")
+        }
+    }
+    var found: u64 = NONE
+    for (var j: u64 = 0; j < l[0].sts.len; j += 1) {
+        var sn: u64 = vget(&l[0].sts, j)
+        if (get(p, sn, 0) == N_STRUCT && same_text(p, get(p, sn, 2), kind)) {
+            found = sn                         // Structs.by_name : la dernière
+        }
+    }
+    for (var g: u64 = 0; g < l[0].gen.len; g += 1) {
+        if (same_text(p, get(p, vget(&l[0].gen, g), 2), kind)) {
+            return NONE
+        }
+    }
+    if (found == NONE || get(p, found, 3) == 1 || get(p, found, 5) != NIL) {
+        return NONE
+    }
+    return found
+}
+
+// Structs.at : le type de pos.x dans une struct
+fn fl_at(p: ptr<P>, l: ptr<L>, kind: u64, path: u64) -> u64 {
+    if (path == NONE) {
+        return kind
+    }
+    var t: slice<u8> = text_of(p, path)
+    if (t.len == 0) {
+        return kind
+    }
+    var st: u64 = path >> 24
+    var i: u64 = 0
+    var k: u64 = kind
+    while (i <= t.len) {
+        var j: u64 = i
+        while (j < t.len && t[j] != '.') {
+            j += 1
+        }
+        var part: u64 = text_ref(st + i, j - i)
+        var sn: u64 = fl_struct(p, l, k)
+        k = NONE
+        if (sn != NONE) {
+            var fp: u64 = get(p, sn, 4)
+            while (fp != NIL) {
+                if (k == NONE && same_text(p, get(p, fp, 2), part)) {
+                    k = get(p, fp, 3)
+                }
+                fp = get(p, fp, 7)
+            }
+        }
+        i = j + 1
+    }
+    return k
+}
+
+// declared : la première déclaration de ce nom dans le corps (dans l'ordre), son type ; NONE sinon
+fn fl_decl(p: ptr<P>, e: u64, chain: u64, name: u64) -> u64 {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), name)) {
+            return get(p, k, 3)
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            var found: u64 = NONE
+            if (((rr >> fd) & 1) != 0) {
+                found = fl_decl(p, get(p, k, fd), 0, name)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                found = fl_decl(p, get(p, k, fd), 1, name)
+            }
+            if (found != NONE) {
+                return found
+            }
+        }
+        if (chain == 0) {
+            return NONE
+        }
+        k = get(p, k, 7)
+    }
+    return NONE
+}
+
+fn fl_scope(d: u64) -> u64 {
+    if (d == 0) {
+        return FL_SC0
+    }
+    if (d == 1) {
+        return FL_SC1
+    }
+    if (d == 2) {
+        return FL_SC2
+    }
+    return FL_SC3
+}
+
+// le type d'une variable (kinds) : copies, corps, paramètres, globales
+fn fl_lookup(p: ptr<P>, l: ptr<L>, root: u64) -> u64 {
+    var d: u64 = FL_DEPTH
+    while (d > 0) {
+        d -= 1
+        var k: u64 = fl_decl(p, fl_scope(d), 1, root)
+        if (k != NONE) {
+            return k
+        }
+    }
+    var kb: u64 = fl_decl(p, FL_BODY, 1, root)
+    if (kb != NONE) {
+        return kb
+    }
+    var pp: u64 = FL_PARAMS
+    var kp: u64 = NONE
+    while (pp != NIL) {
+        if (same_text(p, get(p, pp, 2), root)) {
+            kp = get(p, pp, 3)
+        }
+        pp = get(p, pp, 7)
+    }
+    if (kp != NONE) {
+        return kp
+    }
+    var kg: u64 = NONE
+    for (var j: u64 = 0; j < l[0].gls.len; j += 1) {
+        var g: u64 = vget(&l[0].gls, j)
+        if (same_text(p, get(p, g, 2), root)) {
+            kg = get(p, g, 3)
+            if (get(p, g, 4) != NONE) {        // [T; n] : seul le type pointé compte ici
+                var m: u64 = mark(p)
+                put_str(p, "[")
+                put_ref(p, get(p, g, 3))
+                put_str(p, "; n]")
+                kg = since(p, m)
+            }
+        }
+    }
+    return kg
+}
+
+// _Body.kind : le type de p, v.pos, p[i].pos, p[i].next[0] ; NONE s'il n'est pas connu ici
+fn fl_kind(p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME || kd == N_INDEX) {
+        var n: u64 = get(p, e, 2)
+        var t: slice<u8> = text_of(p, n)
+        var dot: u64 = t.len
+        for (var i: u64 = 0; i < t.len; i += 1) {
+            if (t[i] == '.' && dot == t.len) {
+                dot = i
+            }
+        }
+        var root: u64 = text_ref(n >> 24, dot)
+        var path: u64 = NONE
+        if (dot < t.len) {
+            path = text_ref((n >> 24) + dot + 1, t.len - dot - 1)
+        }
+        var k: u64 = fl_at(p, l, fl_lookup(p, l, root), path)
+        if (kd == N_NAME) {
+            return k
+        }
+        return fl_at(p, l, fl_pointee(p, k), get(p, e, 3))
+    }
+    if (kd == N_CHAINED) {
+        return fl_at(p, l, fl_pointee(p, fl_kind(p, l, get(p, e, 4))), get(p, e, 2))
+    }
+    return NONE
+}
+
+// _Body.place : field(e, f), f le champ fname de la struct sn
+fn fl_place(p: ptr<P>, l: ptr<L>, e0: u64, sn: u64, fname: u64) -> u64 {
+    var e: u64 = e0
+    if (get(p, e, 0) == N_REF) {
+        e = get(p, e, 4)
+    }
+    var kd: u64 = get(p, e, 0)
+    var kind: u64 = NONE
+    if (kd == N_NAME || kd == N_INDEX || kd == N_CHAINED) {
+        kind = fl_kind(p, l, e)
+    }
+    var held: u64 = fl_pointee(p, kind)
+    var sname: u64 = get(p, sn, 2)
+    var ok: u64 = 0
+    if (kind != NONE && same_text(p, kind, sname)) {
+        ok = 1
+    }
+    if (held != NONE && same_text(p, held, sname)) {
+        ok = 1
+    }
+    if (ok == 0) {
+        unsupported("field(p, f) : ni la struct ni un pointeur vers elle (une erreur pour comptime)")
+    }
+    if (held != NONE) {
+        if (kd == N_NAME) {
+            return node(p, N_INDEX, get(p, e, 1), get(p, e, 2), fname, imm(p, 0), 0, 0)
+        }
+        return node(p, N_CHAINED, get(p, e, 1), fname, 0, e, imm(p, 0), 0)
+    }
+    if (kd == N_NAME) {
+        var m: u64 = mark(p)
+        put_ref(p, get(p, e, 2))
+        put_str(p, ".")
+        put_ref(p, fname)
+        var nn: u64 = since(p, m)
+        return node(p, N_NAME, get(p, e, 1), nn, 0, 0, 0, 0)
+    }
+    var fd: u64 = 3                            // Index : b ; Chained : a
+    if (kd == N_CHAINED) {
+        fd = 2
+    }
+    var nf: u64 = fname
+    if (get(p, e, fd) != NONE && get(p, e, fd) != 0) {
+        var m2: u64 = mark(p)
+        put_ref(p, get(p, e, fd))
+        put_str(p, ".")
+        put_ref(p, fname)
+        nf = since(p, m2)
+    }
+    var c: u64 = node(p, kd, get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
+    set(p, c, fd, nf)
+    return c
+}
+
+// un texte de la copie : type_of(f) -> son type, #f -> #k
+fn fl_text(p: ptr<P>, r: u64, var_: u64, k: u64, ftype: u64) -> u64 {
+    if (r == NONE || r == NIL) {
+        return r
+    }
+    var s: slice<u8> = text_of(p, r)
+    var v: slice<u8> = text_of(p, var_)
+    var m: u64 = mark(p)
+    var i: u64 = 0
+    var changed: u64 = 0
+    while (i < s.len) {
+        var after: u64 = i + 8 + v.len
+        if (fl_starts(s, i, "type_of(") && (i == 0 || !word_char(s[i - 1])) && fl_starts(s, i + 8, v) && after < s.len && s[after] == ')') {
+            put_ref(p, ftype)
+            i = after + 1
+            changed = 1
+        } else if (s[i] == '#' && fl_starts(s, i + 1, v) && (i + 1 + v.len == s.len || !word_char(s[i + 1 + v.len]))) {
+            put_str(p, "#")
+            put_number(p, k)
+            i = i + 1 + v.len
+            changed = 1
+        } else {
+            put_byte(p, s[i])
+            i += 1
+        }
+    }
+    var out: u64 = since(p, m)
+    if (changed == 0) {
+        return r
+    }
+    var o: slice<u8> = text_of(p, out)        // acc#0 : comptime._name, un nombre pour lui-même
+    var hashes: u64 = 0
+    var digits: u64 = 1
+    for (var q: u64 = 0; q < o.len; q += 1) {
+        if (o[q] == '#') {
+            hashes += 1
+        } else if (hashes > 0 && (o[q] < '0' || o[q] > '9')) {
+            digits = 0
+        }
+    }
+    if (hashes > 0 && digits == 1) {
+        return cf_paste(p, out)
+    }
+    return out
+}
+
+fn fl_is_field_call(p: ptr<P>, k: u64, var_: u64) -> bool {
+    if (get(p, k, 0) != N_FNCALL) {
+        return 0
+    }
+    var fname: slice<u8> = text_of(p, get(p, k, 2))
+    if (!(word_is(fname, "field") || word_is(fname, "type_of") || word_is(fname, "offset_of") || word_is(fname, "name_of"))) {
+        return 0
+    }
+    var a: u64 = get(p, k, 4)
+    if (a == NIL) {
+        return 0
+    }
+    var lst: u64 = last_of(p, a)
+    return get(p, lst, 0) == N_NAME && same_text(p, get(p, lst, 2), var_)
+}
+
+// _Body.copy, sur une copie (gen_copy) : récrite en place
+fn fl_copy(p: ptr<P>, l: ptr<L>, k: u64, var_: u64, sn: u64, fld: u64, idx: u64) {
+    if (k == NIL || k == NONE) {
+        return
+    }
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_CFOR && same_text(p, get(p, k, 2), var_)) {
+        unsupported("comptime for : une variable qui masque une constante comptime (une erreur pour comptime)")
+    }
+    if (fl_is_field_call(p, k, var_)) {
+        var fname: slice<u8> = text_of(p, get(p, k, 2))
+        var a: u64 = get(p, k, 4)
+        var na: u64 = count(p, a)
+        var rep: u64 = NONE
+        if (word_is(fname, "field") && na == 2) {
+            fl_copy(p, l, a, var_, sn, fld, idx)
+            rep = fl_place(p, l, a, sn, get(p, fld, 2))
+        } else if (word_is(fname, "type_of") && na == 1) {
+            rep = node(p, N_NAME, get(p, k, 1), get(p, fld, 3), 0, 0, 0, 0)
+        } else if (word_is(fname, "name_of") && na == 1) {
+            rep = node(p, N_STR, get(p, k, 1), get(p, fld, 2), 0, 0, 0, 0)
+        } else if (word_is(fname, "offset_of") && na == 1) {
+            var m: u64 = mark(p)
+            put_ref(p, get(p, sn, 2))
+            put_str(p, ".")
+            put_ref(p, get(p, fld, 2))
+            var on: u64 = since(p, m)
+            rep = node(p, N_FNCALL, get(p, k, 1), get(p, k, 2), get(p, k, 3), node(p, N_NAME, 0, on, 0, 0, 0, 0), get(p, k, 5), get(p, k, 6))
+            set(p, get(p, rep, 4), 7, NIL)
+        } else {
+            unsupported("field(p, f), type_of(f), offset_of(f), name_of(f) (une erreur pour comptime)")
+        }
+        for (var fd: u64 = 0; fd < 7; fd += 1) {
+            set(p, k, fd, get(p, rep, fd))
+        }
+        return
+    }
+    if (kd == N_NAME && same_text(p, get(p, k, 2), var_)) {
+        unsupported("f est un champ, pas une valeur : field(p, f), type_of(f)... (une erreur pour comptime)")
+    }
+    var ft: u64 = get(p, fld, 3)
+    if (kd == N_NAME || kd == N_VARDECL || kd == N_INDEX || kd == N_CONVERT || kd == N_LABEL || kd == N_FNCALL || kd == N_CHAINED || kd == N_MTERM || kd == N_RED || kd == N_CLET) {
+        set(p, k, 2, fl_text(p, get(p, k, 2), var_, idx, ft))
+    }
+    if (kd == N_VARDECL || kd == N_INDEX || kd == N_RED) {
+        set(p, k, 3, fl_text(p, get(p, k, 3), var_, idx, ft))
+    }
+    var rr: u64 = gen_roles(kd)
+    if (rr == NONE) {
+        unsupported("comptime for f in fields(T) : une instruction pas encore portée dans le corps")
+    }
+    for (var fd2: u64 = 2; fd2 < 7; fd2 += 1) {
+        if (((rr >> fd2) & 1) != 0) {
+            fl_copy(p, l, get(p, k, fd2), var_, sn, fld, idx)
+        } else if (((rr >> (fd2 + 8)) & 1) != 0) {
+            var c: u64 = get(p, k, fd2)
+            while (c != NIL && c != NONE) {
+                fl_copy(p, l, c, var_, sn, fld, idx)
+                c = get(p, c, 7)
+            }
+        }
+    }
+}
+
+fn fl_is_loop(p: ptr<P>, k: u64) -> bool {
+    return get(p, k, 0) == N_CFOR && get(p, k, 3) == NIL && extra_of(p, k) != NIL
+}
+
+fn fl_any(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (fl_is_loop(p, k)) {
+            return 1
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && fl_any(p, get(p, k, fd), 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && fl_any(p, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn fl_push(body: u64) {
+    if (FL_DEPTH == 0) {
+        FL_SC0 = body
+    } else if (FL_DEPTH == 1) {
+        FL_SC1 = body
+    } else if (FL_DEPTH == 2) {
+        FL_SC2 = body
+    } else if (FL_DEPTH == 3) {
+        FL_SC3 = body
+    } else {
+        unsupported("comptime for f in fields(T) : plus de 4 boucles imbriquées (pas encore)")
+    }
+    FL_DEPTH += 1
+}
+
+// _Body.block : les boucles sur des champs écrites, les autres instructions parcourues (inside)
+fn fl_block(p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var nx: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (fl_is_loop(p, k)) {
+            var sn: u64 = fl_struct(p, l, extra_of(p, k))
+            if (sn == NONE) {
+                unsupported("comptime for f in fields(T) : T n'est pas une struct connue (une erreur pour comptime, sauf comptime if)")
+            }
+            if (count(p, get(p, sn, 4)) > 1024) {
+                unsupported("comptime for : plus de 1024 copies (une erreur pour comptime)")
+            }
+            var fld: u64 = get(p, sn, 4)
+            var idx: u64 = 0
+            while (fld != NIL) {
+                var saved: u64 = l[0].gbad
+                l[0].gbad = 0
+                var body: u64 = gen_copy(p, l, get(p, k, 6), 1)
+                if (l[0].gbad != 0) {
+                    unsupported("comptime for f in fields(T) : une instruction que la copie ne connaît pas (pas encore)")
+                }
+                l[0].gbad = saved
+                var c: u64 = body
+                while (c != NIL) {
+                    fl_copy(p, l, c, get(p, k, 2), sn, fld, idx)
+                    c = get(p, c, 7)
+                }
+                fl_push(body)
+                var done: u64 = fl_block(p, l, body)
+                FL_DEPTH -= 1
+                if (done != NIL) {
+                    out = append(p, out, done)
+                }
+                fld = get(p, fld, 7)
+                idx += 1
+            }
+        } else {
+            var rr: u64 = gen_roles(get(p, k, 0))
+            if (rr == NONE) {
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0) {
+                    set(p, k, fd, fl_block(p, l, get(p, k, fd)))
+                }
+            }
+            out = append(p, out, k)
+        }
+        k = nx
+    }
+    return out
+}
+
+// fieldloops.body_of : params, le corps
+fn fl_body(p: ptr<P>, l: ptr<L>, params: u64, body: u64) -> u64 {
+    FL_PARAMS = params
+    FL_BODY = body
+    FL_DEPTH = 0
+    return fl_block(p, l, body)
+}
+
+// fieldloops.expand : les fonctions qui ne sont pas génériques
+fn fieldloops_all(p: ptr<P>, l: ptr<L>) {
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var twice: u64 = 0
+        for (var k: u64 = 0; k < j; k += 1) {
+            if (vget(&l[0].fns, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1 || generic_fn(p, f) || !fl_any(p, get(p, f, 5), 1)) {
+            continue
+        }
+        set(p, f, 5, fl_body(p, l, get(p, f, 4), get(p, f, 5)))
+    }
+    for (var i: u64 = 0; i < l[0].tst.len; i += 1) {
+        var tn: u64 = vget(&l[0].tst, i)
+        if (fl_any(p, get(p, tn, 5), 1)) {
+            set(p, tn, 5, fl_body(p, l, NIL, get(p, tn, 5)))
+        }
+    }
 }
 
 fn cfor_all(p: ptr<P>, l: ptr<L>) {
@@ -6613,7 +7259,9 @@ fn comptime_all(p: ptr<P>, l: ptr<L>) {
     var fs: slice<u64> = vec_slice(u64, &l[0].fns)
     for (var j: u64 = 0; j < fs.len; j += 1) {
         if (ct_scan(p, get(p, fs[j], 5)) && !generic_fn(p, fs[j])) {   // une générique : à l'instance
+            CT_FN = fs[j]
             set(p, fs[j], 5, ct_block(p, l, get(p, fs[j], 5)))              // (refusée si atteinte)
+            CT_FN = NONE
         }
     }
 }
@@ -6886,6 +7534,9 @@ fn gen_copy(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) -> u64 {
         var rr: u64 = gen_roles(kd)
         var n: u64 = node(p, kd, get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
         copy_expects(p, k, n)
+        if (kd == N_CFOR && extra_of(p, k) != NIL) {
+            put_extra(p, n, extra_of(p, k))    // comptime for f in fields(T) : son T
+        }
         if (rr == NONE) {
             l[0].gbad = 1
             rr = 0
@@ -7215,6 +7866,8 @@ fn gen_sub(p: ptr<P>, l: ptr<L>, e: u64, names: ptr<u64>, args: ptr<u64>, na: u6
             set(p, k, 2, gen_kind(p, names, args, nt, get(p, k, 2)))
         } else if (kd == N_CLET) {
             set(p, k, 5, gen_kind(p, names, args, nt, get(p, k, 5)))
+        } else if (kd == N_CFOR && extra_of(p, k) != NIL) {
+            put_extra(p, k, gen_kind(p, names, args, nt, extra_of(p, k)))   // fields(T) : T substitué
         } else if (kd == N_ASSIGN) {
             var aop: slice<u8> = text_of(p, get(p, k, 2))
             if (word_is(aop, "copy") && gen_one_value(p, l, get(p, k, 4), names, args, nt)) {
@@ -7445,6 +8098,9 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
         gen_sub(p, l, c, &names[0], args, nn)
         c = get(p, c, 7)
     }
+    if (l[0].gbad == 0 && fl_any(p, body, 1)) {
+        body = fl_body(p, l, params, body)     // fieldloops.body_of, ses types connus
+    }
     if (l[0].gnum != 0) {
         gen_fold(p, l, body, 1)                // generics._chosen : x >> (64 - k) devient x >> 57
     }
@@ -7454,7 +8110,9 @@ fn gen_instance(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, nt: u64, nfn: u64,
         set(p, f, 5, NIL)
         gen_poison(p, l, f, 4)
     } else if (ct_scan(p, body)) {
+        CT_FN = f
         set(p, f, 5, ct_block(p, l, body))     // generics._chosen : le comptime if que ses types décident
+        CT_FN = NONE
     }
     // comptime k = 8 en tête du corps (generics._substituted) : retiré par comptime._block avant
     // toute autre passe, k déjà remplacé par son nombre : rien à poser
@@ -32054,6 +32712,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
 }
 
 global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
+global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
 global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
@@ -51770,6 +52429,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     p.src = slice(src, u64(n))
     p.tk = main_tk
     schedules_all(&p, &ld, km)                 // comptime.expand : une copie par schedule, ses constantes
+    fieldloops_all(&p, &ld)                    // fieldloops.expand : fields(P), avant les comptime if
     cfor_all(&p, &ld)                          // comptime for : le corps recopié, avant toute autre passe
     comptime_all(&p, &ld)                      // comptime.decide : la branche choisie seule
     reductions_all(&p, &ld)                   // comptime.reduction : s = sum(i in lo..hi) e
