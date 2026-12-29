@@ -382,6 +382,7 @@ struct C {
     regional: [u64; 9]      // ... là où il le faut : le k-ième refusé là où plus de k temporaires
     nregional: u64
     calls: Vec<u64>         // (position, fonction appelée) de chaque appel
+    dcalls: Vec<u64>        // de même, ceux de dead_end_calls (abort...) : comptés (strict), jamais traversés
     vlate: Vec<u64>         // (position, variable) : l'adresse d'un appel indirect, lue après ses arguments (homes._needed_after)
     ccalls: Vec<u64>        // x86-64 : (position, fonction, instruction) des appels d'un bloc @cold (live.cold_calls)
     colddepth: u64          // visit : la profondeur des blocs @cold autour de l'instruction
@@ -16272,6 +16273,11 @@ fn visit(c: ptr<C>, head: u64) {
             ov_mode(c, k)
         }
         var call: u64 = call_of(p, k)
+        if (call != NIL && c[0].m[0].a64 == 0 && nr_dead(c, head, k)) {   // dead_end_calls (x86-64)
+            vec_push_or_exit(u64, &c[0].dcalls, &p[0].heap, at)
+            vec_push_or_exit(u64, &c[0].dcalls, &p[0].heap, fn_index(c[0].m, p, get(p, call, 2)))
+            call = NIL                         // abort() et ce qui y mène : rien ne le traverse
+        }
         if (call != NIL && c[0].colddepth > 0 && c[0].m[0].a64 == 0) {   // live.cold_calls (x86-64)
             vec_push_or_exit(u64, &c[0].ccalls, &p[0].heap, at)
             vec_push_or_exit(u64, &c[0].ccalls, &p[0].heap, fn_index(c[0].m, p, get(p, call, 2)))
@@ -27209,6 +27215,9 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
         if (g >= m[0].n && g != m[0].cloneg) {   // cl_clone3 : du programme, pas de la libc (x86)
             set(p, lab, 3, 1)                  // un symbole C : (LabelOp "f" 1)
         }
+        if (fn_noreturn(p, m, g)) {
+            set(p, lab, 4, 1)                  // abort : (LabelOp "abort" 1 1)
+        }
         if (target == NONE) {
             var ci: u64 = node(p, I_INSTR, c[0].line, cmn, since(p, mk), lab, stmt_origin, P_NONE)
             c[0].out = append(p, c[0].out, ci)
@@ -29783,6 +29792,9 @@ fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
         quoted_ref(p, w, get(p, o, 2))
         if (get(p, o, 3) == 1) {
             write_str(w, " 1")
+        }
+        if (get(p, o, 4) == 1) {
+            write_str(w, " 1")                 // noreturn
         }
         if (get(p, o, 5) == 2) {
             write_str(w, " results=[\"rax\" \"rdx\"]")
@@ -33536,6 +33548,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     globals_used(c, body)
     vec_init(u64, &c[0].calls)
+    vec_init(u64, &c[0].dcalls)
     vec_init(u64, &c[0].vlate)
     vec_init(u64, &c[0].ccalls)
     c[0].colddepth = 0
@@ -33576,6 +33589,16 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         }
         c[0].clobbered = c[0].clobbered | call_writes(c, cl[j + 1])
     }
+    var dcl: slice<u64> = vec_slice(u64, &c[0].dcalls)
+    for (var j: u64 = 0; j < dcl.len; j += 2) {
+        c[0].outgoing = max_outgoing(c, dcl[j + 1], c[0].outgoing)
+        if (dcl[j + 1] != c[0].m[0].sysg) {
+            plain += 1
+        } else {
+            c[0].kernel = 1
+        }
+        c[0].clobbered = c[0].clobbered | call_writes(c, dcl[j + 1])
+    }
     var ccl: slice<u64> = vec_slice(u64, &c[0].ccalls)   // les appels froids : strict, clobbered aussi
     for (var j: u64 = 0; j < ccl.len; j += 3) {
         c[0].outgoing = max_outgoing(c, ccl[j + 1], c[0].outgoing)
@@ -33588,7 +33611,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         }
         c[0].clobbered = c[0].clobbered | call_writes(c, ccl[j + 1])
     }
-    if (cl.len / 2 + ccl.len / 3 > c[0].tails) {   // strict : un appel qui n'est pas un return tail
+    if (cl.len / 2 + ccl.len / 3 + dcl.len / 2 > c[0].tails) {   // strict : un appel qui n'est pas un return tail
         c[0].calling = 1
     }
     if (plain > c[0].tails) {
@@ -38247,13 +38270,98 @@ fn extern_call_checked(p: ptr<P>, m: ptr<M>, g: u64) {
     if (g == NONE || g < m[0].n) {
         return
     }
+}
+
+// -> noreturn : un extern qui ne revient pas (abort)
+fn fn_noreturn(p: ptr<P>, m: ptr<M>, g: u64) -> bool {
+    if (g == NONE || g < m[0].n || g >= m[0].ne) {
+        return 0
+    }
     var f: u64 = m[0].fnode[g]
-    if (get(p, f, 3) != NONE) {
-        var rt: slice<u8> = text_of(p, get(p, f, 3))
-        if (word_is(rt, "noreturn")) {
-            unsupported("un appel d'un extern noreturn")
+    if (get(p, f, 3) == NONE) {
+        return 0
+    }
+    var rt: slice<u8> = text_of(p, get(p, f, 3))
+    return word_is(rt, "noreturn")
+}
+
+// exprs._names(e) n'est pas vide : e lit un nom (une forme que _names ne suit pas : aucun)
+fn nr_named(c: ptr<C>, e: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || e == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME || kd == N_INDEX || kd == N_MASKED) {
+        return 1
+    }
+    if (kd == N_MEM) {
+        var t: u64 = get(p, e, 4)
+        while (t != NIL) {
+            if (get(p, t, 2) != NONE) {
+                return 1
+            }
+            t = get(p, t, 7)
+        }
+        return 0
+    }
+    if (kd == N_BINOP) {
+        return nr_named(c, get(p, e, 4)) || nr_named(c, get(p, e, 5))
+    }
+    if (kd == N_CONVERT || kd == N_REF) {
+        return nr_named(c, get(p, e, 4))
+    }
+    if (kd == N_FNCALL && vindex(c, get(p, e, 2)) != NONE) {
+        return 1                               // un appel par une variable la lit
+    }
+    if (kd == N_FNCALL || kd == N_VALUES || kd == N_ATOMIC) {
+        var a: u64 = get(p, e, 4)
+        while (a != NIL) {
+            if (nr_named(c, a)) {
+                return 1
+            }
+            a = get(p, a, 7)
         }
     }
+    return 0
+}
+
+fn nr_stmt(c: ptr<C>, st: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    var call: u64 = call_of(p, st)
+    return call != NIL && fn_noreturn(p, c[0].m, fn_index(c[0].m, p, get(p, call, 2)))
+}
+
+// exprs.dead_end_calls, la part noreturn : k dans le bloc head est l'appel à abort() (le premier du
+// bloc), ou un appel qui le précède sans rien entre eux qui lise un nom ; après lui rien n'est lu
+fn nr_dead(c: ptr<C>, head: u64, k: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    var end: u64 = head
+    while (end != NIL && !nr_stmt(c, end)) {
+        end = get(p, end, 7)
+    }
+    if (end == NIL) {
+        return 0
+    }
+    if (k == end) {
+        return 1
+    }
+    if (nr_named(c, call_of(p, end))) {
+        return 0
+    }
+    var j: u64 = k
+    var first: u64 = 1
+    while (j != end) {
+        if (j == NIL || get(p, j, 0) != N_CALLSTMT || call_of(p, j) == NIL) {
+            return 0
+        }
+        if (first == 0 && nr_named(c, call_of(p, j))) {
+            return 0
+        }
+        first = 0
+        j = get(p, j, 7)
+    }
+    return 1
 }
 
 // l'ordre d'abaissement : une fonction après celles qu'elle appelle (sauf récursion)
@@ -39854,6 +39962,7 @@ fn a_call(c: ptr<C>, call: u64) {
     if (g != NONE && g >= c[0].m[0].n) {
         set(p, lab, 3, 1)                      // un symbole C : (LabelOp "f" 1)
     }
+
     if (c[0].atail == 1) {                     // return tail g(x) : b g, l'épilogue mis devant ensuite
         set(p, lab, 6, 1)
         a_emit(c, "b", lab)
