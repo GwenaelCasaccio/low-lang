@@ -8581,10 +8581,16 @@ fn sl_collect(s: ptr<SL>, p: ptr<P>, e: u64, chain: u64) {
             }
         }
         if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME)) {
-            if (s[0].nre < 128) {
+            var known: u64 = 0                 // un ensemble : chaque nom une fois
+            for (var j: u64 = 0; j < s[0].nre; j += 1) {
+                if (same_text(p, s[0].re[j], get(p, get(p, k, 4), 2))) {
+                    known = 1
+                }
+            }
+            if (known == 0 && s[0].nre < 128) {
                 s[0].re[s[0].nre] = get(p, get(p, k, 4), 2)
                 s[0].nre += 1
-            } else {
+            } else if (known == 0) {
                 s[0].bad = 25
             }
         }
@@ -35328,6 +35334,12 @@ fn fs_block(p: ptr<P>, fs: ptr<FS>, stmts: u64, preds0: u64, weight: u64) -> u64
             if (kd == N_ASSIGN || kd == N_VARDECL || kd == N_CALLSTMT || kd == N_RETURN || kd == N_BREAK || kd == N_CONTINUE) {
                 leaf = 1
             }
+            if (kd == N_MODE) {
+                var mk2: slice<u8> = text_of(p, get(p, st, 2))
+                if (word_is(mk2, "OverflowMode")) {
+                    leaf = 1                   // _LEAVES : s.OverflowMode aussi (pas BoundsMode)
+                }
+            }
             if (leaf == 0) {                   // une instruction que cette passe ne connaît pas
                 fs[0].refused = 0xFFFFFFFFFFFFFFFF
             }
@@ -36015,6 +36027,9 @@ fn fs_in_names(p: ptr<P>, names: u64, t: u64) -> bool {
 
 // child_roles, le pas d'une boucle tournée compris (N_LOOP e : le latch, front_block)
 fn fs_roles(kd: u64) -> u64 {
+    if (kd == N_MODE) {
+        return 0                               // OverflowMode, BoundsMode : aucun nom
+    }
     var rr: u64 = child_roles(kd)
     if (kd == N_LOOP && rr != NONE) {
         rr = rr | (1 << 14)
@@ -48258,6 +48273,9 @@ fn sv_scan(p: ptr<P>, l: ptr<L>, sv: ptr<SV>, e: u64, chain: u64, decls: ptr<u64
             out = out | 2
         }
         var rr: u64 = child_roles(kd)
+        if (kd == N_MODE) {
+            rr = 0                             // overflow(wrap) { : un repère, sans enfants
+        }
         if (rr == NONE) {
             out = out | 4
             rr = 0
@@ -48391,6 +48409,9 @@ fn sv_stmt(p: ptr<P>, sv: ptr<SV>, st: u64) -> u64 {
             arm = get(p, arm, 7)
         }
         return st
+    }
+    if (kd == N_MODE) {
+        return st                              // un repère de mode : rien à récrire
     }
     var rr: u64 = child_roles(kd)
     if (rr == NONE) {
@@ -49472,7 +49493,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                 } else if (why == 2) {
                     unsupported("generics : max ou min d'une générique (max(T, xs))")
                 } else if (why == 8) {
-                    unsupported("structvars : une forme pas encore portée (un résultat struct en argument, une union en mémoire, une instruction écrite)")
+                    var wm: u64 = mark(&p)
+                    put_str(&p, "structvars : une forme pas encore portée (un résultat struct en argument, une union en mémoire, une instruction écrite) dans ")
+                    put_ref(&p, get(&p, rf[j], 2))
+                    var wt: slice<u8> = text_of(&p, since(&p, wm))
+                    unsupported(wt)
                 } else if (why == 7) {
                     unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
                 } else if (why == 10) {
