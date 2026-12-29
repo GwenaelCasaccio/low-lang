@@ -12465,8 +12465,16 @@ fn th_lends(p: ptr<P>, scope_body: u64, head: u64) {
                 } else if (get(p, a, 0) == N_REF && get(p, get(p, a, 4), 0) == N_INDEX) {
                     x = get(p, get(p, a, 4), 2)
                 }
+                if (x != NONE && th_dotted(p, x)) {   // s.ptr, &v.f : la variable s (ident.partition("."))
+                    var xt: slice<u8> = text_of(p, x)
+                    var dot: u64 = 0
+                    while (xt[dot] != '.') {
+                        dot += 1
+                    }
+                    x = word_ref(p, xt[0..dot])
+                }
                 if (x != NONE) {
-                    if (th_dotted(p, x) || th_nested_decl(p, scope_body, x, 0)) {
+                    if (th_nested_decl(p, scope_body, x, 0)) {
                         unsupported("spawn : il prête une variable d'un bloc du scope (threads._lends)")
                     }
                     if (th_has(p, scope_body, N_DEFER)) {
@@ -32399,6 +32407,15 @@ fn wg_walk(p: ptr<P>, f: u64, e: u64, chain: u64, used: ptr<Vec<u64>>) {
                 vec_push_or_exit(u64, used, &p[0].heap, get(p, k, 2))
             }
         }
+        if (kd == N_MEM) {                     // used_names : les termes d'une adresse écrite aussi
+            var mt: u64 = get(p, k, 4)
+            while (mt != NIL) {
+                if (get(p, mt, 2) != NONE && wg_visible(p, f, get(p, mt, 2)) != NONE && !has_text(p, used, get(p, mt, 2))) {
+                    vec_push_or_exit(u64, used, &p[0].heap, get(p, mt, 2))
+                }
+                mt = get(p, mt, 7)
+            }
+        }
         var rr: u64 = walk_roles(kd)
         if (rr == NONE) {
             unsupported("un tableau global, et une instruction que son parcours ne connaît pas (comptime._with_globals)")
@@ -32441,6 +32458,7 @@ struct WG {
     bare: u64
     varying: u64
     seen: u64
+    mem: u64                                   // [X + k] écrits : placés en [rip + G + k] (views._placed)
 }
 
 fn wg_uses(p: ptr<P>, e: u64, x: u64, chain: u64, w: ptr<WG>) {
@@ -32454,6 +32472,12 @@ fn wg_uses(p: ptr<P>, e: u64, x: u64, chain: u64, w: ptr<WG>) {
             }
         } else if (kd == N_NAME && same_text(p, get(p, k, 2), x)) {
             w[0].bare = 1
+        } else if (kd == N_MEM) {
+            if (ga_placeable(p, k, x)) {
+                w[0].mem += 1
+            } else if (ga_mem_names(p, k, x)) {
+                w[0].bare = 1                  // x dans une adresse écrite qui ne se place pas : _Uses refuse
+            }
         } else if (kd == N_VARDECL && same_text(p, get(p, k, 2), x) && get(p, get(p, k, 4), 0) != N_ADDROF) {
             w[0].bare = 1                      // redéclarée : pas repliée
         }
@@ -32495,6 +32519,9 @@ fn ga_block(p: ptr<P>, f: u64, head: u64) -> u64 {
         var init: u64 = NIL
         if (get(p, k, 0) == N_VARDECL) {
             init = get(p, k, 4)
+        }
+        if (init != NIL && init != NONE && get(p, init, 0) == N_ADDROF && ga_mems(p, f, k) > 0) {
+            ga_place(p, next, get(p, k, 2), get(p, init, 2), 1)   // views._placed : avant le repli, et sans lui
         }
         if (init != NIL && init != NONE && get(p, init, 0) == N_ADDROF && ga_foldable(p, f, k)) {
             var elem: u64 = ptr_elem(p, get(p, k, 3))
@@ -32555,8 +32582,116 @@ fn ga_foldable(p: ptr<P>, f: u64, k: u64) -> bool {
     w.bare = 0
     w.varying = 0
     w.seen = 0
+    w.mem = 0
     wg_uses(p, get(p, f, 5), x, 1, &w)
     return w.bare == 0 && w.varying == 0
+}
+
+// views.globals_at, _placed : X = &G (found : un tableau global, déclarée une fois, pas un paramètre) ;
+// combien d'adresses écrites [X + k] se placent en [rip + G + k]
+fn ga_mems(p: ptr<P>, f: u64, k: u64) -> u64 {
+    var x: u64 = get(p, k, 2)
+    if (wg_array(p, get(p, get(p, k, 4), 2)) == NONE) {
+        return 0
+    }
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (same_text(p, get(p, prm, 2), x)) {
+            return 0
+        }
+        prm = get(p, prm, 7)
+    }
+    if (ga_decls(p, get(p, f, 5), x, 1) != 1) {
+        return 0
+    }
+    var w: WG
+    w.bare = 0
+    w.varying = 0
+    w.seen = 0
+    w.mem = 0
+    wg_uses(p, get(p, f, 5), x, 1, &w)
+    if (w.mem == 0) {
+        return 0
+    }
+    var elem: u64 = ptr_elem(p, get(p, k, 3))
+    if (elem == NONE || int_bits(p, elem) == 0) {
+        unsupported("views.globals_at : [X + k] écrit, X un pointeur d'autre chose que des entiers")
+    }
+    return w.mem
+}
+
+// [X + k] : un seul nom, X, à l'échelle 1, pas encore placé
+fn ga_placeable(p: ptr<P>, m: u64, x: u64) -> bool {
+    if (get(p, m, 3) != 0) {
+        return 0
+    }
+    var named: u64 = 0
+    var hit: u64 = 0
+    var t: u64 = get(p, m, 4)
+    while (t != NIL) {
+        if (get(p, t, 2) != NONE) {
+            named += 1
+            if (same_text(p, get(p, t, 2), x) && get(p, t, 3) == 1) {
+                hit = 1
+            }
+        }
+        t = get(p, t, 7)
+    }
+    return named == 1 && hit == 1
+}
+
+fn ga_mem_names(p: ptr<P>, m: u64, x: u64) -> bool {
+    var t: u64 = get(p, m, 4)
+    while (t != NIL) {
+        if (get(p, t, 2) != NONE && same_text(p, get(p, t, 2), x)) {
+            return 1
+        }
+        t = get(p, t, 7)
+    }
+    return 0
+}
+
+// [X + k] -> [rip + G + k] dans e : le symbole au champ 3 du N_MEM, ses termes sans nom
+fn ga_place(p: ptr<P>, e: u64, x: u64, g: u64, chain: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_MEM && ga_placeable(p, k, x)) {
+            var rest: u64 = NIL
+            var t: u64 = get(p, k, 4)
+            while (t != NIL) {
+                var tn: u64 = get(p, t, 7)
+                if (get(p, t, 2) == NONE) {
+                    set(p, t, 7, NIL)
+                    rest = append(p, rest, t)
+                }
+                t = tn
+            }
+            set(p, k, 4, rest)
+            set(p, k, 3, g)
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                ga_place(p, get(p, k, fd), x, g, 0)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                ga_place(p, get(p, k, fd), x, g, 1)
+            }
+        }
+        if (kd == N_MATCH) {
+            ga_place(p, get(p, k, 5), x, g, 1)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
 }
 
 // combien de fois x est déclarée dans e
@@ -33752,10 +33887,16 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
 global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
+global IL_FN: u64 = 0                          // @inline : la fonction vérifiée par il_raw_walk
+global IL_REG: u64 = 0                         // @inline : le registre nommé, pour le refus
+global RU_FN: u64 = 0                          // regunions : la fonction récrite, pour les refus
 global BL_FIELDS: u64 = 0                      // bool_all : les noms des champs bool des structs (NIL : aucun)
 global FD_NOT: u64 = 0                         // fd_view : 0 rendu par une règle sûre de views.py
 global SF_BAD: u64 = 0                         // l'opération brute trouvée, pour le refus
 global SF_LINE: u64 = 0
+global PROF_AT: [u64; 8]                       // pgo.apply : les X.profile lus (adresse, longueur), pas encore portés
+global PROF_LEN: [u64; 8]
+global PROF_N: u64 = 0
 global SF_ALL: u64 = 0                         // 1 : sf_raw les garde toutes (SF_SEEN), sans s'arrêter
 global SF_SEEN: u64 = 0                        // (ligne, nœud) des opérations brutes hors de unsafe (N_PAIR a, b)
 
@@ -36707,7 +36848,14 @@ fn raw_name(c: ptr<C>, name: u64) -> u64 {
     var nt: slice<u8> = text_of(p, name)
     var rc: u64 = x86_reg(nt)
     if (rc == NONE) {
-        unsupported("un nom inconnu dans une instruction écrite")
+        var um: u64 = mark(p)
+        put_str(p, "un nom inconnu dans une instruction écrite (")
+        put_ref(p, name)
+        put_str(p, ", ")
+        put_ref(p, get(p, c[0].m[0].fnode[c[0].me], 2))
+        put_str(p, ")")
+        var ut: slice<u8> = text_of(p, since(p, um))
+        unsupported(ut)
     }
     if ((rc & 0xFF) >= 48 || ((rc >> 8) & 0xFFF) == 512) {
         unsupported("un registre zmm (AVX-512)")
@@ -36726,6 +36874,8 @@ fn raw_mem(c: ptr<C>, e: u64) -> u64 {
     while (t != NIL) {
         if (get(p, t, 2) == NONE) {
             disp = disp + get(p, t, 4)
+        } else if (get(p, e, 3) != 0) {
+            unsupported("une adresse [rip + ...] ne prend pas de registre (une erreur pour sema)")
         } else {
             var rc: u64 = raw_name(c, get(p, t, 2))
             if ((rc & 0xFF) >= 16 || ((rc >> 8) & 0xFFF) != 64) {
@@ -36766,6 +36916,9 @@ fn raw_mem(c: ptr<C>, e: u64) -> u64 {
             unsupported("une taille d'adresse hors de byte .. ymmword")
         }
     }
+    if (get(p, e, 3) != 0) {                   // [rip + G + k] (views._placed)
+        return node(p, O_MEM, 0, G_RIP, get(p, e, 3), size, NONE, disp)
+    }
     return mem_op(p, base, idx, scale, disp, size)
 }
 
@@ -36778,6 +36931,10 @@ fn put_mem_text(p: ptr<P>, o: u64) {
     put_byte(p, '[')
     var t: u64 = get(p, o, 4)
     var parts: u64 = 0
+    if (get(p, o, 3) != 0) {                   // [G + 32] : le symbole d'abord
+        put_ref(p, get(p, o, 3))
+        parts = 1
+    }
     while (t != NIL) {
         if (get(p, t, 2) == NONE) {
             var d: u64 = get(p, t, 4)
@@ -40783,6 +40940,9 @@ fn promote_copies(p: ptr<P>, f: u64) {
 
 // views.fold, après inline.py (sema.front, puis l'abaissement)
 fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
+    if (PROF_N > 0 && prof_listed(p, get(p, m[0].fnode[j], 2))) {
+        unsupported("pgo.apply : une fonction profilée (X.profile à côté de son source), pas encore")
+    }
     if (m[0].x[0].sraw[j] == 1) {
         promote_copies(p, m[0].fnode[j])       // fields.promote passe sur toutes les fonctions (les jmp de generators.fuse)
         if (m[0].a64 == 0) {
@@ -41197,7 +41357,47 @@ fn il_raw_refused(p: ptr<P>, f: u64, e: u64, chain: u64) -> bool {
     if (pinned_decl(p, get(p, f, 5))) {
         return 1
     }
+    IL_FN = f
     return il_raw_walk(p, e, chain)
+}
+
+// inline._declared et les paramètres : un nom de registre déclaré par f (var b0, une étiquette) ou
+// l'un de ses paramètres est renommé dans chaque copie, pas un registre
+fn il_own_name(p: ptr<P>, f: u64, name: u64) -> bool {
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (same_text(p, get(p, prm, 2), name)) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return il_declares(p, get(p, f, 5), name, 1)
+}
+
+fn il_declares(p: ptr<P>, e: u64, name: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if ((kd == N_VARDECL || kd == N_LABEL) && same_text(p, get(p, k, 2), name)) {
+            return 1
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && il_declares(p, get(p, k, fd), name, 0)) {
+                return 1
+            } else if (((rr >> (fd + 8)) & 1) != 0 && il_declares(p, get(p, k, fd), name, 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
 }
 
 fn il_raw_walk(p: ptr<P>, e: u64, chain: u64) -> bool {
@@ -41212,7 +41412,8 @@ fn il_raw_walk(p: ptr<P>, e: u64, chain: u64) -> bool {
         }
         if (kd == N_NAME || (kd == N_MTERM && get(p, k, 2) != NONE)) {
             var t: slice<u8> = text_of(p, get(p, k, 2))
-            if (x86_reg(t) != NONE || a64_reg_name(t)) {
+            if ((x86_reg(t) != NONE || a64_reg_name(t)) && !il_own_name(p, IL_FN, get(p, k, 2))) {
+                IL_REG = get(p, k, 2)
                 return 1                       // un nom de registre (_REGISTERS, des deux cibles)
             }
         }
@@ -41729,7 +41930,16 @@ fn il_typed(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64, call: u64, line: 
     var np: u64 = 0
     var na: u64 = 0
     if (raw_fn(p, f, get(p, f, 5)) && il_raw_refused(p, f, get(p, f, 5), 1)) {
-        unsupported("@inline : une fonction en registres, un registre nommé, une variable fixée ou un ret (une erreur pour inline.py)")
+        var im: u64 = mark(p)
+        put_str(p, "@inline : une fonction en registres, un registre nommé, une variable fixée ou un ret (une erreur pour inline.py : ")
+        put_ref(p, get(p, f, 2))
+        if (IL_REG != 0) {
+            put_str(p, ", ")
+            put_ref(p, IL_REG)
+        }
+        put_str(p, ")")
+        var it: slice<u8> = text_of(p, since(p, im))
+        unsupported(it)
     }
     var pr: u64 = get(p, f, 4)
     while (pr != NIL) {
@@ -48594,6 +48804,57 @@ fn global_symbol(p: ptr<P>, g: u64) -> bool {
     return word_is(k, "f32") || word_is(k, "f64")
 }
 
+// pgo.profile_path : X.cl -> X.profile, gardé s'il existe (ses fonctions sont refusées à l'abaissement)
+fn prof_map(path: slice<u8>) {
+    if (path.len < 3 || path.len > 4000 || PROF_N >= 8) {
+        return
+    }
+    var buf: [u8; 4096]
+    var n: u64 = path.len - 3
+    for (var j: u64 = 0; j < n; j += 1) {
+        buf[j] = path[j]
+    }
+    var suffix: slice<u8> = ".profile"
+    for (var j: u64 = 0; j < suffix.len; j += 1) {
+        buf[n + j] = suffix[j]
+    }
+    buf[n + suffix.len] = 0
+    var (src: ptr<u8>, got: i64) = file_map(&buf[0])
+    if (got <= 0) {
+        return
+    }
+    PROF_AT[PROF_N] = u64(src)
+    PROF_LEN[PROF_N] = u64(got)
+    PROF_N += 1
+}
+
+// pgo.apply : la fonction name a une entrée dans un profil lu (\n  "name": {)
+fn prof_listed(p: ptr<P>, name: u64) -> bool {
+    var t: slice<u8> = text_of(p, name)
+    for (var k: u64 = 0; k < PROF_N; k += 1) {
+        var src: ptr<u8> = ptr<u8>(PROF_AT[k])
+        var len: u64 = PROF_LEN[k]
+        var want: u64 = t.len + 8
+        var j: u64 = 0
+        while (j + want <= len) {
+            if (src[j] == 10 && src[j + 1] == ' ' && src[j + 2] == ' ' && src[j + 3] == '"' && src[j + 4 + t.len] == '"') {
+                var same: u64 = 1
+                for (var i: u64 = 0; i < t.len; i += 1) {
+                    if (src[j + 4 + i] != t[i]) {
+                        same = 0
+                        break
+                    }
+                }
+                if (same == 1 && src[j + 5 + t.len] == ':') {
+                    return 1
+                }
+            }
+            j += 1
+        }
+    }
+    return 0
+}
+
 // le dossier d'un chemin, / au bout ("" : le répertoire courant)
 fn dir_of(p: ptr<P>, path: u64) -> u64 {
     var s: slice<u8> = text_of(p, path)
@@ -51223,7 +51484,9 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
         } else if (kd == N_CONVERT && ru_of_kind(p, rs, get(p, k, 2)) != NONE) {
             out = 1
             ru[0].bad = 1
-        } else if (kd == N_TRY || (kd == N_MATCH && ru_tag_match(p, get(p, k, 4)))) {
+        } else if (kd == N_TRY) {
+            out = out | 1                      // f(a)? : regunions._Function.try_
+        } else if (kd == N_MATCH && ru_tag_match(p, get(p, k, 4))) {
             out = out | 2                      // match r.tag : niche_match, pas encore
         } else if (kd == N_FNCALL && ru_takes(p, rs, get(p, k, 2))) {
             out = 1
@@ -51232,8 +51495,8 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
         if (rr == NONE && (kd == N_MODE || kd == N_LABEL)) {
             rr = 0                             // overflow(wrap) d'un @vectorize, une étiquette : sans enfants
         }
-        if (kd == N_GOTO) {
-            rr = 1 << 4                        // goto (v) [a, b] : la valeur ; les étiquettes, des noms
+        if (kd == N_GOTO || kd == N_TRY) {
+            rr = 1 << 4                        // goto (v) [a, b] : la valeur ; f(a)? : l'appel
         }
         if (rr == NONE) {
             out = out | 2                      // pas encore parcouru ici
@@ -51556,7 +51819,18 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
         out[1] = imm_node(p, 0, 0)
         return 0
     }
-    ru_refuse("une valeur d'union qui n'est ni une variable, ni U.X, ni U.X(v), ni un appel")
+    var vm: u64 = mark(p)
+    put_str(p, "une valeur d'union qui n'est ni une variable, ni U.X, ni U.X(v), ni un appel (nœud ")
+    put_number(p, kd)
+    if (RU_FN != NONE) {
+        put_str(p, ", ")
+        put_ref(p, get(p, RU_FN, 2))
+        put_str(p, ", ligne ")
+        put_number(p, ru[0].line)
+    }
+    put_str(p, ")")
+    var vt: slice<u8> = text_of(p, since(p, vm))
+    ru_refuse(vt)
     return 0
 }
 
@@ -51633,6 +51907,93 @@ fn ru_return(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, v: u64, line: u64) -> u64 {
     return node(p, N_RETURN, line, 0, 0, vals, 0, 0)
 }
 
+// regunions._Function.try_ : var tryN de l'union de l'appel, l'échec rendu (@branch(taken = 0.01)),
+// puis dans value[0] la valeur du succès (NONE : sa variante ne porte rien)
+fn ru_try(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64, line: u64, value: ptr<u64>) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    var call: u64 = get(p, t, 4)
+    if (get(p, t, 2) != 0 || get(p, t, 3) != 0) {
+        unsupported("regunions : un ? profilé (@branch) (pas encore)")
+    }
+    if (!is_kind(p, call, N_FNCALL)) {
+        ru_refuse("? suit l'appel d'une fonction qui rend Option ou Result")
+    }
+    var callee: u64 = ru_of_kind(p, rs, ru_ret_of(p, l, get(p, call, 2)))
+    if (callee == NONE) {
+        ru_refuse("? suit l'appel d'une fonction qui rend Option ou Result")
+    }
+    var pt: slice<u8> = text_of(p, rs[0].prefix[callee])
+    var okn: u64 = NONE
+    var failn: u64 = NONE
+    if (word_is(pt, "Option")) {
+        okn = word_ref(p, "Some")
+        failn = word_ref(p, "None")
+    } else if (word_is(pt, "Result")) {
+        okn = word_ref(p, "Ok")
+        failn = word_ref(p, "Err")
+    } else {
+        ru_refuse("? suit l'appel d'une fonction qui rend Option ou Result")
+    }
+    var mine: u64 = ru[0].ret
+    if (mine == NONE || !same_text(p, rs[0].prefix[mine], rs[0].prefix[callee])) {
+        ru_refuse("? : la fonction ne rend pas la même sorte d'union, rien où renvoyer l'échec")
+    }
+    if (rs[0].ok[callee] != 1) {
+        ru[0].bad = 1                          // une union en mémoire (memunions) : pas encore
+        return NIL
+    }
+    ru[0].count += 1
+    var m: u64 = mark(p)
+    put_str(p, "try")
+    put_number(p, ru[0].count)
+    var tmp: u64 = since(p, m)
+    var stmts: u64 = ru_decl(p, ru, callee, tmp, line)
+    stmts = append(p, stmts, ru_assign(p, l, ru, callee, tmp, call, line))
+    var fkind: u64 = ru_variant(p, l, rs, callee, failn)
+    var failure: u64 = NONE
+    if (same_text(p, get(p, rs[0].st[mine], 2), get(p, rs[0].st[callee], 2))) {
+        failure = ru_named(p, tmp)             // la même union : passée telle quelle
+    } else if (fkind == NIL) {
+        var fm: u64 = mark(p)
+        put_ref(p, rs[0].prefix[mine])
+        put_byte(p, '.')
+        put_ref(p, failn)
+        failure = ru_named(p, since(p, fm))
+    } else {
+        var mk: u64 = ru_variant(p, l, rs, mine, failn)
+        if (mk == NIL || mk == NONE || !same_text(p, mk, fkind)) {
+            ru_refuse("? : l'erreur de l'appel n'est pas celle de la fonction : convertis-la, avec un match")
+        }
+        var cm: u64 = mark(p)
+        put_ref(p, rs[0].prefix[mine])
+        put_byte(p, '.')
+        put_ref(p, failn)
+        var cname: u64 = since(p, cm)
+        failure = node(p, N_FNCALL, 0, cname, 0, ru_read(p, ru, callee, tmp, fkind), 0, 0)
+    }
+    var cond: u64 = NONE
+    if (rs[0].empty[callee] != NONE) {         // une niche : le porteur contre sa valeur vide
+        cond = ru_tag_cond(p, ru, callee, ru_named(p, ru_part(p, tmp, "i")), word_ref(p, "=="), failn, N_COND)
+    } else {
+        var tm: u64 = mark(p)
+        put_ref(p, rs[0].prefix[callee])
+        put_byte(p, '.')
+        put_ref(p, failn)
+        var tagc: u64 = ru_named(p, since(p, tm))
+        cond = node(p, N_COND, line, word_ref(p, "=="), 0, ru_named(p, ru_part(p, tmp, "tag")), tagc, 0)
+    }
+    var profile: u64 = node(p, N_PROFILE, 0, word_ref(p, "0.01"), NONE, 0, 0, 0)   // TRY_TAKEN
+    var back: u64 = ru_return(p, l, ru, failure, line)
+    stmts = append(p, stmts, node(p, N_IF, line, profile, 0, cond, back, NIL))
+    var okk: u64 = ru_variant(p, l, rs, callee, okn)
+    if (okk == NIL || okk == NONE) {
+        value[0] = NONE
+    } else {
+        value[0] = ru_read(p, ru, callee, tmp, okk)
+    }
+    return stmts
+}
+
 fn ru_block(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, head: u64) -> u64 {
     var out: u64 = NIL
     var st: u64 = head
@@ -51689,6 +52050,32 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
                 decls = append(p, decls, ru_assign(p, l, ru, u, get(p, st, 2), get(p, st, 4), line))
             }
             return decls
+        }
+    }
+    if (kd == N_VARDECL && is_kind(p, get(p, st, 4), N_TRY)) {
+        var tv: [u64; 1]
+        tv[0] = NONE
+        var tstmts: u64 = ru_try(p, l, ru, get(p, st, 4), line, &tv[0])
+        if (tv[0] == NONE) {
+            ru_refuse("? : la variante de succès ne porte rien, rien à mettre dans la variable")
+        }
+        set(p, st, 4, tv[0])                   // déclarée avec sa valeur : une copie
+        return append(p, tstmts, st)
+    }
+    if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_NAME && is_kind(p, get(p, st, 5), N_TRY)) {
+        var topt: slice<u8> = text_of(p, get(p, st, 2))
+        if (topt.len == 0) {
+            var av: [u64; 1]
+            av[0] = NONE
+            var astmts: u64 = ru_try(p, l, ru, get(p, st, 5), line, &av[0])
+            var tt: slice<u8> = text_of(p, get(p, get(p, st, 4), 2))
+            if (word_is(tt, "_")) {
+                return astmts                  // f(a)? seul : la valeur laissée
+            }
+            if (av[0] == NONE) {
+                ru_refuse("? : la variante de succès ne porte rien")
+            }
+            return append(p, astmts, ru_assign_node(p, get(p, st, 4), av[0], line))
         }
     }
     if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_NAME) {
@@ -51806,7 +52193,17 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
         if (generic_fn(p, f)) {
             continue
         }
+        var twice: u64 = 0                     // l.fns tient une fonction deux fois (deux vues) : récrite une fois
+        for (var i: u64 = 0; i < j; i += 1) {
+            if (vget(&l[0].fns, i) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1) {
+            continue
+        }
         var ru: RU
+        RU_FN = f
         ru.rs = rs
         ru.env = NIL
         ru.count = 0
@@ -53392,6 +53789,7 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
             return j
         }
     }
+    prof_map(text_of(p, path))
     var target: u64 = p[0].target
     parse_more(p, text_of(p, path), slice(src, u64(n)))
     p[0].target = target
@@ -53520,6 +53918,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     while (name[len] != 0) {
         len += 1
     }
+    prof_map(slice(name, len))                 // pgo.apply : X.profile à côté du fichier
     var p: P
     if (parse_source(&p, slice(name, len), slice(src, u64(n))) != 0) {
         return 2
