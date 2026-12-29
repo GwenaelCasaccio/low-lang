@@ -399,6 +399,9 @@ struct C {
     onlycold: u64           // exprs.cold_calls : sans durées de vie, tous les appels dans des blocs @cold
     clobbered: u64          // les registres que ses appels écrivent (bits)
     caller: [u64; 9]        // les registres caller-saved, ceux qu'aucun appel n'écrit d'abord
+    npool: u64              // combien : sans les registres nommés dans le code
+    named: u64              // exprs.named_registers : les registres que le code nomme (bits)
+    nbody: u64              // le corps où named_regs cherche les déclarations (variables)
     spare: u64              // le registre de la variable qui reçoit le résultat, prêtable pendant les arguments
     a64: u64                // 1 : la cible aarch64 (aarch64.lower)
     afree: [u64; 8]         // aarch64 : les temporaires libres (x9..x15), le premier pris d'abord
@@ -5071,7 +5074,10 @@ fn rd_expand(p: ptr<P>, decls: ptr<u64>, r: u64, a64: u64) -> u64 {
         if (a64 == 1 && rd_fcompare(p, decls[0], get(p, more, 3), &cv[0])) {
             return rd_count(p, decls, r, a64, &cv[0])   // comptime._count, NEON
         }
-        return rd_narrow(p, decls, r)          // _narrow_count ; _count x86 (vcmpps) : pas encore
+        if (a64 == 0 && rd_fcompare(p, decls[0], get(p, more, 3), &cv[0])) {
+            return rd_fcount(p, decls, r, &cv[0])       // comptime._count, vcmpps
+        }
+        return rd_narrow(p, decls, r)          // _narrow_count
     }
     if (!word_is(rk, "sum")) {
         return NONE                            // max, min
@@ -6083,6 +6089,205 @@ fn rd_fcompare(p: ptr<P>, decls: u64, e: u64, cv: ptr<u64>) -> bool {
     cv[2] = get(p, e, 2)
     cv[3] = get(p, e, 5)
     return 1
+}
+
+// comptime._count x86 : k = count(i in lo..hi) a[i] > b[i] sur des f32 / f64, vcmpps ; via = lanes :
+// le masque (-1) retranché de compteurs i32x8 / i64x4 sommés à la fin ; via = popcnt : popcount du
+// masque ajouté à k ; un côté nommé du type de l'élément : splat avant la boucle (k.lhs, k.rhs)
+fn rd_fcount(p: ptr<P>, decls: ptr<u64>, r: u64, cv: ptr<u64>) -> u64 {
+    var ln: u64 = get(p, r, 1)
+    var target: u64 = get(p, r, 2)
+    var var_name: u64 = get(p, r, 3)
+    var more: u64 = get(p, r, 6)
+    var what: u64 = get(p, more, 4)
+    var body: u64 = get(p, more, 3)
+    var tk: u64 = rd_kind(p, decls[0], target)
+    if (tk == NONE) {
+        return NONE
+    }
+    var tkt: slice<u8> = text_of(p, tk)
+    if (!(word_is(tkt, "u64") || word_is(tkt, "i64"))) {
+        return NONE                            // une erreur pour comptime
+    }
+    if (rd_kind(p, decls[0], var_name) != NONE) {
+        return NONE
+    }
+    var elem: u64 = cv[0]
+    var f64: u64 = 0
+    var elt: slice<u8> = text_of(p, elem)
+    if (word_is(elt, "f64")) {
+        f64 = 1
+    }
+    var lanes: u64 = 8 >> f64
+    var unroll: u64 = 1
+    var tail: u64 = 1
+    var popc: u64 = 0
+    var op: u64 = get(p, more, 2)
+    while (op != NIL) {
+        var on: slice<u8> = text_of(p, get(p, op, 2))
+        var ov: u64 = get(p, op, 3)
+        if (word_is(on, "unroll") && get(p, ov, 0) == N_IMM && get(p, ov, 3) == 0 && get(p, ov, 2) >= 1 && get(p, ov, 2) <= 32) {
+            unroll = get(p, ov, 2)
+        } else if (word_is(on, "tail") && get(p, ov, 0) == N_NAME) {
+            var tv: slice<u8> = text_of(p, get(p, ov, 2))
+            if (word_is(tv, "none")) {
+                tail = 0
+            } else if (word_is(tv, "scalar")) {
+                tail = 1
+            } else {
+                return NONE
+            }
+        } else if (word_is(on, "via") && get(p, ov, 0) == N_NAME) {
+            var vv: slice<u8> = text_of(p, get(p, ov, 2))
+            if (word_is(vv, "popcnt")) {
+                popc = 1
+            } else if (!word_is(vv, "lanes")) {
+                return NONE                    // une erreur pour comptime
+            }
+        } else {
+            return NONE
+        }
+        op = get(p, op, 7)
+    }
+    var lo: u64 = fold_consts(p, get(p, r, 4))
+    var hi: u64 = fold_consts(p, get(p, r, 5))
+    if ((get(p, lo, 0) != N_IMM && get(p, lo, 0) != N_NAME) || (get(p, hi, 0) != N_IMM && get(p, hi, 0) != N_NAME)) {
+        return NONE
+    }
+    if (tail == 1 && (get(p, lo, 0) != N_IMM || get(p, lo, 3) != 0 || get(p, hi, 0) != N_NAME)) {
+        return NONE
+    }
+    var vtype: u64 = word_ref(p, "f32x8")
+    var itype: u64 = word_ref(p, "i32x8")
+    if (f64 == 1) {
+        vtype = word_ref(p, "f64x4")
+        itype = word_ref(p, "i64x4")
+    }
+    var u64k: u64 = word_ref(p, "u64")
+    var step: u64 = lanes * unroll
+    var ow: u64 = word_ref(p, "OverflowMode")
+    var out: u64 = node(p, N_MODE, ln, ow, word_ref(p, "wrap"), 0, 0, 0)
+    out = append(p, out, node(p, N_VARDECL, ln, var_name, u64k, lo, 0, 0))
+    var lbody: u64 = node(p, N_BINOP, 0, get(p, body, 2), get(p, body, 3), get(p, body, 4), get(p, body, 5), 0)
+    for (var sd: u64 = 0; sd < 2; sd += 1) {   // a[i] > lim : lim dans chaque voie, avant la boucle
+        var side: u64 = get(p, body, 4 + sd)
+        var snk: u64 = NONE
+        if (get(p, side, 0) == N_NAME) {
+            snk = rd_kind(p, decls[0], get(p, side, 2))
+        }
+        if (snk != NONE && same_text(p, snk, elem)) {
+            var sv: u64 = rd_sub(p, target, "lhs")
+            if (sd == 1) {
+                sv = rd_sub(p, target, "rhs")
+            }
+            var splv: u64 = node(p, N_BUILTIN, 0, word_ref(p, "splat"), 0, rd_name(p, get(p, side, 2)), 0, 0)
+            out = append(p, out, node(p, N_VARDECL, ln, sv, vtype, splv, 0, 0))
+            rd_decl(p, decls, sv, vtype)
+            set(p, lbody, 4 + sd, rd_name(p, sv))
+        }
+    }
+    var mk: u64 = rd_sub(p, var_name, "m")
+    var lb: u64 = NIL
+    if (popc == 0) {
+        for (var k: u64 = 0; k < unroll; k += 1) {
+            out = append(p, out, node(p, N_VARDECL, ln, rd_fcounter(p, target, k), itype, imm(p, 0), 0, 0))
+        }
+        out = append(p, out, node(p, N_VARDECL, ln, mk, itype, NIL, 0, 0))
+    } else {
+        out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), imm(p, 0), 0))
+        out = append(p, out, node(p, N_VARDECL, ln, mk, vtype, NIL, 0, 0))
+    }
+    for (var k: u64 = 0; k < unroll; k += 1) {
+        var ck: u64 = rd_shift(p, lbody, var_name, k * lanes)
+        if (ck == NONE) {
+            return NONE
+        }
+        lb = append(p, lb, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, mk), ck, 0))
+        if (popc == 0) {
+            lb = append(p, lb, node(p, N_ASSIGN, ln, word_ref(p, "-"), 0, rd_name(p, rd_fcounter(p, target, k)), rd_name(p, mk), 0))
+        } else {
+            var pc: u64 = node(p, N_BUILTIN, 0, word_ref(p, "popcount"), 0, rd_name(p, mk), 0, 0)
+            lb = append(p, lb, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, target), pc, 0))
+        }
+    }
+    lb = append(p, lb, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, var_name), imm(p, step), 0))
+    var last: u64 = NONE
+    var loop: u64 = NONE
+    if (tail == 0) {
+        var nc: u64 = cond(p, rd_name(p, var_name), "<", hi, ln)
+        loop = node(p, N_LOOP, ln, what, step << 8, nc, lb, 0)
+        out = append(p, out, loop)
+    } else {
+        last = rd_sub(p, var_name, "last")
+        var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, rd_name(p, get(p, hi, 2)), imm(p, step), 0)
+        out = append(p, out, node(p, N_VARDECL, ln, last, u64k, minus, 0, 0))
+        var lc: u64 = cond(p, rd_name(p, var_name), "<=", rd_name(p, last), ln)
+        var pm: u64 = mark(p)
+        put_ref(p, what)
+        put_str(p, ", principale")
+        loop = node(p, N_LOOP, ln, since(p, pm), step << 8, lc, lb, 0)
+        var gc: u64 = cond(p, rd_name(p, get(p, hi, 2)), ">=", imm(p, get(p, lo, 2) + step), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, gc, loop, NIL))
+    }
+    move_expects(p, r, loop)                   // _with_expects : la boucle principale
+    if (popc == 0) {
+        var width: u64 = 1                     // l'arbre, puis les voies dans le résultat
+        while (width < unroll) {
+            for (var k: u64 = 0; k < unroll; k += 2 * width) {
+                if (k + width < unroll) {
+                    var ka: u64 = rd_fcounter(p, target, k)
+                    var kb: u64 = rd_fcounter(p, target, k + width)
+                    out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, ka), rd_name(p, kb), 0))
+                }
+            }
+            width = width * 2
+        }
+        var hz: u64 = node(p, N_BUILTIN, 0, word_ref(p, "hsum"), 0, rd_name(p, rd_fcounter(p, target, 0)), 0, 0)
+        out = append(p, out, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, target), hz, 0))
+    }
+    var one: u64 = NONE
+    if (tail == 1) {                           // _rest : vcmpss, le bit de la voie 0
+        one = rd_sub(p, var_name, "e")
+        out = append(p, out, node(p, N_VARDECL, ln, one, elem, NIL, 0, 0))
+        var b0: u64 = rd_shift(p, body, var_name, 0)
+        var rs: u64 = node(p, N_ASSIGN, ln, word_ref(p, ""), 0, rd_name(p, one), b0, 0)
+        var p1: u64 = node(p, N_BUILTIN, 0, word_ref(p, "popcount"), 0, rd_name(p, one), 0, 0)
+        rs = append(p, rs, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, target), p1, 0))
+        rs = append(p, rs, node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, rd_name(p, var_name), imm(p, 1), 0))
+        var rc: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        var rm: u64 = mark(p)
+        put_ref(p, what)
+        put_str(p, ", reste")
+        var rest: u64 = node(p, N_LOOP, ln, since(p, rm), 1 << 8, rc, rs, 0)
+        var ic: u64 = cond(p, rd_name(p, var_name), "<", rd_name(p, get(p, hi, 2)), ln)
+        out = append(p, out, node(p, N_IF, ln, 0, 0, ic, rest, NIL))
+    }
+    out = append(p, out, node(p, N_MODE, ln, ow, word_ref(p, "end"), 0, 0, 0))
+    rd_decl(p, decls, var_name, u64k)
+    if (popc == 0) {
+        for (var k: u64 = 0; k < unroll; k += 1) {
+            rd_decl(p, decls, rd_fcounter(p, target, k), itype)
+        }
+        rd_decl(p, decls, mk, itype)
+    } else {
+        rd_decl(p, decls, mk, vtype)
+    }
+    if (last != NONE) {
+        rd_decl(p, decls, last, u64k)
+    }
+    if (one != NONE) {
+        rd_decl(p, decls, one, elem)
+    }
+    return out
+}
+
+// k.vN : un compteur vectoriel de comptime._count
+fn rd_fcounter(p: ptr<P>, target: u64, k: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, target)
+    put_str(p, ".v")
+    put_number(p, k)
+    return since(p, m)
 }
 
 // u64 i64 u32 i32 : les éléments de INT_COUNT
@@ -19722,7 +19927,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         // moins utilisés quittent leur registre d'arrivée (copiés à l'entrée)
         var spare: u64 = 0
         for (var k: u64 = 0; k < NPOOL; k += 1) {
-            if ((params_regs & (1 << pool_reg(k))) == 0) {
+            if (((params_regs | c[0].named) & (1 << pool_reg(k))) == 0) {
                 spare += 1
             }
         }
@@ -19757,7 +19962,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         }
     }
     var free: u64 = 0
-    for (var k: u64 = 0; k < NPOOL; k += 1) {
+    for (var k: u64 = 0; k < c[0].npool; k += 1) {
         var r: u64 = c[0].caller[k]
         if ((params_regs & (1 << r)) == 0 && !(calling_now(c) && (c[0].clobbered & (1 << r)) != 0)) {
             free += 1
@@ -19771,7 +19976,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
     c[0].nregional = 0
     if (wanted > free || (c[0].held > 1 && wanted + need > free)) {
         var got: u64 = 0
-        var k: u64 = NPOOL
+        var k: u64 = c[0].npool
         var first: u64 = NONE
         while (k > 0 && got < need) {
             k -= 1
@@ -19803,7 +20008,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         }
     }
     var pool: [u64; 9]
-    for (var k: u64 = 0; k < NPOOL; k += 1) {
+    for (var k: u64 = 0; k < c[0].npool; k += 1) {
         pool[k] = c[0].caller[k]
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -19811,11 +20016,142 @@ fn allocate(c: ptr<C>, free_params: u64) {
     }
     c[0].saved = 0
     c[0].frame = 0
-    if (color(c, &order[0], n, kept, &holders[0], &pool[0], NPOOL) != 0) {
+    if (color(c, &order[0], n, kept, &holders[0], &pool[0], c[0].npool) != 0) {
         place_failed(c, &order[0], n, kept, &holders[0], &pool[0])
     }
     f_allocate(c, free_params)                 // la classe vecteur
     place_memory(c)
+}
+
+// exprs.named_registers : les registres que le code nomme directement (les paramètres, var x: rax,
+// les instructions écrites, les affectations, les conditions, les appels seuls), en bits
+fn named_regs(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    c[0].nbody = body
+    var out: u64 = 0
+    var fp: u64 = get(p, c[0].f, 4)
+    while (fp != NIL) {
+        out = out | named_word(c, get(p, fp, 3))
+        fp = get(p, fp, 7)
+    }
+    return out | named_stmts(c, body)
+}
+
+// un nom de registre qui n'est pas une variable de la fonction (un paramètre, un VarDecl : var ax: u64,
+// var cl: [u64; 8] ; rcx d'une condition écrite n'en est pas)
+fn named_word(c: ptr<C>, w: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (w == NONE || w == NIL) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, w)
+    var rc: u64 = x86_reg(t)
+    if (rc == NONE || (rc & 0xFF) >= 64) {
+        return 0
+    }
+    var fp: u64 = get(p, c[0].f, 4)
+    while (fp != NIL) {
+        if (same_text(p, get(p, fp, 2), w)) {
+            return 0
+        }
+        fp = get(p, fp, 7)
+    }
+    if (named_declared(p, c[0].nbody, w)) {
+        return 0
+    }
+    return 1 << (rc & 0xFF)
+}
+
+// un VarDecl de w dans les instructions de head (à toute profondeur)
+fn named_declared(p: ptr<P>, head: u64, w: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), w)) {
+            return 1
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr != NONE) {
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0 && named_declared(p, get(p, k, fd), w)) {
+                    return 1
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn named_stmts(c: ptr<C>, head: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = 0
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            out = out | named_word(c, get(p, k, 3)) | named_expr(c, get(p, k, 4))
+        } else if (kd == N_INSTR) {
+            out = out | named_list(c, get(p, k, 4))
+        } else if (kd == N_ASSIGN) {
+            out = out | named_expr(c, get(p, k, 4)) | named_expr(c, get(p, k, 5))
+        } else if (kd == N_LOOP || kd == N_IF || kd == N_CALLSTMT) {
+            out = out | named_expr(c, get(p, k, 4))
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr != NONE) {
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> (fd + 8)) & 1) != 0) {
+                    out = out | named_stmts(c, get(p, k, fd))
+                }
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+fn named_list(c: ptr<C>, head: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var out: u64 = 0
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        out = out | named_expr(c, k)
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// exprs._names : les noms qu'une expression lit (Index : sa base ; Mem : ses termes)
+fn named_expr(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (e == NIL || e == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        return named_word(c, get(p, e, 2))
+    }
+    if (kd == N_MTERM) {
+        return named_word(c, get(p, e, 2))
+    }
+    var out: u64 = 0
+    if (kd == N_INDEX) {
+        out = named_word(c, get(p, e, 2))
+    }
+    var rr: u64 = child_roles(kd)
+    if (rr == NONE) {
+        return out
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0) {
+            out = out | named_expr(c, get(p, e, fd))
+        }
+        if (((rr >> (fd + 8)) & 1) != 0) {
+            out = out | named_list(c, get(p, e, fd))
+        }
+    }
+    return out
 }
 
 // allocate : raw, les variables qu'une instruction écrite nomme (ses registres, ses adresses)
@@ -19885,7 +20221,7 @@ fn hot_recolor(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>,
         }
         order[j] = x
     }
-    color(c, order, n, kept, holders, pool, NPOOL)
+    color(c, order, n, kept, holders, pool, c[0].npool)
 }
 
 fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>, pool: ptr<u64>) {
@@ -19904,7 +20240,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
         }
         order[j] = x
     }
-    if (color(c, order, n, kept, holders, pool, NPOOL) == 0) {
+    if (color(c, order, n, kept, holders, pool, c[0].npool) == 0) {
         return
     }
     // les autres : un registre callee-saved si elles servent dans une boucle (un push et un pop par
@@ -19932,6 +20268,14 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
         callee[4] = 15
         ncallee = 5
     }
+    var nk: u64 = 0                            // SAVED_GPR sans les registres nommés (reserved)
+    for (var j: u64 = 0; j < ncallee; j += 1) {
+        if ((c[0].named & (1 << callee[j])) == 0) {
+            callee[nk] = callee[j]
+            nk += 1
+        }
+    }
+    ncallee = nk
     if (ne > 0) {
         var none: [u64; 6]
         vs_zero(&none[0])
@@ -22802,6 +23146,29 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
         if (is_kind(p, pa, N_NAME)) {
             pv = vindex(c, get(p, pa, 2))
         }
+        if (pv != NONE && c[0].vreg[pv] != NONE && c[0].vreg[pv] >= 16 && c[0].valias[pv] == 0) {
+            var mkind: u64 = c[0].vkind[pv]    // un masque : vmovmskps (un bit par voie), puis popcnt ; un scalaire : le bit de la voie 0
+            var mbits: u64 = vec_bits(p, mkind)
+            var mel: u64 = vec_elem(p, mkind)
+            if (mbits == 0) {
+                mbits = 128
+                mel = c[0].vflt[pv]
+            }
+            if (mel != 32 && mel != 64) {
+                unsupported("popcount d'un vecteur entier (pas encore)")
+            }
+            var mmn: slice<u8> = "vmovmskps"
+            if (mel == 64) {
+                mmn = "vmovmskpd"
+            }
+            emit2(c, mmn, reg_op(p, t, 32), reg_op(p, c[0].vreg[pv], mbits))
+            if (vec_bits(p, mkind) == 0) {
+                emit2(c, "and", reg_op(p, t, 32), imm_op(p, 1, 0))
+            } else {
+                emit2(c, "popcnt", reg_op(p, t, 32), reg_op(p, t, 32))
+            }
+            return
+        }
         if (pv == NONE || c[0].vreg[pv] == NONE || c[0].vreg[pv] >= 16 || c[0].vflt[pv] != 0) {
             unsupported("popcount d'autre chose qu'une variable entière en registre")
         }
@@ -25082,6 +25449,23 @@ fn lower_ivec(c: ptr<C>, st: u64, target: u64, value: u64, tv: u64) {
         emit2(c, bc, reg_op(p, t, fw(c)), reg_op(p, t, 128))
         return
     }
+    var cpo: u64 = NONE
+    if (is_kind(p, value, N_BINOP)) {
+        var cvt: slice<u8> = text_of(p, get(p, value, 2))
+        cpo = vcmp_pred(cvt)
+    }
+    if (aop == 0 && is_kind(p, target, N_NAME) && cpo != NONE && (ib == 32 || ib == 64) && c[0].fvec == 256) {
+        var fk: u64 = word_ref(p, "f32x8")     // vec_binop : les opérandes sont des flottants (f32x8 / f64x4)
+        if (ib == 64) {
+            fk = word_ref(p, "f64x4")
+        }
+        if (!v_ok(c, get(p, value, 4), fk) || !v_ok(c, get(p, value, 5), fk)) {
+            refuse_in(c, "un masque de comparaison d'une autre forme", c[0].vname[tv])
+        }
+        var ce: u64 = f_indexed(c, value)
+        gen_f(c, ce, reg_of(c, target))
+        return
+    }
     // exprs.Lowerer.vec_binop en voies entières : vpaddq / vpaddd / vpaddb, vpsub, vpand / vpor / vpxor,
     // vpmulld (i32), vpsll / vpsrl d'une constante ; gen_vec dans le registre de la cible
     if (!is_kind(p, target, N_NAME) || !iv_ok(c, value, kind, ib, 1)) {
@@ -25278,7 +25662,14 @@ fn lower_vec(c: ptr<C>, st: u64) -> u64 {
     if (word_is(ot, "copy") || (ot.len > 0 && !(word_is(ot, "+") || word_is(ot, "-") || word_is(ot, "*") || word_is(ot, "/") || word_is(ot, "&") || word_is(ot, "|") || word_is(ot, "^") || is_minmax(ot)))) {
         unsupported("une affectation vecteur d'une autre forme")
     }
-    if (!v_ok(c, value, kind) || (is_kind(p, target, N_INDEX) && !v_ok(c, target, kind))) {
+    var vcmp: u64 = 0                          // m = a > b : le masque de vcmpps, en haut seulement
+    if (ot.len == 0 && is_kind(p, target, N_NAME) && is_kind(p, value, N_BINOP)) {
+        var vct: slice<u8> = text_of(p, get(p, value, 2))
+        if (vcmp_pred(vct) != NONE && v_ok(c, get(p, value, 4), kind) && v_ok(c, get(p, value, 5), kind)) {
+            vcmp = 1
+        }
+    }
+    if (vcmp == 0 && (!v_ok(c, value, kind) || (is_kind(p, target, N_INDEX) && !v_ok(c, target, kind)))) {
         unsupported("un calcul vecteur d'une autre forme (types mêlés, appel, constante)")
     }
     var tg: u64 = f_indexed(c, target)
@@ -26030,6 +26421,17 @@ fn f_binop(c: ptr<C>, e: u64, t: u64) {
         a = f_source(c, lhs, 0, &temps[0], &nt)
     }
     var b: u64 = f_source(c, rhs, 1, &temps[0], &nt)
+    var pred: u64 = vcmp_pred(o)
+    if (pred != NONE) {                        // s.COMPARISONS : vcmpps t, a, b, le prédicat
+        var cm: u64 = mark(p)
+        put_str(p, "vcmp")
+        put_str(p, f_suffix(c))
+        var cmn: slice<u8> = text_of(p, since(p, cm))
+        set(p, b, 7, imm_op(p, pred, 0))
+        emit3(c, cmn, reg_op(p, t, fw(c)), a, b)
+        f_release(c, &temps[0], nt)
+        return
+    }
     var mk: u64 = mark(p)
     if (c[0].fint != 0) {                      // INT_BITWISE, vpmulld, vpadd / vpsub + b / d / q
         if (word_is(o, "&")) {
@@ -26089,6 +26491,29 @@ fn f_binop(c: ptr<C>, e: u64, t: u64) {
     var mn: slice<u8> = text_of(p, since(p, mk))
     emit3(c, mn, reg_op(p, t, fw(c)), a, b)
     f_release(c, &temps[0], nt)
+}
+
+// syntax.COMPARISONS : le prédicat de vcmpps (sémantique de C) ; NONE pour un autre opérateur
+fn vcmp_pred(o: slice<u8>) -> u64 {
+    if (word_is(o, "==")) {
+        return 0
+    }
+    if (word_is(o, "<")) {
+        return 1
+    }
+    if (word_is(o, "<=")) {
+        return 2
+    }
+    if (word_is(o, "!=")) {
+        return 4
+    }
+    if (word_is(o, ">=")) {
+        return 13
+    }
+    if (word_is(o, ">")) {
+        return 14
+    }
+    return NONE
 }
 
 fn f_fma(c: ptr<C>, prod: u64, add: u64, t: u64) {
@@ -26162,7 +26587,14 @@ fn lower_fassign(c: ptr<C>, st: u64, target: u64, op: u64, value: u64) -> u64 {
     if (word_is(o, "copy") || (o.len > 0 && !(word_is(o, "+") || word_is(o, "-") || word_is(o, "*") || word_is(o, "/") || is_minmax(o)))) {
         unsupported("une affectation flottante d'une autre forme")
     }
-    if (zero == 0 && !f_ok(c, value, t)) {
+    var fcmp: u64 = 0                          // x = a > b : le masque de vcmpss, en haut seulement
+    if (o.len == 0 && is_kind(p, value, N_BINOP)) {
+        var fvt: slice<u8> = text_of(p, get(p, value, 2))
+        if (vcmp_pred(fvt) != NONE && f_ok(c, get(p, value, 4), t) && f_ok(c, get(p, value, 5), t)) {
+            fcmp = 1
+        }
+    }
+    if (zero == 0 && fcmp == 0 && !f_ok(c, value, t)) {
         unsupported("un calcul flottant d'une autre forme (types mêlés, appel, constante entière)")
     }
     var tg: u64 = f_indexed(c, target)
@@ -26540,7 +26972,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
     for (var pass: u64 = 0; pass < 2; pass += 1) {
         for (var k: u64 = 0; k < 16; k += 1) {
             var hit: u64 = (c[0].clobbered >> (XR + k)) & 1
-            if (hit == pass) {
+            if (hit == pass && ((c[0].named >> (XR + k)) & 1) == 0) {   // sans les registres nommés (reserved)
                 pool[np] = XR + k
                 np += 1
             }
@@ -26548,13 +26980,13 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
     }
     var kept: u64 = 0
     var free: u64 = 0                          // allocate : ni registre de paramètre, ni écrit par un appel
-    for (var k: u64 = 0; k < 16; k += 1) {
+    for (var k: u64 = 0; k < np; k += 1) {
         if ((pregs & (1 << pool[k])) == 0 && !(calling_now(c) && (c[0].clobbered & (1 << pool[k])) != 0)) {
             free += 1
         }
     }
     if (n > free) {
-        var k: u64 = 16
+        var k: u64 = np
         while (k > 0) {
             k -= 1
             if ((pregs & (1 << pool[k])) == 0) {
@@ -26566,7 +26998,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
     var saved_regional: u64 = c[0].nregional
     c[0].nregional = 0
     c[0].vecpass = 1
-    if (color(c, &order[0], n, kept, &holders[0], &pool[0], 16) != 0) {
+    if (color(c, &order[0], n, kept, &holders[0], &pool[0], np) != 0) {
         for (var i: u64 = 1; i < n; i += 1) {  // les plus utilisées d'abord
             var x: u64 = order[i]
             var j: u64 = i
@@ -26576,7 +27008,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
             }
             order[j] = x
         }
-        color(c, &order[0], n, kept, &holders[0], &pool[0], 16)   // les autres : en mémoire (to_callee : {} pour les vecteurs)
+        color(c, &order[0], n, kept, &holders[0], &pool[0], np)   // les autres : en mémoire (to_callee : {} pour les vecteurs)
     }
     c[0].vecpass = 0
     c[0].nregional = saved_regional
@@ -26727,12 +27159,45 @@ fn advance_by(c: ptr<C>, target: u64, count: u64, size: u64) {
     if (int_bits(p, c[0].vkind[nv]) == 0 || ptr_elem(p, c[0].vkind[nv]) != NONE) {
         unsupported("un pointeur avance d'un entier (nombre d'éléments)")
     }
-    if (c[0].slot[tv] != NONE || c[0].slot[nv] != NONE || !(size == 1 || size == 2 || size == 4 || size == 8)) {
-        refuse_in(c, "un pointeur en mémoire, ou des éléments d'une taille hors de 1, 2, 4, 8, avancé d'une variable", get(p, target, 2))
+    if (!(size == 1 || size == 2 || size == 4 || size == 8)) {
+        refuse_in(c, "des éléments d'une taille hors de 1, 2, 4, 8, avancé d'une variable", get(p, target, 2))
     }
-    var ra: u64 = c[0].vreg[tv]
-    var rn: u64 = c[0].vreg[nv]
-    emit2(c, "lea", reg_op(p, ra, 64), mem_op(p, ra, rn, size, 0, 0))
+    var amem: u64 = 0
+    if (c[0].vreg[tv] == NONE) {
+        amem = 1
+    }
+    var nmem: u64 = 0
+    if (c[0].vreg[nv] == NONE) {
+        nmem = 1
+    }
+    if (amem == 0 && nmem == 0) {
+        var ra: u64 = c[0].vreg[tv]
+        var rn: u64 = c[0].vreg[nv]
+        emit2(c, "lea", reg_op(p, ra, 64), mem_op(p, ra, rn, size, 0, 0))
+        return
+    }
+    var tmp: u64 = temp(c)                     // une variable en mémoire : lea lit des registres, par un temporaire
+    if (c[0].short == 1) {
+        return                                 // sema recommence avec un registre de plus gardé
+    }
+    if (amem == 0) {                           // mov t, n ; lea a, [a + t*4]
+        var ra2: u64 = c[0].vreg[tv]
+        emit2(c, "mov", reg_op(p, tmp, 64), slot_op(c, nv))
+        emit2(c, "lea", reg_op(p, ra2, 64), mem_op(p, ra2, tmp, size, 0, 0))
+    } else {                                   // t = n*4 ; add a, t (en mémoire)
+        if (nmem == 1) {
+            emit2(c, "mov", reg_op(p, tmp, 64), slot_op(c, nv))
+            var sh: u64 = 0
+            while ((1 << (sh + 1)) <= size) {
+                sh += 1
+            }
+            emit2(c, "shl", reg_op(p, tmp, 64), imm_op(p, sh, 0))
+        } else {
+            emit2(c, "lea", reg_op(p, tmp, 64), mem_op(p, NONE, c[0].vreg[nv], size, 0, 0))
+        }
+        emit2(c, "add", slot_op(c, tv), reg_op(p, tmp, 64))
+    }
+    release(c, tmp)
 }
 
 // @copy a = b : l'affectation d'une struct entière
@@ -36592,7 +37057,7 @@ fn attempt(c: ptr<C>, body: u64, held: u64, regional: u64) -> u64 {
     if (c[0].debug == 1) {
         debug_alloc(c)
     }
-    c[0].reserved = 0
+    c[0].reserved = c[0].named
     for (var r: u64 = 0; r < 32; r += 1) {
         c[0].owner[r] = NONE
     }
@@ -37956,6 +38421,10 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         c[0].aligned = 1
     }
     var nc: u64 = 0                            // ceux qu'aucun appel n'écrit d'abord (allocate : caller)
+    c[0].named = 0                             // sans ceux que le code nomme (reserved)
+    if (m[0].a64 == 0) {
+        c[0].named = named_regs(c, body)
+    }
     for (var pass: u64 = 0; pass < 2; pass += 1) {
         for (var k: u64 = 0; k < NPOOL; k += 1) {
             var r: u64 = pool_reg(k)
@@ -37963,12 +38432,13 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             if ((c[0].clobbered & (1 << r)) != 0) {
                 hit = 1
             }
-            if (hit == pass) {
+            if (hit == pass && (c[0].named & (1 << r)) == 0) {
                 c[0].caller[nc] = r
                 nc += 1
             }
         }
     }
+    c[0].npool = nc
     var start: u64 = flow(c, body, NONE, NONE, NONE)
     edge(c, 0, start)
     liveness(c)
