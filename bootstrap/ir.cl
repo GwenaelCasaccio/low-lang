@@ -5229,6 +5229,140 @@ fn fe_lanes(p: ptr<P>, decls: u64, e: u64, el: u64) -> bool {
     return 0
 }
 
+fn fe_float(p: ptr<P>, k: u64) -> bool {
+    if (k == NONE) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, k)
+    return word_is(kt, "f32") || word_is(kt, "f64")
+}
+
+// comptime._once (éléments flottants) : littéraux, variables du type de l'élément, + - * /
+fn fe_once_f(p: ptr<P>, decls: u64, e: u64, el: u64) -> bool {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_FLOAT) {
+        return 1
+    }
+    if (kd == N_NAME) {
+        var nk: u64 = rd_kind(p, decls, get(p, e, 2))
+        return nk != NONE && same_text(p, nk, el)
+    }
+    if (kd == N_CONVERT) {
+        var ck: u64 = get(p, get(p, e, 4), 0)
+        return (ck == N_IMM || ck == N_FLOAT) && same_text(p, get(p, e, 2), el)
+    }
+    if (kd == N_BINOP) {
+        var op: slice<u8> = text_of(p, get(p, e, 2))
+        if (!(word_is(op, "+") || word_is(op, "-") || word_is(op, "*") || word_is(op, "/"))) {
+            return 0
+        }
+        return fe_once_f(p, decls, get(p, e, 4), el) && fe_once_f(p, decls, get(p, e, 5), el)
+    }
+    return 0
+}
+
+// comptime._in_lanes (éléments flottants) : 1 en voies, 0 non (un appel, une conversion), 2 une
+// forme que Python croit en voies sans la vérifier (une constante entière, un champ...) : refusé
+fn fe_lanes_f(p: ptr<P>, decls: u64, e: u64, el: u64) -> u64 {
+    if (fe_once_f(p, decls, e, el)) {
+        return 1
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_INDEX) {
+        if (get(p, e, 3) != NONE) {
+            return 2
+        }
+        var bk: u64 = rd_kind(p, decls, get(p, e, 2))
+        if (bk == NONE) {
+            return 1
+        }
+        var pe: u64 = rd_base_elem(p, bk)
+        if (pe != NONE && same_text(p, pe, el)) {
+            return 1
+        }
+        return 0
+    }
+    if (kd == N_BINOP) {
+        var lv: u64 = fe_lanes_f(p, decls, get(p, e, 4), el)
+        var rv: u64 = fe_lanes_f(p, decls, get(p, e, 5), el)
+        if (lv == 2 || rv == 2) {
+            return 2
+        }
+        return lv & rv
+    }
+    if (kd == N_FNCALL || kd == N_CONVERT) {
+        return 0
+    }
+    return 2
+}
+
+// deux valeurs de _once égales (les clés de spread, des dataclasses comparées champ à champ)
+fn fe_same(p: ptr<P>, a: u64, b: u64) -> bool {
+    var kd: u64 = get(p, a, 0)
+    if (kd != get(p, b, 0)) {
+        return 0
+    }
+    if (kd == N_NAME || kd == N_FLOAT) {
+        return same_text(p, get(p, a, 2), get(p, b, 2))
+    }
+    if (kd == N_IMM) {
+        return get(p, a, 2) == get(p, b, 2) && get(p, a, 3) == get(p, b, 3)
+    }
+    if (kd == N_CONVERT) {
+        return same_text(p, get(p, a, 2), get(p, b, 2)) && fe_same(p, get(p, a, 4), get(p, b, 4))
+    }
+    if (kd == N_BINOP) {
+        return same_text(p, get(p, a, 2), get(p, b, 2)) && fe_same(p, get(p, a, 4), get(p, b, 4)) && fe_same(p, get(p, a, 5), get(p, b, 5))
+    }
+    return 0
+}
+
+// comptime.elementwise.spread : ce qu'aucun tour ne change, diffusé avant la boucle (i.kN = splat) ;
+// spr : [0] le nombre, [1] les déclarations d'avant, [2 + j] les clés, [18 + j] les noms, [34] la ligne
+fn fe_spread(p: ptr<P>, decls: u64, e: u64, el: u64, vtype: u64, var_name: u64, spr: ptr<u64>, wide: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (wide == 1 && kd == N_FLOAT) {
+        return e                               // un vecteur entier dans .rodata, lu par l'opération
+    }
+    if (fe_once_f(p, decls, e, el)) {
+        for (var j: u64 = 0; j < spr[0]; j += 1) {
+            if (fe_same(p, spr[2 + j], e)) {
+                return rd_name(p, spr[18 + j])
+            }
+        }
+        if (spr[0] == 16) {
+            unsupported("for élément par élément : plus de 16 valeurs diffusées")
+        }
+        var km: u64 = mark(p)
+        put_ref(p, var_name)
+        put_str(p, ".k")
+        put_number(p, spr[0])
+        var kn: u64 = since(p, km)
+        var held: u64 = kn
+        var ln: u64 = spr[34]                  // la ligne du for
+        if (kd != N_NAME) {
+            held = fe_suffix(p, kn, "s")
+            var init: u64 = dcopy(p, e)
+            set(p, init, 7, NIL)
+            spr[1] = append(p, spr[1], node(p, N_VARDECL, ln, held, el, init, 0, 0))
+        } else {
+            held = get(p, e, 2)
+        }
+        var sc: u64 = node(p, N_BUILTIN, 0, word_ref(p, "splat"), 0, rd_name(p, held), 0, 0)
+        spr[1] = append(p, spr[1], node(p, N_VARDECL, ln, kn, vtype, sc, 0, 0))
+        spr[2 + spr[0]] = e
+        spr[18 + spr[0]] = kn
+        spr[0] += 1
+        return rd_name(p, kn)
+    }
+    if (kd == N_BINOP) {
+        var sl: u64 = fe_spread(p, decls, get(p, e, 4), el, vtype, var_name, spr, wide)
+        var sr: u64 = fe_spread(p, decls, get(p, e, 5), el, vtype, var_name, spr, wide)
+        return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), sl, sr, get(p, e, 6))
+    }
+    return e
+}
+
 fn fe_suffix(p: ptr<P>, x: u64, sfx: slice<u8>) -> u64 {
     var m: u64 = mark(p)
     put_ref(p, x)
@@ -5255,7 +5389,7 @@ fn fe_through(p: ptr<P>, st: u64, v: u64, reg: u64, k: u64) -> u64 {
     return first
 }
 
-fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
+fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64, a64: u64) -> u64 {
     var ln: u64 = get(p, f, 1)
     var var_name: u64 = get(p, f, 2)
     var empty: u64 = 0
@@ -5287,12 +5421,6 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
         }
         op = get(p, op, 7)
     }
-    if (tail == NONE) {
-        tail = 0
-        if (unroll > 1) {
-            tail = 1
-        }
-    }
     var el: u64 = NONE
     var all_lanes: u64 = 1
     var st: u64 = get(p, f, 6)
@@ -5304,11 +5432,19 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
             return NONE                        // le corps n'affecte que des éléments : une erreur
         }
         var pe: u64 = rd_base_elem(p, rd_kind(p, decls[0], get(p, get(p, st, 4), 2)))
-        if (!fe_int(p, pe) || (el != NONE && !same_text(p, el, pe))) {
-            return NONE                        // des flottants, des types mêlés (une erreur)
+        if ((!fe_int(p, pe) && !fe_float(p, pe)) || (el != NONE && !same_text(p, el, pe))) {
+            return NONE                        // des types mêlés (une erreur)
         }
         el = pe
-        if (!fe_lanes(p, decls[0], get(p, st, 5), el)) {
+        if (fe_float(p, el)) {
+            var lv: u64 = fe_lanes_f(p, decls[0], get(p, st, 5), el)
+            if (lv == 2) {
+                return NONE                    // une forme pas encore portée : refusée plus loin
+            }
+            if (lv == 0) {
+                all_lanes = 0
+            }
+        } else if (!fe_lanes(p, decls[0], get(p, st, 5), el)) {
             all_lanes = 0
         }
         st = get(p, st, 7)
@@ -5319,7 +5455,32 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
         wide = 1
     }
     if (wide == 1 && all_lanes == 1) {
-        return NONE                            // en voies vecteur
+        return NONE                            // des entiers en voies vecteur : pas encore
+    }
+    var lanes: u64 = 1                         // f32 -> f32x8, f64 -> f64x4 ; NEON : la moitié
+    var vtype: u64 = el
+    if (fe_float(p, el) && all_lanes == 1) {
+        var vbytes: u64 = 32
+        if (a64 == 1) {
+            vbytes = 16
+        }
+        if (word_is(et, "f32")) {
+            lanes = vbytes / 4
+        } else {
+            lanes = vbytes / 8
+        }
+        var vm: u64 = mark(p)
+        put_str(p, et)
+        put_byte(p, 'x')
+        put_number(p, lanes)
+        vtype = since(p, vm)
+    }
+    var step: u64 = lanes * unroll
+    if (tail == NONE) {                        // _tail_option : scalar si plus d'un élément par tour
+        tail = 0
+        if (step > 1) {
+            tail = 1
+        }
     }
     var lo: u64 = fold_consts(p, get(p, f, 4))
     var hi: u64 = fold_consts(p, get(p, f, 5))
@@ -5330,11 +5491,25 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
         return NONE                            // avec un reste : début constant, fin variable (une erreur)
     }
     var vreg: u64 = fe_suffix(p, var_name, ".v")
-    var lbody: u64 = NIL
-    for (var k: u64 = 0; k < unroll; k += 1) {
+    var spr: [u64; 35]                          // spread : les valeurs diffusées avant la boucle
+    spr[0] = 0
+    spr[1] = NIL
+    spr[34] = ln
+    var ib: u64 = get(p, f, 6)                 // in_lanes : le corps, ses valeurs diffusées
+    if (lanes > 1) {
+        ib = NIL
         st = get(p, f, 6)
         while (st != NIL) {
-            var pair: u64 = fe_through(p, st, var_name, vreg, k)
+            var sv: u64 = fe_spread(p, decls[0], get(p, st, 5), el, vtype, var_name, &spr[0], 1 - a64)
+            ib = append(p, ib, node(p, N_ASSIGN, get(p, st, 1), get(p, st, 2), get(p, st, 3), get(p, st, 4), sv, get(p, st, 6)))
+            st = get(p, st, 7)
+        }
+    }
+    var lbody: u64 = NIL
+    for (var k: u64 = 0; k < unroll; k += 1) {
+        st = ib
+        while (st != NIL) {
+            var pair: u64 = fe_through(p, st, var_name, vreg, k * lanes)
             if (pair == NONE) {
                 return NONE
             }
@@ -5344,7 +5519,7 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
     }
     var rest: u64 = NIL
     var ereg: u64 = NONE
-    if (tail == 1 && unroll > 1) {
+    if (tail == 1 && step > 1) {
         ereg = fe_suffix(p, var_name, ".e")
         st = get(p, f, 6)
         while (st != NIL) {
@@ -5361,12 +5536,15 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
     var plus: u64 = word_ref(p, "+")
     var out: u64 = node(p, N_MODE, ln, ow, word_ref(p, "wrap"), 0, 0, 0)
     out = append(p, out, node(p, N_VARDECL, ln, var_name, u64k, lo, 0, 0))
-    out = append(p, out, node(p, N_VARDECL, ln, vreg, el, NIL, 0, 0))
-    lbody = append(p, lbody, node(p, N_ASSIGN, ln, plus, 0, rd_name(p, var_name), imm(p, unroll), 0))
+    if (spr[1] != NIL) {
+        out = append(p, out, spr[1])
+    }
+    out = append(p, out, node(p, N_VARDECL, ln, vreg, vtype, NIL, 0, 0))
+    lbody = append(p, lbody, node(p, N_ASSIGN, ln, plus, 0, rd_name(p, var_name), imm(p, step), 0))
     var last: u64 = NONE
     if (tail == 0) {
         var nc: u64 = cond(p, rd_name(p, var_name), "<", hi, ln)
-        var mloop: u64 = node(p, N_LOOP, ln, word_ref(p, "for"), unroll << 8, nc, lbody, 0)
+        var mloop: u64 = node(p, N_LOOP, ln, word_ref(p, "for"), step << 8, nc, lbody, 0)
         move_expects(p, f, mloop)              // comptime._with_expects : sur la boucle principale
         var lo_imm: bool = get(p, lo, 0) == N_IMM
         var hi_imm: bool = get(p, hi, 0) == N_IMM
@@ -5382,12 +5560,12 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
         }
     } else {
         last = fe_suffix(p, var_name, ".last")
-        var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, rd_name(p, get(p, hi, 2)), imm(p, unroll), 0)
+        var minus: u64 = node(p, N_BINOP, 0, word_ref(p, "-"), 0, rd_name(p, get(p, hi, 2)), imm(p, step), 0)
         out = append(p, out, node(p, N_VARDECL, ln, last, u64k, minus, 0, 0))
         var lc: u64 = cond(p, rd_name(p, var_name), "<=", rd_name(p, last), ln)
-        var loop: u64 = node(p, N_LOOP, ln, word_ref(p, "for, principale"), unroll << 8, lc, lbody, 0)
+        var loop: u64 = node(p, N_LOOP, ln, word_ref(p, "for, principale"), step << 8, lc, lbody, 0)
         move_expects(p, f, loop)
-        var gc: u64 = cond(p, rd_name(p, get(p, hi, 2)), ">=", imm(p, get(p, lo, 2) + unroll), ln)
+        var gc: u64 = cond(p, rd_name(p, get(p, hi, 2)), ">=", imm(p, get(p, lo, 2) + step), ln)
         out = append(p, out, node(p, N_IF, ln, 0, 0, gc, loop, NIL))
     }
     if (ereg != NONE) {
@@ -5400,7 +5578,10 @@ fn fe_expand(p: ptr<P>, decls: ptr<u64>, f: u64) -> u64 {
     }
     out = append(p, out, node(p, N_MODE, ln, ow, word_ref(p, "end"), 0, 0, 0))
     rd_decl(p, decls, var_name, u64k)
-    rd_decl(p, decls, vreg, el)
+    for (var j: u64 = 0; j < spr[0]; j += 1) {
+        rd_decl(p, decls, spr[18 + j], vtype)
+    }
+    rd_decl(p, decls, vreg, vtype)
     if (last != NONE) {
         rd_decl(p, decls, last, u64k)
     }
@@ -6087,7 +6268,7 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
             }
         }
         if (kd == N_FOREACH && (a64 & 2) == 0) {
-            var fe: u64 = fe_expand(p, decls, k)
+            var fe: u64 = fe_expand(p, decls, k, a64 & 1)
             if (get(p, k, 3) == NONE) {
                 set(p, k, 3, NIL)              // pas déplié : un for i in 0..n, refusé plus loin
             }
