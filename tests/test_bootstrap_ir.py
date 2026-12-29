@@ -346,10 +346,10 @@ def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], ta
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
     runner = x86_ir
-    path = tmp_path / "f32.cl"  # a vector passed as a call argument (in its xmm / ymm: not yet)
+    path = tmp_path / "call.cl"  # a `call` written in a typed function (its writes order the pool: not yet)
     path.write_text(
-        "fn keep(a: f32x8, p: ptr<f32>) {\n    p[0] = a\n}\n\n"
-        "fn use(p: ptr<f32>) {\n    var v: f32x8 = p[0]\n    keep(v, p)\n}\n"
+        "fn leaf(x: rdi) {\n    lea rax, [x + 1]\n    ret\n}\n\n"
+        "fn use(n: u64) -> u64 {\n    var s: u64 = n + 1\n    mov rdi, s\n    call leaf\n    return s\n}\n"
     )
     got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3
