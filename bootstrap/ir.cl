@@ -11691,7 +11691,13 @@ fn gen_fold(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) {
                 if (lk == N_IMM && rk == N_IMM) {
                     signs = get(p, lhs, 3) | get(p, rhs, 3)
                 }
-                if (lk == N_IMM && rk == N_IMM && signs == 0 && simple == 0) {
+                var known: u64 = simple       // comptime._FOLD : pick, max, min restent tels quels
+                if (word_is(op, "/") || word_is(op, "%") || word_is(op, "<<") || word_is(op, ">>")) {
+                    known = 1
+                }
+                if (lk == N_IMM && rk == N_IMM && known == 0) {
+                    simple = simple            // select(c, 100, 0) : BinOp(pick, 100, 0), pas un calcul
+                } else if (lk == N_IMM && rk == N_IMM && signs == 0 && simple == 0) {
                     var done: u64 = 1          // / % << >> de deux nombres positifs (comptime.constant)
                     var r2: u64 = 0
                     if (word_is(op, "/") && vb != 0) {
@@ -17754,6 +17760,21 @@ fn temp_decl(p: ptr<P>, line: u64, name: u64, kind: u64, init: u64) -> u64 {
     return node(p, N_VARDECL, line, name, kind, init, 0, 0)
 }
 
+// _Hoister.held : x tel quel si c'est un nom, sinon dans une variable de type kind (une constante
+// prend le type voulu)
+fn hs_held(p: ptr<P>, h: ptr<H>, x: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
+    if (is_kind(p, x, N_NAME)) {
+        return x
+    }
+    if (!is_kind(p, x, N_IMM) && !is_kind(p, x, N_FLOAT)) {
+        return hoisted_name(p, h, x, kind, NONE, line, pre)
+    }
+    var hn: u64 = flag_name(p, h, line)
+    kind_add(h, hn, kind)
+    pre[0] = append(p, pre[0], temp_decl(p, line, hn, kind, x))
+    return node(p, N_NAME, 0, hn, 0, 0, 0, 0)
+}
+
 // select(c, x, y) (conditions._Hoister.select) : sur des variables et des constantes, le reste
 // calculé avant ; entre entiers ou pointeurs seulement (les flottants, les vecteurs : pas encore)
 fn hs_select(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u64 {
@@ -17769,7 +17790,11 @@ fn hs_select(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) 
     if (lanes == NONE) {
         lanes = kind
     }
-    if (lanes == NONE || (int_bits(p, lanes) == 0 && ptr_elem(p, lanes) == NONE)) {
+    var flanes: u64 = 0                        // #381 : f32 / f64 scalaires, vblendv, fcsel
+    if (lanes != NONE && float_bits(p, lanes) != 0) {
+        flanes = 1
+    }
+    if (lanes == NONE || (flanes == 0 && int_bits(p, lanes) == 0 && ptr_elem(p, lanes) == NONE)) {
         unsupported("select entre autre chose que des entiers ou des pointeurs (vblendv, fcsel : pas encore)")
     }
     if (!is_kind(p, test, N_BINOP) || !is_cmp(p, test)) {
@@ -17798,6 +17823,30 @@ fn hs_select(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) 
             }
         }
         test = node(p, N_BINOP, get(p, test, 1), get(p, test, 2), get(p, test, 3), fs[0], fs[1], get(p, test, 6))
+    }
+    if (flanes == 1) {                         // les deux côtés et les deux valeurs dans des variables
+        var compared: u64 = NONE
+        for (var k3: u64 = 4; k3 < 6 && compared == NONE; k3 += 1) {
+            var s3: u64 = get(p, test, k3)
+            if (!is_kind(p, s3, N_IMM) && !is_kind(p, s3, N_FLOAT)) {
+                compared = kind_of_field(p, h, s3)
+            }
+        }
+        if (compared == NONE) {
+            compared = lanes
+        }
+        var fsd: [u64; 2]
+        for (var k4: u64 = 0; k4 < 2; k4 += 1) {
+            fsd[k4] = hs_held(p, h, get(p, test, 4 + k4), compared, line, pre)
+        }
+        var ftest: u64 = node(p, N_BINOP, get(p, test, 1), get(p, test, 2), get(p, test, 3), fsd[0], fsd[1], get(p, test, 6))
+        var fch: [u64; 2]
+        for (var k5: u64 = 0; k5 < 2; k5 += 1) {
+            var c5: u64 = hoist_expr(p, h, get(p, pk, 4 + k5), line, 0, lanes, pre)
+            fch[k5] = hs_held(p, h, c5, lanes, line, pre)
+        }
+        var fpick: u64 = node(p, N_BINOP, get(p, pk, 1), get(p, pk, 2), get(p, pk, 3), fch[0], fch[1], get(p, pk, 6))
+        return node(p, N_BINOP, get(p, e, 1), get(p, e, 2), get(p, e, 3), ftest, fpick, get(p, e, 6))
     }
     if (is_kind(p, get(p, test, 4), N_IMM) && is_kind(p, get(p, test, 5), N_IMM)) {
         var held0: u64 = hoisted_name(p, h, get(p, test, 4), word_ref(p, "u64"), NONE, line, pre)
@@ -21628,6 +21677,17 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_byte(p, ')')
         return
     }
+    if (kd == N_BINOP && op_is(p, e, "fma") && is_kind(p, get(p, e, 4), N_BINOP)) {   // #631 : fma(a * b, c) comme écrit
+        var fl: u64 = get(p, e, 4)
+        put_str(p, "fma(")
+        put_expr(p, get(p, fl, 4))
+        put_str(p, ", ")
+        put_expr(p, get(p, fl, 5))
+        put_str(p, ", ")
+        put_expr(p, get(p, e, 5))
+        put_byte(p, ')')
+        return
+    }
     if (kd == N_BINOP && (is_mulhi(p, get(p, e, 2)) || is_overflow_op(p, get(p, e, 2)))) {   // str(s.BinOp) : une fonction, mulhi(a, b)
         put_ref(p, get(p, e, 2))
         put_byte(p, '(')
@@ -23805,6 +23865,24 @@ fn gen_int(c: ptr<C>, e: u64, t: u64) {
             c[0].origin = since(p, om)
         }
         emit2(c, "lea", reg_op(p, t, 64), mem_op(p, 4, NONE, 1, c[0].slot[xv], 0))
+        return
+    }
+    if (kd == N_BUILTIN && op_is(p, e, "bitcast")) {   // #381 int_bitcast : vmovd / vmovq (i32 : étendu)
+        var bba: u64 = get(p, e, 4)
+        var bft: u64 = f_type(c, bba)
+        if (!is_kind(p, bba, N_NAME) || bft == 0 || bft == NONE || !f_in_reg(c, bba)) {
+            unsupported("bitcast d'une autre forme (pas encore)")
+        }
+        var bxr: u64 = reg_of(c, bba)
+        var bout: u64 = c[0].xty
+        if (int_bits(p, bout) == 64) {
+            emit2(c, "vmovq", reg_op(p, t, 64), reg_op(p, bxr, 128))
+        } else {
+            emit2(c, "vmovd", reg_op(p, t, 32), reg_op(p, bxr, 128))
+        }
+        if (x_signed(p, bout) && int_bits(p, bout) == 32) {
+            x_normalize(c, bout, t, 1)
+        }
         return
     }
     if (kd == N_BUILTIN && op_is(p, e, "popcount")) {   // exprs.Lowerer.popcount : popcnt, 32 ou 64 bits
@@ -26512,6 +26590,14 @@ fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
     if (kd == N_IMM) {
         return f_imm_ok(p, e)
     }
+    if (kd == N_BUILTIN && op_is(p, e, "bitcast")) {   // #381 : un entier de autant de bits, en registre
+        var ba: u64 = get(p, e, 4)
+        if (c[0].fvec != 0 || !is_kind(p, ba, N_NAME)) {
+            return 0
+        }
+        var bv: u64 = vindex(c, get(p, ba, 2))
+        return bv != NONE && c[0].vflt[bv] == 0 && c[0].valias[bv] == 0 && c[0].vreg[bv] != NONE && int_bits(p, c[0].vkind[bv]) == t && ptr_elem(p, c[0].vkind[bv]) == NONE
+    }
     if (kd == N_BUILTIN) {
         return v_horizontal_ok(c, e, t)
     }
@@ -26532,6 +26618,24 @@ fn f_ok(c: ptr<C>, e: u64, t: u64) -> bool {
         }
         var av: u64 = vindex(c, get(p, a, 2))
         return av != NONE && c[0].vflt[av] == 0 && c[0].valias[av] == 0 && int_bits(p, c[0].vkind[av]) != 0 && ptr_elem(p, c[0].vkind[av]) == NONE
+    }
+    if (kd == N_BINOP && op_is(p, e, "select")) {   // #381 : vcmp, vblendv ; sur des noms (le hoister)
+        var sc: u64 = get(p, e, 4)
+        var spk: u64 = get(p, e, 5)
+        if (c[0].fvec != 0 || !is_kind(p, sc, N_BINOP) || !is_cmp(p, sc) || !is_kind(p, spk, N_BINOP)) {
+            return 0
+        }
+        if (!f_ok(c, get(p, sc, 4), t) || !f_ok(c, get(p, sc, 5), t)) {
+            return 0
+        }
+        return f_ok(c, get(p, spk, 4), t) && f_ok(c, get(p, spk, 5), t)
+    }
+    if (kd == N_BINOP && op_is(p, e, "fma")) {  // #631 : fma(a * b, c)
+        var fp: u64 = get(p, e, 4)
+        if (!is_kind(p, fp, N_BINOP) || !op_is(p, fp, "*")) {
+            return 0
+        }
+        return f_ok(c, fp, t) && f_ok(c, get(p, e, 5), t)
     }
     if (kd == N_BINOP) {
         var o: slice<u8> = text_of(p, get(p, e, 2))
@@ -26969,6 +27073,20 @@ fn gen_f(c: ptr<C>, e: u64, t: u64) {
     } else if (kd == I_MEM || kd == N_FLOAT || kd == I_SLOT) {
         var mm: slice<u8> = f_mov_mem(c)
         emit2(c, mm, reg_op(p, t, fw(c)), f_operand(c, e))
+    } else if (kd == N_BUILTIN && op_is(p, e, "bitcast") && c[0].fvec == 0) {
+        var ga: u64 = get(p, e, 4)              // #381 vec_bitcast : l'entier dans un registre général, vmovd / vmovq
+        var gat: u64 = x_source(c, ga)
+        var g: u64 = temp(c)
+        var gxt: u64 = c[0].xty
+        c[0].xty = gat
+        gen_typed(c, ga, g)
+        c[0].xty = gxt
+        if (int_bits(p, gat) == 64) {
+            emit2(c, "vmovq", reg_op(p, t, 128), reg_op(p, g, 64))
+        } else {
+            emit2(c, "vmovd", reg_op(p, t, 128), reg_op(p, g, 32))
+        }
+        release(c, g)
     } else if (kd == N_BUILTIN && op_is(p, e, "splat")) {
         v_splat(c, e, t)
     } else if (kd == N_BUILTIN) {
@@ -27044,6 +27162,27 @@ fn f_binop(c: ptr<C>, e: u64, t: u64) {
     var o: slice<u8> = text_of(p, get(p, e, 2))
     var lhs: u64 = get(p, e, 4)
     var rhs: u64 = get(p, e, 5)
+    if (word_is(o, "select")) {                // vec_select : le masque de vcmp, puis vblendv
+        var mask: u64 = ftemp(c)
+        gen_f(c, lhs, mask)
+        var stp: [u64; 4]
+        var sn: u64 = 0
+        var sb: u64 = f_source(c, get(p, rhs, 5), 0, &stp[0], &sn)
+        var sa: u64 = f_source(c, get(p, rhs, 4), 1, &stp[0], &sn)
+        var bln: slice<u8> = "vblendvps"
+        if (c[0].fkind == 64) {
+            bln = "vblendvpd"
+        }
+        set(p, sa, 7, reg_op(p, mask, fw(c)))
+        emit3(c, bln, reg_op(p, t, fw(c)), sb, sa)
+        release(c, mask)
+        f_release(c, &stp[0], sn)
+        return
+    }
+    if (word_is(o, "fma")) {                   // #631 : fma(a * b, c), ce que a * b + c est déjà (vfmadd231)
+        f_fma(c, lhs, rhs, t)
+        return
+    }
     if (c[0].fint != 0 && (word_is(o, "<<") || word_is(o, ">>"))) {   // #628 : vpsll / vpsrl d'une constante
         var stemps: [u64; 4]
         var snt: u64 = 0
@@ -45286,6 +45425,46 @@ fn a_fvalue(c: ptr<C>, e: u64, fb: u64, dest: u64) -> u64 {
         a_fconstant(c, bits, fb, r2)
         return a_val(r2, dest)
     }
+    if (kd == N_BUILTIN && op_is(p, e, "bitcast") && !a_floaty(c, get(p, e, 4))) {
+        var cat: u64 = a_type(c, get(p, e, 4))  // #381 : fmov d16, x9 / fmov s16, w9
+        if (cat == NONE) {
+            cat = word_ref(p, "u64")
+        }
+        var ca: u64 = a_value(c, get(p, e, 4), cat, NONE)
+        a_release(c, ca)
+        var cout: u64 = a_fdest(c, dest)
+        a_emit2(c, "fmov", reg_op(p, cout, view), reg_op(p, ca & 0xFFFF, fb))
+        return a_val(cout, dest)
+    }
+    if (kd == N_BINOP && op_is(p, e, "select") && is_kind(p, get(p, e, 5), N_BINOP)) {   // #381 : fcmp, fcsel
+        var fpk: u64 = get(p, e, 5)
+        var fx: u64 = a_fvalue(c, get(p, fpk, 4), fb, NONE)
+        var fy: u64 = a_fvalue(c, get(p, fpk, 5), fb, NONE)
+        var fcnd: u64 = get(p, e, 4)
+        cmp_simple(c, fcnd)
+        var fsg: u64 = a_compare(c, fcnd)
+        a_release(c, fx)
+        a_release(c, fy)
+        var fout: u64 = a_fdest(c, dest)
+        var fop: slice<u8> = text_of(p, get(p, fcnd, 2))
+        var fcc: slice<u8> = a_cc(fop, fsg, 0)
+        var fsm: u64 = mark(p)
+        put_str(p, fcc[2..fcc.len])
+        a_emit4(c, "fcsel", reg_op(p, fout, view), reg_op(p, fx & 0xFFFF, view), reg_op(p, fy & 0xFFFF, view), a_lab(c, since(p, fsm)))
+        return a_val(fout, dest)
+    }
+    if (kd == N_BINOP && op_is(p, e, "fma") && is_kind(p, get(p, e, 4), N_BINOP) && op_is(p, get(p, e, 4), "*")) {
+        var mp: u64 = get(p, e, 4)              // #631 : fmadd d, a, b, c (a * b + c, un arrondi)
+        var ma: u64 = a_fvalue(c, get(p, mp, 4), fb, NONE)
+        var mb: u64 = a_fvalue(c, get(p, mp, 5), fb, NONE)
+        var mc: u64 = a_fvalue(c, get(p, e, 5), fb, NONE)
+        a_release(c, ma)
+        a_release(c, mb)
+        a_release(c, mc)
+        var mout: u64 = a_fdest(c, dest)
+        a_emit4(c, "fmadd", reg_op(p, mout, view), reg_op(p, ma & 0xFFFF, view), reg_op(p, mb & 0xFFFF, view), reg_op(p, mc & 0xFFFF, view))
+        return a_val(mout, dest)
+    }
     if (kd == N_BINOP) {
         var o: slice<u8> = text_of(p, get(p, e, 2))
         var mn: slice<u8> = "fadd"
@@ -45884,6 +46063,18 @@ fn a_value(c: ptr<C>, e: u64, t0: u64, dest: u64) -> u64 {
     }
     if (is_kind(p, e, N_BUILTIN) && op_is(p, e, "popcount")) {
         return a_popcount(c, get(p, e, 4), dest)
+    }
+    if (is_kind(p, e, N_BUILTIN) && op_is(p, e, "bitcast") && a_floaty(c, get(p, e, 4))) {
+        var bat: u64 = a_type(c, get(p, e, 4))  // #381 : fmov w8, s16 / fmov x8, d16
+        var bfb: u64 = float_bits(p, bat)
+        var ba: u64 = a_fvalue(c, get(p, e, 4), bfb, NONE)
+        a_release(c, ba)
+        var breg: u64 = a_dest(c, dest)
+        a_emit2(c, "fmov", reg_op(p, breg, bfb), reg_op(p, ba & 0xFFFF, bfb + 1))
+        if (t0 != NONE && a_signed(c, t0) && a_bits(c, t0) == 32) {
+            a_normalize(c, breg, t0)
+        }
+        return a_val(breg, dest)
     }
     if (get(p, e, 0) == N_BINOP && is_cmp(p, e)) {   // un bool : cmp, puis cset
         cmp_simple(c, e)
@@ -51562,6 +51753,9 @@ fn type_arg(p: ptr<P>, l: ptr<L>, a: u64) -> bool {
         return 1
     }
     if (word_is(s, "bool") || word_is(s, "f32") || word_is(s, "f64") || word_is(s, "ptr")) {
+        return 1
+    }
+    if (vec_bits(p, a) != 0) {                 // f32x8, i32x8 : un type vecteur
         return 1
     }
     for (var j: u64 = 0; j < l[0].ens.len; j += 1) {
