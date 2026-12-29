@@ -32919,10 +32919,15 @@ fn sf_written(p: ptr<P>, e: u64, t: slice<u8>, chain: u64) -> bool {
         if (kd == N_RED && (sf_head_is(p, get(p, k, 2), t) || sf_head_is(p, get(p, k, 3), t))) {
             return 1
         }
+        if (kd == N_RED && get(p, get(p, k, 6), 0) == N_RED2 && sf_written(p, get(p, get(p, k, 6), 3), t, 0)) {
+            return 1                           // le corps : &t dedans
+        }
         var rr: u64 = child_roles(kd)
         if (rr == NONE) {
             rr = 0
-            if (kd == N_FOREACH || kd == N_CFOR) {
+            if (kd == N_RED) {
+                rr = (1 << 4) | (1 << 5)       // lo, hi
+            } else if (kd == N_FOREACH || kd == N_CFOR) {
                 rr = (1 << 4) | (1 << 5) | (1 << 14)
             } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
                 rr = 1 << 12
@@ -32964,6 +32969,9 @@ fn sf_decls(p: ptr<P>, e: u64, t: u64, chain: u64, last: ptr<u64>, n: ptr<u64>) 
         if (kd == N_CLET && same_text(p, get(p, k, 2), t)) {
             n[0] += 99
         }
+        if (kd == N_RED && get(p, k, 3) != NONE && get(p, k, 3) != NIL && same_text(p, get(p, k, 3), t)) {
+            n[0] += 99                         // find(x in s) : x lié par la réduction
+        }
         var rr: u64 = child_roles(kd)
         if (rr == NONE) {
             rr = 0
@@ -32971,8 +32979,10 @@ fn sf_decls(p: ptr<P>, e: u64, t: u64, chain: u64, last: ptr<u64>, n: ptr<u64>) 
                 rr = (1 << 4) | (1 << 5) | (1 << 14)
             } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
                 rr = 1 << 12
-            } else if (kd != N_MODE && kd != N_LABEL && kd != N_GOTO && kd != N_CLET) {
-                n[0] += 99
+            } else if (kd == N_TRY || kd == N_MASKED || kd == N_YIELD) {
+                rr = 1 << 4                    // f(x)?, une expression : aucune déclaration
+            } else if (kd != N_MODE && kd != N_LABEL && kd != N_GOTO && kd != N_CLET && kd != N_RED) {
+                n[0] += 99                     // une réduction : des expressions, aucune déclaration
             }
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -33091,6 +33101,28 @@ fn sf_origin(p: ptr<P>, f: u64, e: u64) -> u64 {
     }
     var at: slice<u8> = text_of(p, a)
     if (sf_written(p, get(p, f, 5), at, 1)) {
+        return NONE
+    }
+    return sf_slice_elem(p, f, a)
+}
+
+// unsafes.origin : &a[k], &a.ptr[k] (k pur), a.ptr, a une slice : son type d'élément, NONE sinon ;
+// écrit là où on le lit (slice(&a.ptr[k], n)) : ni a ni k n'ont à rester tels quels
+fn sf_origin_here(p: ptr<P>, f: u64, e: u64) -> u64 {
+    var a: u64 = NONE
+    if (is_kind(p, e, N_NAME)) {
+        a = sf_ptr_of(p, get(p, e, 2))
+    } else if (is_kind(p, e, N_REF) && is_kind(p, get(p, e, 4), N_INDEX)) {
+        var ix: u64 = get(p, e, 4)
+        if (get(p, ix, 3) != NONE || !sf_pure(p, get(p, ix, 4))) {
+            return NONE
+        }
+        a = sf_ptr_of(p, get(p, ix, 2))
+        if (a == NONE) {
+            a = get(p, ix, 2)
+        }
+    }
+    if (a == NONE) {
         return NONE
     }
     return sf_slice_elem(p, f, a)
@@ -33366,8 +33398,8 @@ fn sf_plain_slice(p: ptr<P>, l: ptr<L>, f: u64, k: u64) -> bool {
     if (!word_is(name, "slice") || q == NIL || get(p, q, 7) == NIL || get(p, get(p, q, 7), 7) != NIL) {
         return 0
     }
-    if (sf_origin(p, f, q) != NONE) {
-        return 1
+    if (sf_origin_here(p, f, q) != NONE) {
+        return 1                               // derived : unsafes.origin, sans regarder les écritures
     }
     if (is_kind(p, q, N_NAME) && sf_root(p, l, f, get(p, q, 2)) && sf_ptr_of(p, get(p, q, 2)) == NONE) {
         return 1                               // un nom des origins
@@ -49949,8 +49981,8 @@ fn pk_children(p: ptr<P>, l: ptr<L>, f: u64, k: u64, ln: u64, mode: u64) {
             rr = (1 << 4) | (1 << 5) | (1 << 14)
         } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
             rr = 1 << 12
-        } else if (kd == N_GOTO || kd == N_YIELD || kd == N_BIND || kd == N_MASKED) {
-            rr = 1 << 4
+        } else if (kd == N_GOTO || kd == N_YIELD || kd == N_BIND || kd == N_MASKED || kd == N_TRY) {
+            rr = 1 << 4                        // f(x)? : l'appel (pointers.kind : None)
         } else if (kd == N_SPAWN) {
             rr = (1 << 4) | (1 << 13)
         } else if (kd == N_PARALLEL) {
