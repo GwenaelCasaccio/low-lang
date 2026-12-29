@@ -3186,6 +3186,50 @@ fn cf_node(p: ptr<P>, l: ptr<L>, k: u64, vars: u64) {
     if (vars != NIL && (kd == N_NAME || kd == N_VARDECL || kd == N_INDEX || kd == N_LABEL)) {
         set(p, k, 2, cf_paste(p, get(p, k, 2)))
     }
+    if (vars != NIL && kd == N_MEM) {           // comptime._operand : k*32 devient un déplacement
+        var nterms: u64 = 0
+        var tc: u64 = get(p, k, 4)
+        while (tc != NIL) {
+            nterms += 1
+            tc = get(p, tc, 7)
+        }
+        var mh: u64 = NIL
+        var tk: u64 = get(p, k, 4)
+        while (tk != NIL) {
+            var tn: u64 = get(p, tk, 7)
+            set(p, tk, 7, NIL)
+            var keep: u64 = 1
+            if (get(p, tk, 2) != NONE) {
+                var vk3: u64 = vars
+                var hit: u64 = NONE
+                while (vk3 != NIL && hit == NONE) {
+                    if (same_text(p, get(p, vk3, 2), get(p, tk, 2))) {
+                        hit = vk3
+                    }
+                    vk3 = get(p, vk3, 4)
+                }
+                if (hit != NONE) {
+                    var cv: u64 = get(p, hit, 3)
+                    if ((cv >> 63) == 1 || cv > 0xFFFFFFFF) {
+                        unsupported("comptime for : une valeur négative ou grande dans une adresse écrite")
+                    }
+                    var dv: u64 = cv * get(p, tk, 3)
+                    if (dv == 0 && nterms > 1) {
+                        keep = 0                   // pas de + 0 dans le texte
+                    }
+                    set(p, tk, 2, NONE)
+                    set(p, tk, 3, 1)
+                    set(p, tk, 4, dv)
+                    set(p, tk, 5, 0)
+                }
+            }
+            if (keep == 1) {
+                mh = append(p, mh, tk)
+            }
+            tk = tn
+        }
+        set(p, k, 4, mh)
+    }
     if (vars != NIL && kd == N_MTERM && get(p, k, 2) != NONE) {
         var vk2: u64 = vars
         while (vk2 != NIL) {
@@ -23517,6 +23561,9 @@ fn dump_pool(p: ptr<P>, m: ptr<M>, w: ptr<Writer>) {
 fn f_indexed(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
+    if (kd == N_MEM && c[0].fvec != 0) {       // x = [a + i*4] d'un vecteur : l'adresse écrite (s.Mem)
+        return typed_mem(c, e)
+    }
     if (kd == N_INDEX) {
         c[0].fidx = 1
         var mem: u64 = index_mem(c, e)
@@ -23784,6 +23831,9 @@ fn v_ok(c: ptr<C>, e: u64, kind: u64) -> bool {
     }
     if (kd == N_INDEX && (is_view(p, e) || is_gview(p, e))) {
         return !f_mentions(c, get(p, e, 4))    // ptr<f32>(src)[i] : la vue repliée (views.fold)
+    }
+    if (kd == N_MEM) {
+        return get(p, e, 2) == NONE && c[0].m[0].a64 == 0   // [a + i*4] sans taille : un vecteur entier lu
     }
     if (kd == N_INDEX) {
         return get(p, e, 3) == NONE && f_type(c, e) == eb && !f_mentions(c, get(p, e, 4))
@@ -29918,12 +29968,39 @@ fn same_as_all(p: ptr<P>, l: ptr<L>) {
         }
         var x: u64 = get(p, f, 4)
         var y: u64 = get(p, ref, 4)
+        var kx: u64 = 0
         while (x != NIL && y != NIL) {
-            if (!same_text(p, get(p, x, 3), get(p, y, 3)) || int_bits(p, get(p, x, 3)) == 0) {
-                unsupported("@same_as : des paramètres d'autres types, ou en registres")
+            var tx: slice<u8> = text_of(p, get(p, x, 3))
+            var ty: slice<u8> = text_of(p, get(p, y, 3))
+            var hx: u64 = x86_reg(tx)          // a: rdi : un registre, pas un type
+            var hy: u64 = x86_reg(ty)
+            if (hx == NONE && hy == NONE) {
+                if (!same_text(p, get(p, x, 3), get(p, y, 3))) {
+                    unsupported("@same_as : des paramètres d'autres types (une erreur pour Python)")
+                }
+            } else {
+                if (l[0].a64 == 1) {
+                    unsupported("@same_as : des paramètres en registres sur aarch64")
+                }
+                var px: u64 = NONE                 // le registre où chacun arrive (exprs.arg_locations)
+                var py: u64 = NONE
+                if (hx != NONE) {
+                    px = hx & 0xFF
+                } else {
+                    px = sa_place(p, f, kx)
+                }
+                if (hy != NONE) {
+                    py = hy & 0xFF
+                } else {
+                    py = sa_place(p, ref, kx)
+                }
+                if (px == NONE || px != py) {
+                    unsupported("@same_as : des paramètres qui arrivent dans d'autres registres (une erreur pour Python)")
+                }
             }
             x = get(p, x, 7)
             y = get(p, y, 7)
+            kx += 1
         }
         var rf: u64 = get(p, f, 3)
         var rr: u64 = get(p, ref, 3)
@@ -29935,10 +30012,70 @@ fn same_as_all(p: ptr<P>, l: ptr<L>) {
         } else if (!same_text(p, rf, rr)) {
             differ = 1
         }
+        if ((rf == NONE && sa_by_hand(p, f)) || (rr == NONE && sa_by_hand(p, ref))) {
+            differ = 0                         // le côté écrit en registres laisse son résultat dans rax
+        }
         if (x != NIL || y != NIL || differ == 1) {
             unsupported("@same_as : une autre signature (une erreur pour Python)")
         }
     }
+}
+
+// un paramètre écrit comme un registre (a: rdi) : une fonction écrite à la main (check_same_as.by_hand)
+fn sa_by_hand(p: ptr<P>, f: u64) -> bool {
+    var x: u64 = get(p, f, 4)
+    while (x != NIL) {
+        var tk: slice<u8> = text_of(p, get(p, x, 3))
+        if (x86_reg(tk) != NONE) {
+            return 1
+        }
+        x = get(p, x, 7)
+    }
+    return 0
+}
+
+// exprs.arg_locations du paramètre k de f : son registre (rdi..., xmm k = 16 + k), NONE sur la pile ;
+// un registre écrit compte dans sa classe ; un type d'une autre forme : refusé
+fn sa_place(p: ptr<P>, f: u64, k: u64) -> u64 {
+    var x: u64 = get(p, f, 4)
+    var ni: u64 = 0
+    var nf: u64 = 0
+    var j: u64 = 0
+    while (x != NIL) {
+        var kd: u64 = get(p, x, 3)
+        var kt: slice<u8> = text_of(p, kd)
+        var hr: u64 = x86_reg(kt)
+        var vec: u64 = 0
+        if (hr != NONE) {
+            if ((hr & 0xFF) >= 16) {
+                vec = 1
+            }
+        } else if (float_bits(p, kd) != 0 || vec_bits(p, kd) != 0) {
+            vec = 1
+        } else if (int_bits(p, kd) == 0 && ptr_elem(p, kd) == NONE && !word_is(kt, "ptr")) {
+            unsupported("@same_as : un paramètre d'un autre type face à un registre")
+        }
+        if (j == k && vec == 1) {
+            if (nf >= 8) {
+                return NONE
+            }
+            return XR + nf
+        }
+        if (j == k) {
+            if (ni >= 6) {
+                return NONE
+            }
+            return abi_reg(ni)
+        }
+        if (vec == 1) {
+            nf += 1
+        } else {
+            ni += 1
+        }
+        j += 1
+        x = get(p, x, 7)
+    }
+    return NONE
 }
 
 // loop_align=N : @align_loops(N), N autre que 16 (x86-64 seulement : sema.py, pas aarch64.py)
@@ -48388,6 +48525,10 @@ fn reach_marks(p: ptr<P>, l: ptr<L>, k: u64, seen: ptr<u64>, all: ptr<Vec<u64>>)
             prm = get(p, prm, 7)
         }
         mention_list(p, l, get(p, f, 5))
+        var fa: u64 = get(p, f, 6)             // modules._mentioned : f.same_as aussi
+        if (fa != NIL && fa != 0 && get(p, fa, 6) != NIL && get(p, fa, 6) != 0 && get(p, get(p, fa, 6), 3) != NONE) {
+            vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, get(p, fa, 6), 3))
+        }
         for (var pass: u64 = 0; pass < 2; pass += 1) {
             var ws: slice<u64> = vec_slice(u64, &l[0].names)
             if (pass == 1) {
