@@ -7667,8 +7667,11 @@ fn fe_iter_check(p: ptr<P>, f: u64, out: ptr<u64>) -> u64 {
     var en: u64 = 0
     if (word_is(src, "enumerate")) {
         en = 1
-    } else if (!(word_is(src, "each") || word_is(src, "zip"))) {
-        return 0                               // rev, zip_shortest, chunks : pas encore
+    } else if (!(word_is(src, "each") || word_is(src, "zip") || word_is(src, "zip_shortest"))) {
+        return 0                               // rev, chunks : pas encore
+    }
+    if (word_is(src, "zip_shortest") && !fe_shortest_ok(p, it)) {
+        return 0                               // des longueurs que Python prouverait égales, peut-être
     }
     if (get(p, it, 6) != 0) {
         return 0
@@ -7770,6 +7773,125 @@ fn fe_iter_check(p: ptr<P>, f: u64, out: ptr<u64>) -> u64 {
     return 2
 }
 
+// zip_shortest : slices.iterate en fait un zip quand les longueurs sont prouvées égales (refine). Ici
+// le min seulement quand Python ne sait rien d'elles : chaque suite un paramètre slice de la
+// fonction, aucun raffinement, pas de bounds(check), et le corps ne nomme ni q, ni q.len, ni q[i]
+// hors de ses itérateurs, ni un appel qui la prenne
+fn fe_shortest_ok(p: ptr<P>, it: u64) -> bool {
+    var f: u64 = FE_FN
+    if (f == NONE || get(p, f, 0) != N_FUNCTION) {
+        return 0
+    }
+    var pr: u64 = get(p, f, 4)
+    while (pr != NIL) {
+        if (get(p, pr, 6) != NIL && get(p, pr, 6) != 0) {
+            return 0
+        }
+        pr = get(p, pr, 7)
+    }
+    if (pl_has_bounds(p, get(p, f, 5))) {
+        return 0
+    }
+    var q: u64 = get(p, it, 4)
+    while (q != NIL) {
+        var kd: u64 = gen_scope_kind(p, f, get(p, q, 2))
+        var isp: u64 = 0
+        pr = get(p, f, 4)
+        while (pr != NIL) {
+            if (same_text(p, get(p, pr, 2), get(p, q, 2))) {
+                isp = 1
+            }
+            pr = get(p, pr, 7)
+        }
+        if (isp == 0 || !kt_starts(p, kd, "slice<")) {
+            return 0
+        }
+        if (fe_mentions(p, get(p, f, 5), 1, get(p, q, 2))) {
+            return 0
+        }
+        q = get(p, q, 7)
+    }
+    return 1
+}
+
+// q, q.len, q.ptr, q[i], q[a..b] nommés dans e (hors des suites des itérateurs), une var raffinée
+fn fe_mentions(p: ptr<P>, e: u64, chain: u64, q: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME || kd == N_INDEX || kd == N_RANGE) {
+            var t: slice<u8> = text_of(p, get(p, k, 2))
+            var qt: slice<u8> = text_of(p, q)
+            if (t.len >= qt.len && bytes_same(t[0..qt.len], qt) && (t.len == qt.len || t[qt.len] == '.')) {
+                return 1
+            }
+        }
+        if (kd == N_VARDECL && extra_of(p, k) != NIL && extra_of(p, k) != NONE) {
+            return 1                           // var k: { k <= a.len } : un fait
+        }
+        if (kd == N_FOREACH && get(p, k, 3) != NIL && get(p, k, 3) != NONE) {
+            var wh: u64 = get(p, get(p, k, 3), 3)
+            if (wh != NIL && fe_mentions(p, wh, 0, q)) {
+                return 1                       // le filtre de l'itérateur
+            }
+        }
+        if (kd != N_ITER) {
+            var rr: u64 = gen_roles(kd)
+            if (rr == NONE) {
+                return 1                       // un nœud que ce parcours ne connaît pas : prudent
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0 && fe_mentions(p, get(p, k, fd), 0, q)) {
+                    return 1
+                }
+                if (((rr >> (fd + 8)) & 1) != 0 && fe_mentions(p, get(p, k, fd), 1, q)) {
+                    return 1
+                }
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// itL.n : le nombre d'éléments de zip_shortest
+fn fe_shortest_n(p: ptr<P>, f: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "it")
+    put_number(p, get(p, f, 1))
+    put_str(p, ".n")
+    return since(p, m)
+}
+
+// iterators.unfold, before : zip_shortest, var itL.n: u64 = min(a.len, b.len), une fois avant la
+// boucle, sans branche ; NIL pour les autres
+fn fe_before(p: ptr<P>, f: u64) -> u64 {
+    var it: u64 = get(p, f, 3)
+    var src: slice<u8> = text_of(p, get(p, it, 2))
+    if (!word_is(src, "zip_shortest")) {
+        return NIL
+    }
+    var seqs: u64 = get(p, it, 4)
+    var smallest: u64 = NIL
+    var q: u64 = seqs
+    while (q != NIL) {
+        var lm: u64 = mark(p)
+        put_ref(p, get(p, q, 2))
+        put_str(p, ".len")
+        var len_n: u64 = node(p, N_NAME, 0, since(p, lm), 0, 0, 0, 0)
+        if (smallest == NIL) {
+            smallest = len_n
+        } else {
+            smallest = node(p, N_BINOP, 0, word_ref(p, "min"), 0, smallest, len_n, 0)
+        }
+        q = get(p, q, 7)
+    }
+    return node(p, N_VARDECL, get(p, f, 1), fe_shortest_n(p, f), word_ref(p, "u64"), smallest, 0, 0)
+}
+
 // les liaisons remplacées par leurs éléments (corps et filtre), puis for ivar in 0..a.len
 fn fe_iter_apply(p: ptr<P>, f: u64, ivar: u64) {
     var it: u64 = get(p, f, 3)
@@ -7792,6 +7914,9 @@ fn fe_iter_apply(p: ptr<P>, f: u64, ivar: u64) {
     put_ref(p, get(p, seqs, 2))
     put_str(p, ".len")
     var hi: u64 = node(p, N_NAME, 0, since(p, lm), 0, 0, 0, 0)
+    if (word_is(src, "zip_shortest")) {
+        hi = node(p, N_NAME, 0, fe_shortest_n(p, f), 0, 0, 0, 0)   // la variable de fe_before
+    }
     set(p, hi, 7, NIL)
     var lo: u64 = imm_node(p, 0, 0)
     set(p, lo, 7, NIL)
@@ -7823,6 +7948,11 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
         if (kd == N_FOREACH && (a64 & 2) == 0 && get(p, k, 3) != NIL && fe_iter_slices(p, decls[0], k)) {
             var iv: [u64; 1]
             if (fe_iter_check(p, k, &iv[0]) == 1) {
+                var bf: u64 = fe_before(p, k)  // zip_shortest : itL.n d'abord
+                if (bf != NIL) {
+                    rd_decl(p, decls, get(p, bf, 2), get(p, bf, 3))
+                    out = append(p, out, bf)
+                }
                 fe_iter_apply(p, k, iv[0])     // for x in a, élément par élément : for it.i in 0..a.len
                 set(p, k, 3, NONE)             // may_be_empty, le temps de fe_expand
             }
@@ -8016,6 +8146,7 @@ fn insts_and_copies(p: ptr<P>, l: ptr<L>, out: ptr<Vec<u64>>) {
 }
 
 fn rd_one(p: ptr<P>, l: ptr<L>, f: u64) {
+    FE_FN = f
     rd_consts(p, get(p, f, 5), get(p, f, 5))
     var decls: u64 = NIL
     var fp: u64 = get(p, f, 4)
@@ -10022,6 +10153,7 @@ fn sl_foreach(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     }
     var line: u64 = get(p, st, 1)
     var when: u64 = get(p, get(p, st, 3), 3)
+    var bf: u64 = fe_before(p, st)             // zip_shortest : itL.n d'abord
     fe_iter_apply(p, st, iv[0])
     var ivar: u64 = iv[0]
     var body: u64 = get(p, st, 6)
@@ -10034,7 +10166,7 @@ fn sl_foreach(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
     var step: u64 = sl_n(p, N_ASSIGN, line, word_ref(p, "+"), 0, sl_name(p, ivar), sl_imm(p, 1, 0), 0)
     var lp: u64 = sl_n(p, N_FOR, line, init, 0, c, step, body)
     move_expects(p, st, lp)
-    return append(p, sl_decl(p, line, ivar, word_ref(p, "u64"), NIL), lp)
+    return append(p, bf, append(p, sl_decl(p, line, ivar, word_ref(p, "u64"), NIL), lp))
 }
 
 fn sl_statement(s: ptr<SL>, p: ptr<P>, l: ptr<L>, st: u64) -> u64 {
@@ -10246,6 +10378,7 @@ fn sl_collect(s: ptr<SL>, p: ptr<P>, e: u64, chain: u64) {
 }
 
 fn sl_function(p: ptr<P>, l: ptr<L>, f: u64) {
+    FE_FN = f
     var s: SL
     s.n = 0
     s.nk = 0
@@ -13157,11 +13290,92 @@ fn pl_opt(p: ptr<P>, opts: u64, name: slice<u8>) -> u64 {
     return NONE
 }
 
-// le parcours de chaque thread : a = lo + s, b = lo + e, puis la boucle sur a..b
-fn pl_run(p: ptr<P>, t: ptr<u64>, var_name: u64, body: u64, ln: u64) -> u64 {
+// le parcours de chaque thread : a = lo + s, b = lo + e, puis la boucle sur a..b (ou each : les
+// sous-tranches et la boucle d'itérateur)
+fn pl_run(p: ptr<P>, t: ptr<u64>, var_name: u64, body: u64, ln: u64, each: u64) -> u64 {
     var run: u64 = pl_bin(p, t[5], "+", pl_name(p, t[0]), pl_name(p, t[3]), ln)
     run = append(p, run, pl_bin(p, t[6], "+", pl_name(p, t[0]), pl_name(p, t[4]), ln))
+    if (each != NIL) {
+        return append(p, run, each)
+    }
     return append(p, run, pl_for(p, var_name, pl_name(p, t[5]), pl_name(p, t[6]), body, ln))
+}
+
+// name suivi de suffix : c.ptr, c.len
+fn pl_dotted(p: ptr<P>, name: u64, suffix: slice<u8>) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, name)
+    put_str(p, suffix)
+    return since(p, m)
+}
+
+// pair : une tranche en deux mots, parL_pK: ptr<T> = ptr<T>(args[4 + K]), parL_lK: u64 = args[5 + K]
+fn pl_pair(p: ptr<P>, ln: u64, args: u64, k: u64, kind: u64, names: ptr<u64>) -> u64 {
+    var pm: u64 = mark(p)
+    put_str(p, "par")
+    put_number(p, ln)
+    put_str(p, "_p")
+    put_number(p, k)
+    names[0] = since(p, pm)
+    var lm: u64 = mark(p)
+    put_str(p, "par")
+    put_number(p, ln)
+    put_str(p, "_l")
+    put_number(p, k)
+    names[1] = since(p, lm)
+    var ks: slice<u8> = text_of(p, kind)
+    var tm: u64 = mark(p)
+    put_str(p, "ptr<")
+    put_str(p, ks[6..ks.len - 1])
+    put_byte(p, '>')
+    var typed: u64 = since(p, tm)
+    var h: u64 = node(p, N_VARDECL, ln, names[0], typed, node(p, N_CONVERT, 0, typed, 0, pl_w(p, args, 4 + k), 0, 0), 0, 0)
+    return append(p, h, pl_decl(p, names[1], "u64", pl_w(p, args, 5 + k), ln))
+}
+
+// le nom lié par l'itérateur it (une de ses liaisons)
+fn pl_bound(p: ptr<P>, it: u64, name: u64) -> bool {
+    var b: u64 = get(p, it, 5)
+    while (b != NIL) {
+        if (same_text(p, get(p, b, 2), name)) {
+            return 1
+        }
+        b = get(p, b, 7)
+    }
+    return 0
+}
+
+// enumerate : i devient i + a dans le corps (l'indice de la tranche entière)
+fn pl_shift(p: ptr<P>, head: u64, chain: u64, var_name: u64, a: u64) {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME && same_text(p, get(p, k, 2), var_name)) {
+            set(p, k, 0, N_BINOP)
+            set(p, k, 2, word_ref(p, "+"))
+            set(p, k, 3, 0)
+            set(p, k, 4, pl_name(p, var_name))
+            set(p, k, 5, pl_name(p, a))
+            set(p, k, 6, 0)
+        } else {
+            var rr: u64 = gen_roles(kd)
+            if (rr == NONE) {
+                unsupported("parallel for : enumerate, une instruction que le parcours ne connaît pas encore")
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0) {
+                    pl_shift(p, get(p, k, fd), 0, var_name, a)
+                }
+                if (((rr >> (fd + 8)) & 1) != 0) {
+                    pl_shift(p, get(p, k, fd), 1, var_name, a)
+                }
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
 }
 
 // parallel._Rewriter.parallel : la fonction __parL_f, puis ce qui remplace la boucle chez f
@@ -13204,6 +13418,7 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
     }
     var lk: u64 = get(p, loop, 0)
     var var_name: u64 = NONE
+    var it: u64 = NIL                          // for (&o, x) in zip(c, a) : l'itérateur
     var first: u64 = NIL
     var last: u64 = NIL
     var body: u64 = NIL
@@ -13242,8 +13457,20 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
         first = get(p, loop, 4)
         last = get(p, loop, 5)
         body = get(p, loop, 6)
+    } else if (lk == N_FOREACH) {              // for (&o, x) in zip(c, a) : chaque thread sur ses sous-tranches
+        it = get(p, loop, 3)
+        if (get(p, it, 6) != 0) {
+            unsupported("parallel for sur chunks<k> (une erreur pour parallel)")
+        }
+        var itk: slice<u8> = text_of(p, get(p, it, 2))
+        if (word_is(itk, "enumerate")) {
+            var_name = get(p, get(p, it, 5), 2)
+        }
+        first = imm(p, 0)                      // la longueur, plus bas (zip_shortest : la plus petite)
+        last = imm(p, 0)
+        body = get(p, loop, 6)
     } else {
-        unsupported("parallel for sur des tranches (zip, enumerate : pas encore)")
+        unsupported("parallel for : une autre boucle (une erreur pour parallel)")
     }
     var qs: PL                                 // les noms du corps ; les var de f, lues avant toute récriture
     var q: ptr<PL> = &qs
@@ -13257,11 +13484,26 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
     inner.nd = 0
     pl_declared(p, &inner, body, 1)
     pl_names(p, q, body, 1)
+    if (it != NIL && get(p, it, 3) != NIL) {
+        pl_names(p, q, get(p, it, 3), 0)       // le filtre : for &o in c if o < 0
+    }
+    if (it != NIL) {                           // parallel._iterated : des tranches
+        var sq: u64 = get(p, it, 4)
+        while (sq != NIL) {
+            if (!kt_starts(p, pl_kind(p, q, get(p, sq, 2)), "slice<")) {
+                unsupported("parallel for : une suite qui n'est pas une tranche (une erreur pour parallel)")
+            }
+            sq = get(p, sq, 7)
+        }
+    }
     var caps: [u64; 64]                        // captured : triés par nom
     var nc: u64 = 0
     for (var k: u64 = 0; k < q[0].nn; k += 1) {
         var nm: u64 = q[0].names[k]
-        if (pl_kind(p, &inner, nm) != NONE || same_text(p, nm, var_name)) {
+        if (pl_kind(p, &inner, nm) != NONE || (var_name != NONE && same_text(p, nm, var_name))) {
+            continue
+        }
+        if (it != NIL && pl_bound(p, it, nm)) {
             continue
         }
         if (ident != NONE && same_text(p, nm, get(p, ident, 2))) {
@@ -13283,8 +13525,17 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
     }
     for (var k: u64 = 0; k < nc; k += 1) {
         var ck: u64 = pl_kind(p, q, caps[k])
-        if (!th_integer(p, ck) && !kt_starts(p, ck, "ptr<")) {
-            unsupported("parallel for : une variable prise ni entier ni pointeur (bool, slice : pas encore)")
+        if (!th_integer(p, ck) && !kt_starts(p, ck, "ptr<") && !kt_starts(p, ck, "slice<")) {
+            unsupported("parallel for : une variable prise ni entier ni pointeur ni tranche (une erreur pour parallel)")
+        }
+        if (it != NIL) {
+            var sq2: u64 = get(p, it, 4)
+            while (sq2 != NIL) {
+                if (same_text(p, get(p, sq2, 2), caps[k])) {
+                    unsupported("parallel for : une tranche coupée nommée dans le corps (une erreur pour parallel)")
+                }
+                sq2 = get(p, sq2, 7)
+            }
         }
     }
     if (pl_has_bounds(p, get(p, f, 5))) {
@@ -13315,14 +13566,76 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
     head = append(p, head, pl_decl(p, t[1], "u64", pl_w(p, args, 1), ln))
     head = append(p, head, pl_decl(p, t[2], "u64", pl_w(p, args, 2), ln))
     head = append(p, head, pl_decl(p, t[7], "ptr<u64>", pl_conv(p, "ptr<u64>", pl_w(p, args, 3)), ln))
+    var sent: u64 = NIL                        // les mots après les quatre premiers, dans l'ordre
+    var ns: u64 = 0
+    var pn: [u64; 2]
     for (var k: u64 = 0; k < nc; k += 1) {
         var ck: u64 = pl_kind(p, q, caps[k])
-        var word: u64 = pl_w(p, args, 4 + k)
+        if (kt_starts(p, ck, "slice<")) {      // une tranche : son pointeur et sa longueur
+            head = append(p, head, pl_pair(p, ln, args, ns, ck, &pn[0]))
+            sent = append(p, sent, pl_conv(p, "u64", pl_name(p, pl_dotted(p, caps[k], ".ptr"))))
+            sent = append(p, sent, pl_name(p, pl_dotted(p, caps[k], ".len")))
+            ns += 2
+            var whole_r: u64 = node(p, N_RANGE, 0, pn[0], 0, imm(p, 0), pl_name(p, pn[1]), 0)
+            head = append(p, head, node(p, N_VARDECL, ln, caps[k], ck, whole_r, 0, 0))
+            continue
+        }
+        var word: u64 = pl_w(p, args, 4 + ns)
         var ckt: slice<u8> = text_of(p, ck)
         if (!word_is(ckt, "u64")) {
             word = node(p, N_CONVERT, 0, ck, 0, word, 0, 0)
         }
         head = append(p, head, node(p, N_VARDECL, ln, caps[k], ck, word, 0, 0))
+        sent = append(p, sent, pl_conv(p, "u64", pl_name(p, caps[k])))
+        ns += 1
+    }
+    var each: u64 = NIL                        // les sous-tranches, puis la boucle d'itérateur
+    var whole: u64 = NIL                       // chez f, avant les mots : la longueur de zip_shortest
+    if (it != NIL) {
+        var seqs: u64 = get(p, it, 4)
+        last = pl_name(p, pl_dotted(p, get(p, seqs, 2), ".len"))
+        var itk2: slice<u8> = text_of(p, get(p, it, 2))
+        if (word_is(itk2, "zip_shortest")) {
+            var other: u64 = get(p, seqs, 7)
+            while (other != NIL) {
+                var olen: u64 = pl_name(p, pl_dotted(p, get(p, other, 2), ".len"))
+                last = node(p, N_BINOP, 0, word_ref(p, "min"), 0, last, olen, 0)
+                other = get(p, other, 7)
+            }
+            var wn: u64 = th_name(p, "par", ln, "_whole")
+            whole = pl_decl(p, wn, "u64", last, ln)
+            last = pl_name(p, wn)
+            set(p, it, 2, word_ref(p, "zip"))  // les sous-tranches a..b : des longueurs égales, prouvées (slices.iterate)
+        }
+        var sq3: u64 = seqs
+        while (sq3 != NIL) {
+            var dup: u64 = 0                   // dict.fromkeys : une fois chacune
+            var before: u64 = seqs
+            while (before != sq3) {
+                if (same_text(p, get(p, before, 2), get(p, sq3, 2))) {
+                    dup = 1
+                }
+                before = get(p, before, 7)
+            }
+            if (dup == 0) {
+                var qk: u64 = pl_kind(p, q, get(p, sq3, 2))
+                head = append(p, head, pl_pair(p, ln, args, ns, qk, &pn[0]))
+                sent = append(p, sent, pl_conv(p, "u64", pl_name(p, pl_dotted(p, get(p, sq3, 2), ".ptr"))))
+                sent = append(p, sent, pl_name(p, pl_dotted(p, get(p, sq3, 2), ".len")))
+                ns += 2
+                var sub: u64 = node(p, N_RANGE, 0, pn[0], 0, pl_name(p, t[5]), pl_name(p, t[6]), 0)
+                each = append(p, each, node(p, N_VARDECL, ln, get(p, sq3, 2), qk, sub, 0, 0))
+            }
+            sq3 = get(p, sq3, 7)
+        }
+        if (var_name != NONE) {                // enumerate : l'indice de la tranche entière
+            pl_shift(p, body, 1, var_name, t[5])
+        }
+        set(p, loop, 6, body)
+        set(p, loop, 7, NIL)
+        each = append(p, each, loop)
+        var nonempty: u64 = cond(p, pl_name(p, t[5]), "<", pl_name(p, t[6]), ln)
+        each = node(p, N_IF, ln, NIL, 0, nonempty, each, NIL)   // plus de threads que d'éléments : rien
     }
     var work: u64 = NIL
     for (var k: u64 = 3; k < 7; k += 1) {
@@ -13340,7 +13653,7 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
         work = append(p, work, pl_min(p, t[3], len_n, ln))
         work = append(p, work, pl_bin(p, t[4], "+", pl_name(p, t[3]), pl_name(p, per), ln))
         work = append(p, work, pl_min(p, t[4], len_n, ln))
-        work = append(p, work, pl_run(p, &t[0], var_name, body, ln))
+        work = append(p, work, pl_run(p, &t[0], var_name, body, ln, each))
     } else {
         var cn: u64 = th_name(p, "par", ln, "_c")
         work = append(p, work, pl_decl(p, cn, "u64", clone(p, chunk), ln))
@@ -13349,7 +13662,7 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
             var c1: u64 = cond(p, pl_name(p, t[3]), "<", pl_name(p, len_n), ln)
             var wb: u64 = pl_bin(p, t[4], "+", pl_name(p, t[3]), pl_name(p, cn), ln)
             wb = append(p, wb, pl_min(p, t[4], len_n, ln))
-            wb = append(p, wb, pl_run(p, &t[0], var_name, body, ln))
+            wb = append(p, wb, pl_run(p, &t[0], var_name, body, ln, each))
             wb = append(p, wb, pl_take(p, t[3], t[7], cn, ln))
             work = append(p, work, w1)
             work = append(p, work, node(p, N_WHILE, ln, 0, 0, c1, wb, 0))
@@ -13373,7 +13686,7 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
             cargs = append(p, cargs, pl_name(p, t[4]))
             gb = append(p, gb, pl_set(p, got, atomic(p, "cas", cargs, "relaxed", ""), ln))
             var won: u64 = cond(p, pl_name(p, got), "!=", imm(p, 0), ln)
-            gb = append(p, gb, node(p, N_IF, ln, NIL, 0, won, pl_run(p, &t[0], var_name, body, ln), NIL))
+            gb = append(p, gb, node(p, N_IF, ln, NIL, 0, won, pl_run(p, &t[0], var_name, body, ln, each), NIL))
             gb = append(p, gb, pl_load(p, t[3], t[7], ln))
             work = append(p, work, node(p, N_WHILE, ln, 0, 0, c2, gb, 0))
         }
@@ -13382,17 +13695,20 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
     set(p, tp, 7, node(p, N_PARAM, ln, args, word_ref(p, "ptr<u64>"), 0, 0, 0))
     var attrs: u64 = node(p, N_FATTR, 0, NIL, NIL, NIL, 0, node(p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
     var w: u64 = node(p, N_FUNCTION, ln, fname, NONE, tp, append(p, head, work), attrs)
+    if (it != NIL) {                           // comptime.expand après parallel chez Python : la boucle
+        rd_one(p, l, w)                        // d'itérateur du thread, dépliée et vectorisée
+    }
     vec_push_or_exit(u64, &l[0].fns, &p[0].heap, w)
     vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, vget(&l[0].fmod, at))
     // chez f : les mots, puis scope { for k in 0..T { spawn __parL_f(k, &args[0]) } }
-    var words: u64 = 4 + nc
+    var words: u64 = 4 + ns
     var mw: u64 = mark(p)
     put_str(p, "[u64; ")
     put_number(p, words)
     put_byte(p, ']')
     var wk: u64 = since(p, mw)
     var cells: u64 = th_name(p, "par", ln, "_cells")
-    var out: u64 = node(p, N_VARDECL, ln, args, wk, NIL, 0, 0)
+    var out: u64 = append(p, whole, node(p, N_VARDECL, ln, args, wk, NIL, 0, 0))
     out = append(p, out, pl_decl(p, cells, "[u64; 16]", NIL, ln))
     out = append(p, out, pl_store(p, args, 0, pl_conv(p, "u64", first), ln))
     out = append(p, out, pl_store(p, args, 1, pl_conv(p, "u64", last), ln))
@@ -13400,8 +13716,14 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
     out = append(p, out, pl_store(p, cells, 8, imm(p, 0), ln))
     var cell8: u64 = node(p, N_REF, 0, 0, 0, pl_w(p, cells, 8), 0, 0)
     out = append(p, out, pl_store(p, args, 3, pl_conv(p, "u64", cell8), ln))
-    for (var k: u64 = 0; k < nc; k += 1) {
-        out = append(p, out, pl_store(p, args, 4 + k, pl_conv(p, "u64", pl_name(p, caps[k])), ln))
+    var sw: u64 = sent
+    var sj: u64 = 0
+    while (sw != NIL) {
+        var swn: u64 = get(p, sw, 7)
+        set(p, sw, 7, NIL)
+        out = append(p, out, pl_store(p, args, 4 + sj, sw, ln))
+        sj += 1
+        sw = swn
     }
     var kn: u64 = th_name(p, "par", ln, "_k")
     var sargs: u64 = pl_name(p, kn)
@@ -13415,8 +13737,8 @@ fn pl_parallel(p: ptr<P>, l: ptr<L>, f: u64, at: u64, st: u64, dq: ptr<PL>) -> u
     }
     var sopts: u64 = node(p, N_PAIR, 0, word_ref(p, "stack"), stk, 0, 0, 0)
     var spn: u64 = node(p, N_SPAWN, ln, 0, 0, scall, sopts, 0)
-    var each: u64 = pl_for(p, kn, imm(p, 0), clone(p, threads), spn, ln)
-    out = append(p, out, node(p, N_SCOPE, ln, 0, 0, each, pl_end(p, loop, body), 0))
+    var spawns: u64 = pl_for(p, kn, imm(p, 0), clone(p, threads), spn, ln)
+    out = append(p, out, node(p, N_SCOPE, ln, 0, 0, spawns, pl_end(p, loop, body), 0))
     var yes: u64 = cond(p, imm(p, 1), "==", imm(p, 1), ln)
     return node(p, N_IF, ln, NIL, 4, yes, out, NIL)
 }
@@ -34563,6 +34885,7 @@ fn sf_decl_kinds(p: ptr<P>, e: u64, t: u64, chain: u64) -> u64 {
 }
 
 global RD_OVBITS: u64 = 0                      // rd_list : la pile des modes overflow (comptime modes), ov_mode
+global FE_FN: u64 = 0xFFFFFFFFFFFFFFFF          // la fonction dépliée (rd_one, sl_function) : fe_shortest_ok
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
 global SV_WHY: u64 = 0                         // structvars : le cas refusé (le message)
