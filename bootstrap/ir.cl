@@ -1227,8 +1227,9 @@ fn values_count(p: ptr<P>, head: u64) -> u64 {
 // ce que sema refuse d'une globale (une scalaire modifiable : u64 ou i64 ; autant de valeurs que
 // d'éléments), et ce qui n'est pas encore porté (align, tls, shared, une table remplie |i|)
 fn check_global(p: ptr<P>, g: u64) {
-    if ((get(p, g, 6) >> 8) != 0) {
-        unsupported("une globale alignée")     // tls, shared, frozen : seulement écrits
+    var ga: u64 = get(p, g, 6) >> 8            // align N : écrit dans le dump (codegen place la donnée)
+    if (ga != 0 && ((get(p, g, 6) & G_TLS) != 0 || ga > 4096 || (ga & (ga - 1)) != 0)) {
+        unsupported("une globale tls alignée, ou un align qui n'est pas une puissance de 2 (une erreur pour le parseur)")
     }
     var v: u64 = get(p, g, 5)
     while (v != NIL) {
@@ -1309,6 +1310,10 @@ fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64, module: u64) {
     if (text != 0) {
         write_byte(w, ' ')
         quoted_ref(p, w, text - 1)
+    }
+    if ((get(p, g, 6) >> 8) != 0) {
+        write_str(w, " align=")
+        write_u64(w, get(p, g, 6) >> 8)
     }
     if (module != NONE) {                      // module="std.mem" : une globale importée
         write_str(w, " module=")
@@ -31266,6 +31271,55 @@ fn sf_inside(p: ptr<P>, f: u64, ln: u64) -> bool {
 
 // un appel qui pourrait être brut (unsafes._Raw) : slice(p, n), une fonction @unsafe, une
 // fonction dont un paramètre ptr porte un contrat (p: ptr<T> { p.len >= n }) ; les autres non
+// unsafes._Raw.derived : p vient d'une tranche (une origine connue), ou &a[k] écrit là
+fn sf_derived(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> bool {
+    if (is_kind(p, e, N_NAME)) {
+        return sf_root(p, l, f, get(p, e, 2))  // p dans origins, ou a.ptr d'une slice
+    }
+    if (!is_kind(p, e, N_REF) || !is_kind(p, get(p, e, 4), N_INDEX)) {
+        return 0
+    }
+    var ix: u64 = get(p, e, 4)
+    var base: u64 = get(p, ix, 2)
+    if (sf_ptr_of(p, base) == NONE && sf_root(p, l, f, base)) {
+        return 1                               // &p[k], p d'origine connue
+    }
+    if (get(p, ix, 3) != NONE || !sf_pure(p, get(p, ix, 4))) {
+        return 0
+    }
+    var a: u64 = sf_ptr_of(p, base)            // unsafes.origin : &a[k], &a.ptr[k], a une slice
+    if (a == NONE) {
+        a = base
+    }
+    return sf_slice_elem(p, f, a) != NONE
+}
+
+// g(p: ptr<T> { p.len >= n }) : brut si un argument d'un paramètre à contrat ne vient pas d'une tranche
+fn sf_call_args(p: ptr<P>, l: ptr<L>, f: u64, k: u64) -> bool {
+    var name: slice<u8> = text_of(p, get(p, k, 2))
+    if (word_is(name, "slice")) {
+        return 1
+    }
+    var gf: u64 = sf_fn_named(p, l, get(p, k, 2))
+    if (gf == NONE) {
+        return 0
+    }
+    var ga: u64 = get(p, gf, 6)
+    if (ga != NIL && ga != NONE && (get(p, ga, 5) & F_UNSAFE) != 0) {
+        return 1
+    }
+    var prm: u64 = get(p, gf, 4)
+    var arg: u64 = get(p, k, 4)
+    while (prm != NIL && arg != NIL && arg != NONE) {
+        if (get(p, prm, 6) != NIL && kt_starts(p, get(p, prm, 3), "ptr") && !sf_derived(p, l, f, arg)) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+        arg = get(p, arg, 7)
+    }
+    return 0
+}
+
 fn sf_call(p: ptr<P>, l: ptr<L>, k: u64) -> bool {
     var name: slice<u8> = text_of(p, get(p, k, 2))
     if (word_is(name, "slice")) {
@@ -31847,7 +31901,7 @@ fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
                 raw = 0                        // ptr<T>(0), ptr<u8>(q) d'une adresse : pas une adresse neuve
             }
         }
-        if (kd == N_FNCALL && sf_call(p, l, k)) {
+        if (kd == N_FNCALL && sf_call(p, l, k) && sf_call_args(p, l, f, k)) {
             raw = 1
             if (sf_plain_slice(p, l, f, k)) {
                 raw = 0                        // slice(&a[k], n), slice(s[0].v.data, n) : longueur connue, ou pas un ptr<T>
