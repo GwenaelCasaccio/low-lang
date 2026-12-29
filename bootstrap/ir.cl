@@ -2401,6 +2401,9 @@ fn bl_inside(p: ptr<P>, k: u64) -> bool {
         return 0
     }
     var s: slice<u8> = text_of(p, k)
+    if (s.len > 0 && s[0] == '(') {
+        return 0                               // (T, bool) : des résultats multiples, chacun dans son registre
+    }
     for (var j: u64 = 0; j + 4 <= s.len; j += 1) {
         if (s[j] == 'f' && s[j + 1] == 'n' && s[j + 2] == '(' && (j == 0 || (j == 4 && s[0] == 'p' && s[1] == 't' && s[2] == 'r' && s[3] == '<'))) {
             return 0                           // fn(u64) -> bool, ptr<fn(u64) -> bool> : des adresses de fonctions
@@ -2782,8 +2785,86 @@ fn bl_block(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, head: u64) {
     }
 }
 
+// (A, B) : des résultats multiples
+fn bl_tuple(p: ptr<P>, k: u64) -> bool {
+    if (k == NONE || k == NIL) {
+        return 0
+    }
+    var s: slice<u8> = text_of(p, k)
+    return s.len > 0 && s[0] == '('
+}
+
+// le résultat i de (A, B, ...) est un bool
+fn bl_part(p: ptr<P>, k: u64, i: u64) -> bool {
+    var s: slice<u8> = text_of(p, k)
+    var depth: u64 = 0
+    var at: u64 = 0
+    var a: u64 = 1
+    for (var j: u64 = 1; j < s.len; j += 1) {
+        var cj: u8 = s[j]
+        if (cj == '<' || cj == '(' || cj == '[') {
+            depth += 1
+        }
+        if ((cj == '>' || cj == ']' || cj == ')') && depth > 0) {
+            depth -= 1
+        } else if ((cj == ',' || cj == ')') && depth == 0) {
+            if (at == i) {
+                var b: u64 = j
+                while (a < b && s[a] == ' ') {
+                    a += 1
+                }
+                while (b > a && s[b - 1] == ' ') {
+                    b -= 1
+                }
+                return b == a + 4 && s[a] == 'b' && s[a + 1] == 'o' && s[a + 2] == 'o' && s[a + 3] == 'l'
+            }
+            at += 1
+            a = j + 1
+        }
+    }
+    return 0
+}
+
 fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
     var kd: u64 = get(p, st, 0)
+    if (kd == N_RETURN && bl_tuple(p, ret) && get(p, st, 4) != NIL && get(p, get(p, st, 4), 0) == N_VALUES) {
+        var it: u64 = get(p, get(p, st, 4), 4)   // return (s, o) : o un bool, s non
+        var ri: u64 = 0
+        while (it != NIL) {
+            if (bl_part(p, ret, ri)) {
+                if (!bl_value(p, l, names, it)) {
+                    unsupported("un bool rendu d'autre chose que 0, 1, un bool ou un appel")
+                }
+            } else {
+                bl_none(p, l, names, it)
+            }
+            ri += 1
+            it = get(p, it, 7)
+        }
+        return
+    }
+    if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_VALUES && get(p, get(p, st, 5), 0) == N_FNCALL) {
+        var mcall: u64 = get(p, st, 5)          // s, o = f(x), f -> (u64, bool) : o un bool
+        var mg: u64 = bl_fn(p, l, get(p, mcall, 2))
+        var mop: slice<u8> = text_of(p, get(p, st, 2))
+        if (mg != NIL && mop.len == 0 && bl_tuple(p, get(p, mg, 3))) {
+            bl_args(p, l, names, mcall)
+            var mt: u64 = get(p, get(p, st, 4), 4)
+            var mi: u64 = 0
+            while (mt != NIL) {
+                if (bl_part(p, get(p, mg, 3), mi)) {
+                    if (get(p, mt, 0) != N_NAME || !in_names(p, names, get(p, mt, 2))) {
+                        unsupported("un résultat bool rangé ailleurs que dans un bool")
+                    }
+                } else {
+                    bl_none(p, l, names, mt)
+                }
+                mi += 1
+                mt = get(p, mt, 7)
+            }
+            return
+        }
+    }
     if (kd == N_VARDECL) {
         if (bl_inside(p, get(p, st, 3))) {
             unsupported("un type qui contient un bool (ptr<bool>, [bool; n])")
@@ -2907,6 +2988,13 @@ fn bl_stmt(p: ptr<P>, l: ptr<L>, names: u64, ret: u64, st: u64) {
             bl_none(p, l, names, get(p, body, 5))
             return
         }
+    }
+    if (kd == N_RED && get(p, get(p, st, 6), 5) == NIL && !in_names(p, names, get(p, st, 2))) {
+        var rmore: u64 = get(p, st, 6)         // w = sum(i in 0..n) e : ni la cible ni e ne sont des bool
+        bl_none(p, l, names, get(p, st, 4))
+        bl_none(p, l, names, get(p, st, 5))
+        bl_none(p, l, names, get(p, rmore, 3))
+        return
     }
     if (kd == N_LABEL) {
         return
@@ -17629,26 +17717,49 @@ fn hs_select(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) 
     if (!is_kind(p, test, N_BINOP) || !is_cmp(p, test)) {
         unsupported("select sur autre chose qu'une comparaison")
     }
+    var other: u64 = NONE                      // x < 1.5, x: f32 : la constante dans une variable f32
     for (var k: u64 = 4; k < 6; k += 1) {
         var sk: u64 = get(p, test, k)
-        if (!is_kind(p, sk, N_IMM) && !is_kind(p, sk, N_FLOAT)) {
+        if (other == NONE && !is_kind(p, sk, N_IMM) && !is_kind(p, sk, N_FLOAT)) {
             var known: u64 = kind_of_field(p, h, sk)
             if (known != NONE && float_bits(p, known) != 0) {
-                unsupported("select sur une comparaison de flottants (pas encore)")
+                other = known
             }
         }
+    }
+    if (other != NONE) {
+        var fs: [u64; 2]
+        for (var k1: u64 = 0; k1 < 2; k1 += 1) {
+            var sk1: u64 = get(p, test, 4 + k1)
+            fs[k1] = sk1
+            if (is_kind(p, sk1, N_IMM) || is_kind(p, sk1, N_FLOAT)) {
+                var hn: u64 = flag_name(p, h, line)       // _Hoister.held : du type donné
+                kind_add(h, hn, other)
+                pre[0] = append(p, pre[0], temp_decl(p, line, hn, other, sk1))
+                fs[k1] = node(p, N_NAME, 0, hn, 0, 0, 0, 0)
+            }
+        }
+        test = node(p, N_BINOP, get(p, test, 1), get(p, test, 2), get(p, test, 3), fs[0], fs[1], get(p, test, 6))
     }
     if (is_kind(p, get(p, test, 4), N_IMM) && is_kind(p, get(p, test, 5), N_IMM)) {
         var held0: u64 = hoisted_name(p, h, get(p, test, 4), word_ref(p, "u64"), NONE, line, pre)
         test = node(p, N_BINOP, get(p, test, 1), get(p, test, 2), get(p, test, 3), held0, get(p, test, 5), get(p, test, 6))
     }
     test = bool_compared(p, h, test, word_ref(p, "bool"), line, pre)
+    var fcmp: u64 = 0
     for (var k: u64 = 4; k < 6; k += 1) {
         var sk2: u64 = get(p, test, k)
         var kk: u64 = kind_of_field(p, h, sk2)
         if (kk != NONE && float_bits(p, kk) != 0) {
-            unsupported("select sur une comparaison de flottants (pas encore)")
+            fcmp = 1
         }
+    }
+    if (fcmp == 1) {                           // les drapeaux d'un ucomis (NaN) : setcc dans un bool, puis b != 0
+        var boolw: u64 = word_ref(p, "bool")
+        var bn: u64 = flag_name(p, h, line)
+        kind_add(h, bn, boolw)
+        pre[0] = append(p, pre[0], temp_decl(p, line, bn, boolw, test))
+        test = node(p, N_BINOP, get(p, test, 1), word_ref(p, "!="), 0, node(p, N_NAME, 0, bn, 0, 0, 0, 0), imm_node(p, 0, 0), 0)
     }
     var sides: [u64; 2]
     for (var k: u64 = 0; k < 2; k += 1) {
@@ -27460,10 +27571,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
         }
     }
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 0 && c[0].vflt[v] != 0 && c[0].vglob[v] == NONE) {   // une globale : sur place
-            if (c[0].vaddr[v] == 1) {
-                unsupported("&x d'un flottant")
-            }
+        if (c[0].vparam[v] == 0 && c[0].vflt[v] != 0 && c[0].vglob[v] == NONE && c[0].vaddr[v] == 0) {   // une globale : sur place ; &x : en mémoire
             order[n] = v
             n += 1
         }
@@ -32992,6 +33100,9 @@ fn plain_attrs(p: ptr<P>, a: u64) -> bool {
     }
     if ((flags & F_SAFE_PTR) != 0) {
         flags = flags - F_SAFE_PTR
+    }
+    if ((flags & F_COMPTIME) != 0) {           // @comptime : aussi une fonction ordinaire
+        flags = flags - F_COMPTIME
     }
     if (flags != 0) {                          // @hot : hot_vars
         return 0
@@ -51095,7 +51206,19 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     }
     select_variants(p, l)
     for (var j: u64 = 0; j < p[0].schedules.len && l[0].ns == 0; j += 1) {
-        vec_push_or_exit(u64, &l[0].sch, &p[0].heap, vget(&p[0].schedules, j))
+        var msc: u64 = vget(&p[0].schedules, j)  // du fichier : sur une générique, comme ceux d'un import
+        var mbase: u64 = NONE
+        for (var q: u64 = 0; q < p[0].functions.len; q += 1) {
+            var mf: u64 = vget(&p[0].functions, q)
+            if (get(p, mf, 0) == N_FUNCTION && same_text(p, get(p, mf, 2), get(p, msc, 3))) {
+                mbase = mf
+            }
+        }
+        if (mbase != NONE && generic_fn(p, mbase) && get(p, msc, 5) == NIL) {
+            vec_push_or_exit(u64, &l[0].isch, &p[0].heap, msc)
+        } else {
+            vec_push_or_exit(u64, &l[0].sch, &p[0].heap, msc)
+        }
     }
     // les interfaces et les impls d'un import : leurs méthodes renommées Type__f (generics._impls,
     // gen_methods) ; celles du fichier : refusées
