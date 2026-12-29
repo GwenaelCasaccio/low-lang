@@ -9433,6 +9433,42 @@ fn sl_expr_list(s: ptr<SL>, p: ptr<P>, l: ptr<L>, head: u64) -> u64 {
     return out
 }
 
+// slices.fills_a_pair : moins d'arguments que de paramètres, et une slice parmi eux
+fn sl_fills_pair(s: ptr<SL>, p: ptr<P>, callee: u64, args: u64) -> bool {
+    if (count(p, args) >= count(p, get(p, callee, 4))) {
+        return 0
+    }
+    var a: u64 = args
+    while (a != NIL) {
+        if (sl_is_slice(s, p, a)) {
+            return 1
+        }
+        a = get(p, a, 7)
+    }
+    return 0
+}
+
+// a..b, "texte", slice(p, n), ou une variable slice
+fn sl_is_slice(s: ptr<SL>, p: ptr<P>, a: u64) -> bool {
+    var ak: u64 = get(p, a, 0)
+    if (ak == N_RANGE || ak == N_STR) {
+        return 1
+    }
+    if (ak == N_FNCALL && op_is(p, a, "slice")) {
+        return 1
+    }
+    return ak == N_NAME && sl_index(s, p, get(p, a, 2)) != NONE
+}
+
+// le paramètre q et le suivant : a: ptr<T>, n: u64
+fn sl_pair_at(p: ptr<P>, q: u64) -> bool {
+    if (q == NIL || get(p, q, 7) == NIL) {
+        return 0
+    }
+    var nk: slice<u8> = text_of(p, get(p, get(p, q, 7), 3))
+    return kt_starts(p, get(p, q, 3), "ptr<") && word_is(nk, "u64")
+}
+
 // expr : les expressions de e récrites (un appel qui prend des slices : chacune en ses deux parties)
 fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
     if (e == NIL || e == NONE) {
@@ -9494,6 +9530,34 @@ fn sl_expr(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64) -> u64 {
             }
             set(p, call, 4, out)
             return call
+        }
+        if (callee != NIL && get(p, e, 4) != NIL && inst_shown(p, l, callee) != NONE && sl_fills_pair(s, p, callee, get(p, e, 4))) {
+            var pout: u64 = NIL                // slices.pairs : chaque slice en ses deux parties, où les paramètres sont ptr<T>, u64
+            var pq: u64 = get(p, callee, 4)    // le paramètre en face (len(out))
+            var pa: u64 = get(p, e, 4)
+            while (pa != NIL) {
+                var pnx: u64 = get(p, pa, 7)
+                if (sl_pair_at(p, pq) && sl_is_slice(s, p, pa)) {
+                    var pln: u64 = NIL
+                    var ppv: u64 = sl_value(s, p, l, pa, &pln)
+                    pout = append(p, pout, sl_expr(s, p, l, sl_copy1(p, ppv)))
+                    pout = append(p, pout, sl_expr(s, p, l, sl_copy1(p, pln)))
+                    pq = get(p, get(p, pq, 7), 7)
+                } else {
+                    var px: u64 = sl_expr(s, p, l, pa)
+                    if (px == pa) {
+                        px = sl_copy1(p, pa)
+                    }
+                    pout = append(p, pout, px)
+                    if (pq != NIL) {
+                        pq = get(p, pq, 7)
+                    }
+                }
+                pa = pnx
+            }
+            var pcall: u64 = sl_copy1(p, e)
+            set(p, pcall, 4, pout)
+            return pcall
         }
         if (callee != NIL && get(p, e, 4) != NIL) {    // une instance générique, une slice pour une paire : pas encore
             var nps: u64 = 0
@@ -11081,6 +11145,29 @@ fn gen_decl_in(p: ptr<P>, e: u64, chain: u64, r: u64) -> u64 {
     return NONE
 }
 
+// le paramètre après celui de l'argument a : deux plus loin pour une slice qui remplit ptr<T>, u64
+fn gen_next_param(p: ptr<P>, cur: u64, pr: u64, a: u64, aligned: u64) -> u64 {
+    if (aligned == 1 && get(p, pr, 4) != 1 && sl_pair_at(p, pr) && gen_is_slice(p, cur, a)) {
+        return get(p, get(p, pr, 7), 7)
+    }
+    return get(p, pr, 7)
+}
+
+// generics.is_slice : a..b, "texte", slice(p, n), une variable slice<T> de cur
+fn gen_is_slice(p: ptr<P>, cur: u64, a: u64) -> bool {
+    var ak: u64 = get(p, a, 0)
+    if (ak == N_RANGE || ak == N_STR) {
+        return 1
+    }
+    if (ak == N_FNCALL && op_is(p, a, "slice")) {
+        return 1
+    }
+    if (ak != N_NAME || cur == NONE) {
+        return 0
+    }
+    return kt_starts(p, gen_scope_kind(p, cur, get(p, a, 2)), "slice<")
+}
+
 // le type de r dans la fonction (ou le test) cur : un paramètre, une variable ; NONE sinon (scope)
 fn gen_scope_kind(p: ptr<P>, cur: u64, r: u64) -> u64 {
     if (get(p, cur, 0) == N_FUNCTION) {
@@ -11397,6 +11484,10 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64, cur: u64, first: u64) -> u6
     var na: u64 = 0
     var fns: [u64; 4]                          // comptime f: fn(...) : le nom d'une fonction donné
     var nfn: u64 = 0
+    var aligned: u64 = 0                       // generics.aligned : moins d'arguments que de paramètres
+    if (count(p, a) < count(p, pr)) {
+        aligned = 1
+    }
     while (pr != NIL) {
         if (a == NIL) {
             return NONE                        // une slice pour ptr<T>, u64 (aligned), ou trop peu
@@ -11457,6 +11548,10 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64, cur: u64, first: u64) -> u6
                 args[na] = get(p, a, 2)
                 na += 1
             }
+        }
+        if (get(p, pr, 4) != 1 && aligned == 1 && sl_pair_at(p, pr) && gen_is_slice(p, cur, a)) {
+            pr = get(p, pr, 7)                 // une slice remplit a: ptr<T>, n: u64 (slices.pairs écrit n)
+            np += 1
         }
         np += 1
         pr = get(p, pr, 7)
@@ -11661,13 +11756,17 @@ fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
             var keep: u64 = NIL                // les arguments qui ne sont pas des types, récrits d'abord
             var pr: u64 = get(p, g, 4)
             var a: u64 = get(p, k, 4)
+            var aligned: u64 = 0               // generics.aligned : une slice pour ptr<T>, u64
+            if (count(p, a) < count(p, pr)) {
+                aligned = 1
+            }
             while (a != NIL) {
                 var nx: u64 = get(p, a, 7)
                 if (pr == NIL || get(p, pr, 4) != 1) {
                     gen_walk(p, l, cur, a, 0)
                 }
                 if (pr != NIL) {
-                    pr = get(p, pr, 7)
+                    pr = gen_next_param(p, cur, pr, a, aligned)
                 }
                 a = nx
             }
@@ -11683,7 +11782,7 @@ fn gen_walk(p: ptr<P>, l: ptr<L>, cur: u64, e: u64, chain: u64) {
                     if (get(p, pr, 4) != 1) {
                         keep = append(p, keep, a)
                     }
-                    pr = get(p, pr, 7)
+                    pr = gen_next_param(p, cur, pr, a, aligned)
                     a = nx2
                 }
                 var cp: u64 = l[0].gcaps      // les captures des closures : des arguments de plus
