@@ -754,7 +754,7 @@ fn add_local_array(c: ptr<C>, name: u64, kind: u64) {
         unsupported("un tableau local d'une autre forme que [T; N]")
     }
     var elem: u64 = word_ref(p, kt[1..semi])
-    var esz: u64 = int_bits(p, elem) >> 3
+    var esz: u64 = ga_size(p, elem)            // des entiers, des f32, des f64
     var est: u64 = struct_named(p, elem)
     if (esz == 0 && est != NONE) {             // var s: S devenu [S; 1] (structvars.by_value) : ses champs
         esz = struct_size(p, est)
@@ -22886,7 +22886,7 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
         return word_ref(p, fv[1..fv.len])
     }
     var ba: u64 = arr_index(c, get(p, e, 2))
-    if (ba != NONE && get(p, e, 3) == NONE && (int_bits(p, c[0].lelem[ba]) != 0 || c[0].whole == 1)) {
+    if (ba != NONE && get(p, e, 3) == NONE && (int_bits(p, c[0].lelem[ba]) != 0 || float_bits(p, c[0].lelem[ba]) != 0 || c[0].whole == 1)) {
         off[0] = 0                             // un tableau local : son élément (@copy : la struct entière)
         stride[0] = c[0].lesz[ba]
         return c[0].lelem[ba]
@@ -26221,6 +26221,9 @@ fn f_type(c: ptr<C>, e: u64) -> u64 {
             return 64
         }
         return 0
+    }
+    if (kd == N_INDEX && get(p, e, 3) == NONE && arr_index(c, get(p, e, 2)) != NONE && !f_mentions(c, get(p, e, 4))) {
+        return float_bits(p, c[0].lelem[arr_index(c, get(p, e, 2))])   // a[i] d'un tableau local de flottants
     }
     if (kd == N_INDEX) {
         if (arr_index(c, get(p, e, 2)) != NONE || is_view(p, e) || is_gview(p, e)) {
