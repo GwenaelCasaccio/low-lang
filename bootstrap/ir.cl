@@ -11187,11 +11187,14 @@ fn gen_call(p: ptr<P>, l: ptr<L>, g: u64, call: u64, cur: u64, first: u64) -> u6
                 if (na == 8 || !type_arg(p, l, get(p, a, 2))) {
                     return NONE
                 }
-                if (!word_is(pk, "type") && (has_angle(p, get(p, pr, 3)) || gen_iface(p, l, get(p, pr, 3)) == NONE)) {
-                    return NONE                // un nombre, une interface à paramètres (Iterator<T>)
+                if (!word_is(pk, "type") && gen_iface(p, l, get(p, pr, 3)) == NONE) {
+                    return NONE                // un nombre
                 }
-                if (!word_is(pk, "type") && !gen_implements(p, l, get(p, pr, 3), get(p, a, 2))) {
-                    return NONE                // l'erreur de generics : T n'implémente pas l'interface
+                if (!word_is(pk, "type")) {    // Iterator<T> : T celui donné plus tôt (_typed), Iterator<Token>
+                    var bound: u64 = gen_kind(p, &tnames[0], &args[0], na, get(p, pr, 3))
+                    if (!gen_implements(p, l, bound, get(p, a, 2))) {
+                        return NONE            // l'erreur de generics : T n'implémente pas l'interface
+                    }
                 }
                 tnames[na] = get(p, pr, 2)
                 args[na] = get(p, a, 2)
