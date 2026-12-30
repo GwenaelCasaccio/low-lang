@@ -17745,7 +17745,12 @@ fn kind_of(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
         if (get(p, e, 3) != NONE) {
             return NONE
         }
-        return ptr_elem(p, kind_of_name(p, h, get(p, e, 2)))
+        var bk: u64 = kind_of_name(p, h, get(p, e, 2))
+        var pe: u64 = ptr_elem(p, bk)
+        if (pe == NONE) {
+            pe = arr_elem(p, bk)               // un tableau local [T; n] : T (Kinds.of, #848)
+        }
+        return pe
     }
     if (kd == N_BINOP && op_is(p, e, "select")) {
         return kind_of(p, h, get(p, e, 5))     // Kinds.of : le test, une comparaison, n'a pas de type
