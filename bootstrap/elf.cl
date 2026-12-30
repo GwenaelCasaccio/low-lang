@@ -898,6 +898,9 @@ fn ascii(at: u64, end: u64, zero: u64) {
 fn section(at: u64, end: u64) {
     var p: u64 = skip(at, end)
     var e: u64 = word_end(p, end)
+    while (e < end && SRC[e] == '-') {         // .note.GNU-stack
+        e = word_end(e + 1, end)
+    }
     var s: u64 = sec_find(p, e - p)
     if (s == 0) {
         var flags: u64 = 0
