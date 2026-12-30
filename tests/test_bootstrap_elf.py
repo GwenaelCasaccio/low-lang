@@ -29,7 +29,7 @@ FORMS = [("x86_64", p) for p in sorted((ELF / "x86").glob("*.s"))] + [
 # compiled programs: their `cpu-lang asm` text, assembled both ways
 EXAMPLES = {
     "x86_64": ("atomics", "tail", "threads", "vm", "flow", "generators", "rc", "gemm", "reduce", "stdlib", "expr"),
-    "aarch64": ("atomics", "threads", "vm", "rc"),
+    "aarch64": ("atomics", "threads", "vm", "rc", "reduce", "stdlib"),
 }
 PROGRAMS = [
     (target, path)
@@ -127,7 +127,8 @@ def test_hand_written_forms_are_gas_s(elfas: Path, target: str, source: Path, tm
     after an instruction and after data; data.s sections, symbols, relocations; floats.s the nearest
     double or float; vforms.s each row of the vector table (VEX on 2 or 3 bytes, a move between
     registers written as a store when that keeps 2 bytes, as gas does). aarch64: forms.s each row of
-    the table (mov #imm as movz, movn or orr; add #-n as sub...); data.s the relocations; maps.s the
+    the table (mov #imm as movz, movn or orr; add #-n as sub...); vforms.s each row of the NEON and
+    floating-point table (arrangements, elements, lists, fmov #imm); data.s the relocations; maps.s the
     mapping symbols."""
     _needs(target)
     _same(*_both(elfas, target, source, tmp_path))

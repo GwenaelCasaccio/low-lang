@@ -8793,15 +8793,18 @@ suivent gas : une instruction, `.zero` et `.p2align` changent l'état de la sect
 `.asciz`... seulement dans une section de code ou après un premier état ; un alignement de code dont
 le bourrage n'est pas un multiple de 4 commence par des zéros (`$d`) puis des `nop` (`$x`) ; de deux
 symboles à la même adresse, le dernier reste ; celui de la fin d'une section disparaît. Chaque
-section a son symbole de section.
+section a son symbole de section. Les vecteurs et flottants ont leur table (`a64_vector`) : un
+mnémonique partagé (`add`, `orr`, `mov`, `mvn`...) la prend quand ses opérandes sont des registres
+`v`, `b`, `h`, `s`, `d` ou `q` ; `mov` devient `orr` (v.16b), `ins`, `umov` ou `dup` selon ses
+opérandes ; `fmov #1.0` écrit l'immédiat sur 8 bits ; les listes `{v0.16b, v1.16b}` de `tbl`.
 
 Ce qui n'est pas encore écrit est refusé (`elfas : ligne N : ...`, code 3), jamais assemblé autrement.
 Écrits : les instructions entières, BMI2, les vecteurs (AVX, AVX2, FMA : une table de
 `std.asm.x64`, nom, préfixe, carte, opcode, W et forme des opérandes ; VEX sur 2 octets dès que
 possible, et comme gas un move entre registres dont la source est haute et la destination basse
 prend la forme « ranger » pour les garder), les sections, données et symboles, TLS ; sur aarch64,
-les instructions entières, LSE, les accès acquire / release, les barrières et registres système.
-Pas encore : SSE sans VEX (le compilateur ne l'émet pas), NEON et les flottants d'aarch64, et les
+les instructions entières, LSE, les accès acquire / release, les barrières et registres système,
+NEON et les flottants. Pas encore : SSE sans VEX (le compilateur ne l'émet pas), et les
 informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`, #860) qu'écrit `cpu-lang build` par
 défaut.
 

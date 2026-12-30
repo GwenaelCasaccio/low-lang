@@ -912,7 +912,67 @@ fn a_operand(j: u64, at: u64, end: u64) {
         return
     }
     if (c == '#') {
-        a64_imm_op(a, j, a_imm(skip(at + 1, end), end))
+        var p0: u64 = skip(at + 1, end)
+        var fl: u64 = 0
+        var hex: u64 = 0
+        for (var q0: u64 = p0; q0 < end; q0 += 1) {
+            if (SRC[q0] == 'x' || SRC[q0] == 'X') {
+                hex = 1
+            } else if (SRC[q0] == '.' || SRC[q0] == 'e' || SRC[q0] == 'E') {
+                fl = 1
+            }
+        }
+        if (fl == 1 && hex == 0) {
+            var (bits: u64, used: u64) = float_parse_bits(slice(&SRC[p0], end - p0))
+            if (used != end - p0) {
+                fail("immédiat flottant")
+            }
+            a64_put(a, j, AK_FIMM)
+            a[0].imm[j] = bits
+            return
+        }
+        a64_imm_op(a, j, a_imm(p0, end))
+        return
+    }
+    if (c == '{') {
+        if (SRC[end - 1] != '}') {
+            fail("liste de registres")
+        }
+        var first: u64 = NONE
+        var count: u64 = 0
+        var pl: u64 = skip(at + 1, end - 1)
+        while (pl < end - 1) {
+            var ce: u64 = pl
+            while (ce < end - 1 && SRC[ce] != ',' && SRC[ce] != '-') {
+                ce += 1
+            }
+            var re: u64 = ce
+            while (re > pl && is_space(SRC[re - 1]) == 1) {
+                re -= 1
+            }
+            var lr: u64 = a64_reg(slice(&SRC[pl], re - pl))
+            if (lr == A_NONE || a64_cls(lr) != AC_V) {
+                fail("liste de registres")
+            }
+            if (first == NONE) {
+                first = lr
+                count = 1
+            } else if (SRC[pl - 1] == '-' || (pl >= 2 && SRC[skip(pl - 1, pl) - 1] == '-')) {
+                count = a64_num(lr) - a64_num(first) + 1
+            } else {
+                count += 1
+            }
+            pl = ce
+            if (pl < end - 1) {
+                pl = skip(pl + 1, end - 1)
+            }
+        }
+        if (first == NONE) {
+            fail("liste de registres")
+        }
+        a64_put(a, j, AK_LIST)
+        a[0].r[j] = first
+        a[0].imm[j] = count
         return
     }
     if ((c >= '0' && c <= '9') || c == '-') {
@@ -950,7 +1010,7 @@ fn a_operand(j: u64, at: u64, end: u64) {
         return
     }
     var f: u64 = a[0].form
-    if (f == 'C' || f == 'Z' || f == 'I') {
+    if (f == 'C' || f == 'Z' || f == 'I' || f == '7') {
         var cd: u64 = a64_cond(slice(&SRC[at], end - at))
         if (cd != A_NONE) {
             a64_put(a, j, AK_COND)
@@ -1010,6 +1070,19 @@ fn a_insn(at: u64, end: u64) {
         q = c
         if (q < end) {
             q = skip(q + 1, end)
+        }
+    }
+    // des registres v, b, h, s, d, q : la table des vecteurs (add v0.4s, mov v0.16b, mov x0, v1.d[1])
+    var fi: u64 = a[0].form
+    if (fi != 'L' && fi != 'P' && fi != 'V' && fi != '8') {
+        var vec: u64 = 0
+        for (var o: u64 = 0; o < j; o += 1) {
+            if ((a[0].k[o] == AK_REG && a64_cls(a[0].r[o]) >= AC_B) || a[0].k[o] == AK_LIST) {
+                vec = 1
+            }
+        }
+        if (vec == 1 && a64_vector(a, slice(&SRC[at], e - at)) != 0 && fi == 'M') {
+            fail("mov")
         }
     }
     // [x], #o : l'adressage post-indexé
