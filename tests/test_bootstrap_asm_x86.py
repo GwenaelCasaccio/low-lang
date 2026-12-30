@@ -76,7 +76,8 @@ def test_files_importing_the_std_give_python_s_assembler(ir_cl: Path, source: Pa
 @pytest.mark.parametrize("types", [False, True], ids=["u64", "types"])
 def test_the_fuzz_programs_give_python_s_assembler(tmp_path: Path, ir_cl: Path, types: bool) -> None:
     """The programs of cpu-lang fuzz (u64, then every width and sign: fuzztypes): the assembler is
-    Python's, or refused (exit 3); most of them are written."""
+    Python's, or refused (exit 3: a narrow parameter on the stack, in fuzztypes); the u64 ones are
+    all written."""
     written = 0
     for seed in range(20):
         path = tmp_path / f"fuzz{seed}.cl"
@@ -92,4 +93,4 @@ def test_the_fuzz_programs_give_python_s_assembler(tmp_path: Path, ir_cl: Path, 
         assert got.returncode == 0, (seed, got.stderr)
         assert got.stderr.decode() + got.stdout.decode() == want.output, seed
         written += 1
-    assert written >= 15
+    assert written >= (5 if types else 20)
