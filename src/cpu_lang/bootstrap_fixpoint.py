@@ -108,13 +108,15 @@ def asm_by(compiler: Path, target: Target, source: Path, asm: Path, *, timeout: 
 def link(target: Target, asm: Path, exe: Path) -> None:
     """As `cpu-lang build` links a program without the libc (cc -nostdlib -static), but assembled
     first into an object of a fixed name: ld writes the name of each object into the symbol table
-    (a FILE symbol), and cc's own is a random temporary (ccXXXXXX.o, #155)."""
+    (a FILE symbol), and cc's own is a random temporary (ccXXXXXX.o, #155). as runs from the root of
+    the checkout, as the stages do: given .loc but no DWARF of its own (aarch64), gas writes the
+    .debug_info itself, with its working directory as DW_AT_comp_dir."""
     tool = shutil.which(target.compiler)
     if tool is None:
         raise FixpointError(f"{target.compiler} introuvable")
     work = exe.parent / f"{exe.name}.o.d"
     work.mkdir(parents=True, exist_ok=True)
-    _run([*target.assemble, "-o", "ir.o", str(asm.resolve())], timeout=300, cwd=work)
+    _run([*target.assemble, "-o", str((work / "ir.o").resolve()), str(asm.resolve())], timeout=300)
     _run([tool, "-nostdlib", "-static", "-o", str(exe.resolve()), "ir.o"], timeout=300, cwd=work)
 
 
