@@ -64953,7 +64953,8 @@ fn dw_absolute(p: ptr<P>, path: u64) -> u64 {
 // le répertoire courant (getcwd)
 fn dw_cwd(p: ptr<P>) -> u64 {
     var buf: [u8; 4096]
-    var n: i64 = sys_getcwd(buf, 4096)
+    var cwdp: ptr<u8> = &buf[0]
+    var n: i64 = sys_getcwd(cwdp, 4096)
     if (n <= 0) {
         unsupported("asm --debug : getcwd a échoué")
     }
@@ -64962,7 +64963,7 @@ fn dw_cwd(p: ptr<P>) -> u64 {
         len += 1
     }
     var cm: u64 = mark(p)
-    put_str(p, buf[0..len])
+    put_str(p, slice(cwdp, len))
     return since(p, cm)
 }
 
