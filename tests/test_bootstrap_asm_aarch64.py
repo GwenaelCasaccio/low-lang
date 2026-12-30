@@ -85,3 +85,29 @@ def test_a_spawn_stack_without_room_for_the_tls_block_is_refused(ir_cl: list[str
     )
     assert got.returncode == 3, got.stdout[-200:]
     assert got.stderr.decode().startswith("ir : spawn : stack trop petit")
+
+
+# one file per shape (the whole corpus is too slow for the CI: Python compiles each file again)
+DEBUG_FILES = [
+    *(DATA / "asm" / "aarch64").glob("*.cl"),
+    *(DATA / "ir" / f"{name}.cl" for name in ("goto", "bools", "spills", "calls", "unions")),
+    *(DATA / "ir" / "aarch64" / f"{name}.cl" for name in ("float_calls", "neon_raw", "vectors", "mixed")),
+    *(DATA / "ir" / "std" / f"{name}.cl" for name in ("generators_order", "math_all", "spawn")),
+]
+
+
+@needs_cc
+@pytest.mark.parametrize("source", sorted(DEBUG_FILES), ids=lambda s: s.stem)
+def test_the_debug_aarch64_assembly_is_python_s(ir_cl: list[str], source: Path) -> None:
+    """--asm --debug on aarch64, what cpu-lang build assembles there (aarch64.generate with debug =
+    the resolved path): the .file table after the .arch_extension lines (the source, then the
+    realpath of each imported module, unescaped), a .loc each time the line changes, a loop's body
+    starting afresh. One file per shape here; the whole corpus was compared when it was written."""
+    from cpu_lang import cli, codegen
+
+    args = [str(source), "--target", "aarch64", "--lib", str(LIB), "--asm", "--debug"]
+    got = subprocess.run([*ir_cl, *args], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 0, (source.name, got.stderr[:300])
+    program, _ = cli._load(source, None, "aarch64", False)
+    want = codegen.generate(program, source.name, debug=str(source.resolve()))
+    assert got.stdout.decode() == want, source.name
