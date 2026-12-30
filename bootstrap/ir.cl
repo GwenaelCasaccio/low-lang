@@ -35731,6 +35731,12 @@ global PG_NF: u64 = 0
 global PG_W: [u64; 16384]
 global PG_NW: u64 = 0
 global PG_BLOCK: u64 = 0
+global SHA_K: [u64; 64] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+const SHA_M = 0xFFFFFFFF
+global CN_BAD: u64 = 0                         // une forme que cn ne sait pas écrire : l'empreinte refusée
+global CN_DUMP: u64 = 0                        // --canon : l'écrit de chaque fonction sur stderr (mise au point)
+global PG_HASH: [u8; 16]                       // l'empreinte lue dans le profil
+global PG_HASHN: u64 = 0                       // 16 si lue, 0 sinon
 global TW_ON: u64 = 0                          // comptime._block : break / continue gardés tels quels dans chaque copie
 global TW_NODE: [u64; 2048]                    // les break / continue numérotés de la fonction et leur jumeau (champ 6)
 global TW_ROOT: [u64; 2048]
@@ -43473,6 +43479,9 @@ fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
     }
     var f: u64 = m[0].fnode[j]
     promote_copies(p, f)                       // fields.promote : après inline.py, avant views.fold
+    if (CN_DUMP == 1) {
+        cn_dump(p, f)
+    }
     if (PROF_N > 0) {
         pgo_apply(p, f, m[0].a64)              // pgo.apply : la fin de sema.front
     }
@@ -51774,6 +51783,19 @@ fn pg_counts(p: ptr<P>, name: u64, a64: u64) -> u64 {
             continue
         }
         var fend: u64 = pg_close(src, len, at, 2)
+        PG_HASHN = 0                           // "hash": "16 chiffres"
+        var hs: u64 = pg_find(src, len, at, fend, 3, "hash")
+        if (hs != NONE) {
+            while (hs < fend && src[hs] != '"') {
+                hs += 1
+            }
+            if (hs + 17 < fend && src[hs + 17] == '"') {
+                for (var hj: u64 = 0; hj < 16; hj += 1) {
+                    PG_HASH[hj] = src[hs + 1 + hj]
+                }
+                PG_HASHN = 16
+            }
+        }
         var cs: u64 = pg_find(src, len, at, fend, 3, "counts")
         if (cs == NONE) {
             return 0
@@ -51987,7 +52009,7 @@ fn pgo_apply(p: ptr<P>, f: u64, a64: u64) {
     if (n == 0) {
         return
     }
-    if (n != 1 + pg_blocks(p, get(p, f, 5))) {
+    if (!cn_matches(p, f) || n != 1 + pg_blocks(p, get(p, f, 5))) {
         unsupported("pgo.apply : la fonction a changé depuis son profil (une erreur pour Python)")
     }
     var calls: u64 = sf_from_u64(PG_IN[0])
@@ -52178,6 +52200,592 @@ fn f64_repr(p: ptr<P>, bits: u64) -> u64 {
     }
     return since(p, mk)
 }
+
+// --- pgo.digest : sha256 de _canon((params, ret, body)), ses 16 premiers chiffres hexadécimaux ----
+
+
+
+fn sha_rotr(x: u64, n: u64) -> u64 {
+    return ((x >> n) | (x << (32 - n))) & SHA_M
+}
+
+// un bloc de 64 octets dans l'état h[0..8]
+fn sha_block(h: ptr<u64>, blk: ptr<u8>) {
+    var w: [u64; 64]
+    for (var t: u64 = 0; t < 16; t += 1) {
+        var b0: u64 = u64(blk[4 * t])
+        var b1: u64 = u64(blk[4 * t + 1])
+        var b2: u64 = u64(blk[4 * t + 2])
+        var b3: u64 = u64(blk[4 * t + 3])
+        w[t] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+    for (var t2: u64 = 16; t2 < 64; t2 += 1) {
+        var x15: u64 = w[t2 - 15]
+        var x2: u64 = w[t2 - 2]
+        var s0: u64 = sha_rotr(x15, 7) ^ sha_rotr(x15, 18) ^ (x15 >> 3)
+        var s1: u64 = sha_rotr(x2, 17) ^ sha_rotr(x2, 19) ^ (x2 >> 10)
+        w[t2] = (w[t2 - 16] + s0 + w[t2 - 7] + s1) & SHA_M
+    }
+    var a: u64 = h[0]
+    var b: u64 = h[1]
+    var c: u64 = h[2]
+    var d: u64 = h[3]
+    var e: u64 = h[4]
+    var f: u64 = h[5]
+    var g: u64 = h[6]
+    var hh: u64 = h[7]
+    for (var t3: u64 = 0; t3 < 64; t3 += 1) {
+        var big1: u64 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25)
+        var choice: u64 = (e & f) ^ ((e ^ SHA_M) & g)
+        var t1: u64 = (hh + big1 + choice + SHA_K[t3] + w[t3]) & SHA_M
+        var big0: u64 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22)
+        var major: u64 = (a & b) ^ (a & c) ^ (b & c)
+        var t2b: u64 = (big0 + major) & SHA_M
+        hh = g
+        g = f
+        f = e
+        e = (d + t1) & SHA_M
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2b) & SHA_M
+    }
+    h[0] = (h[0] + a) & SHA_M
+    h[1] = (h[1] + b) & SHA_M
+    h[2] = (h[2] + c) & SHA_M
+    h[3] = (h[3] + d) & SHA_M
+    h[4] = (h[4] + e) & SHA_M
+    h[5] = (h[5] + f) & SHA_M
+    h[6] = (h[6] + g) & SHA_M
+    h[7] = (h[7] + hh) & SHA_M
+}
+
+// hashlib.sha256(data).hexdigest()[:16] dans out[0..16]
+fn sha256_hex16(data: ptr<u8>, n: u64, out: ptr<u8>) {
+    var h: [u64; 8]
+    h[0] = 0x6a09e667
+    h[1] = 0xbb67ae85
+    h[2] = 0x3c6ef372
+    h[3] = 0xa54ff53a
+    h[4] = 0x510e527f
+    h[5] = 0x9b05688c
+    h[6] = 0x1f83d9ab
+    h[7] = 0x5be0cd19
+    var off: u64 = 0
+    while (off + 64 <= n) {
+        sha_block(&h[0], &data[off])
+        off += 64
+    }
+    var tail: [u8; 128]
+    for (var z: u64 = 0; z < 128; z += 1) {
+        tail[z] = 0
+    }
+    var r: u64 = n - off
+    for (var j: u64 = 0; j < r; j += 1) {
+        tail[j] = data[off + j]
+    }
+    tail[r] = 128
+    var total: u64 = 64
+    if (r >= 56) {
+        total = 128
+    }
+    var bits: u64 = n * 8
+    for (var q: u64 = 0; q < 8; q += 1) {
+        tail[total - 1 - q] = u8((bits >> (8 * q)) & 255)
+    }
+    sha_block(&h[0], &tail[0])
+    if (total == 128) {
+        sha_block(&h[0], &tail[64])
+    }
+    var hex: slice<u8> = "0123456789abcdef"
+    for (var k: u64 = 0; k < 2; k += 1) {
+        for (var nb: u64 = 0; nb < 8; nb += 1) {
+            var nib: u64 = (h[k] >> (28 - 4 * nb)) & 15
+            out[8 * k + nb] = hex[nib]
+        }
+    }
+}
+
+// --- pgo._canon : l'arbre tel que l'écrit Python (dataclasses, champs à leur défaut omis) -----------
+
+
+// repr d'un str : '...', ou "..." s'il a une ' et pas de "
+fn cn_qs(p: ptr<P>, s: slice<u8>) {
+    var sq: u64 = 0
+    var dq: u64 = 0
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        if (s[j] == 39) {
+            sq = 1
+        }
+        if (s[j] == 34) {
+            dq = 1
+        }
+    }
+    var qc: u8 = 39
+    if (sq == 1 && dq == 0) {
+        qc = 34
+    }
+    var hex: slice<u8> = "0123456789abcdef"
+    put_byte(p, qc)
+    for (var k: u64 = 0; k < s.len; k += 1) {
+        var ch8: u8 = s[k]
+        if (ch8 == 92 || ch8 == qc) {
+            put_byte(p, 92)
+            put_byte(p, ch8)
+        } else if (ch8 == 10) {
+            put_byte(p, 92)
+            put_byte(p, 'n')
+        } else if (ch8 == 13) {
+            put_byte(p, 92)
+            put_byte(p, 'r')
+        } else if (ch8 == 9) {
+            put_byte(p, 92)
+            put_byte(p, 't')
+        } else if (ch8 < 32 || ch8 == 127) {
+            put_byte(p, 92)
+            put_byte(p, 'x')
+            put_byte(p, hex[u64(ch8) >> 4])
+            put_byte(p, hex[u64(ch8) & 15])
+        } else {
+            put_byte(p, ch8)
+        }
+    }
+    put_byte(p, qc)
+}
+
+// un mot : repr de son texte ; 0, NONE, NIL : ''
+fn cn_q(p: ptr<P>, w: u64) {
+    if (w == 0 || w == NONE || w == NIL) {
+        put_str(p, "''")
+        return
+    }
+    var t: slice<u8> = text_of(p, w)
+    cn_qs(p, t)
+}
+
+// une suite (les nœuds liés par le champ 7) : (a,b,c), () vide
+fn cn_seq(p: ptr<P>, head: u64) {
+    put_byte(p, '(')
+    var k: u64 = head
+    var first: u64 = 1
+    while (k != NIL && k != NONE && k != 0) {
+        if (first == 0) {
+            put_byte(p, ',')
+        }
+        first = 0
+        cn(p, k)
+        k = get(p, k, 7)
+    }
+    put_byte(p, ')')
+}
+
+fn cn_line(p: ptr<P>, k: u64) {
+    put_str(p, ",line=")
+    put_number(p, get(p, k, 1))
+}
+
+// Expect(metric, op, value, line, word, uarch, arg, at, per)
+fn cn_expect(p: ptr<P>, x: u64) {
+    if (get(p, x, 0) != N_EXPECT) {
+        CN_BAD = 1
+        return
+    }
+    put_str(p, "Expect(metric=")
+    cn_q(p, get(p, x, 2))
+    put_str(p, ",op=")
+    if (get(p, x, 3) == NONE) {
+        put_str(p, "None")
+    } else {
+        cn_q(p, get(p, x, 3))
+    }
+    put_str(p, ",value=")
+    put_ref(p, get(p, x, 4))
+    cn_line(p, x)
+    if (get(p, x, 5) != NONE && get(p, x, 5) != 0) {
+        put_str(p, ",word=")
+        cn_q(p, get(p, x, 5))
+    }
+    var x2: u64 = get(p, x, 6)
+    if (x2 != NIL && x2 != 0) {
+        if (get(p, x2, 2) != NONE && get(p, x2, 2) != 0) {
+            put_str(p, ",uarch=")
+            cn_q(p, get(p, x2, 2))
+        }
+        if (get(p, x2, 3) != NONE && get(p, x2, 3) != 0) {
+            put_str(p, ",arg=")
+            cn_q(p, get(p, x2, 3))
+        }
+        if (get(p, x2, 4) != NONE && get(p, x2, 4) != 0) {
+            put_str(p, ",per=")
+            cn_q(p, get(p, x2, 4))
+        }
+    }
+    put_byte(p, ')')
+}
+
+fn cn_expects(p: ptr<P>, st: u64) {
+    put_byte(p, '(')
+    var k: u64 = loop_expects(p, st)
+    var first: u64 = 1
+    while (k != NIL && k != 0) {
+        if (first == 0) {
+            put_byte(p, ',')
+        }
+        first = 0
+        cn_expect(p, k)
+        k = get(p, k, 7)
+    }
+    put_byte(p, ')')
+}
+
+// BranchProfile(taken, pattern, expects, bounds, measured)
+fn cn_profile(p: ptr<P>, pr: u64) {
+    if (pr == 0 || pr == NIL || pr == NONE) {
+        put_str(p, "None")
+        return
+    }
+    if (get(p, pr, 0) != N_PROFILE || (get(p, pr, 4) != 0 && get(p, pr, 4) != NONE)) {
+        CN_BAD = 1
+        return
+    }
+    put_str(p, "BranchProfile(")
+    var comma: u64 = 0
+    if (get(p, pr, 2) != NONE && get(p, pr, 2) != 0) {
+        put_str(p, "taken=")
+        put_ref(p, get(p, pr, 2))
+        comma = 1
+    }
+    if (get(p, pr, 3) != NONE && get(p, pr, 3) != 0) {
+        if (comma == 1) {
+            put_byte(p, ',')
+        }
+        put_str(p, "pattern=")
+        cn_q(p, get(p, pr, 3))
+        comma = 1
+    }
+    if (get(p, pr, 5) == 1) {
+        if (comma == 1) {
+            put_byte(p, ',')
+        }
+        put_str(p, "measured=True")
+    }
+    put_byte(p, ')')
+}
+
+fn cn(p: ptr<P>, k: u64) {
+    if (k == NIL || k == NONE || k == 0) {
+        put_str(p, "None")
+        return
+    }
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_NAME) {
+        put_str(p, "Name(ident=")
+        cn_q(p, get(p, k, 2))
+        put_byte(p, ')')
+    } else if (kd == N_IMM) {
+        put_str(p, "Imm(value=")
+        put_signed(p, get(p, k, 2), get(p, k, 3))
+        put_byte(p, ')')
+    } else if (kd == N_BINOP) {
+        put_str(p, "BinOp(op=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",lhs=")
+        cn(p, get(p, k, 4))
+        put_str(p, ",rhs=")
+        cn(p, get(p, k, 5))
+        put_byte(p, ')')
+    } else if (kd == N_BOOLOP) {
+        put_str(p, "BoolOp(op=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",lhs=")
+        cn(p, get(p, k, 4))
+        put_str(p, ",rhs=")
+        cn(p, get(p, k, 5))
+        put_byte(p, ')')
+    } else if (kd == N_NOT) {
+        put_str(p, "Not(cond=")
+        cn(p, get(p, k, 4))
+        put_byte(p, ')')
+    } else if (kd == N_COND) {
+        put_str(p, "Cond(lhs=")
+        cn(p, get(p, k, 4))
+        put_str(p, ",op=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",rhs=")
+        cn(p, get(p, k, 5))
+        cn_line(p, k)
+        if (get(p, k, 6) != 0 && get(p, k, 6) != NONE) {
+            put_str(p, ",signed=True")
+        }
+        put_byte(p, ')')
+    } else if (kd == N_FNCALL) {
+        put_str(p, "FnCall(fn=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",args=")
+        cn_seq(p, get(p, k, 4))
+        if (get(p, k, 3) != 0 && get(p, k, 3) != NONE) {
+            put_str(p, ",mode=")
+            cn_q(p, get(p, k, 3))
+        }
+        put_byte(p, ')')
+    } else if (kd == N_BUILTIN) {
+        put_str(p, "Call(fn=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",arg=")
+        cn(p, get(p, k, 4))
+        put_byte(p, ')')
+    } else if (kd == N_CONVERT) {
+        put_str(p, "Convert(kind=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",arg=")
+        cn(p, get(p, k, 4))
+        put_byte(p, ')')
+    } else if (kd == N_REF) {
+        put_str(p, "Ref(target=")
+        cn(p, get(p, k, 4))
+        put_byte(p, ')')
+    } else if (kd == N_ADDROF) {
+        put_str(p, "AddrOf(symbol=")
+        cn_q(p, get(p, k, 2))
+        put_byte(p, ')')
+    } else if (kd == N_INDEX) {
+        put_str(p, "Index(base=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",index=")
+        cn(p, get(p, k, 4))
+        if (get(p, k, 3) != NONE && get(p, k, 3) != 0) {
+            put_str(p, ",field=")
+            cn_q(p, get(p, k, 3))
+        }
+        put_byte(p, ')')
+    } else if (kd == N_VALUES) {
+        put_str(p, "Values(items=")
+        cn_seq(p, get(p, k, 4))
+        put_byte(p, ')')
+    } else if (kd == N_MEM) {
+        put_str(p, "Mem(terms=")
+        cn_seq(p, get(p, k, 4))
+        if (get(p, k, 2) != NONE && get(p, k, 2) != 0) {
+            put_str(p, ",size=")
+            cn_q(p, get(p, k, 2))
+        }
+        put_byte(p, ')')
+    } else if (kd == N_MTERM) {
+        put_str(p, "MemTerm(name=")
+        if (get(p, k, 2) == NONE || get(p, k, 2) == 0) {
+            put_str(p, "None")
+        } else {
+            cn_q(p, get(p, k, 2))
+        }
+        if (get(p, k, 3) > 1) {
+            put_str(p, ",scale=")
+            put_number(p, get(p, k, 3))
+        }
+        if (get(p, k, 4) != 0) {
+            put_str(p, ",disp=")
+            put_signed(p, get(p, k, 4), get(p, k, 5))
+        }
+        put_byte(p, ')')
+    } else if (kd == N_VARDECL) {
+        if (extra_of(p, k) != NIL) {
+            CN_BAD = 1                         // pin : un registre nommé
+        }
+        put_str(p, "VarDecl(name=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",kind=")
+        cn_q(p, get(p, k, 3))
+        cn_line(p, k)
+        if (get(p, k, 4) != NIL && get(p, k, 4) != 0) {
+            put_str(p, ",init=")
+            cn(p, get(p, k, 4))
+        }
+        if (get(p, k, 6) == 1) {
+            put_str(p, ",by_value=True")
+        }
+        put_byte(p, ')')
+    } else if (kd == N_ASSIGN) {
+        put_str(p, "Assign(target=")
+        cn(p, get(p, k, 4))
+        put_str(p, ",op=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",value=")
+        cn(p, get(p, k, 5))
+        cn_line(p, k)
+        put_byte(p, ')')
+    } else if (kd == N_IF) {
+        var cold: u64 = get(p, k, 3)
+        if (cold != 0 && cold != 1 && cold != NONE) {
+            CN_BAD = 1                         // comptime if, bloc à part : pas encore
+        }
+        put_str(p, "If(cond=")
+        cn(p, get(p, k, 4))
+        put_str(p, ",then=")
+        cn_seq(p, get(p, k, 5))
+        put_str(p, ",orelse=")
+        cn_seq(p, get(p, k, 6))
+        put_str(p, ",profile=")
+        cn_profile(p, get(p, k, 2))
+        cn_line(p, k)
+        if (cold == 1) {
+            put_str(p, ",cold=True")
+        }
+        put_byte(p, ')')
+    } else if (kd == N_LOOP) {
+        if ((get(p, k, 3) & 255) != 0) {
+            CN_BAD = 1                         // threaded... : pas encore
+        }
+        put_str(p, "Loop(body=")
+        cn_seq(p, get(p, k, 5))
+        put_str(p, ",cond=")
+        cn(p, get(p, k, 4))
+        put_str(p, ",expects=")
+        cn_expects(p, k)
+        cn_line(p, k)
+        var role: u64 = loop_role(p, k)
+        if (role != 0) {
+            put_str(p, ",role=")
+            cn_q(p, role)
+        }
+        if (loop_elements(p, k) != 0) {
+            put_str(p, ",elements=")
+            put_number(p, loop_elements(p, k))
+        }
+        if (get(p, k, 6) != NIL && get(p, k, 6) != 0) {
+            put_str(p, ",latch=")
+            cn_seq(p, get(p, k, 6))
+        }
+        put_byte(p, ')')
+    } else if (kd == N_MATCH) {
+        put_str(p, "Match(value=")
+        cn(p, get(p, k, 4))
+        put_str(p, ",arms=")
+        cn_seq(p, get(p, k, 5))
+        cn_line(p, k)
+        put_byte(p, ')')
+    } else if (kd == N_ARM) {
+        put_str(p, "Arm(values=")
+        cn_seq(p, get(p, k, 4))
+        put_str(p, ",body=")
+        cn_seq(p, get(p, k, 5))
+        cn_line(p, k)
+        put_byte(p, ')')
+    } else if (kd == N_RETURN) {
+        put_str(p, "Return(value=")
+        cn(p, get(p, k, 4))
+        cn_line(p, k)
+        put_byte(p, ')')
+    } else if (kd == N_CALLSTMT) {
+        put_str(p, "CallStmt(call=")
+        cn(p, get(p, k, 4))
+        cn_line(p, k)
+        put_byte(p, ')')
+    } else if (kd == N_BREAK) {
+        put_str(p, "Break(line=")
+        put_number(p, get(p, k, 1))
+        put_byte(p, ')')
+    } else if (kd == N_CONTINUE) {
+        put_str(p, "Continue(line=")
+        put_number(p, get(p, k, 1))
+        put_byte(p, ')')
+    } else if (kd == N_INSTR) {
+        put_str(p, "Instr(mnemonic=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",operands=")
+        cn_seq(p, get(p, k, 4))
+        cn_line(p, k)
+        if (get(p, k, 3) != 0 && get(p, k, 3) != NONE) {
+            put_str(p, ",mode=")
+            cn_q(p, get(p, k, 3))
+        }
+        put_byte(p, ')')
+    } else if (kd == N_FLOAT) {
+        put_str(p, "FloatLit(value=")
+        put_ref(p, get(p, k, 2))
+        put_byte(p, ')')
+    } else if (kd == N_LABEL) {
+        put_str(p, "Label(name=")
+        cn_q(p, get(p, k, 2))
+        cn_line(p, k)
+        put_byte(p, ')')
+    } else if (kd == N_PARAM) {
+        if (extra_of(p, k) != NIL) {
+            CN_BAD = 1
+        }
+        put_str(p, "Param(name=")
+        cn_q(p, get(p, k, 2))
+        put_str(p, ",kind=")
+        cn_q(p, get(p, k, 3))
+        cn_line(p, k)
+        put_byte(p, ')')
+    } else {
+        CN_BAD = 1
+        put_byte(p, '?')
+    }
+}
+
+// _canon((f.params, f.ret, f.body)) écrit dans le texte de p : (début, longueur) dans out[0], out[1]
+fn cn_function(p: ptr<P>, f: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_byte(p, '(')
+    cn_seq(p, get(p, f, 4))
+    put_byte(p, ',')
+    var ret: u64 = get(p, f, 3)
+    if (ret == NONE || ret == 0) {
+        put_str(p, "None")
+    } else {
+        cn_q(p, ret)
+    }
+    put_byte(p, ',')
+    cn_seq(p, get(p, f, 5))
+    put_byte(p, ')')
+    return since(p, m)
+}
+
+// --canon : nom, tabulation, l'écrit, tabulation, l'empreinte (ou ? si une forme manque)
+fn cn_dump(p: ptr<P>, f: u64) {
+    CN_BAD = 0
+    var w: u64 = cn_function(p, f)
+    var t: slice<u8> = text_of(p, w)
+    var hx: [u8; 16]
+    sha256_hex16(&t[0], t.len, &hx[0])
+    var m: u64 = mark(p)
+    put_ref(p, get(p, f, 2))
+    put_byte(p, 9)
+    put_ref(p, w)
+    put_byte(p, 9)
+    if (CN_BAD == 1) {
+        put_byte(p, '?')
+    } else {
+        for (var j: u64 = 0; j < 16; j += 1) {
+            put_byte(p, hx[j])
+        }
+    }
+    put_byte(p, 10)
+    var line: slice<u8> = text_of(p, since(p, m))
+    eprint(line)
+}
+
+// pgo.apply : l'empreinte de f est celle du profil (lue par pg_counts)
+fn cn_matches(p: ptr<P>, f: u64) -> bool {
+    CN_BAD = 0
+    var w: u64 = cn_function(p, f)
+    if (CN_BAD == 1) {
+        unsupported("pgo.apply : l'empreinte d'une forme pas encore écrite comme pgo._canon")
+    }
+    if (PG_HASHN != 16) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, w)
+    var hx: [u8; 16]
+    sha256_hex16(&t[0], t.len, &hx[0])
+    for (var j: u64 = 0; j < 16; j += 1) {
+        if (hx[j] != PG_HASH[j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
 
 // pgo.apply : la fonction name a une entrée dans un profil lu (\n  "name": {)
 fn prof_listed(p: ptr<P>, name: u64) -> bool {
@@ -58558,6 +59166,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             k += 1
         } else if (arg_is(argv[k], "--lib") && k + 1 < na) {
             k += 1
+        } else if (arg_is(argv[k], "--canon")) {
+            CN_DUMP = 1                        // mise au point : pgo._canon de chaque fonction sur stderr
         } else {
             debug = 1
         }
