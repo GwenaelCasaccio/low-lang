@@ -8871,8 +8871,8 @@ Le débogage (#860) se fait comme gas :
 - Le texte qui n'a pas de `.debug_info` (celui d'aarch64 : `aarch64.py` n'écrit que les lignes)
   reçoit l'unité que gas y ajoute : `.debug_info` (l'unité, puis un `DW_TAG_subprogram` par
   fonction de taille non nulle, dans l'ordre où gas crée ses symboles), `.debug_abbrev`,
-  `.debug_aranges`, `.debug_str`. Le répertoire de l'unité est le répertoire courant (`getcwd`, ajouté
-  à `std.sys`). Seule différence avec gas : le producteur est « cpu-lang elfas », pas « GNU AS 2.46 ».
+  `.debug_aranges`, `.debug_str`. Le répertoire de l'unité est le répertoire courant
+  (`sys_getcwd` de `std.sys`). Seule différence avec gas : le producteur est « cpu-lang elfas », pas « GNU AS 2.46 ».
   `elfas --producer "GNU AS 2.46"` écrit celui de gas. Il ne sert qu'à comparer les objets octet pour
   octet (les tests prennent la version de `as --version`).
 - Sur aarch64, un réadressage vers une fonction locale garde son symbole, comme gas : il ne passe pas
