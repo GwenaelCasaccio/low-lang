@@ -216,9 +216,8 @@ jobs:
         run: uv run cpu-lang build bootstrap/ir.cl -o ir-cl
       - name: L'oracle détecte une divergence injectée
         run: |
-          if uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --only tests/data/bootstrap/ir/loop.cl --inject; then
-            echo "l'oracle n'a pas vu la divergence injectée" && exit 1
-          fi
+          uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --only tests/data/bootstrap/ir/loop.cl --mode ir --inject | tee inject.txt || true
+          grep -q "^1 différent(s) sur 2 comparés" inject.txt || { echo "l'oracle n'a pas vu la divergence injectée"; exit 1; }
       - name: Les deux compilateurs comparés (${{ matrix.set }}), IR et assembleur, x86-64 et aarch64
         run: |
           SEED=${{ github.run_number }}00

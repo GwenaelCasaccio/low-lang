@@ -163,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, help="y écrire chaque divergence (sources et sorties)")
     ap.add_argument("--inject", action="store_true", help="altère la première sortie : le run doit échouer")
     a = ap.parse_args(argv)
-    exe = a.exe.split()
+    exe = [str(Path(w).resolve()) if Path(w).exists() else w for w in a.exe.split()]  # run from each file's folder
     modes = MODES if a.mode == "both" else (a.mode,)
     with tempfile.TemporaryDirectory() as tmp:
         if a.set == "fuzz":
