@@ -1,0 +1,67 @@
+"""The fixed point of the bootstrap (#255): stage 2 and stage 3 compared, text then executable.
+
+The whole chain (Python builds ir.cl, which compiles itself twice) runs in its own CI job; here,
+the comparison and the link, on small files."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from cpu_lang.bootstrap_fixpoint import FixpointError, Stage, compare, link
+from cpu_lang.target import X86_64
+
+EXIT_7 = """    .intel_syntax noprefix
+    .text
+    .globl _start
+_start:
+    mov edi, 7
+    mov eax, 231
+    syscall
+"""
+
+
+def _stage(tmp_path: Path, name: str, text: str, binary: bytes) -> Stage:
+    asm = tmp_path / f"{name}.s"
+    asm.write_text(text)
+    exe = tmp_path / name
+    exe.write_bytes(binary)
+    return Stage(name, asm, exe, 0.0)
+
+
+def test_equal_stages_are_a_fixed_point(tmp_path: Path) -> None:
+    s2 = _stage(tmp_path, "stage2", "a\n", b"\x7fELF1")
+    s3 = _stage(tmp_path, "stage3", "a\n", b"\x7fELF1")
+    assert "point fixe, stage2 = stage3" in compare(X86_64, s2, s3, tmp_path)
+
+
+def test_a_different_text_is_found(tmp_path: Path) -> None:
+    s2 = _stage(tmp_path, "stage2", "a\n", b"\x7fELF1")
+    s3 = _stage(tmp_path, "stage3", "a\nb\n", b"\x7fELF1")
+    with pytest.raises(FixpointError, match=r"stage2\.s et stage3\.s diffèrent"):
+        compare(X86_64, s2, s3, tmp_path)
+
+
+def test_a_different_executable_is_found_even_with_the_same_text(tmp_path: Path) -> None:
+    s2 = _stage(tmp_path, "stage2", "a\n", b"\x7fELF1")
+    s3 = _stage(tmp_path, "stage3", "a\n", b"\x7fELF2")
+    with pytest.raises(FixpointError, match="pas leur texte"):
+        compare(X86_64, s2, s3, tmp_path)
+
+
+@pytest.mark.skipif(shutil.which("cc") is None or not X86_64.native, reason="cc x86-64 absent")
+def test_a_stage_is_linked_as_build_links_it(tmp_path: Path) -> None:
+    """Assembled into ir.o, then cc -nostdlib -static, started at _start: the same bytes from
+    another file name in another folder (a reproducible link, the object's name is fixed)."""
+    asm = tmp_path / "exit7.s"
+    asm.write_text(EXIT_7)
+    other = tmp_path / "other.s"  # another name, another folder: the same bytes
+    other.write_text(EXIT_7)
+    link(X86_64, asm, tmp_path / "a")
+    (tmp_path / "sub").mkdir()
+    link(X86_64, other, tmp_path / "sub" / "b")
+    assert (tmp_path / "a").read_bytes() == (tmp_path / "sub" / "b").read_bytes()
+    assert subprocess.run([str(tmp_path / "a")], check=False).returncode == 7
