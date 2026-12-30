@@ -35706,6 +35706,13 @@ global BL_FN: u64 = 0                          // bool_all : la fonction vérifi
 global RU_WHY: u64 = 0                         // regunions : le cas refusé (le message)
 global SV_WHY: u64 = 0                         // structvars : le cas refusé (le message)
 global MU_MEM: u64 = 0                         // memunions : les unions en mémoire (N_PAIR a nom, c suivante)
+global ASM_MODE: u64 = 0                       // --asm : l'assembleur, pas l'IR (#252, #253)
+global ASM_EXT: u64 = 0                        // aarch64 : les .arch_extension (1 lse, 2 aes, 4 dotprod, 8 rcpc)
+global ASM_CALLS: u64 = 0                      // appelées : 1 cl_clone3, 2 cl_tls_init, 4 cl_tls_thread
+global ASM_TABLES: u64 = 0                     // les tables de sauts écrites (N_PAIR a table, c suivante), à l'envers
+global ASM_NOTES: u64 = 0                      // les notes fused (N_PAIR a fonction, b note), dans l'ordre
+global ASM_FN: u64 = 0xFFFFFFFFFFFFFFFF        // generators.fuse : la fonction dont les boucles sont fusionnées
+global GM_YL: [u64; 256]                       // la ligne de chaque yield de la machine (son numéro)
 global MU_REN: u64 = 0                         // memunions : x -> __oN.Ok (N_PAIR a, b, c suivante)
 global MU_COPY: u64 = 0                        // memunions : la valeur d'une struct copiée (@copy, return)
 global IL_FN: u64 = 0                          // @inline : la fonction vérifiée par il_raw_walk
@@ -36319,6 +36326,28 @@ fn gf_fuse(p: ptr<P>, l: ptr<L>, gs: ptr<GS>, loop: u64) -> u64 {
     if (loop_expects(p, loop) != NIL) {
         unsupported("generators : @expect devant for (x in g(...)) (une erreur pour Python)")
     }
+    var fnote: u64 = NONE                      // _Fuser.notes : ajoutée après celles des boucles dedans
+    var fowner: u64 = ASM_FN
+    if (fowner != NONE) {
+        var ny: u64 = gf_count(p, get(p, g, 5), 1, N_YIELD)
+        var nm0: u64 = mark(p)
+        put_str(p, "for (")
+        put_ref(p, get(p, loop, 2))
+        put_str(p, " in ")
+        put_expr(p, call)
+        put_str(p, ") : fusionné, aucune frame")
+        if (ny > 1) {
+            put_str(p, " ; corps copié ")
+            put_number(p, ny)
+            put_str(p, " fois (un par yield de ")
+            put_ref(p, name)
+            put_str(p, ")")
+        }
+        if (ny > 4) {
+            put_str(p, " ; au-delà de 4, next(&g) garde un seul corps (une frame, un appel)")
+        }
+        fnote = since(p, nm0)
+    }
     var av: [u64; 16]
     var na: u64 = 0
     var a: u64 = get(p, call, 4)
@@ -36484,6 +36513,9 @@ fn gf_fuse(p: ptr<P>, l: ptr<L>, gs: ptr<GS>, loop: u64) -> u64 {
         set(p, lab, 7, NIL)
         out = append(p, out, lab)
     }
+    if (fnote != NONE) {
+        asm_note(p, fowner, fnote, 0)
+    }
     return out
 }
 
@@ -36576,7 +36608,9 @@ fn fuse_all(p: ptr<P>, l: ptr<L>, km: u64) {
             }
             var f4: u64 = vget(&l[0].fns, j4)
             if (!gf_is_gen(p, f4) && !generic_fn(p, f4)) {
+                ASM_FN = get(p, f4, 2)
                 set(p, f4, 5, gf_chain(p, l, &gs, &nz, 0, get(p, f4, 5)))
+                ASM_FN = NONE
             }
         }
     }
@@ -37152,6 +37186,9 @@ fn gm_lower(p: ptr<P>, gm: ptr<GM>, x: u64, order: ptr<u64>, no: u64, written: u
             var r: u64 = node(p, N_RETURN, line, 0, 0, some, 0, 0)
             set(p, r, 7, NIL)
             out = append(p, out, r)
+            if (k < 256) {
+                GM_YL[k] = line
+            }
             var m1: u64 = mark(p)
             put_ref(p, x)
             put_str(p, ".reprise")
@@ -37208,6 +37245,7 @@ fn gm_build(p: ptr<P>, l: ptr<L>, mt: ptr<MT>, g: u64, ent: ptr<u64>) {
         pr = get(p, pr, 7)
     }
     gm.np = gm.nv
+    var nawait: u64 = gf_count(p, get(p, g, 5), 1, N_AWAIT)
     if (GM_ASYNC == 1) {                       // asyncs._awaits : chaque await écrit avec un yield
         AW_N = 0
         var kca: KC
@@ -37349,6 +37387,48 @@ fn gm_build(p: ptr<P>, l: ptr<L>, mt: ptr<MT>, g: u64, ent: ptr<u64>) {
     }
     var nf: u64 = node(p, N_FUNCTION, line, fname, ret, param, fbody, nattrs)
     set(p, nf, 7, NIL)
+    if (GM_ASYNC == 1) {                       // asyncs.lower : la note de l'async, puis celle de la machine
+        var an: u64 = mark(p)
+        put_str(p, "async ")
+        put_ref(p, x)
+        put_str(p, " : ")
+        put_number(p, nawait)
+        put_str(p, " await ; poll(&t) rend ")
+        if (GM_RET != NONE) {
+            put_str(p, "Option<")
+            put_ref(p, GM_RET)
+            put_str(p, ">")
+        } else {
+            put_str(p, "bool (vrai : fini)")
+        }
+        asm_note(p, fname, since(p, an), 0)
+    }
+    var gn: u64 = mark(p)                      // generators._machine : ses états
+    if (GM_ASYNC == 1) {
+        put_str(p, "async ")
+    } else {
+        put_str(p, "générateur ")
+    }
+    put_ref(p, x)
+    put_str(p, " : machine à états, ")
+    put_number(p, count)
+    put_str(p, " point(s) de reprise ; ")
+    put_ref(p, x)
+    put_str(p, ".frame.state : 0 début")
+    for (var yk: u64 = 1; yk <= count; yk += 1) {
+        put_str(p, " · ")
+        put_number(p, yk)
+        if (GM_ASYNC == 1) {
+            put_str(p, " après le await l.")
+        } else {
+            put_str(p, " après le yield l.")
+        }
+        put_number(p, GM_YL[yk])
+    }
+    put_str(p, " · ")
+    put_number(p, count + 1)
+    put_str(p, " fini")
+    asm_note(p, fname, since(p, gn), 0)
     var gmod: u64 = NONE
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
         if (vget(&l[0].fns, j) == g) {
@@ -38199,6 +38279,11 @@ fn as_task(p: ptr<P>, l: ptr<L>, g: u64) {
     }
     var nf: u64 = node(p, N_FUNCTION, line, fname, word_ref(p, "bool"), param, r, nattrs)
     set(p, nf, 7, NIL)
+    var tn: u64 = mark(p)
+    put_str(p, "tâche de std.task : ")
+    put_ref(p, x)
+    put_str(p, "__poll sur la frame à l'adresse donnée")
+    asm_note(p, fname, since(p, tn), 0)
     as_push(p, l, g, nf)
 }
 
@@ -40164,6 +40249,19 @@ fn stack_check(p: ptr<P>, m: ptr<M>, l: ptr<L>) {
             m[0].nmw += 1
         }
         var need: u64 = stack_need(p, m, wg)
+        var sn: u64 = mark(p)                  // stacks.check : noté en haut de __spawn_f, une fois
+        put_str(p, "pile : ")
+        put_ref(p, fname)
+        put_str(p, " (et __spawn_")
+        put_ref(p, fname)
+        put_str(p, ") prend au plus ")
+        put_number(p, need)
+        put_str(p, " octets, et 64 pour ses arguments")
+        var snote: u64 = since(p, sn)
+        var swn: u64 = mark(p)
+        put_str(p, "__spawn_")
+        put_ref(p, fname)
+        asm_note(p, since(p, swn), snote, 1)
         var given: u64 = get(p, get(p, site, 3), 2)
         if (given < need + 64) {               // TOP : la fonction, six arguments, un mot vide
             unsupported("spawn : stack trop petit (stacks.check : une erreur)")
@@ -45365,7 +45463,11 @@ fn stack_scan(c: ptr<C>, head: u64, red: ptr<u64>) {
             stack_scan(c, get(p, k, 4), red)
         } else if (instr_kind(p, k)) {
             var o: u64 = get(p, k, 4)
-            if (mnemonic_is(p, k, "call") || mnemonic_is(p, k, "bl") || mnemonic_is(p, k, "blr")) {
+            var tailj: bool = 0                // stacks._callees : return tail g, le b ou jmp vers g
+            if ((mnemonic_is(p, k, "b") || mnemonic_is(p, k, "jmp")) && is_tail(p, k)) {
+                tailj = 1
+            }
+            if (mnemonic_is(p, k, "call") || mnemonic_is(p, k, "bl") || mnemonic_is(p, k, "blr") || tailj) {
                 if (o != NIL && get(p, o, 0) == O_LABEL && m[0].x[0].scalls[me] != NONE) {
                     m[0].x[0].scalls[me] = node(p, N_PAIR, 0, get(p, o, 2), 0, m[0].x[0].scalls[me], 0, 0)
                 } else {
@@ -51440,6 +51542,10 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
         flush_warnings(c)
         return
     }
+    if (ASM_MODE == 1) {
+        asm_function(c, w)
+        return
+    }
     write_str(w, "(IrFunction ")
     quoted_ref(p, w, c[0].fname)
     write_byte(w, ' ')
@@ -51489,6 +51595,720 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     fn_module(p, w, c[0].m[0].fmod[c[0].me])
     fn_instance(p, w, c[0].m[0].x[0].finst[c[0].me])
     write_str(w, ")\n")
+}
+
+// --- l'assembleur aarch64 (aarch64.generate, #253) : le texte de chaque fonction (ses instructions
+// rangées par l'abaissement), puis les tables de sauts, cl_clone3, les sections de données
+
+// le premier (k = 0) ou le second mot (k = 1) d'une ligne, séparés par des blancs ; vide sinon
+fn asm_word(s: slice<u8>, k: u64) -> slice<u8> {
+    var i: u64 = 0
+    var at: u64 = 0
+    while (i < s.len) {
+        while (i < s.len && (s[i] == ' ' || s[i] == '\t')) {
+            i += 1
+        }
+        var b: u64 = i
+        while (i < s.len && s[i] != ' ' && s[i] != '\t') {
+            i += 1
+        }
+        if (i > b) {
+            if (at == k) {
+                return s[b..i]
+            }
+            at += 1
+        }
+    }
+    return s[0..0]
+}
+
+// la longueur en caractères (Python) : les octets de suite d'UTF-8 ne comptent pas
+fn asm_chars(s: slice<u8>) -> u64 {
+    var n: u64 = 0
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        if (s[i] < 0x80 || s[i] >= 0xC0) {
+            n += 1
+        }
+    }
+    return n
+}
+
+// la fin sans blancs (str.rstrip)
+fn asm_rstrip(s: slice<u8>) -> u64 {
+    var n: u64 = s.len
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == 11 || s[n - 1] == 12)) {
+        n -= 1
+    }
+    return n
+}
+
+// les extensions d'architecture que demandent les premiers mots (aarch64.generate : firsts) ; les
+// appels de cl_clone3, cl_tls_init, cl_tls_thread (codegen._calls)
+fn asm_mark(src: slice<u8>) {
+    var w0: slice<u8> = asm_word(src, 0)
+    if (word_is(w0, "ldapr")) {
+        ASM_EXT = ASM_EXT | 8
+    } else if (word_is(w0, "udot")) {
+        ASM_EXT = ASM_EXT | 4
+    } else if (word_is(w0, "pmull")) {
+        ASM_EXT = ASM_EXT | 2
+    } else if (word_is(w0, "cas") || word_is(w0, "casa") || word_is(w0, "casal") || word_is(w0, "casl")) {
+        ASM_EXT = ASM_EXT | 1
+    } else if (word_is(w0, "ldadd") || word_is(w0, "ldadda") || word_is(w0, "ldaddal") || word_is(w0, "ldaddl")) {
+        ASM_EXT = ASM_EXT | 1
+    } else if (word_is(w0, "swp") || word_is(w0, "swpa") || word_is(w0, "swpal") || word_is(w0, "swpl")) {
+        ASM_EXT = ASM_EXT | 1
+    }
+    if (word_is(w0, "bl") || word_is(w0, "b") || word_is(w0, "call") || word_is(w0, "jmp")) {
+        var w1: slice<u8> = asm_word(src, 1)
+        if (word_is(w1, "cl_clone3") || word_is(w1, "cl_clone3@PLT")) {
+            ASM_CALLS = ASM_CALLS | 1
+        } else if (word_is(w1, "cl_tls_init") || word_is(w1, "cl_tls_init@PLT")) {
+            ASM_CALLS = ASM_CALLS | 2
+        } else if (word_is(w1, "cl_tls_thread") || word_is(w1, "cl_tls_thread@PLT")) {
+            ASM_CALLS = ASM_CALLS | 4
+        }
+    }
+}
+
+// aarch64._text : les étiquettes, les boucles (leur étiquette puis leur corps), les instructions
+// (le texte sur 44 colonnes, puis // ligne: origine)
+fn asm_nodes(p: ptr<P>, w: ptr<Writer>, head: u64) {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == I_LABEL) {
+            var ln: slice<u8> = text_of(p, get(p, k, 2))
+            write_str(w, ln)
+            write_str(w, ":\n")
+        } else if (kd == I_LOOP) {
+            var lp: slice<u8> = text_of(p, get(p, k, 2))
+            write_str(w, lp)
+            write_str(w, ":\n")
+            asm_nodes(p, w, get(p, k, 4))
+        } else if (kd == I_INSTR || kd == I_BR0 || kd == I_BR1) {
+            var src: slice<u8> = text_of(p, get(p, k, 3))
+            asm_mark(src)
+            var org: u64 = get(p, k, 5)
+            var on: u64 = 0
+            if (org != NONE) {
+                var ot: slice<u8> = text_of(p, org)
+                on = ot.len
+            }
+            if (on == 0) {
+                var sn: u64 = asm_rstrip(src)
+                if (sn > 0) {
+                    write_str(w, "    ")
+                    write_str(w, src[0..sn])
+                }
+                write_byte(w, '\n')
+            } else {
+                write_str(w, "    ")
+                write_str(w, src)
+                for (var pad: u64 = asm_chars(src); pad < 44; pad += 1) {
+                    write_byte(w, ' ')
+                }
+                write_str(w, "  // ")
+                write_u64(w, get(p, k, 1))
+                write_byte(w, ':')
+                var otx: slice<u8> = text_of(p, org)
+                var orn: u64 = asm_rstrip(otx)
+                if (orn > 0) {
+                    write_byte(w, ' ')
+                    write_str(w, otx[0..orn])
+                }
+                write_byte(w, '\n')
+            }
+        } else {
+            unsupported("--asm : un nœud de l'IR pas encore écrit en assembleur")
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// une fonction : son en-tête, ses notes, son corps, .size ; ses tables gardées pour la fin
+fn asm_function(c: ptr<C>, w: ptr<Writer>) {
+    var p: ptr<P> = c[0].p
+    var f: u64 = c[0].f
+    var nm: slice<u8> = text_of(p, c[0].fname)
+    write_str(w, "\n    .globl ")
+    write_str(w, nm)
+    write_str(w, "\n    .type ")
+    write_str(w, nm)
+    write_str(w, ", %function\n    .p2align 6\n")
+    write_str(w, nm)
+    write_str(w, ":\n")
+    var shown: u64 = c[0].m[0].x[0].finst[c[0].me]
+    if (shown != NONE) {
+        write_str(w, "    // instance de ")
+        var st: slice<u8> = text_of(p, shown)
+        write_str(w, st)
+        write_byte(w, '\n')
+    }
+    var nt: u64 = ASM_NOTES                    // fused : générateurs fusionnés, machines, spawn
+    while (nt != NIL) {
+        if (same_text(p, get(p, nt, 2), c[0].fname)) {
+            write_str(w, "    // ")
+            var ntx: slice<u8> = text_of(p, get(p, nt, 3))
+            write_str(w, ntx)
+            write_byte(w, '\n')
+        }
+        nt = get(p, nt, 7)
+    }
+    var prm: u64 = get(p, f, 4)                 // borrows : les paramètres mut
+    while (prm != NIL) {
+        if (get(p, prm, 0) == N_PARAM && get(p, prm, 5) == 1) {
+            write_str(w, "    // ")
+            var pn: slice<u8> = text_of(p, get(p, prm, 2))
+            write_str(w, pn)
+            write_str(w, " : noalias, déduit de mut (emprunt exclusif, vérifié à chaque appel)\n")
+        }
+        prm = get(p, prm, 7)
+    }
+    asm_nodes(p, w, c[0].out)
+    write_str(w, "    .size ")
+    write_str(w, nm)
+    write_str(w, ", .-")
+    write_str(w, nm)
+    write_byte(w, '\n')
+    var tb: u64 = c[0].tables
+    while (tb != NIL) {
+        ASM_TABLES = node(p, N_PAIR, 0, get(p, tb, 2), 0, ASM_TABLES, 0, 0)
+        tb = get(p, tb, 7)
+    }
+}
+
+// une note fused de la fonction nommée fn_name ; once : pas deux fois la même (stacks.check)
+fn asm_note(p: ptr<P>, fn_name: u64, note: u64, once: u64) {
+    var k: u64 = ASM_NOTES
+    while (once == 1 && k != NIL) {
+        if (same_text(p, get(p, k, 2), fn_name) && same_text(p, get(p, k, 3), note)) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+    var nd: u64 = node(p, N_PAIR, 0, fn_name, note, 0, 0, 0)
+    set(p, nd, 7, NIL)
+    ASM_NOTES = append(p, ASM_NOTES, nd)
+}
+
+// la taille d'un élément (exprs.ELEM_SIZE)
+fn asm_elem(p: ptr<P>, kind: u64) -> u64 {
+    var k: slice<u8> = text_of(p, kind)
+    if (word_is(k, "u8") || word_is(k, "i8") || word_is(k, "bool")) {
+        return 1
+    }
+    if (word_is(k, "u16") || word_is(k, "i16")) {
+        return 2
+    }
+    if (word_is(k, "u32") || word_is(k, "i32") || word_is(k, "f32")) {
+        return 4
+    }
+    if (word_is(k, "u64") || word_is(k, "i64") || word_is(k, "f64")) {
+        return 8
+    }
+    var st: u64 = struct_named(p, kind)        // exprs.register_structs : ELEM_SIZE[S] = sa taille
+    if (st != NONE) {
+        return struct_size(p, st)
+    }
+    unsupported("--asm : une globale d'un type hors d'exprs.ELEM_SIZE (une erreur pour Python)")
+    return 0
+}
+
+// exprs.global_alignment : align N, sinon 32 à partir de 32 octets, sinon la taille d'un élément
+fn asm_galign(p: ptr<P>, g: u64) -> u64 {
+    if ((get(p, g, 6) >> 8) != 0) {
+        return get(p, g, 6) >> 8
+    }
+    var n: u64 = global_count(p, g)
+    if (n == NONE) {
+        n = 1
+    }
+    var e: u64 = asm_elem(p, get(p, g, 3))
+    if (e * n >= 32) {
+        return 32
+    }
+    return e
+}
+
+fn asm_log2(x: u64) -> u64 {                 // align.bit_length() - 1
+    var b: u64 = 0
+    while ((x >> (b + 1)) != 0) {
+        b += 1
+    }
+    return b
+}
+
+// une valeur non nulle (any(g.values))
+fn asm_nonzero(p: ptr<P>, v: u64) -> u64 {
+    if (get(p, v, 0) == N_FLOAT) {
+        var t: slice<u8> = text_of(p, get(p, v, 2))
+        if (word_is(t, "0.0") || word_is(t, "-0.0")) {
+            return 0
+        }
+        return 1
+    }
+    if (get(p, v, 2) != 0) {
+        return 1
+    }
+    return 0
+}
+
+// la section d'une globale : 0 rodata, 1 data, 2 bss ; 3 : aucune (une constante entière, tls)
+fn asm_section(p: ptr<P>, g: u64) -> u64 {
+    var fl: u64 = get(p, g, 6)
+    var kt: slice<u8> = text_of(p, get(p, g, 3))
+    var cnt: u64 = global_count(p, g)
+    if ((fl & 1) == 1 && cnt == NONE && !word_is(kt, "f32") && !word_is(kt, "f64")) {
+        return 3
+    }
+    if ((fl & G_TLS) != 0) {
+        return 3
+    }
+    if ((fl & 1) == 1) {
+        return 0
+    }
+    var v: u64 = get(p, g, 5)
+    while (v != NIL) {
+        if (asm_nonzero(p, v) == 1) {
+            return 1
+        }
+        v = get(p, v, 7)
+    }
+    return 2
+}
+
+// codegen._quoted, puis aarch64.generate : @object -> %object... (dans le texte aussi)
+fn asm_quoted(p: ptr<P>, w: ptr<Writer>, r: u64) {
+    var s: slice<u8> = text_of(p, r)
+    write_byte(w, '"')
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        var b8: u8 = s[j]
+        if (b8 == '\\' || b8 == '"') {
+            write_byte(w, '\\')
+            write_byte(w, b8)
+        } else if (b8 == '\n') {
+            write_str(w, "\\n")
+        } else if (b8 == '\t') {
+            write_str(w, "\\t")
+        } else if (b8 == '@' && asm_at(s, j + 1, "object")) {
+            write_byte(w, '%')
+        } else if (b8 == '@' && asm_at(s, j + 1, "tls_object")) {
+            write_byte(w, '%')
+        } else if (b8 == '@' && asm_at(s, j + 1, "nobits")) {
+            write_byte(w, '%')
+        } else {
+            write_byte(w, b8)
+        }
+    }
+    write_byte(w, '"')
+}
+
+fn asm_at(s: slice<u8>, k: u64, word: slice<u8>) -> bool {
+    if (k + word.len > s.len) {
+        return 0
+    }
+    for (var i: u64 = 0; i < word.len; i += 1) {
+        if (s[k + i] != word[i]) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// une valeur : un entier, ou repr(float(v)) d'une globale f32 / f64
+fn asm_value(p: ptr<P>, w: ptr<Writer>, v: u64, fl: u64) {
+    if (get(p, v, 0) == N_FLOAT) {
+        if (fl == 0) {
+            unsupported("--asm : un flottant dans une globale entière")
+        }
+        var t: slice<u8> = text_of(p, get(p, v, 2))
+        write_str(w, t)
+        return
+    }
+    var x: u64 = get(p, v, 2)
+    var neg: u64 = get(p, v, 3)
+    if (neg != 0) {
+        write_byte(w, '-')
+        x = 0 - x
+    }
+    write_u64(w, x)
+    if (fl == 1) {
+        if (x >= 10000000000000000) {
+            unsupported("--asm : un grand entier dans une globale flottante (repr en notation e)")
+        }
+        write_str(w, ".0")
+    }
+}
+
+// codegen.data_sections : une globale
+fn asm_global(p: ptr<P>, w: ptr<Writer>, g: u64, sect: u64) {
+    var nm: slice<u8> = text_of(p, get(p, g, 2))
+    var cnt: u64 = global_count(p, g)
+    if (cnt == NONE) {
+        cnt = 1
+    }
+    var total: u64 = asm_elem(p, get(p, g, 3)) * cnt
+    var galn: u64 = asm_galign(p, g)
+    if (nm.len >= 2 && nm[0] == '.' && nm[1] == 'L') {
+        write_str(w, "    .p2align ")
+        write_u64(w, asm_log2(galn))
+        write_byte(w, '\n')
+    } else {
+        write_str(w, "    .globl ")
+        write_str(w, nm)
+        write_str(w, "\n    .p2align ")
+        write_u64(w, asm_log2(galn))
+        write_str(w, "\n    .type ")
+        write_str(w, nm)
+        write_str(w, ", %object\n")
+    }
+    write_str(w, nm)
+    write_str(w, ":\n")
+    var text: u64 = 0
+    var v: u64 = get(p, g, 5)
+    while (v != NIL) {
+        if (get(p, v, 0) != N_FLOAT && get(p, v, 4) != 0) {
+            text = get(p, v, 4)
+        }
+        v = get(p, v, 7)
+    }
+    if (text != 0) {
+        write_str(w, "    .asciz ")
+        asm_quoted(p, w, text - 1)
+        write_byte(w, '\n')
+    } else if (sect == 2) {
+        write_str(w, "    .zero ")
+        write_u64(w, total)
+        write_byte(w, '\n')
+    } else {
+        var kt: slice<u8> = text_of(p, get(p, g, 3))
+        var fl: u64 = 0
+        if (word_is(kt, "f32")) {
+            write_str(w, "    .float ")
+            fl = 1
+        } else if (word_is(kt, "f64")) {
+            write_str(w, "    .double ")
+            fl = 1
+        } else if (total == cnt) {
+            write_str(w, "    .byte ")
+        } else if (total == 2 * cnt) {
+            write_str(w, "    .short ")
+        } else if (total == 4 * cnt) {
+            write_str(w, "    .long ")
+        } else {
+            write_str(w, "    .quad ")
+        }
+        var vv: u64 = get(p, g, 5)
+        if (vv == NIL) {
+            for (var z: u64 = 0; z < cnt; z += 1) {
+                if (z > 0) {
+                    write_str(w, ", ")
+                }
+                write_byte(w, '0')
+                if (fl == 1) {
+                    write_str(w, ".0")
+                }
+            }
+        }
+        while (vv != NIL) {
+            if (vv != get(p, g, 5)) {
+                write_str(w, ", ")
+            }
+            asm_value(p, w, vv, fl)
+            vv = get(p, vv, 7)
+        }
+        write_byte(w, '\n')
+    }
+    write_str(w, "    .size ")
+    write_str(w, nm)
+    write_str(w, ", ")
+    write_u64(w, total)
+    write_byte(w, '\n')
+}
+
+// les littéraux flottants (.LCk) : const, en .rodata
+fn asm_pool(p: ptr<P>, m: ptr<M>, w: ptr<Writer>) {
+    var q: u64 = m[0].lcs
+    while (q != NIL) {
+        var nm: slice<u8> = text_of(p, get(p, q, 4))
+        var cnt: u64 = get(p, q, 5)
+        var es: u64 = 8
+        var dir: slice<u8> = "    .double "
+        if (get(p, q, 6) != 0) {
+            es = asm_elem(p, get(p, q, 6))
+            dir = "    .quad "
+            if (es == 4) {
+                dir = "    .long "
+            } else if (es == 2) {
+                dir = "    .short "
+            } else if (es == 1) {
+                dir = "    .byte "
+            }
+            var kt: slice<u8> = text_of(p, get(p, q, 6))
+            if (word_is(kt, "f32") || word_is(kt, "f64")) {
+                unsupported("--asm : un littéral flottant d'un vecteur")
+            }
+        } else if (get(p, q, 2) == 32) {
+            es = 4
+            dir = "    .float "
+        }
+        var total: u64 = es * cnt
+        var galn: u64 = es
+        if (total >= 32) {
+            galn = 32
+        }
+        if (nm.len >= 2 && nm[0] == '.' && nm[1] == 'L') {
+            write_str(w, "    .p2align ")
+            write_u64(w, asm_log2(galn))
+            write_byte(w, '\n')
+        } else {
+            unsupported("--asm : un littéral hors de .L")
+        }
+        write_str(w, nm)
+        write_str(w, ":\n")
+        write_str(w, dir)
+        for (var k: u64 = 0; k < cnt; k += 1) {
+            if (k > 0) {
+                write_str(w, ", ")
+            }
+            var vt: slice<u8> = text_of(p, get(p, q, 3))
+            write_str(w, vt)
+        }
+        write_str(w, "\n    .size ")
+        write_str(w, nm)
+        write_str(w, ", ")
+        write_u64(w, total)
+        write_byte(w, '\n')
+        q = get(p, q, 7)
+    }
+}
+
+// codegen.data_sections (aarch64 : %object) : .rodata, .data, .bss, puis .tbss
+fn asm_data(p: ptr<P>, m: ptr<M>, w: ptr<Writer>, gs: slice<u64>) {
+    for (var sect: u64 = 0; sect < 3; sect += 1) {
+        var seen: u64 = 0
+        for (var g: u64 = 0; g < gs.len; g += 1) {
+            if (asm_section(p, gs[g]) == sect) {
+                seen = 1
+            }
+        }
+        if (sect == 0 && m[0].lcs != NIL) {
+            seen = 1
+        }
+        if (seen == 0) {
+            continue
+        }
+        if (sect == 0) {
+            write_str(w, "\n    .section .rodata\n")
+        } else if (sect == 1) {
+            write_str(w, "\n    .data\n")
+        } else {
+            write_str(w, "\n    .bss\n")
+        }
+        for (var g: u64 = 0; g < gs.len; g += 1) {
+            if (asm_section(p, gs[g]) == sect) {
+                asm_global(p, w, gs[g], sect)
+            }
+        }
+        if (sect == 0) {
+            asm_pool(p, m, w)
+        }
+    }
+    var nt: u64 = 0
+    for (var g: u64 = 0; g < gs.len; g += 1) {
+        if ((get(p, gs[g], 6) & G_TLS) != 0) {
+            if (nt == 0) {
+                write_str(w, "\n    .section .tbss,\"awT\",%nobits\n")
+            }
+            nt += 1
+            var nm: slice<u8> = text_of(p, get(p, gs[g], 2))
+            var cnt: u64 = global_count(p, gs[g])
+            if (cnt == NONE) {
+                cnt = 1
+            }
+            var total: u64 = asm_elem(p, get(p, gs[g], 3)) * cnt
+            write_str(w, "    .globl ")
+            write_str(w, nm)
+            write_str(w, "\n    .p2align ")
+            write_u64(w, asm_log2(asm_galign(p, gs[g])))
+            write_str(w, "\n    .type ")
+            write_str(w, nm)
+            write_str(w, ", %tls_object\n")
+            write_str(w, nm)
+            write_str(w, ":\n    .zero ")
+            write_u64(w, total)
+            write_str(w, "\n    .size ")
+            write_str(w, nm)
+            write_str(w, ", ")
+            write_u64(w, total)
+            write_byte(w, '\n')
+        }
+    }
+}
+
+// codegen._movabs : movz puis movk
+fn asm_movabs(w: ptr<Writer>, reg: slice<u8>, value: u64) {
+    write_str(w, "    movz ")
+    write_str(w, reg)
+    write_str(w, ", #")
+    write_u64(w, value & 0xFFFF)
+    write_byte(w, '\n')
+    for (var s: u64 = 16; s < 64; s += 16) {
+        if ((value >> s) != 0) {
+            write_str(w, "    movk ")
+            write_str(w, reg)
+            write_str(w, ", #")
+            write_u64(w, (value >> s) & 0xFFFF)
+            write_str(w, ", lsl #")
+            write_u64(w, s)
+            write_byte(w, '\n')
+        }
+    }
+}
+
+fn asm_weak(w: ptr<Writer>, name: slice<u8>) {
+    write_str(w, "\n    .text\n    .weak ")
+    write_str(w, name)
+    write_str(w, "\n    .type ")
+    write_str(w, name)
+    write_str(w, ", %function\n")
+    write_str(w, name)
+    write_str(w, ":\n")
+}
+
+// codegen.spawn_code (aarch64) : cl_clone3 s'il est appelé ; cl_tls_init, cl_tls_thread
+fn asm_spawn(p: ptr<P>, w: ptr<Writer>, gs: slice<u64>) {
+    var ntls: u64 = 0
+    var align: u64 = 16
+    var data: u64 = 0
+    for (var g: u64 = 0; g < gs.len; g += 1) {
+        if ((get(p, gs[g], 6) & G_TLS) != 0) {
+            ntls += 1
+            var ga: u64 = asm_galign(p, gs[g])
+            if (ga > align) {
+                align = ga
+            }
+            var cnt: u64 = global_count(p, gs[g])
+            if (cnt == NONE) {
+                cnt = 1
+            }
+            data += asm_elem(p, get(p, gs[g], 3)) * cnt + ga
+        }
+    }
+    data = (data + align - 1) / align * align
+    var room: u64 = align + data             // TlsBlock(0, max(align, 16) + data, align)
+    if (ntls > 0 && room + align > 1048576) {
+        unsupported("tls var : plus que la place d'un thread du banc (une erreur pour Python)")
+    }
+    if ((ASM_CALLS & 1) != 0) {
+        write_str(w, "\n    .globl cl_clone3\n    .type cl_clone3, %function\n    .p2align 4\ncl_clone3:\n")
+        if (ntls > 0) {
+            write_str(w, "    // bloc tls (#192) : en bas de la pile, tpidr_el0 sur son début\n")
+            write_str(w, "    ldr x10, [x0, #40]\n    str x10, [x0, #56]\n")
+            asm_movabs(w, "x11", room)
+            write_str(w, "    add x10, x10, x11\n    str x10, [x0, #40]\n    ldr x12, [x0, #48]\n")
+            write_str(w, "    sub x12, x12, x11\n    str x12, [x0, #48]\n    ldr x12, [x0]\n")
+            write_str(w, "    orr x12, x12, #524288\n    str x12, [x0]\n")
+        }
+        write_str(w, "    // clone3 (#190) : x0 = struct clone_args, x1 = sa taille ; le thread repart d'ici sur sa\n")
+        write_str(w, "    // propre pile : la fonction et ses six arguments y sont posés (std.thread, thread_make)\n")
+        write_str(w, "    mov x9, x0\n    mov x1, #88\n    mov x8, #435\n    svc #0\n")
+        write_str(w, "    cmn x0, #38                                  // ENOSYS (qemu-user) : clone, les mêmes champs\n")
+        write_str(w, "    b.ne .Lcl_clone3_cloned\n    ldr x0, [x9]\n    ldp x1, x10, [x9, #40]\n    add x1, x1, x10\n")
+        write_str(w, "    ldr x2, [x9, #24]\n    ldr x3, [x9, #56]\n    ldr x4, [x9, #16]\n    mov x8, #220\n    svc #0\n")
+        write_str(w, ".Lcl_clone3_cloned:\n    cbnz x0, .Lcl_clone3_parent\n")
+        write_str(w, "    ldr x2, [sp, #56]                            // pin (#205) : le masque, ou 0\n")
+        write_str(w, "    cbz x2, .Lcl_clone3_go\n")
+        write_str(w, "    mov x1, #128                                 // sched_setaffinity(lui-même) : il migre ici\n")
+        write_str(w, "    mov x8, #122\n    svc #0\n.Lcl_clone3_go:\n    ldp x0, x1, [sp]\n    ldp x2, x3, [sp, #16]\n")
+        write_str(w, "    ldp x4, x5, [sp, #32]\n    ldr x9, [sp, #48]\n    add sp, sp, #64\n    mov x29, xzr\n")
+        write_str(w, "    mov x30, xzr\n    blr x9\n    mov x0, #0\n")
+        write_str(w, "    mov x8, #93                                  // exit : ce thread seul\n")
+        write_str(w, "    svc #0\n.Lcl_clone3_parent:\n    ret\n    .size cl_clone3, .-cl_clone3\n")
+    }
+    if (ntls > 0) {
+        write_str(w, "\n    .text\n    .globl cl_tls_init\n    .type cl_tls_init, %function\n    .p2align 4\ncl_tls_init:\n")
+        write_str(w, "    adrp x0, .Lcl_tls_main\n    add x0, x0, :lo12:.Lcl_tls_main\n    msr tpidr_el0, x0\n    ret\n")
+        write_str(w, "    .size cl_tls_init, .-cl_tls_init\n    .bss\n    .p2align ")
+        write_u64(w, asm_log2(align))
+        write_str(w, "\n.Lcl_tls_main:\n    .zero ")
+        write_u64(w, room)
+        write_str(w, "\n\n    .text\n    .globl cl_tls_thread\n    .type cl_tls_thread, %function\n    .p2align 4\ncl_tls_thread:\n")
+        write_str(w, "    add x0, x0, #")
+        write_u64(w, align - 1)
+        write_str(w, "\n    and x0, x0, #-")
+        write_u64(w, align)
+        write_str(w, "\n    ret\n    .size cl_tls_thread, .-cl_tls_thread\n")
+        return
+    }
+    if ((ASM_CALLS & 2) != 0) {
+        asm_weak(w, "cl_tls_init")
+        write_str(w, "    ret\n")
+    }
+    if ((ASM_CALLS & 4) != 0) {
+        asm_weak(w, "cl_tls_thread")
+        write_str(w, "    mov x0, #0\n    ret\n")
+    }
+}
+
+// aarch64.generate : l'en-tête, ses extensions, les fonctions (dans aw), les tables, cl_clone3,
+// les données
+fn asm_finish(p: ptr<P>, m: ptr<M>, w: ptr<Writer>, aw: ptr<Writer>, gs: slice<u64>, file: slice<u8>) {
+    if (aw[0].error != 0 || aw[0].len >= aw[0].cap) {
+        unsupported("--asm : plus d'un Gio d'assembleur")
+    }
+    var base: u64 = 0
+    for (var i: u64 = 0; i < file.len; i += 1) {
+        if (file[i] == '/') {
+            base = i + 1
+        }
+    }
+    write_str(w, "// generated by cpu-lang from ")
+    write_str(w, file[base..file.len])
+    write_str(w, "\n    .text\n")
+    if ((ASM_EXT & 1) != 0) {
+        write_str(w, "    .arch_extension lse  // ldaddal, casal, swpal: ARMv8.1 atomics (the N2 has them)\n")
+    }
+    if ((ASM_EXT & 2) != 0) {
+        write_str(w, "    .arch_extension aes  // pmull on 64 bits: optional in ARMv8.0 (the N2 has it)\n")
+    }
+    if ((ASM_EXT & 4) != 0) {
+        write_str(w, "    .arch_extension dotprod  // udot: ARMv8.2 (the N2 has it)\n")
+    }
+    if ((ASM_EXT & 8) != 0) {
+        write_str(w, "    .arch_extension rcpc  // ldapr: ARMv8.3 acquire load (the N2 has it)\n")
+    }
+    var body: ptr<u8> = aw[0].buf
+    write_str(w, body[0..aw[0].len])
+    var rev: u64 = NIL                         // ASM_TABLES est à l'envers
+    var t: u64 = ASM_TABLES
+    while (t != NIL) {
+        rev = node(p, N_PAIR, 0, get(p, t, 2), 0, rev, 0, 0)
+        t = get(p, t, 4)
+    }
+    t = rev
+    while (t != NIL) {
+        var tb: u64 = get(p, t, 2)
+        var lb: slice<u8> = text_of(p, get(p, tb, 2))
+        write_str(w, "\n    .section .rodata\n    .p2align 2\n")
+        write_str(w, lb)
+        write_str(w, ":\n")
+        var tg: u64 = get(p, tb, 4)
+        while (tg != NIL) {
+            write_str(w, "    .word ")
+            var tt: slice<u8> = text_of(p, get(p, tg, 2))
+            write_str(w, tt)
+            write_str(w, " - ")
+            write_str(w, lb)
+            write_byte(w, '\n')
+            tg = get(p, tg, 7)
+        }
+        t = get(p, t, 4)
+    }
+    asm_spawn(p, w, gs)
+    asm_data(p, m, w, gs)
+    write_str(w, "\n    .section .note.GNU-stack,\"\",%progbits\n")
 }
 
 // un argument (terminé par 0) vaut-il word ?
@@ -59166,6 +59986,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             k += 1
         } else if (arg_is(argv[k], "--lib") && k + 1 < na) {
             k += 1
+        } else if (arg_is(argv[k], "--asm")) {
+            ASM_MODE = 1
         } else if (arg_is(argv[k], "--canon")) {
             CN_DUMP = 1                        // mise au point : pgo._canon de chaque fonction sur stderr
         } else {
@@ -59210,6 +60032,25 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     stack_check(&p, m, &ld)
     print_variant_warnings(&p, &ld)
     print_warnings(&p, m)
+    if (ASM_MODE == 1) {
+        if (m[0].a64 != 1) {
+            unsupported("--asm : l'assembleur x86-64 pas encore écrit (#252)")
+        }
+        for (var g: u64 = 0; g < gs.len; g += 1) {
+            if ((get(&p, gs[g], 6) & G_TLS) != 0 && ld.sps.len > 0) {
+                unsupported("--asm : la note de pile d'un spawn avec des tls var (pas encore)")
+            }
+        }
+        var aw: Writer                         // les fonctions, gardées : les .arch_extension viennent avant
+        var abuf: ptr<u8> = alloc_or_exit(u8, &p.heap, 1 << 30)
+        writer_init(&aw, -1, abuf[0..1 << 30])
+        for (var j: u64 = 0; j < nlow; j += 1) {
+            lower_function(&p, m, j, &aw, 1, debug)
+        }
+        asm_finish(&p, m, &w, &aw, gs, slice(name, len))
+        writer_flush(&w)
+        return 0
+    }
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
