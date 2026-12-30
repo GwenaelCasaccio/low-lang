@@ -8774,13 +8774,13 @@ la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la mai
 uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out /tmp/ddc --check ./ir-cl
 ```
 
-Sur x86-64, les étapes écrivent ce que `cpu-lang build` assemble, informations de débogage comprises
-(`ir --asm --debug` : `.file`, `.loc`, `.cfi_*`, DWARF) ; la référence est le texte de `build`
+Les étapes écrivent ce que `cpu-lang build` assemble, informations de débogage comprises
+(`ir --asm --debug` : `.file`, `.loc`, `.cfi_*` et DWARF sur x86-64, `.file` et `.loc` sur
+aarch64) ; la référence est le texte de `build`
 (`codegen.generate(debug=...)`). L'étape 1, l'étape 2 et l'étape 3 ont le même sha256. Les chemins
 des `.file` et le comp_dir sont absolus : les étapes et le compilateur Python tournent depuis la
 racine du dépôt, sur le même chemin de source, et restent identiques entre elles ; le binaire dépend
-en revanche de l'emplacement du dépôt (#155). Sur aarch64, sans `--debug` pour l'instant : le texte
-de `cpu-lang asm`.
+en revanche de l'emplacement du dépôt (#155).
 
 L'oracle bit à bit (#254) compare les deux compilateurs : pour chaque fichier, cible (x86-64,
 aarch64) et sortie (`ir`, `asm`), le texte de `cpu-lang ir|asm FICHIER --target T` contre celui de

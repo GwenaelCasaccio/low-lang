@@ -32,7 +32,7 @@ from cpu_lang.target import TARGETS, Target
 ROOT = Path(__file__).resolve().parent.parent.parent
 SOURCE = ROOT / "bootstrap" / "ir.cl"
 SOURCES = sorted((ROOT / "bootstrap").glob("*.cl"))  # the compiler's sources: diverse double-compiling
-DEBUG = frozenset({"x86_64"})  # `ir --asm --debug` writes what `cpu-lang build` assembles (#863)
+DEBUG = frozenset({"x86_64", "aarch64"})  # `ir --asm --debug` writes what `cpu-lang build` assembles (#863, #868)
 # what `cpu-lang build` assembles (debug by default): codegen.generate with the resolved path
 BUILD_TEXT = """
 import sys
