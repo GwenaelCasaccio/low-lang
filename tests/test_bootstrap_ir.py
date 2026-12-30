@@ -423,6 +423,22 @@ def test_a_parallel_for_in_a_test_is_refused(tmp_path: Path, x86_ir: list[str]) 
     assert got.stderr.startswith(b"ir : "), got.stderr
 
 
+def test_a_stale_profile_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
+    """pgo.apply: a function whose body changed since its profile is an error for Python, even with
+    the same number of blocks (the hash of pgo._canon differs): refused, never applied."""
+    data = ROOT / "tests" / "data" / "bootstrap" / "ir"
+    path = tmp_path / "pgo_mix.cl"
+    source = (data / "pgo_mix.cl").read_text()
+    assert "            s += 1\n" in source
+    path.write_text(source.replace("            s += 1\n", "            s += 2\n", 1))
+    (tmp_path / "pgo_mix.profile").write_text((data / "pgo_mix.profile").read_text())
+    res = CliRunner().invoke(app, ["ir", str(path)])
+    assert res.exit_code != 0 and "a changé depuis son profil" in res.output
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:200]
+    assert got.stderr.decode().startswith("ir : pgo.apply : la fonction a changé"), got.stderr
+
+
 IMPORTED_BOOL_ERRORS = [
     "fn f(n: u8) -> bool {\n    var c: bool = n\n    return c\n}\n",
     "fn f() -> bool {\n    return 2\n}\n",
