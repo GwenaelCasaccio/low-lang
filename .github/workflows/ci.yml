@@ -195,6 +195,42 @@ jobs:
           cat std-contre-c.md >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
+  bootstrap:
+    name: bootstrap · ${{ matrix.set }} ${{ matrix.part }} (ir.cl bâti contre le compilateur Python, octet pour octet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {set: corpus, part: 1/3}
+          - {set: corpus, part: 2/3}
+          - {set: corpus, part: 3/3}
+          - {set: fuzz, part: 1/1}
+          - {set: self, part: 1/1}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - run: uv sync --locked
+      - name: ir.cl bâti par le compilateur Python
+        run: uv run cpu-lang build bootstrap/ir.cl -o ir-cl
+      - name: L'oracle détecte une divergence injectée
+        run: |
+          uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --only tests/data/bootstrap/ir/loop.cl --mode ir --inject | tee inject.txt || true
+          grep -q "^1 différent(s) sur 2 comparés" inject.txt || { echo "l'oracle n'a pas vu la divergence injectée"; exit 1; }
+      - name: Les deux compilateurs comparés (${{ matrix.set }}), IR et assembleur, x86-64 et aarch64
+        run: |
+          SEED=${{ github.run_number }}00
+          uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --set ${{ matrix.set }} --part ${{ matrix.part }} --seed "$SEED" --count 40 --out divergences | tee oracle.txt
+          status=${PIPESTATUS[0]}
+          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm) |^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: divergences-${{ matrix.set }}-${{ strategy.job-index }}
+          path: divergences
+
   demo:
     name: démo (simulation des exemples)
     runs-on: ubuntu-latest

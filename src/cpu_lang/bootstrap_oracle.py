@@ -1,0 +1,184 @@
+"""The bit-for-bit oracle of the bootstrap (#254): the self-hosted compiler (bootstrap/ir.cl, built)
+against the Python one, on a corpus and on random programs.
+
+For each (file, target, mode), `cpu-lang ir|asm FILE --target T` is the expected text; the built
+compiler's `FILE --target T --lib LIB [--asm]` must print it byte for byte (stderr then stdout). A
+refusal (exit code 3, `ir : ...` on stderr) is allowed and counted; a file that Python itself refuses
+is left out. Any other output is a divergence: the exit code is 1.
+
+    python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self] [--part K/N] [--seed S] [--count N]
+
+`--inject` changes the first output of the built compiler before it is compared: the run must then
+report a divergence (what shows the oracle can fail).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import difflib
+import os
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+LIB = Path(__file__).resolve().parent / "lib"
+TARGETS = ("x86_64", "aarch64")
+MODES = ("ir", "asm")
+
+
+@dataclass(frozen=True)
+class Job:
+    path: str
+    target: str
+    mode: str
+
+
+@dataclass
+class Result:
+    job: Job
+    status: str  # "=" identical, "#" refused, "!" different, "-" refused by Python
+    want: str = ""
+    got: str = ""
+    reason: str = ""
+
+
+def corpus() -> list[Path]:
+    """The tests of the bootstrap, the examples, the benchmarks, the std and the bootstrap's own sources
+    (ir.cl apart: the `self` set)."""
+    data = ROOT / "tests" / "data" / "bootstrap"
+    files = [
+        *sorted((data / "ir").rglob("*.cl")),
+        *sorted((data / "asm").rglob("*.cl")),
+        *sorted((ROOT / "examples").glob("*.cl")),
+        *sorted((ROOT / "bench").glob("*.cl")),
+        *sorted(LIB.glob("std/*.cl")),
+        *(ROOT / "bootstrap" / f"{name}.cl" for name in ("lex", "lexer", "parse", "parser")),
+    ]
+    return [f for f in files if "null_errors" not in f.parts and "mods" not in f.parts]
+
+
+def fuzz_programs(out: Path, seed: int, count: int) -> list[Path]:
+    """`cpu-lang fuzz`'s programs (u64, with selects, every width and sign) for seeds seed..seed+count-1."""
+    from cpu_lang import fuzz, fuzztypes  # noqa: PLC0415
+
+    files = []
+    for s in range(seed, seed + count):
+        for name, text in (
+            (f"u{s}", fuzz.program(s)[0]),
+            (f"s{s}", fuzz.program(s, selects=True)[0]),
+            (f"t{s}", fuzztypes.program(s)),
+        ):
+            path = out / f"{name}.cl"
+            path.write_text(text)
+            files.append(path)
+    return files
+
+
+def _python(job: Job) -> tuple[Job, int, str]:
+    from typer.testing import CliRunner  # noqa: PLC0415
+
+    from cpu_lang.cli import app  # noqa: PLC0415
+
+    os.chdir(Path(job.path).parent)
+    res = CliRunner().invoke(app, [job.mode, job.path, "--target", job.target])
+    return job, res.exit_code, res.stderr + res.stdout
+
+
+def _built(exe: list[str], job: Job) -> tuple[int, str]:
+    args = [*exe, job.path, "--target", job.target, "--lib", str(LIB), *(["--asm"] if job.mode == "asm" else [])]
+    try:
+        got = subprocess.run(args, capture_output=True, check=False, timeout=600, cwd=Path(job.path).parent)
+    except subprocess.TimeoutExpired:
+        return -1, "timeout"
+    return got.returncode, got.stderr.decode(errors="replace") + got.stdout.decode(errors="replace")
+
+
+def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = False) -> list[Result]:
+    """Python once per job, the built compiler once per job, in parallel."""
+    with cf.ProcessPoolExecutor(workers) as pool:
+        wanted = list(pool.map(_python, jobs))
+    results: list[Result] = []
+    todo = [(job, text) for job, code, text in wanted if code == 0]
+    results.extend(Result(job, "-") for job, code, _ in wanted if code != 0)
+    with cf.ThreadPoolExecutor(workers) as pool:
+        outs = list(pool.map(lambda jt: _built(exe, jt[0]), todo))
+    if inject and outs:
+        rc, got = outs[0]
+        outs[0] = (0, got + "\n")  # one byte more: a divergence the run must report
+    for (job, want), (rc, got) in zip(todo, outs, strict=True):
+        if got == want:
+            results.append(Result(job, "="))
+        elif rc == 3 and (why := next((ln for ln in got.splitlines() if ln.startswith("ir : ")), None)):
+            results.append(Result(job, "#", reason=why))  # after the warnings Python writes too
+        else:
+            results.append(Result(job, "!", want, got, reason=f"code {rc}"))
+    return results
+
+
+def report(results: list[Result], out: Path | None) -> int:
+    """The counts per target and mode, each divergence with the start of its diff; 1 if any."""
+    for target in TARGETS:
+        for mode in MODES:
+            c = Counter(r.status for r in results if r.job.target == target and r.job.mode == mode)
+            if c:
+                print(
+                    f"{mode} {target} : identiques {c['=']}, différents {c['!']}, refusés {c['#']}, "
+                    f"erreurs Python {c['-']}"
+                )
+    reasons = Counter(r.reason.removeprefix("ir : ")[:90] for r in results if r.status == "#")
+    for why, n in reasons.most_common(10):
+        print(f"  refus {n} × {why}")
+    bad = [r for r in results if r.status == "!"]
+    for r in bad:
+        args = f"--target {r.job.target}" + (" --asm" if r.job.mode == "asm" else "")
+        print(f"DIFFÉRENT {r.job.path} {args} ({r.reason})")
+        diff = difflib.unified_diff(r.want.splitlines(), r.got.splitlines(), "python", "ir.cl", lineterm="", n=1)
+        for line in list(diff)[:20]:
+            print(f"    {line}")
+        if out is not None:
+            stem = f"{Path(r.job.path).stem}_{r.job.target}_{r.job.mode}"
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f"{stem}.py.txt").write_text(r.want)
+            (out / f"{stem}.cl.txt").write_text(r.got)
+            (out / f"{stem}.cl").write_text(Path(r.job.path).read_text())
+    print(f"{len(bad)} différent(s) sur {sum(1 for r in results if r.status != '-')} comparés")
+    return 1 if bad else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m cpu_lang.bootstrap_oracle", description=__doc__.splitlines()[0])
+    ap.add_argument("exe", help="le compilateur bâti depuis bootstrap/ir.cl (avec son lanceur, entre guillemets)")
+    ap.add_argument("--set", choices=("corpus", "fuzz", "self"), default="corpus")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--count", type=int, default=50, help="fuzz : le nombre de graines (3 programmes chacune)")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("--mode", choices=(*MODES, "both"), default="both")
+    ap.add_argument("--only", nargs="*", help="ces fichiers seulement (corpus)")
+    ap.add_argument("--part", default="1/1", help="K/N : un fichier sur N, à partir du K-ième (corpus)")
+    ap.add_argument("--out", type=Path, help="y écrire chaque divergence (sources et sorties)")
+    ap.add_argument("--inject", action="store_true", help="altère la première sortie : le run doit échouer")
+    a = ap.parse_args(argv)
+    # run from each file's folder: an absolute path, without resolving symlinks (a venv's python)
+    exe = [str(Path.cwd() / w) if Path(w).exists() else w for w in a.exe.split()]
+    modes = MODES if a.mode == "both" else (a.mode,)
+    with tempfile.TemporaryDirectory() as tmp:
+        if a.set == "fuzz":
+            files = fuzz_programs(Path(tmp), a.seed, a.count)
+        elif a.set == "self":
+            files = [ROOT / "bootstrap" / "ir.cl"]
+        else:
+            files = [Path(f).resolve() for f in a.only] if a.only else corpus()
+            k, n = (int(x) for x in a.part.split("/"))
+            files = files[k - 1 :: n]
+        jobs = [Job(str(f), t, m) for f in files for t in TARGETS for m in modes]
+        results = compare(exe, jobs, a.jobs, inject=a.inject)
+        return report(results, a.out)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
