@@ -93,3 +93,50 @@ def test_the_fuzz_programs_give_python_s_assembler(tmp_path: Path, ir_cl: Path, 
         assert got.stderr.decode() + got.stdout.decode() == want.output, seed
         written += 1
     assert written == 20
+
+
+REFUSED_DEBUG: set[str] = set()  # what --debug does not describe yet (filled from the sweep)
+
+
+def _debug_text(source: Path) -> str:
+    """What `cpu-lang build` assembles: codegen.generate with debug = the resolved path."""
+    from cpu_lang import cli, codegen
+
+    program, _ = cli._load(source, None, "x86_64", False)
+    return codegen.generate(program, source.name, debug=str(source.resolve()))
+
+
+def _check_debug(ir_cl: Path, source: Path) -> None:
+    want = CliRunner().invoke(app, ["asm", str(source), "--target", "x86_64"])
+    assert want.exit_code == 0, want.output
+    args = [str(ir_cl), str(source), "--target", "x86_64", "--lib", str(LIB), "--asm", "--debug"]
+    got = subprocess.run(args, capture_output=True, check=False, timeout=120)
+    if source.name in REFUSED_DEBUG:
+        assert got.returncode == 3, source.name
+        assert got.stderr.decode().startswith("ir : asm --debug : "), source.name
+        return
+    assert got.returncode == 0, (source.name, got.stderr[:300])
+    assert got.stdout.decode() == _debug_text(source), source.name
+
+
+@needs_cc
+@pytest.mark.parametrize("source", ASM_FILES + IR_FILES + STD_FILES + BOOTSTRAP, ids=lambda s: s.stem)
+def test_the_debug_assembler_is_python_s(ir_cl: Path, source: Path) -> None:
+    """--asm --debug, what cpu-lang build assembles: the .file table (the source, then the realpath of
+    each imported module), .loc per line with prologue_end, the .cfi_* that follow push, pop, rsp and
+    rbp (restored after each ret or jmp), the end label of each function, then .debug_abbrev,
+    .debug_info (each function, its parameters and variables, their types: integers, floats, bool,
+    pointers, arrays, structs, unions (a tag, or a pointer niche), the slice__T of slice fields, vectors) and .debug_loc
+    (where each one holds its value: its live range, a register or a slot of the frame from the
+    CFA, a caller-saved register given up at a call), comp_dir the working directory."""
+    _check_debug(ir_cl, source)
+
+
+@needs_cc
+def test_debug_is_refused_on_aarch64_and_without_asm(ir_cl: Path) -> None:
+    """--debug describes the x86-64 assembler only, for now."""
+    source = ASM_FILES[0]
+    for extra in (["--target", "aarch64", "--asm"], ["--target", "x86_64"]):
+        got = subprocess.run([str(ir_cl), str(source), *extra, "--debug"], capture_output=True, check=False)
+        assert got.returncode == 3, extra
+        assert got.stderr.startswith(b"ir : --debug : "), got.stderr
