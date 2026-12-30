@@ -8700,6 +8700,19 @@ sur les deux cibles.
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
 
+L'assembleur aarch64 (#253) : `ir FICHIER --target aarch64 --asm` écrit le texte de
+`cpu-lang asm --target aarch64`, octet pour octet. Chaque fonction : `.globl`, `.type`, `.p2align 6`,
+son instance (`// instance de sum(T = f32)`) et ses paramètres `mut` (noalias), puis ses instructions
+telles que l'abaissement les a rangées (le texte sur 44 colonnes, puis `// ligne: origine`), ses
+étiquettes et ses boucles, `.size`. Ensuite les tables de sauts (`.word cible - table`), les
+`.arch_extension` que demandent ses mnémoniques (lse, aes, dotprod, rcpc, placées en tête), `cl_clone3`
+s'il est appelé, `cl_tls_init` et `cl_tls_thread` (le bloc des `tls var`, ou des souches `.weak`), et
+les globales : `.rodata`, `.data`, `.bss`, `.tbss` (`%object`, le tableau d'une struct à sa taille).
+Les notes en tête de fonction : chaque générateur fusionné dans une boucle, la machine à états de
+`next(&g)` ou d'un async fn (ses points de reprise et leurs lignes), la tâche `X__task` de std.task,
+et en haut de `__spawn_f` la pile que demande `f` (`stacks.check`, en comptant le `b` d'un `return
+tail g(x)`). Pas encore : un spawn dans un programme qui a des `tls var` (refusé).
+
 ## Développement
 
 ```sh
