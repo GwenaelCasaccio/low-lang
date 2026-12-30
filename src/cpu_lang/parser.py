@@ -1525,7 +1525,7 @@ class _ToSyntax(Transformer[Token, s.Module]):
     def _global(self, meta: Meta, gkind: Token, name: Token, kind: str | None, init: Any) -> s.Global:
         const = str(gkind) == "const"
         line = meta.line
-        if isinstance(init, str):  # a string: bytes, then a 0
+        if isinstance(init, str) and not isinstance(init, _ConstName):  # a string: bytes, then a 0 (#865)
             data = init.encode()
             return s.Global(str(name), "u8", len(data) + 1, (*data, 0), const, line, text=init)
         values: tuple[int | float, ...] = init if isinstance(init, tuple) else (() if init is None else (init,))
