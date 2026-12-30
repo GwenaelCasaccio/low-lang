@@ -3419,11 +3419,10 @@ class Lowerer:
         """t = (a op b): cmp + setcc into the low byte; t zeroed first when the comparison
         does not read it (no movzx, no dependency on its old value)."""
         lhs, rhs, op = e.lhs, e.rhs, e.op
-        if isinstance(lhs, s.Name) and isinstance(rhs, s.Name):
-            held = self.fn.var_type(lhs.ident, self.line)
-            if held is not None and held.scalar:
-                self.float_setcc(lhs, op, rhs, held, t)
-                return
+        held = self.float_held(lhs) or self.float_held(rhs)
+        if held is not None and isinstance(lhs, (s.Name, s.Mem)) and isinstance(rhs, (s.Name, s.Mem)):
+            self.float_setcc(lhs, op, rhs, held, t)  # two f32 or two f64, maybe one spilled (#823)
+            return
         if isinstance(lhs, s.Imm):
             lhs, rhs, op = rhs, lhs, {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
         c = t.info.canonical
@@ -3450,24 +3449,50 @@ class Lowerer:
         if not zero_first:
             self.raw("movzx", r32, low)
 
-    def float_setcc(self, lhs: s.Name, op: str, rhs: s.Name, held: Type, t: RegOp) -> None:
+    def float_held(self, e: s.Expr) -> Type | None:
+        """The type of a scalar float variable, in its register or spilled (its slot), else None."""
+        if isinstance(e, s.Name):
+            held = self.fn.var_type(e.ident, self.line)
+            return held if held is not None and held.scalar else None
+        if isinstance(e, s.Mem):
+            for name, slot in self.fn.spills.items():
+                if slot == e:
+                    return self.float_held(s.Name(name))
+        return None
+
+    def float_setcc(self, lhs: s.Name | s.Mem, op: str, rhs: s.Name | s.Mem, held: Type, t: RegOp) -> None:
         """t = (x op y), false with a NaN but for != (as in C). An order: vucomis then seta / setae,
-        whose flags say false when unordered (x < y: y > x). ==, !=: the mask of vcmp, its low bit."""
-        xmm = [RegOp(sized(self.reg(x).info.canonical, RegClass.VEC, 128)) for x in (lhs, rhs)]
+        whose flags say false when unordered (x < y: y > x). ==, !=: the mask of vcmp, its low bit.
+        A spilled side is read from its slot as the second operand; first, it is loaded (#823)."""
         suffix = "sd" if held.elem == "f64" else "ss"
         c = t.info.canonical
         r32 = RegOp(sized(c, RegClass.GPR, 32))
+        a_e, b_e = (lhs, rhs) if op in (">", ">=", "==", "!=") else (rhs, lhs)
+        if op in ("==", "!=") and isinstance(a_e, s.Mem) and isinstance(b_e, s.Name):
+            a_e, b_e = b_e, a_e
+        loaded: RegOp | None = None
+        if isinstance(a_e, s.Mem):
+            loaded = a = self.temp_vec()
+            self.raw(f"vmov{suffix}", loaded, self.operand(a_e))
+        else:
+            a = RegOp(sized(self.reg(a_e).info.canonical, RegClass.VEC, 128))
+        b: IrOperand = (
+            self.operand(b_e)
+            if isinstance(b_e, s.Mem)
+            else RegOp(sized(self.reg(b_e).info.canonical, RegClass.VEC, 128))
+        )
         if op in ("==", "!="):
             mask = self.temp_vec()
-            self.raw(f"vcmp{suffix}", mask, *xmm, ImmOp(0 if op == "==" else 4))
+            self.raw(f"vcmp{suffix}", mask, a, b, ImmOp(0 if op == "==" else 4))
             self.raw("vmovd", r32, mask)
             self.raw("and", r32, ImmOp(1))
             self.release(mask)
-            return
-        a, b = xmm if op in (">", ">=") else xmm[::-1]
-        self.raw("xor", r32, r32)
-        self.raw(f"vucomi{suffix}", a, b)
-        self.raw("seta" if op in (">", "<") else "setae", RegOp(sized(c, RegClass.GPR, 8)))
+        else:
+            self.raw("xor", r32, r32)
+            self.raw(f"vucomi{suffix}", a, b)
+            self.raw("seta" if op in (">", "<") else "setae", RegOp(sized(c, RegClass.GPR, 8)))
+        if loaded is not None:
+            self.release(loaded)
 
     def convert_int(self, kt: Type, arg: s.Expr, t: RegOp, at: Type | None = None) -> None:
         """t = kt(arg): an integer narrowed or widened (movzx / movsx / mov r32, r32), or a
