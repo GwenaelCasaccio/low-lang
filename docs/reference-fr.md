@@ -8700,6 +8700,18 @@ sur les deux cibles.
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
 
+### L'assembleur x86-64 (#252)
+
+`ir FICHIER --asm` écrit, à la place de l'IR, l'assembleur de `cpu-lang asm FICHIER` octet pour
+octet (`codegen.generate`, sans `-g`) : chaque fonction avec ses notes en tête (l'instance d'une
+générique, les générateurs fusionnés, les machines de `next(&g)` et des `async fn`, la pile d'un
+`__spawn_f`, les paramètres `mut`), l'expression source au-dessus de ses instructions, chaque
+instruction complétée à 44 colonnes puis sa ligne et son texte, les boucles sur `.p2align 4` (ou
+`@align_loops`), les tables des `match` ; puis `cl_clone3`, `cl_tls_init` et `cl_tls_thread` quand
+ils servent, et les données (`.rodata`, `.data`, `.bss`, `.tbss`, le pool des `.LCk`). Le corpus de
+l'IR, la std, les exemples, les sources du bootstrap et les programmes de `cpu-lang fuzz` donnent
+l'assembleur de Python ; ce qui n'est pas encore écrit est refusé (`ir : asm : ...`, code 3).
+
 ## Développement
 
 ```sh
