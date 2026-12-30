@@ -21,6 +21,7 @@ def _fake(tmp_path: Path, body: str) -> str:
     exe = tmp_path / "fake.py"
     exe.write_text(
         "import sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"  # run from the source's folder, outside the project
         "from typer.testing import CliRunner\n"
         "from cpu_lang.cli import app\n"
         "args = sys.argv[1:]\n"
