@@ -24424,9 +24424,6 @@ fn allocate(c: ptr<C>, free_params: u64) {
         c[0].vmoved[v] = 0
         if (c[0].vparam[v] == 1 && c[0].vflt[v] == 0) {
             if (nparams >= 6) {                // System V : au-delà du 6e entier, la pile (arg_locations)
-                if (int_bits(c[0].p, c[0].vkind[v]) != 64) {
-                    refuse_in(c, "un paramètre de pile étroit ou dont l'adresse est prise", c[0].vname[v])
-                }
                 c[0].abi[v] = STK_ARG | (8 * (nparams - 5))
                 nparams += 1
                 c[0].vmoved[v] = 1             // placé comme une variable, chargé après le prologue
@@ -28620,6 +28617,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
                 lok = 1 - c[0].short
                 c[0].xty = side_type(c, lhs)
                 gen_typed(c, unspill(c, x_indexed(c, lhs)), tl)
+                release_index_temps(c)         // ses indices rendus aussitôt (lower_cond_sides) : libres pour la constante
                 lop = reg_op(p, tl, 64)
             }
             tr = temp(c)
@@ -34544,10 +34542,7 @@ fn stack_arg(c: ptr<C>, fname: u64, k: u64, a: u64) {
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, a, 2))
         if (v != NONE && c[0].slot[v] == NONE && c[0].vreg[v] != NONE && c[0].vflt[v] == 0 && arr_index(c, get(p, a, 2)) == NONE) {
-            if (int_bits(p, c[0].vkind[v]) != 64) {
-                refuse_in(c, "un argument de pile plus étroit que 64 bits", get(p, a, 2))
-            }
-            x_check(c, a, param_kind(p, c[0].m, fname, k))
+            x_check(c, a, param_kind(p, c[0].m, fname, k))   // étroit : son registre entier, déjà étendu
             emit2(c, "mov", slot, reg_op(p, c[0].vreg[v], 64))
             return
         }
