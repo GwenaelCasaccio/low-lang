@@ -50195,6 +50195,9 @@ fn a_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, origin: u64, shared: u64) -> u6
     if (nv < MIN_TABLE || span > 2 * nv) {
         sparse = 1
     }
+    if (sparse == 1 && ar[0].what == 0 && PG_NF > 0) {
+        a_rank_arms(p, st, vals, varm, nv)     // pgo.apply : les valeurs des bras les plus passés d'abord
+    }
     if (sparse == 1) {
         for (var x: u64 = 0; x < nv; x += 1) {
             var kv: u64 = vals[x]
@@ -50276,6 +50279,49 @@ fn a_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, origin: u64, shared: u64) -> u6
 }
 
 // match (aarch64.py) : l'aiguillage (dispatch), puis chaque bras sous son label, b vers la fin
+// aarch64.py dispatch : sorted(cases, key=-(rank or 0.0)), cases dans l'ordre des bras puis de leurs
+// valeurs (stable), quand un bras au moins a ses passages
+fn a_rank_arms(p: ptr<P>, st: u64, vals: ptr<u64>, varm: ptr<u64>, nv: u64) {
+    var runs: [u64; 256]
+    var any: u64 = 0
+    var na: u64 = 0
+    var a: u64 = get(p, st, 5)
+    while (a != NIL && na < 256) {
+        runs[na] = 0
+        if ((get(p, a, 3) & 1) != 0) {
+            runs[na] = get(p, a, 2)
+            any = 1
+        }
+        na += 1
+        a = get(p, a, 7)
+    }
+    if (any == 0) {
+        return
+    }
+    for (var x: u64 = 1; x < nv; x += 1) {
+        var v: u64 = vals[x]
+        var r: u64 = varm[x]
+        var i: u64 = x
+        while (i > 0 && a_ranked_before(runs[r], r, v, runs[varm[i - 1]], varm[i - 1], vals[i - 1])) {
+            vals[i] = vals[i - 1]
+            varm[i] = varm[i - 1]
+            i -= 1
+        }
+        vals[i] = v
+        varm[i] = r
+    }
+}
+
+fn a_ranked_before(ra: u64, arma: u64, va: u64, rb: u64, armb: u64, vb: u64) -> bool {
+    if (ra != rb) {
+        return sf_lt(rb, ra)
+    }
+    if (arma != armb) {
+        return arma < armb
+    }
+    return va < vb
+}
+
 fn a_match(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var thr: u64 = 0
@@ -50350,6 +50396,23 @@ fn a_match(c: ptr<C>, st: u64) {
         mark_dispatch(p, get(p, start, 7), NIL)
     }
     for (var j: u64 = 0; j < na; j += 1) {
+        if (thr == 0 && (get(p, arms[j], 3) & 2) != 0) {   // rare (pgo.apply) : après la fonction
+            var hot: u64 = c[0].out
+            c[0].out = NIL
+            a_place(c, arm_labels[j])
+            a_block(c, get(p, arms[j], 5))
+            var lastr: u64 = last_of(p, c[0].out)
+            if (!(instr_kind(p, lastr) && (mnemonic_is(p, lastr, "b") || mnemonic_is(p, lastr, "ret")))) {
+                a_branch(c, end)
+            }
+            var rend: u64 = suffixed(p, arm_labels[j], "_end")
+            a_place(c, rend)
+            c[0].coldb = append(p, c[0].coldb, c[0].out)
+            c[0].coldn = append(p, c[0].coldn, node(p, N_PAIR, 0, arm_labels[j], rend, 0, 0, 0))
+            c[0].out = hot
+            a_forget(c, NONE)
+            continue
+        }
         a_place(c, arm_labels[j])
         a_block(c, get(p, arms[j], 5))
         var before: u64 = last_of(p, c[0].out)
@@ -51844,9 +51907,6 @@ fn pgo_apply(p: ptr<P>, f: u64, a64: u64) {
     var n: u64 = pg_counts(p, get(p, f, 2), a64)
     if (n == 0) {
         return
-    }
-    if (a64 == 1) {
-        unsupported("pgo.apply : une fonction profilée sur aarch64, pas encore")
     }
     if (n != 1 + pg_blocks(p, get(p, f, 5))) {
         unsupported("pgo.apply : la fonction a changé depuis son profil (une erreur pour Python)")
