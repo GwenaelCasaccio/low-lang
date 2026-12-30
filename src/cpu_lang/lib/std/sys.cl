@@ -148,6 +148,16 @@ fn sys_getpid() -> i64 for aarch64 {
     return syscall(172)
 }
 
+// getcwd : le répertoire courant dans buf, fini par un 0 ; rend sa longueur avec le 0 (-34 : ERANGE,
+// buf trop petit)
+fn sys_getcwd(buf: ptr<u8>, n: u64) -> i64 for x86_64 {
+    return syscall(79, buf, n)
+}
+
+fn sys_getcwd(buf: ptr<u8>, n: u64) -> i64 for aarch64 {
+    return syscall(17, buf, n)
+}
+
 // exit_group : jamais : le processus s'arrête
 fn sys_exit_group(code: i32) -> i64 for x86_64 {
     return syscall(231, code)

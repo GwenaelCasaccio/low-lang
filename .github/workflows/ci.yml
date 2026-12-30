@@ -231,6 +231,32 @@ jobs:
           name: divergences-${{ matrix.set }}-${{ strategy.job-index }}
           path: divergences
 
+  fixpoint:
+    name: bootstrap · point fixe ${{ matrix.target }} (étape 2 = étape 3, double compilation)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-latest
+          - target: aarch64
+            runner: ubuntu-24.04-arm  # natif : ir.cl se compile lui-même sans qemu
+    steps:
+      - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - run: uv sync --locked
+      - name: Étape 1 (Python bâtit ir.cl), étape 2 (par l'étape 1), étape 3 (par l'étape 2) ; étape 2 = étape 3 et = cpu-lang asm ; double compilation (Wheeler) des sources du compilateur
+        run: uv run python -m cpu_lang.bootstrap_fixpoint --target ${{ matrix.target }} --out fixpoint --ddc
+      - name: Les étapes, si elles diffèrent
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixpoint-${{ matrix.target }}
+          path: fixpoint/
+          retention-days: 7
+
   demo:
     name: démo (simulation des exemples)
     runs-on: ubuntu-latest

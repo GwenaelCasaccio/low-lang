@@ -22377,6 +22377,9 @@ fn reads(c: ptr<C>, e: u64, out: ptr<u64>) {
         return
     }
     if (kd == N_NAME && arr_index(c, get(p, e, 2)) != NONE) {
+        if (DBG_ARR == 1) {                    // --debug : live_ranges le lit aussi (dwarf.plan)
+            vs_put(out, MAXV - 1 - arr_index(c, get(p, e, 2)))
+        }
         return                                 // un tableau local : son adresse, aucune variable lue
     }
     if (kd == N_NAME) {
@@ -22401,6 +22404,9 @@ fn reads(c: ptr<C>, e: u64, out: ptr<u64>) {
         return
     }
     if (kd == N_INDEX && arr_index(c, get(p, e, 2)) != NONE) {
+        if (DBG_ARR == 1) {
+            vs_put(out, MAXV - 1 - arr_index(c, get(p, e, 2)))
+        }
         reads(c, get(p, e, 4), out)            // un tableau local : aucune variable pour base
         return
     }
@@ -22609,6 +22615,9 @@ fn visit(c: ptr<C>, head: u64) {
         }
         if (kd == N_VARDECL && arr_index(c, get(p, k, 2)) != NONE) {
             // un tableau local : aucune variable, rien de vivant (son adresse est x29 / rsp + k)
+            if (DBG_ARR == 1 && DBG_ADECL[arr_index(c, get(p, k, 2))] == NONE) {
+                DBG_ADECL[arr_index(c, get(p, k, 2))] = at   // --debug : live_ranges, declared
+            }
         } else if (kd == N_VARDECL) {
             var dv: u64 = vindex(c, get(p, k, 2))
             if (get(p, k, 4) != NIL) {
@@ -22768,6 +22777,9 @@ fn instr_has(c: ptr<C>, o: u64, v: u64) -> bool {
 // pas un u8 ni un u16 (le haut du registre gardé)
 fn instr_whole(c: ptr<C>, k: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    if (c[0].raw == 1) {
+        return NONE                            // une fonction écrite : son type est un registre (type_of : None)
+    }
     var mn: slice<u8> = text_of(p, get(p, k, 2))
     var first: u64 = get(p, k, 4)
     if (first == NIL) {
@@ -22938,6 +22950,11 @@ fn liveness(c: ptr<C>) {
             touch1(c, c[0].declared[v], v, 1)
         }
     }
+    for (var a: u64 = 0; a < c[0].nla && DBG == 1; a += 1) {   // --debug : un tableau jamais lu non plus
+        if (DBG_ADECL[a] != NONE && !vs_has(&seen[0], MAXV - 1 - a)) {
+            touch1(c, DBG_ADECL[a], MAXV - 1 - a, 1)
+        }
+    }
     var live_in: Vec<u64>
     vec_init(u64, &live_in)
     var held: Vec<u64>
@@ -23053,6 +23070,28 @@ fn liveness(c: ptr<C>) {
             pieces = append(p, pieces, node(p, N_PAIR, 0, open, previous, 0, 0, 0))
         }
         c[0].seg[v] = pieces
+    }
+    for (var a: u64 = 0; a < c[0].nla && DBG == 1; a += 1) {   // --debug : les tableaux locaux (dwarf.plan)
+        var aopen: u64 = NONE
+        var aprev: u64 = 0
+        var apieces: u64 = NIL
+        for (var j: u64 = 0; j <= n; j += 1) {
+            if (vget(&node_at, j) == 0) {
+                continue
+            }
+            var ahere: bool = pv_has(&c[0].taken, j, MAXV - 1 - a)
+            if (!ahere && aopen != NONE) {
+                apieces = append(p, apieces, node(p, N_PAIR, 0, aopen, aprev, 0, 0, 0))
+                aopen = NONE
+            } else if (ahere && aopen == NONE) {
+                aopen = j
+            }
+            aprev = j
+        }
+        if (aopen != NONE) {
+            apieces = append(p, apieces, node(p, N_PAIR, 0, aopen, aprev, 0, 0, 0))
+        }
+        DBG_ASEG[a] = apieces
     }
 }
 
@@ -36488,6 +36527,15 @@ fn bf_drop(b: ptr<BF>, made: u64, ext: ptr<Vec<u64>>, at: u64, reg: u64) {
             return
         }
     }
+    var setter: u64 = bf_instr(b, made)
+    if (DBG == 1 && setter != NIL) {           // sema : ir.spans sans la variable de ce setcc
+        var so: u64 = get(p, setter, 4)
+        if (so != NIL && get(p, so, 0) == O_REG) {
+            var gn: u64 = node(p, N_PAIR, 0, dw_pos(p, setter), get(p, so, 2), 0, 0, 0)
+            set(p, gn, 7, NIL)
+            DBG_GONE = append(p, DBG_GONE, gn)
+        }
+    }
     bf_set(b, made, NIL)
     var es: slice<u64> = vec_slice(u64, ext)
     for (var e: u64 = 0; e < es.len; e += 1) {
@@ -36741,6 +36789,7 @@ fn bf_lists(b: ptr<BF>, head: u64) -> u64 {
 // boolflags.reuse : le corps de la fonction, refait
 fn bool_flags(c: ptr<C>, head: u64, a64: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    DBG_GONE = NIL                             // --debug : les setcc retirés (unmade)
     if (!bf_any(p, head)) {
         return head
     }
@@ -37531,6 +37580,9 @@ fn plain_attrs(p: ptr<P>, a: u64) -> bool {
     }
     if ((flags & F_COMPTIME) != 0) {           // @comptime : aussi une fonction ordinaire
         flags = flags - F_COMPTIME
+    }
+    if ((flags & F_ENTRY) != 0) {              // @entry : as_entry (x86), a_entry_shim (aarch64)
+        flags = flags - F_ENTRY
     }
     if (flags != 0) {                          // @hot : hot_vars
         return 0
@@ -42589,6 +42641,114 @@ fn with_stack_args(c: ptr<C>, body: u64) -> u64 {
     return append(p, append(p, body, loads), after)
 }
 
+// @entry : le noyau saute ici (pas d'appelant) ; refusé avec des tls var (threads.tls_entries, pas encore)
+fn fn_entry(p: ptr<P>, f: u64) -> bool {
+    var at: u64 = get(p, f, 6)
+    if (at == NIL || at == 0 || (get(p, at, 5) & F_ENTRY) == 0) {
+        return 0
+    }
+    if (tls_room(p, 0) != 0) {
+        unsupported("@entry avec des tls var (threads.tls_entries, pas encore)")
+    }
+    var bad: u64 = 0                           // parser._check_entry : une erreur pour Python
+    if (get(p, f, 3) != NONE || il_count(p, get(p, f, 5), 1, N_RETURN) > 0) {
+        bad = 1
+    }
+    var k: u64 = get(p, f, 4)
+    var j: u64 = 0
+    while (k != NIL && k != 0) {
+        var kt: slice<u8> = text_of(p, get(p, k, 3))
+        if (j > 2 || (j == 0 && !word_is(kt, "u64")) || (j > 0 && !word_is(kt, "ptr<ptr<u8>>"))) {
+            bad = 1
+        }
+        j += 1
+        k = get(p, k, 7)
+    }
+    if (bad == 1) {
+        unsupported("@entry : un return, un résultat ou des paramètres autres que (argc, argv, envp) (une erreur pour Python)")
+    }
+    return 1
+}
+
+fn param_count(p: ptr<P>, f: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = get(p, f, 4)
+    while (k != NIL && k != 0) {
+        n += 1
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+fn entry_instr(c: ptr<C>, mn: slice<u8>, text: slice<u8>, ops: u64, origin: slice<u8>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var k: u64 = node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, mn), word_ref(p, text), ops, word_ref(p, origin), P_NONE)
+    set(p, k, 7, NIL)
+    return k
+}
+
+// sema._as_entry : argc, argv, envp dans les registres des premiers paramètres, push 0 (la pile
+// d'un appel, une adresse de retour nulle) ; chaque ret devient ud2
+fn as_entry(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var np: u64 = param_count(p, c[0].f)
+    var shim: u64 = NIL
+    if (np >= 1) {
+        var o1: u64 = reg_op(p, R_DI, 64)
+        set(p, o1, 7, mem_op(p, R_SP, NONE, 1, 0, 1))
+        shim = append(p, shim, entry_instr(c, "mov", "mov rdi, qword [rsp]", o1, "@entry : argc, au sommet de la pile que le noyau a préparée"))
+    }
+    if (np >= 2) {
+        var o2: u64 = reg_op(p, R_SI, 64)
+        set(p, o2, 7, mem_op(p, R_SP, NONE, 1, 8, 0))
+        shim = append(p, shim, entry_instr(c, "lea", "lea rsi, [rsp + 8]", o2, "@entry : argv, les adresses des arguments, juste au-dessus"))
+    }
+    if (np >= 3) {
+        var o3: u64 = reg_op(p, R_DX, 64)
+        set(p, o3, 7, mem_op(p, R_SP, R_DI, 8, 16, 0))
+        shim = append(p, shim, entry_instr(c, "lea", "lea rdx, [rsp + rdi*8 + 16]", o3, "@entry : envp, après argv et son 0 final"))
+    }
+    shim = append(p, shim, entry_instr(c, "push", "push 0", imm_op(p, 0, 0), "@entry : une adresse de retour nulle, la pile d'un appel (gdb s'arrête là)"))
+    entry_traps(c, body)
+    return append(p, shim, body)
+}
+
+fn entry_traps(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        if (get(p, k, 0) == I_LOOP) {
+            entry_traps(c, get(p, k, 4))
+        } else if (instr_kind(p, k) && mnemonic_is(p, k, "ret")) {
+            var n: u64 = node(p, I_INSTR, get(p, k, 1), word_ref(p, "ud2"), word_ref(p, "ud2"), NIL, word_ref(p, "fin de @entry : personne où revenir ; un appel système exit doit venir avant"), P_NONE)
+            for (var j: u64 = 0; j < 7; j += 1) {
+                set(p, k, j, get(p, n, j))
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// aarch64._entry_shim : argc, argv, envp dans x0-x2 depuis la pile du noyau ; x30 nul
+fn a_entry_shim(c: ptr<C>) {
+    var p: ptr<P> = c[0].p
+    var np: u64 = param_count(p, c[0].f)
+    c[0].origin = word_ref(p, "@entry : argc, au sommet de la pile que le noyau a préparée")
+    a_emit2(c, "ldr", a_reg(c, AR), a_mem(c, A_SP, 0, 0))
+    if (np >= 2) {
+        c[0].origin = word_ref(p, "@entry : argv, les adresses des arguments, juste au-dessus")
+        a_emit3(c, "add", a_reg(c, AR + 1), a_reg(c, A_SP), a_imm(c, 8))
+    }
+    if (np >= 3) {
+        c[0].origin = word_ref(p, "@entry : envp, après argv et son 0 final")
+        a_emit3(c, "add", a_reg(c, AR + 2), a_reg(c, A_SP), a_imm(c, 16))
+        a_emit4(c, "add", a_reg(c, AR + 2), a_reg(c, AR + 2), a_reg(c, AR), a_imm(c, 3))
+        set(p, last_of(p, c[0].out), 3, word_ref(p, "add x2, x2, x0, lsl #3"))
+    }
+    c[0].origin = word_ref(p, "@entry : pas d'appelant, une adresse de retour nulle (la pile s'arrête là pour gdb)")
+    a_emit2(c, "mov", a_reg(c, A_LR), a_reg(c, A_ZR))
+}
+
 fn has_narrow_param(c: ptr<C>) -> bool {
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].vparam[v] == 1 && int_bits(c[0].p, c[0].vkind[v]) < 64 && c[0].vreg[v] != NONE && c[0].vflt[v] == 0) {
@@ -44232,6 +44392,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             return
         }
         if (ASM_MODE == 1) {
+            if (DBG == 1) {
+                dw_raw_spans(c, body)          // sema : live_ranges aussi pour une fonction écrite (ir.spans)
+            }
             x86_asm_function(c, w, rir)
         } else {
             dump_function(c, w, rir)
@@ -44265,7 +44428,15 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (no_ranges(p, c[0].f, body)) {
         c[0].nrf = 1
     }
+    DBG_ARR = DBG                              // --debug : les tableaux locaux aussi, dans les bits du haut
+    for (var da: u64 = 0; da < 32; da += 1) {
+        DBG_ADECL[da] = NONE
+    }
+    if (DBG == 1 && c[0].nv + c[0].nla > MAXV) {
+        unsupported("asm --debug : trop de variables et de tableaux locaux")
+    }
     visit(c, body)
+    DBG_ARR = 0
     c[0].ovbits = 0
     var cl: slice<u64> = vec_slice(u64, &c[0].calls)
     c[0].calling = 0
@@ -44417,6 +44588,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     ir = with_stack_args(c, ir)
     if (c[0].nmoves > 0 || has_narrow_param(c)) {
         ir = with_entry_moves(c, ir)
+    }
+    if (fn_entry(p, c[0].f)) {
+        ir = as_entry(c, ir)
     }
     if (shown == 0) {
         stack_info(c, ir)
@@ -47357,6 +47531,7 @@ fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
     }
     if (m[0].x[0].sraw[j] == 1) {
         promote_copies(p, m[0].fnode[j])       // fields.promote passe sur toutes les fonctions (les jmp de generators.fuse)
+        dw_declared(p, m, j)
         if (m[0].a64 == 0) {
             globals_at(p, m[0].fnode[j])       // views.globals_at, après views.fold (sema.lower_function)
         }
@@ -47370,6 +47545,7 @@ fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
     if (PROF_N > 0) {
         pgo_apply(p, f, m[0].a64)              // pgo.apply : la fin de sema.front
     }
+    dw_declared(p, m, j)                       // --debug : ir.variables lit la fonction ici (written_f)
     var body: u64 = get(p, f, 5)
     var als: u64 = NIL                          // aarch64, views.aliases : d -> root, sans déclaration
     body = fold_views(p, f, body, m[0].a64)    // views.fold
@@ -55141,7 +55317,11 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         }
     }
     var frame: u64 = (end + 15) / 16 * 16
-    if (end == 16 && c[0].calling == 0 && c[0].dyn == 0) {   // une feuille sans rien dans le cadre : pas de cadre
+    var entry: u64 = 0
+    if (fn_entry(p, f)) {
+        entry = 1
+    }
+    if (end == 16 && c[0].calling == 0 && c[0].dyn == 0 && entry == 0) {   // une feuille sans rien dans le cadre : pas de cadre
         frame = 0
     }
     c[0].aframe = frame
@@ -55151,6 +55331,10 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     c[0].out = NIL
     c[0].line = get(p, f, 1)
     c[0].origin = word_ref(p, "")
+    if (entry == 1) {                          // le noyau a sauté ici, sp sur argc : pas d'appelant, x30 nul
+        a_entry_shim(c)
+        c[0].origin = word_ref(p, "")
+    }
     if (frame != 0 && frame <= 504) {
         a_emit3(c, "stp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0 - frame, 2))
     } else if (frame != 0) {
@@ -55212,7 +55396,13 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         a_emit3(c, "ldp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0, 0))
         a_emit3(c, "add", a_reg(c, A_SP), a_reg(c, A_SP), a_imm(c, frame))
     }
-    a_emit(c, "ret", NIL)
+    if (entry == 1) {
+        c[0].origin = word_ref(p, "fin de @entry : personne où revenir ; un appel système exit doit venir avant")
+        a_emit(c, "brk", a_imm(c, 1))
+        c[0].origin = word_ref(p, "")
+    } else {
+        a_emit(c, "ret", NIL)
+    }
     if (c[0].coldb != NIL) {                   // @cold : après le code de la fonction
         c[0].out = append(p, c[0].out, c[0].coldb)
     }
@@ -55476,8 +55666,18 @@ fn asm_nodes(p: ptr<P>, w: ptr<Writer>, head: u64) {
             var lp: slice<u8> = text_of(p, get(p, k, 2))
             write_str(w, lp)
             write_str(w, ":\n")
+            DBG_LAST = NONE                    // aarch64._text : le corps d'une boucle repart sans ligne
             asm_nodes(p, w, get(p, k, 4))
+            DBG_LAST = NONE
         } else if (kd == I_INSTR || kd == I_BR0 || kd == I_BR1) {
+            if (DBG_A64 == 1 && get(p, k, 1) != DBG_LAST) {
+                write_str(w, "    .loc ")
+                write_u64(w, DBG_NUM)
+                write_byte(w, ' ')
+                write_u64(w, get(p, k, 1))
+                write_byte(w, '\n')
+                DBG_LAST = get(p, k, 1)
+            }
             var src: slice<u8> = text_of(p, get(p, k, 3))
             asm_mark(src)
             var org: u64 = get(p, k, 5)
@@ -55555,6 +55755,10 @@ fn asm_function(c: ptr<C>, w: ptr<Writer>) {
             write_str(w, " : noalias, déduit de mut (emprunt exclusif, vérifié à chaque appel)\n")
         }
         prm = get(p, prm, 7)
+    }
+    DBG_LAST = NONE
+    if (DBG_A64 == 1) {
+        DBG_NUM = dw_file_number(p, dw_source(p, c[0].m, c[0].me))
     }
     asm_nodes(p, w, c[0].out)
     write_str(w, "    .size ")
@@ -56095,6 +56299,9 @@ fn asm_finish(p: ptr<P>, m: ptr<M>, w: ptr<Writer>, aw: ptr<Writer>, gs: slice<u
     }
     if ((ASM_EXT & 8) != 0) {
         write_str(w, "    .arch_extension rcpc  // ldapr: ARMv8.3 acquire load (the N2 has it)\n")
+    }
+    if (DBG_A64 == 1) {
+        dw_write_files(p, w, 0)
     }
     var body: ptr<u8> = aw[0].buf
     write_str(w, body[0..aw[0].len])
@@ -63458,6 +63665,15 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
     }
 }
 
+// le noyau démarre ici, sans libc : main(argc, argv), son code à exit_group. Écrit plutôt qu'ajouté
+// par cpu-lang build (nolibc.py) : le texte que --asm donne de ce fichier est alors celui qui est lié
+// (le point fixe du bootstrap, #255)
+@entry
+fn _start(argc: u64, argv: ptr<ptr<u8>>) {
+    var code: i32 = main(i32(argc), argv)
+    sys_exit_group(code)
+}
+
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (argc < 2) {
         eprint("ir : un fichier\n")
@@ -63807,6 +64023,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             k += 1
         } else if (arg_is(argv[k], "--asm")) {
             ASM_MODE = 1
+        } else if (arg_is(argv[k], "--debug")) {
+            DBG = 1                            // codegen.generate(debug=) : ce que cpu-lang build assemble
         } else if (arg_is(argv[k], "--canon")) {
             CN_DUMP = 1                        // mise au point : pgo._canon de chaque fonction sur stderr
         } else {
@@ -63833,6 +64051,18 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle
+    if (DBG == 1 && ASM_MODE == 0) {
+        unsupported("--debug : seulement avec --asm")
+    }
+    if (DBG == 1 && m[0].a64 == 1) {           // aarch64.generate(debug=) : .file et .loc seulement
+        DBG = 0
+        DBG_A64 = 1
+    }
+    if (DBG == 1) {
+        if (nlow > 2048) {
+            unsupported("asm --debug : plus de 2048 fonctions")
+        }
+    }
     for (var j: u64 = 0; j < nlow; j += 1) {
         prepare_views(&p, m, j)
     }
@@ -63863,12 +64093,19 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             write_str(&w, "# generated by cpu-lang from ")
             write_str(&w, slice(&name[base], len - base))
             write_str(&w, "\n    .intel_syntax noprefix\n    .text\n")
+            if (DBG == 1) {
+                dw_files(&p, m, nlow, slice(name, len))
+                dw_write_files(&p, &w, 1)
+            }
             for (var j: u64 = 0; j < nlow; j += 1) {
                 lower_function(&p, m, j, &w, 1, debug)
             }
             as_spawn(&w)
             as_data(&p, m, &w)
             as_tbss(&p, &w)
+            if (DBG == 1) {
+                dw_sections(&p, &w)
+            }
             write_str(&w, "\n    .section .note.GNU-stack,\"\",@progbits\n")
             writer_flush(&w)
             return 0
@@ -63876,6 +64113,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         var aw: Writer                         // les fonctions, gardées : les .arch_extension viennent avant
         var abuf: ptr<u8> = alloc_or_exit(u8, &p.heap, 1 << 30)
         writer_init(&aw, -1, abuf[0..1 << 30])
+        if (DBG_A64 == 1) {
+            dw_files(&p, m, nlow, slice(name, len))
+        }
         for (var j: u64 = 0; j < nlow; j += 1) {
             lower_function(&p, m, j, &aw, 1, debug)
         }
@@ -64154,6 +64394,14 @@ fn as_calls(p: ptr<P>, n: u64) {
 struct AE {                                    // codegen._emit : l'instruction d'avant
     prev: u64                                  // NIL : aucune
     align: u64                                 // .p2align des boucles (log2)
+    dbg: u64                                   // --debug : le numéro .file des .loc ; NONE sans
+    entry: u64                                 // la ligne de la fonction (son prologue)
+    prologue: u64                              // 1 : prologue_end pas encore écrit
+    after_ret: u64                             // 1 : après un ret ou un jmp (_Cfi.resume)
+    k: u64                                     // l'instruction écrite (dwarf.plan : ses marques)
+    marks: ptr<Vec<u64>>
+    dc: ptr<DC>
+    fname: u64
 }
 
 fn w_ref(p: ptr<P>, w: ptr<Writer>, r: u64) {
@@ -64203,6 +64451,9 @@ fn as_nodes(p: ptr<P>, w: ptr<Writer>, e: ptr<AE>, a: ptr<AL>, head: u64) {
                     write_byte(w, '\n')
                 }
             }
+            if (e[0].dbg != NONE) {
+                as_debug_before(p, w, e, n, pv)
+            }
             e[0].prev = n
             a[0].n = 0
             al_ref(p, a, get(p, n, 2))
@@ -64233,6 +64484,13 @@ fn as_nodes(p: ptr<P>, w: ptr<Writer>, e: ptr<AE>, a: ptr<AL>, head: u64) {
             write_str(w, ": ")
             w_ref(p, w, get(p, n, 3))
             write_byte(w, '\n')
+            if (e[0].dbg != NONE) {
+                dc_after(p, w, e[0].dc, n)
+                e[0].after_ret = 0
+                if (mnemonic_is(p, n, "ret") || mnemonic_is(p, n, "jmp")) {
+                    e[0].after_ret = 1     // ce qui suit est atteint par un saut depuis le corps
+                }
+            }
         }
         n = get(p, n, 7)
     }
@@ -64318,8 +64576,40 @@ fn x86_asm_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     var es: AE
     es.prev = NIL
     es.align = as_loop_align(p, c[0].f)
+    es.dbg = NONE
+    var marks: Vec<u64>
+    vec_init(u64, &marks)
+    var dc: DC
+    if (DBG == 1) {
+        write_str(w, "    .cfi_startproc\n")    // le reste : non gardé par l'appelée (System V), <not saved> pour gdb
+        write_str(w, "    .cfi_undefined rcx\n    .cfi_undefined rdx\n    .cfi_undefined rsi\n    .cfi_undefined rdi\n")
+        write_str(w, "    .cfi_undefined r8\n    .cfi_undefined r9\n    .cfi_undefined r10\n    .cfi_undefined r11\n")
+        for (var xk: u64 = 0; xk < 16; xk += 1) {
+            write_str(w, "    .cfi_undefined xmm")
+            write_u64(w, xk)
+            write_byte(w, '\n')
+        }
+        dw_plan(c, ir, &marks)
+        es.dbg = get(p, last_of(p, DBG_FNS), 4)
+        es.entry = get(p, c[0].f, 1)
+        es.prologue = 1
+        es.after_ret = 0
+        es.k = 0
+        es.marks = &marks
+        dc.offset = 8
+        dc.nsaved = 0
+        dc.reg = R_SP
+        dc.body = 0
+        es.dc = &dc
+        es.fname = c[0].fname
+    }
     var al: AL
     as_nodes(p, w, &es, &al, ir)
+    if (DBG == 1) {
+        write_str(w, ".Ldbg_end_")             // high_pc de la fonction pour gdb
+        write_str(w, name)
+        write_str(w, ":\n    .cfi_endproc\n")
+    }
     as_tables(c, w)
     write_str(w, "    .size ")
     write_str(w, name)
@@ -64807,4 +65097,1440 @@ fn as_data(p: ptr<P>, m: ptr<M>, w: ptr<Writer>) {
             q = get(p, q, 7)
         }
     }
+}
+
+// --- --debug : les lignes, la pile et les variables pour gdb (codegen.generate debug=, dwarf.py) ---
+// cpu-lang build écrit son assembleur avec debug = le chemin du fichier : .file / .loc (les lignes),
+// .cfi_* (la pile, instruction par instruction), puis .debug_abbrev, .debug_info et .debug_loc
+// (chaque fonction, ses paramètres et ses variables, là où l'allocateur les a mis).
+
+global DBG: u64 = 0                            // --debug
+global DBG_A64: u64 = 0                        // --debug sur aarch64 : .file et .loc (aarch64.generate)
+global DBG_LAST: u64 = 0                       // aarch64._text : la ligne du dernier .loc
+global DBG_NUM: u64 = 0                        // le numéro .file de la fonction écrite
+global DBG_MAIN: u64 = 0                       // le chemin du fichier (file.resolve())
+global DBG_CWD: u64 = 0                        // Path.cwd() : le comp_dir de l'unité
+global DBG_FILES: u64 = 0                      // NIL : N_PAIR a chemin, b numéro (.file), dans l'ordre
+global DBG_NF: u64 = 0
+global DBG_FNS: u64 = 0                        // NIL : N_PAIR par fonction écrite (dw_record)
+global DBG_DV: [u64; 2048]                     // par fonction : ses déclarations écrites (avant views.fold)
+global DBG_GONE: u64 = 0                       // boolflags.reuse : les setcc retirés (N_PAIR a pos, b registre)
+global DBG_TYPES: u64 = 0                      // _Types.labels : N_PAIR a type, b numéro ; NIL
+global DBG_NT: u64 = 0
+global DBG_TOUT: u64 = 0                       // _Types.out : N_PAIR a type, b numéro, dans l'ordre écrit
+global DBG_LOC: u64 = 0                        // len(loc) : les lignes de .debug_loc déjà comptées
+global DBG_ARR: u64 = 0                        // 1 pendant visit : reads compte les tableaux locaux
+global DBG_ADECL: [u64; 32]                    // la position de la déclaration de chaque tableau local
+global DBG_ASEG: [u64; 32]                     // les morceaux de chaque tableau local (c.seg pour eux)
+
+// --- les chemins ---
+
+// un chemin absolu sans . ni .. (os.path.realpath, sans les liens symboliques)
+fn dw_absolute(p: ptr<P>, path: u64) -> u64 {
+    var t: slice<u8> = text_of(p, path)
+    var parts: [u64; 128]                      // début << 32 | longueur, dans le texte complet
+    var np: u64 = 0
+    var full: u64 = path
+    if (t.len == 0 || t[0] != '/') {
+        var fm: u64 = mark(p)
+        put_ref(p, DBG_CWD)
+        put_byte(p, '/')
+        put_ref(p, path)
+        full = since(p, fm)
+    }
+    var s: slice<u8> = text_of(p, full)
+    var k: u64 = 0
+    while (k < s.len) {
+        while (k < s.len && s[k] == '/') {
+            k += 1
+        }
+        var b0: u64 = k
+        while (k < s.len && s[k] != '/') {
+            k += 1
+        }
+        var n: u64 = k - b0
+        if (n == 0) {
+            continue
+        }
+        if (n == 1 && s[b0] == '.') {
+            continue
+        }
+        if (n == 2 && s[b0] == '.' && s[b0 + 1] == '.') {
+            if (np > 0) {
+                np -= 1
+            }
+            continue
+        }
+        if (np == 128) {
+            unsupported("asm --debug : un chemin de plus de 128 parties")
+        }
+        parts[np] = (b0 << 32) | n
+        np += 1
+    }
+    var om: u64 = mark(p)
+    for (var j: u64 = 0; j < np; j += 1) {
+        put_byte(p, '/')
+        var at: u64 = parts[j] >> 32
+        var len: u64 = parts[j] & 0xFFFFFFFF
+        var whole: slice<u8> = text_of(p, full)
+        put_str(p, whole[at..at + len])
+    }
+    if (np == 0) {
+        put_byte(p, '/')
+    }
+    return since(p, om)
+}
+
+// le répertoire courant (getcwd)
+fn dw_cwd(p: ptr<P>) -> u64 {
+    var buf: [u8; 4096]
+    var cwdp: ptr<u8> = &buf[0]
+    var n: i64 = sys_getcwd(cwdp, 4096)
+    if (n <= 0) {
+        unsupported("asm --debug : getcwd a échoué")
+    }
+    var len: u64 = 0
+    while (len < 4096 && buf[len] != 0) {
+        len += 1
+    }
+    var cm: u64 = mark(p)
+    put_str(p, slice(cwdp, len))
+    return since(p, cm)
+}
+
+// le numéro .file d'un chemin, NONE s'il n'y est pas
+fn dw_file_number(p: ptr<P>, path: u64) -> u64 {
+    var k: u64 = DBG_FILES
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), path)) {
+            return get(p, k, 3)
+        }
+        k = get(p, k, 7)
+    }
+    return NONE
+}
+
+fn dw_add_file(p: ptr<P>, path: u64) {
+    if (dw_file_number(p, path) != NONE) {
+        return
+    }
+    DBG_NF += 1
+    var nd: u64 = node(p, N_PAIR, 0, path, DBG_NF, 0, 0, 0)
+    set(p, nd, 7, NIL)
+    DBG_FILES = append(p, DBG_FILES, nd)
+}
+
+// le fichier d'une fonction : son module importé (f.source), sinon le fichier lu
+fn dw_source(p: ptr<P>, m: ptr<M>, j: u64) -> u64 {
+    var src: u64 = mod_source(p, m[0].fmod[j])
+    if (src == 0) {
+        return DBG_MAIN
+    }
+    var abs: u64 = dw_absolute(p, src)
+    return abs
+}
+
+// codegen.generate : le fichier puis ceux des fonctions importées, chacun son .file
+fn dw_files(p: ptr<P>, m: ptr<M>, nlow: u64, name: slice<u8>) {
+    DBG_CWD = dw_cwd(p)
+    var nm: u64 = mark(p)
+    put_str(p, name)
+    var given: u64 = since(p, nm)
+    DBG_MAIN = dw_absolute(p, given)
+    DBG_FILES = NIL
+    DBG_NF = 0
+    DBG_FNS = NIL
+    DBG_TYPES = NIL
+    DBG_NT = 0
+    DBG_TOUT = NIL
+    DBG_LOC = 2
+    dw_add_file(p, DBG_MAIN)
+    for (var j: u64 = 0; j < nlow; j += 1) {
+        var src: u64 = dw_source(p, m, j)
+        dw_add_file(p, src)
+    }
+}
+
+// les .file : x86-64 échappe le chemin (codegen._quoted), aarch64 l'écrit tel quel
+fn dw_write_files(p: ptr<P>, w: ptr<Writer>, quoted: u64) {
+    var k: u64 = DBG_FILES
+    while (k != NIL) {
+        write_str(w, "    .file ")
+        write_u64(w, get(p, k, 3))
+        write_byte(w, ' ')
+        var ft: slice<u8> = text_of(p, get(p, k, 2))
+        if (quoted == 1) {
+            as_quoted(w, ft)
+        } else {
+            write_byte(w, '"')
+            write_str(w, ft)
+            write_byte(w, '"')
+        }
+        write_byte(w, '\n')
+        k = get(p, k, 7)
+    }
+}
+
+// --- les déclarations écrites (sema : ir.variables, avant views.fold) ---
+
+fn dw_collect(p: ptr<P>, head: u64, out: u64) -> u64 {
+    var list: u64 = out
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var nd: u64 = node(p, N_PAIR, get(p, k, 1), get(p, k, 2), get(p, k, 3), 0, 0, 0)
+            set(p, nd, 7, NIL)
+            list = append(p, list, nd)
+        } else if (kd == N_IF || kd == N_LOOP) {
+            list = dw_collect(p, get(p, k, 5), list)
+            list = dw_collect(p, get(p, k, 6), list)
+        } else if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                list = dw_collect(p, get(p, am, 5), list)
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return list
+}
+
+// sema.lower_function(written_f) : les déclarations de la fonction j avant views.fold
+fn dw_declared(p: ptr<P>, m: ptr<M>, j: u64) {
+    if (DBG == 1) {
+        DBG_DV[j] = dw_collect(p, get(p, m[0].fnode[j], 5), NIL)
+    }
+}
+
+// --- .cfi (codegen._Cfi) ---
+
+struct DC {
+    offset: u64
+    nsaved: u64
+    sreg: [u64; 16]
+    soff: [u64; 16]
+    reg: u64                                   // R_SP, R_BP : le CFA depuis ce registre
+    body: u64                                  // 1 : l'état après le prologue est pris
+    boff: u64
+    bn: u64
+    breg: [u64; 16]
+    bsoff: [u64; 16]
+    bfrom: u64
+}
+
+fn dc_find(d: ptr<DC>, r: u64) -> u64 {
+    for (var k: u64 = 0; k < d[0].nsaved; k += 1) {
+        if (d[0].sreg[k] == r) {
+            return k
+        }
+    }
+    return NONE
+}
+
+fn dw_signed(w: ptr<Writer>, v: u64) {
+    if ((v >> 63) == 1) {
+        write_byte(w, '-')
+        write_u64(w, 0 - v)
+    } else {
+        write_u64(w, v)
+    }
+}
+
+fn dw_reg_name(w: ptr<Writer>, r: u64) {
+    var rn: slice<u8> = reg64(r)
+    write_str(w, rn)
+}
+
+// _Cfi.after : push, pop, sub / add rsp, mov rbp, rsp
+fn dc_after(p: ptr<P>, w: ptr<Writer>, d: ptr<DC>, n: u64) {
+    var o: u64 = get(p, n, 4)
+    var o2: u64 = NIL
+    if (o != NIL) {
+        o2 = get(p, o, 7)
+    }
+    var is_reg: u64 = 0
+    if (o != NIL && get(p, o, 0) == O_REG) {
+        is_reg = 1
+    }
+    if (mnemonic_is(p, n, "push")) {
+        d[0].offset += 8
+        write_str(w, "    .cfi_adjust_cfa_offset 8\n")
+        if (is_reg == 1 && dc_find(d, get(p, o, 2)) == NONE) {
+            if (d[0].nsaved == 16) {
+                unsupported("asm --debug : plus de 16 registres sauvés")
+            }
+            d[0].sreg[d[0].nsaved] = get(p, o, 2)
+            d[0].soff[d[0].nsaved] = 0 - d[0].offset
+            d[0].nsaved += 1
+            write_str(w, "    .cfi_offset ")
+            dw_reg_name(w, get(p, o, 2))
+            write_str(w, ", ")
+            dw_signed(w, 0 - d[0].offset)
+            write_byte(w, '\n')
+        }
+        return
+    }
+    if (mnemonic_is(p, n, "pop")) {
+        d[0].offset -= 8
+        write_str(w, "    .cfi_adjust_cfa_offset -8\n")
+        if (is_reg == 1) {
+            var at: u64 = dc_find(d, get(p, o, 2))
+            if (at != NONE) {
+                for (var k: u64 = at; k + 1 < d[0].nsaved; k += 1) {
+                    d[0].sreg[k] = d[0].sreg[k + 1]
+                    d[0].soff[k] = d[0].soff[k + 1]
+                }
+                d[0].nsaved -= 1
+                write_str(w, "    .cfi_restore ")
+                dw_reg_name(w, get(p, o, 2))
+                write_byte(w, '\n')
+            }
+        }
+        return
+    }
+    var addsub: u64 = 0
+    if (mnemonic_is(p, n, "sub")) {
+        addsub = 1
+    } else if (mnemonic_is(p, n, "add")) {
+        addsub = 2
+    }
+    if (addsub != 0 && is_reg == 1 && get(p, o, 2) == R_SP && o2 != NIL && get(p, o2, 0) == O_IMM) {
+        if (d[0].reg == R_SP) {
+            var delta: u64 = get(p, o2, 2)
+            if (addsub == 2) {
+                delta = 0 - delta
+            }
+            d[0].offset += delta
+            write_str(w, "    .cfi_adjust_cfa_offset ")
+            dw_signed(w, delta)
+            write_byte(w, '\n')
+        }
+        return
+    }
+    if (mnemonic_is(p, n, "mov") && is_reg == 1 && o2 != NIL && get(p, o2, 0) == O_REG && get(p, o2, 7) == NIL) {
+        var r0: u64 = get(p, o, 2)
+        var r1: u64 = get(p, o2, 2)
+        if ((r0 == R_SP && r1 == R_BP) || (r0 == R_BP && r1 == R_SP)) {
+            d[0].reg = r0
+            write_str(w, "    .cfi_def_cfa_register ")
+            dw_reg_name(w, r0)
+            write_byte(w, '\n')
+        }
+    }
+}
+
+fn dc_mark_body(d: ptr<DC>) {
+    if (d[0].body == 1) {
+        return
+    }
+    d[0].body = 1
+    d[0].boff = d[0].offset
+    d[0].bn = d[0].nsaved
+    for (var k: u64 = 0; k < d[0].nsaved; k += 1) {
+        d[0].breg[k] = d[0].sreg[k]
+        d[0].bsoff[k] = d[0].soff[k]
+    }
+    d[0].bfrom = d[0].reg
+}
+
+// _Cfi.resume : après un ret, l'état du corps revient
+fn dc_resume(w: ptr<Writer>, d: ptr<DC>) {
+    var off: u64 = 8
+    var reg: u64 = R_SP
+    var bn: u64 = 0
+    if (d[0].body == 1) {
+        off = d[0].boff
+        reg = d[0].bfrom
+        bn = d[0].bn
+    }
+    if (reg != d[0].reg) {
+        write_str(w, "    .cfi_def_cfa_register ")
+        dw_reg_name(w, reg)
+        write_byte(w, '\n')
+    }
+    if (off != d[0].offset) {
+        write_str(w, "    .cfi_def_cfa_offset ")
+        dw_signed(w, off)
+        write_byte(w, '\n')
+    }
+    for (var k: u64 = 0; k < bn; k += 1) {
+        var at: u64 = dc_find(d, d[0].breg[k])
+        if (at == NONE || d[0].soff[at] != d[0].bsoff[k]) {
+            write_str(w, "    .cfi_offset ")
+            dw_reg_name(w, d[0].breg[k])
+            write_str(w, ", ")
+            dw_signed(w, d[0].bsoff[k])
+            write_byte(w, '\n')
+        }
+    }
+    d[0].offset = off
+    d[0].reg = reg
+    d[0].nsaved = bn
+    for (var k2: u64 = 0; k2 < bn; k2 += 1) {
+        d[0].sreg[k2] = d[0].breg[k2]
+        d[0].soff[k2] = d[0].bsoff[k2]
+    }
+}
+
+// --- dwarf.plan : où chaque variable a sa valeur ---
+
+// la pos d'une instruction : NONE sans, P_LOOP pour -1 (le test d'une boucle, un épilogue)
+fn dw_pos(p: ptr<P>, n: u64) -> u64 {
+    var pos: u64 = get(p, n, 6)
+    if (pos == P_NONE || pos == P_NONE_D) {
+        return NONE
+    }
+    if (pos == P_LOOP || pos == P_LOOP_D) {
+        return P_LOOP
+    }
+    return pos & (D_BIT ^ 0xFFFFFFFFFFFFFFFF)
+}
+
+fn dw_instrs(p: ptr<P>, head: u64, out: ptr<Vec<u64>>) {
+    var n: u64 = head
+    while (n != NIL) {
+        var kd: u64 = get(p, n, 0)
+        if (kd == I_LOOP) {
+            dw_instrs(p, get(p, n, 4), out)
+        } else if (kd != I_LABEL) {
+            vec_push_or_exit(u64, out, &p[0].heap, n)
+        }
+        n = get(p, n, 7)
+    }
+}
+
+// DW_REG du registre r (System V : rax rdx rcx rbx rsi rdi rbp rsp r8..r15, xmm0.. 17..)
+fn dw_regnum(r: u64) -> u64 {
+    if (r >= XR && r < XR + 16) {
+        return 17 + r - XR
+    }
+    var order: slice<u8> = "02137645"
+    if (r < 8) {
+        return hex_digit(order[r])
+    }
+    return r
+}
+
+// la place d'une variable : 1 un registre, 2 une case de la pile, 0 aucune ; ses octets dans out
+fn dw_place(c: ptr<C>, name: u64, out: ptr<u64>, len: ptr<u64>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var v: u64 = vindex(c, name)
+    len[0] = 0
+    if (v != NONE && c[0].vreg[v] != NONE) {
+        var dn: u64 = dw_regnum(c[0].vreg[v])
+        if (dn < 32) {
+            out[0] = 0x50 + dn
+            len[0] = 1
+        } else {
+            out[0] = 0x90
+            out[1] = dn
+            len[0] = 2
+        }
+        return 1
+    }
+    var disp: u64 = NONE
+    if (v != NONE && c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
+        disp = c[0].slot[v]
+    }
+    for (var a: u64 = 0; a < c[0].nla && disp == NONE; a += 1) {
+        if (same_text(p, c[0].lname[a], name)) {
+            disp = c[0].lat[a]
+        }
+    }
+    if (disp == NONE) {
+        return 0
+    }
+    var nsv: u64 = 0
+    for (var k: u64 = 0; k < 6; k += 1) {
+        if ((c[0].saved & (1 << callee_reg(k))) != 0) {
+            nsv += 1
+        }
+    }
+    var body: u64 = 8 + 8 * nsv + c[0].frame
+    out[0] = 0x9C
+    out[1] = 0x11
+    var x: u64 = disp - body                   // _sleb
+    var n: u64 = 2
+    var done: u64 = 0
+    while (done == 0) {
+        var byte: u64 = x & 0x7F
+        x = (x >> 7) | (((x >> 63) * 0x7F) << 57)    // décalage arithmétique
+        var sign: u64 = byte & 0x40
+        if ((x == 0 && sign == 0) || (x == 0xFFFFFFFFFFFFFFFF && sign != 0)) {
+            done = 1
+            out[n] = byte
+        } else {
+            out[n] = byte | 0x80
+        }
+        n += 1
+        if (n > 14) {
+            unsupported("asm --debug : un déplacement trop grand")
+        }
+    }
+    out[n] = 0x22
+    len[0] = n + 1
+    return 2
+}
+
+// la variable d'un registre : caller-saved (exprs.CALLER_SAVED) ou un registre vecteur
+fn dw_caller_saved(r: u64) -> u64 {
+    if (r >= XR) {
+        return 1
+    }
+    if (r == 0 || r == 1 || r == 2 || r == 6 || r == 7 || (r >= 8 && r <= 11)) {
+        return 1
+    }
+    return 0
+}
+
+// les morceaux de v après boolflags.reuse : NIL si un setcc retiré l'a fait (ir.spans sans elle)
+fn dw_pieces(c: ptr<C>, v: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var pieces: u64 = c[0].seg[v]
+    if (pieces == NIL || c[0].vreg[v] == NONE) {
+        return pieces
+    }
+    var lo: u64 = get(p, pieces, 2)
+    var g: u64 = DBG_GONE
+    while (g != NIL) {
+        if (get(p, g, 2) == lo && get(p, g, 3) == c[0].vreg[v]) {
+            return NIL
+        }
+        g = get(p, g, 7)
+    }
+    return pieces
+}
+
+// dwarf.plan pour la variable name : ses morceaux valides (N_PAIR a k début, b k fin), les k marqués
+fn dw_ranges(c: ptr<C>, name: u64, param: u64, ins: ptr<Vec<u64>>, at: ptr<Vec<u64>>, marks: ptr<Vec<u64>>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var ni: u64 = ins[0].len
+    if (c[0].nolive == 1 || get(p, c[0].f, 5) == NIL) {   // sans positions (un corps vide) : spans None
+        if (body < ni) {
+            vput(marks, body, 1)
+        }
+        var whole: u64 = node(p, N_PAIR, 0, body, ni, 0, 0, 0)
+        set(p, whole, 7, NIL)
+        return whole
+    }
+    var v: u64 = vindex(c, name)
+    var pieces: u64 = NIL
+    var info: u64 = 0                          // 1 : dans un registre (fn.names)
+    var caller: u64 = 0
+    if (v == NONE) {
+        var ai: u64 = arr_index(c, name)
+        if (ai == NONE) {
+            unsupported("asm --debug : une variable sans place connue")
+        }
+        pieces = DBG_ASEG[ai]
+    } else {
+        pieces = dw_pieces(c, v)
+        if (c[0].vreg[v] != NONE) {
+            info = 1
+            caller = dw_caller_saved(c[0].vreg[v])
+        }
+    }
+    if (pieces == NIL) {
+        return NIL
+    }
+    var maxpos: u64 = 0
+    var anypos: u64 = 0
+    for (var k: u64 = 0; k < ni; k += 1) {
+        var ak: u64 = vget(at, k)
+        if (ak != NONE && (anypos == 0 || ak > maxpos)) {
+            maxpos = ak
+            anypos = 1
+        }
+    }
+    var valid: Vec<u64>
+    vec_init(u64, &valid)
+    for (var k: u64 = 0; k < ni; k += 1) {
+        vec_push_or_exit(u64, &valid, &p[0].heap, 0)
+    }
+    var npieces: u64 = 0
+    var pc: u64 = pieces
+    while (pc != NIL) {
+        npieces += 1
+        pc = get(p, pc, 7)
+    }
+    var idx: u64 = 0
+    pc = pieces
+    while (pc != NIL) {
+        var lo: u64 = get(p, pc, 2)
+        var hi: u64 = get(p, pc, 3)
+        if (info == 0 && idx + 1 == npieces) {  // une case à elle dans le cadre : sa dernière valeur y reste
+            if (anypos == 1) {
+                hi = maxpos
+            }
+        }
+        var first_param: u64 = 0
+        if (param == 1 && idx == 0) {
+            first_param = 1
+        }
+        for (var k: u64 = 0; k < ni; k += 1) {
+            var ak: u64 = vget(at, k)
+            if (ak == NONE) {
+                continue
+            }
+            if (first_param == 1) {
+                if (ak <= hi) {
+                    vput(&valid, k, 1)
+                }
+            } else if (lo < ak && ak <= hi) {
+                vput(&valid, k, 1)
+            }
+        }
+        if (first_param == 0) {
+            var last: u64 = NONE
+            for (var k: u64 = 0; k < ni; k += 1) {
+                if (vget(at, k) == lo) {
+                    last = k
+                }
+            }
+            if (last != NONE) {
+                for (var k: u64 = last + 1; k < ni; k += 1) {
+                    if (vget(at, k) == lo) {
+                        vput(&valid, k, 1)
+                    }
+                }
+            }
+        }
+        if (caller == 1) {
+            var call0: u64 = NONE
+            for (var k: u64 = 0; k < ni && call0 == NONE; k += 1) {
+                if (vget(at, k) == hi && mnemonic_is(p, vget(ins, k), "call")) {
+                    call0 = k
+                }
+            }
+            if (call0 != NONE) {
+                for (var k: u64 = call0 + 1; k < ni; k += 1) {
+                    if (vget(at, k) == hi) {
+                        vput(&valid, k, 0)
+                    }
+                }
+            }
+        }
+        idx += 1
+        pc = get(p, pc, 7)
+    }
+    var out: u64 = NIL
+    var k: u64 = 0
+    while (k < ni) {
+        if (vget(&valid, k) == 1) {
+            var j: u64 = k
+            while (j < ni && vget(&valid, j) == 1) {
+                j += 1
+            }
+            vput(marks, k, 1)
+            if (j < ni) {
+                vput(marks, j, 1)
+            }
+            var r: u64 = node(p, N_PAIR, 0, k, j, 0, 0, 0)
+            set(p, r, 7, NIL)
+            out = append(p, out, r)
+            k = j
+        } else {
+            k += 1
+        }
+    }
+    return out
+}
+
+// str.isidentifier, sans __ au début (dwarf.sections)
+fn dw_shown(p: ptr<P>, name: u64) -> u64 {
+    var t: slice<u8> = text_of(p, name)
+    if (t.len == 0) {
+        return 0
+    }
+    if (t.len >= 2 && t[0] == '_' && t[1] == '_') {
+        return 0
+    }
+    for (var k: u64 = 0; k < t.len; k += 1) {
+        var cb: u8 = t[k]
+        var ok: u64 = 0
+        if ((cb >= 'a' && cb <= 'z') || (cb >= 'A' && cb <= 'Z') || cb == '_' || cb >= 0x80) {
+            ok = 1
+        } else if (k > 0 && cb >= '0' && cb <= '9') {
+            ok = 1
+        }
+        if (ok == 0) {
+            return 0
+        }
+    }
+    return 1
+}
+
+struct DV {
+    ins: ptr<Vec<u64>>
+    at: ptr<Vec<u64>>
+    marks: ptr<Vec<u64>>
+    body: u64
+    vars: u64
+}
+
+// une variable de ir.variables : sa place, ses morceaux ; gardée pour .debug_info si elle se montre
+fn dw_variable(c: ptr<C>, name: u64, given: u64, line: u64, param: u64, vs: ptr<DV>) {
+    var p: ptr<P> = c[0].p
+    var kind: u64 = given
+    var la: u64 = arr_index(c, name)
+    if (la != NONE && vindex(c, name) == NONE) {
+        kind = c[0].lkind[la]                  // [u64; N] : le type écrit avec le nombre (comptime.constants)
+    }
+    var bytes: [u64; 16]
+    var blen: u64 = 0
+    var where: u64 = dw_place(c, name, &bytes[0], &blen)
+    var ranges: u64 = NIL
+    if (where != 0) {
+        ranges = dw_ranges(c, name, param, vs[0].ins, vs[0].at, vs[0].marks, vs[0].body)
+    }
+    if (dw_shown(p, name) == 0) {
+        return
+    }
+    var w0: u64 = 0
+    var w1: u64 = 0
+    for (var k: u64 = 0; k < blen; k += 1) {
+        if (k < 8) {
+            w0 = w0 | (bytes[k] << (8 * k))
+        } else {
+            w1 = w1 | (bytes[k] << (8 * (k - 8)))
+        }
+    }
+    var pl: u64 = NONE
+    if (where != 0) {
+        pl = node(p, N_PAIR, 0, blen, w0, w1, 0, 0)
+    }
+    var rec: u64 = node(p, N_PAIR, line, name, kind, param, ranges, pl)
+    set(p, rec, 7, NIL)
+    vs[0].vars = append(p, vs[0].vars, rec)
+}
+
+// dwarf.plan puis les variables de la fonction (gardées pour dwarf.sections) ; marks : les k marqués
+fn dw_plan(c: ptr<C>, ir: u64, marks: ptr<Vec<u64>>) {
+    var p: ptr<P> = c[0].p
+    var ins: Vec<u64>
+    vec_init(u64, &ins)
+    dw_instrs(p, ir, &ins)
+    var ni: u64 = ins.len
+    var at: Vec<u64>
+    vec_init(u64, &at)
+    var current: u64 = NONE
+    for (var k: u64 = 0; k < ni; k += 1) {
+        var ps: u64 = dw_pos(p, vget(&ins, k))
+        if (ps != NONE && ps != P_LOOP) {
+            current = ps
+        }
+        vec_push_or_exit(u64, &at, &p[0].heap, current)
+    }
+    for (var k: u64 = 0; k <= ni; k += 1) {
+        vec_push_or_exit(u64, marks, &p[0].heap, 0)
+    }
+    var body: u64 = ni
+    for (var k: u64 = 0; k < ni && body == ni; k += 1) {
+        if (vget(&at, k) != NONE) {
+            body = k
+        }
+    }
+    var vs: DV
+    vs.ins = &ins
+    vs.at = &at
+    vs.marks = marks
+    vs.body = body
+    vs.vars = NIL
+    var prm: u64 = get(p, c[0].f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 0) == N_PARAM) {
+            dw_variable(c, get(p, prm, 2), get(p, prm, 3), get(p, prm, 1), 1, &vs)
+        }
+        prm = get(p, prm, 7)
+    }
+    var dv: u64 = DBG_DV[c[0].me]
+    while (dv != NIL) {
+        dw_variable(c, get(p, dv, 2), get(p, dv, 3), get(p, dv, 1), 0, &vs)
+        dv = get(p, dv, 7)
+    }
+    var ret: u64 = get(p, c[0].f, 3)
+    if (ret_count(p, ret) > 1) {
+        ret = NONE
+    }
+    var number: u64 = dw_file_number(p, dw_source(p, c[0].m, c[0].me))
+    var rec: u64 = node(p, N_PAIR, get(p, c[0].f, 1), c[0].fname, ret, number, vs.vars, ni)
+    set(p, rec, 7, NIL)
+    DBG_FNS = append(p, DBG_FNS, rec)
+    DBG_GONE = NIL
+}
+
+fn dw_label(w: ptr<Writer>, p: ptr<P>, fname: u64, k: u64, ni: u64) {
+    if (k >= ni) {
+        write_str(w, ".Ldbg_end_")
+        w_ref(p, w, fname)
+        return
+    }
+    write_str(w, ".Ldbg_")
+    w_ref(p, w, fname)
+    write_byte(w, '_')
+    write_u64(w, k)
+}
+
+// --- dwarf._Types : un DIE par type, chacun une fois, .Ldbg_tN ---
+
+fn dw_tfind(p: ptr<P>, kind: u64) -> u64 {
+    var k: u64 = DBG_TYPES
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), kind)) {
+            return get(p, k, 3)
+        }
+        k = get(p, k, 7)
+    }
+    return NONE
+}
+
+fn dw_tdrop(p: ptr<P>, kind: u64) {
+    var prev: u64 = NIL
+    var k: u64 = DBG_TYPES
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), kind)) {
+            if (prev == NIL) {
+                DBG_TYPES = get(p, k, 7)
+            } else {
+                set(p, prev, 7, get(p, k, 7))
+            }
+            DBG_NT -= 1                        // len(self.labels)
+            return
+        }
+        prev = k
+        k = get(p, k, 7)
+    }
+}
+
+// _Types.ref : le numéro du DIE de kind, NONE si gdb n'en sait rien (un vecteur...)
+fn dw_tref(p: ptr<P>, kind: u64) -> u64 {
+    var known: u64 = dw_tfind(p, kind)
+    if (known != NONE) {
+        return known
+    }
+    var num: u64 = DBG_NT
+    var nd: u64 = node(p, N_PAIR, 0, kind, num, 0, 0, 0)
+    set(p, nd, 7, NIL)
+    DBG_TYPES = append(p, DBG_TYPES, nd)       // avant ses parties : ptr<Node> dans Node
+    DBG_NT += 1
+    var w: Writer
+    if (dw_die(p, kind, &w, 0) == 0) {
+        dw_tdrop(p, kind)
+        return NONE
+    }
+    var od: u64 = node(p, N_PAIR, 0, kind, num, 0, 0, 0)
+    set(p, od, 7, NIL)
+    DBG_TOUT = append(p, DBG_TOUT, od)
+    return num
+}
+
+fn dw_tlabel(w: ptr<Writer>, num: u64) {
+    write_str(w, ".Ldbg_t")
+    write_u64(w, num)
+}
+
+// le type T dans kind[a..b] (un texte à part)
+fn dw_sub(p: ptr<P>, kind: u64, a: u64, b: u64) -> u64 {
+    var t: slice<u8> = text_of(p, kind)
+    var sm: u64 = mark(p)
+    put_str(p, t[a..b])
+    return since(p, sm)
+}
+
+// le texte de type d'un entier, d'un flottant (exprs.TYPES) : 0 sinon ; sz ses octets, enc son codage
+fn dw_base(kt: slice<u8>, sz: ptr<u64>, enc: ptr<u64>) -> u64 {
+    enc[0] = 7
+    if (word_is(kt, "u64") || word_is(kt, "i64")) {
+        sz[0] = 8
+    } else if (word_is(kt, "u32") || word_is(kt, "i32")) {
+        sz[0] = 4
+    } else if (word_is(kt, "u16") || word_is(kt, "i16")) {
+        sz[0] = 2
+    } else if (word_is(kt, "u8") || word_is(kt, "i8")) {
+        sz[0] = 1
+    } else if (word_is(kt, "f32")) {
+        sz[0] = 4
+        enc[0] = 4
+        return 1
+    } else if (word_is(kt, "f64")) {
+        sz[0] = 8
+        enc[0] = 4
+        return 1
+    } else {
+        return 0
+    }
+    if (kt[0] == 'i') {
+        enc[0] = 5
+    }
+    return 1
+}
+
+// _Types._die : out 0 calcule (les types qu'il nomme d'abord), 1 écrit ; 0 : aucun DIE
+fn dw_die(p: ptr<P>, kind: u64, w: ptr<Writer>, out: u64) -> u64 {
+    var kt: slice<u8> = text_of(p, kind)
+    var k2: u64 = kind
+    if (x86_reg(kt) != NONE) {
+        k2 = word_ref(p, "u64")               // p: rdi : un registre nommé comme type, 64 bits
+    }
+    var t: slice<u8> = text_of(p, k2)
+    var fnp: u64 = 0
+    if (t.len >= 3 && t[0] == 'f' && t[1] == 'n' && t[2] == '(') {
+        fnp = 1
+    }
+    if (word_is(t, "ptr") || fnp == 1) {
+        if (out == 1) {
+            write_str(w, "    .uleb128 4\n    .byte 8\n")
+        }
+        return 1
+    }
+    if (t.len > 5 && t[0] == 'p' && t[1] == 't' && t[2] == 'r' && t[3] == '<' && t[t.len - 1] == '>') {
+        var inner: u64 = dw_sub(p, k2, 4, t.len - 1)
+        var target: u64 = NONE
+        if (out == 0) {
+            target = dw_tref(p, inner)
+        } else {
+            target = dw_tfind(p, inner)
+        }
+        if (out == 1) {
+            if (target == NONE) {
+                write_str(w, "    .uleb128 4\n    .byte 8\n")
+            } else {
+                write_str(w, "    .uleb128 3\n    .byte 8\n    .long ")
+                dw_tlabel(w, target)
+                write_str(w, " - .Ldbg_info\n")
+            }
+        }
+        return 1
+    }
+    var t2: slice<u8> = text_of(p, k2)
+    if (t2.len > 2 && t2[0] == '[' && t2[t2.len - 1] == ']') {
+        var semi: u64 = NONE
+        var nsemi: u64 = 0
+        for (var j: u64 = 1; j + 1 < t2.len; j += 1) {
+            if (t2[j] == ';' && t2[j + 1] == ' ') {
+                if (semi == NONE) {
+                    semi = j
+                }
+                nsemi += 1
+            }
+        }
+        if (semi != NONE) {
+            if (nsemi > 1) {
+                unsupported("asm --debug : un tableau de tableaux (dwarf : une erreur pour Python)")
+            }
+            var elem: u64 = dw_sub(p, k2, 1, semi)
+            var target: u64 = NONE
+            if (out == 0) {
+                target = dw_tref(p, elem)
+            } else {
+                target = dw_tfind(p, elem)
+            }
+            var t3: slice<u8> = text_of(p, k2)
+            var digits: u64 = 1
+            if (semi + 2 >= t3.len - 1) {
+                digits = 0
+            }
+            for (var j: u64 = semi + 2; j + 1 < t3.len; j += 1) {
+                if (t3[j] < '0' || t3[j] > '9') {
+                    digits = 0
+                }
+            }
+            if (target == NONE || digits == 0) {
+                return 0
+            }
+            if (out == 1) {
+                write_str(w, "    .uleb128 7\n    .long ")
+                dw_tlabel(w, target)
+                write_str(w, " - .Ldbg_info\n    .uleb128 8\n    .uleb128 ")
+                write_str(w, t3[semi + 2..t3.len - 1])
+                write_str(w, "\n    .byte 0\n")
+            }
+            return 1
+        }
+    }
+    var st: u64 = struct_named(p, k2)
+    if (st != NONE) {
+        return dw_struct(p, st, w, out)
+    }
+    var tsl: slice<u8> = text_of(p, k2)
+    if (tsl.len > 7 && word_is(tsl[0..7], "slice__")) {
+        return dw_slice_struct(p, k2, w, out)
+    }
+    var t4: slice<u8> = text_of(p, k2)
+    if (word_is(t4, "bool")) {
+        if (out == 1) {
+            write_str(w, "    .uleb128 2\n    .string \"bool\"\n    .byte 2\n    .byte 1\n")
+        }
+        return 1
+    }
+    var vb: u64 = vec_bits(p, k2)
+    if (vb != 0) {                             // f32x8 dans ymm1 : un vecteur de 8 flottants
+        var lane: u64 = 0
+        var en: slice<u8> = "f32"
+        if (t4[0] == 'f' && t4[1] == '6') {
+            en = "f64"
+            lane = 64
+        } else if (t4[0] == 'f') {
+            lane = 32
+        } else if (t4[1] == '8') {
+            en = "u8"
+            lane = 8
+        } else if (t4[1] == '6') {
+            en = "i64"
+            lane = 64
+        } else {
+            en = "i32"
+            lane = 32
+        }
+        var er: u64 = word_ref(p, en)
+        var target: u64 = NONE
+        if (out == 0) {
+            target = dw_tref(p, er)
+        } else {
+            target = dw_tfind(p, er)
+        }
+        if (target == NONE) {
+            return 0
+        }
+        if (out == 1) {
+            write_str(w, "    .uleb128 15\n    .long ")
+            dw_tlabel(w, target)
+            write_str(w, " - .Ldbg_info\n    .uleb128 8\n    .uleb128 ")
+            write_u64(w, vb / lane)
+            write_str(w, "\n    .byte 0\n")
+        }
+        return 1
+    }
+    var sz: u64 = 0
+    var enc: u64 = 0
+    if (dw_base(t4, &sz, &enc) == 0) {
+        return 0
+    }
+    if (out == 1) {
+        write_str(w, "    .uleb128 2\n    .string \"")
+        write_str(w, t4)
+        write_str(w, "\"\n    .byte ")
+        write_u64(w, enc)
+        write_str(w, "\n    .byte ")
+        write_u64(w, sz)
+        write_byte(w, '\n')
+    }
+    return 1
+}
+
+// _Types._struct : ses champs du premier niveau (STRUCTS sans les noms pointés, puis SUBSTRUCTS : les
+// structs par valeur), triés par déplacement ; une union : le tag, ses variantes scalaires, puis
+// celles qui sont des structs, toutes au même déplacement
+fn dw_struct(p: ptr<P>, st: u64, w: ptr<Writer>, out: u64) -> u64 {
+    var un: u64 = 0
+    if (get(p, st, 3) == 1) {
+        if ((get(p, st, 6) & NICHE_BAD) != 0) {
+            unsupported("asm --debug : une union sans tag hors d'un pointeur")
+        }
+        un = 1
+        if ((get(p, st, 6) & NICHE_BIT) != 0) {
+            un = 2                             // une niche de pointeur : le pointeur seul, en 0
+        }
+    }
+    if (out == 1) {
+        write_str(w, "    .uleb128 5\n    .string \"")
+        w_ref(p, w, get(p, st, 2))
+        write_str(w, "\"\n    .uleb128 ")
+        write_u64(w, struct_size(p, st))
+        write_byte(w, '\n')
+    }
+    if (un == 0) {
+        var f: u64 = get(p, st, 4)
+        while (f != NIL) {
+            dw_member(p, st, f, w, out)
+            f = get(p, f, 7)
+        }
+    } else if (un == 2) {
+        dw_member(p, st, get(p, get(p, st, 4), 7), w, out)
+    } else {
+        var tagf: u64 = get(p, st, 4)
+        dw_member(p, st, tagf, w, out)
+        for (var pass: u64 = 0; pass < 2; pass += 1) {   // STRUCTS puis SUBSTRUCTS
+            var vf: u64 = get(p, tagf, 7)
+            while (vf != NIL) {
+                var vk: u64 = get(p, vf, 3)
+                var has: u64 = 0
+                if (vk != NONE && vk != NIL) {
+                    var vt: slice<u8> = text_of(p, vk)
+                    if (vt.len > 0) {
+                        has = 1
+                    }
+                }
+                if (has == 1) {
+                    var byv: u64 = 0
+                    var vin: u64 = struct_named(p, vk)
+                    if (vin != NONE) {
+                        if (get(p, vin, 3) == 1) {
+                            unsupported("asm --debug : une union dans une union (pas encore)")
+                        }
+                        byv = 1
+                    }
+                    if (sl_elem(p, vk) != NONE) {
+                        unsupported("asm --debug : une variante slice<T> (pas encore)")
+                    }
+                    if (byv == pass) {
+                        dw_member(p, st, vf, w, out)
+                    }
+                }
+                vf = get(p, vf, 7)
+            }
+        }
+    }
+    if (out == 1) {
+        write_str(w, "    .byte 0\n")
+    }
+    return 1
+}
+
+// le type d'un champ pour _Types : slice<T> -> slice__T (slices._laid_out)
+fn dw_field_kind(p: ptr<P>, fk: u64) -> u64 {
+    var el: u64 = sl_elem(p, fk)
+    if (el == NONE) {
+        return fk
+    }
+    var et: slice<u8> = text_of(p, el)
+    for (var j: u64 = 0; j < et.len; j += 1) {
+        var cb: u8 = et[j]
+        var ok: u64 = 0
+        if ((cb >= 'a' && cb <= 'z') || (cb >= 'A' && cb <= 'Z') || (cb >= '0' && cb <= '9') || cb == '_') {
+            ok = 1
+        }
+        if (ok == 0) {
+            unsupported("asm --debug : un champ slice<T> d'un T composé (pas encore)")
+        }
+    }
+    var km: u64 = mark(p)
+    put_str(p, "slice__")
+    put_str(p, et)
+    return since(p, km)
+}
+
+fn dw_member(p: ptr<P>, st: u64, f: u64, w: ptr<Writer>, out: u64) {
+    var fk: u64 = dw_field_kind(p, get(p, f, 3))
+    var target: u64 = NONE
+    if (out == 0) {
+        target = dw_tref(p, fk)
+    } else {
+        target = dw_tfind(p, fk)
+    }
+    if (out == 1 && target != NONE) {
+        var off: u64 = 0
+        field_of(p, st, get(p, f, 2), &off)
+        write_str(w, "    .uleb128 6\n    .string \"")
+        w_ref(p, w, get(p, f, 2))
+        write_str(w, "\"\n    .long ")
+        dw_tlabel(w, target)
+        write_str(w, " - .Ldbg_info\n    .uleb128 ")
+        write_u64(w, off)
+        write_byte(w, '\n')
+    }
+}
+
+// slice__T (une struct de slices.py) : ptr: ptr<T> en 0, len: u64 en 8
+fn dw_slice_struct(p: ptr<P>, kind: u64, w: ptr<Writer>, out: u64) -> u64 {
+    var t: slice<u8> = text_of(p, kind)
+    var pm: u64 = mark(p)
+    put_str(p, "ptr<")
+    put_str(p, t[7..t.len])
+    put_byte(p, '>')
+    var pk: u64 = since(p, pm)
+    var uk: u64 = word_ref(p, "u64")
+    var pt: u64 = NONE
+    var ut: u64 = NONE
+    if (out == 0) {
+        pt = dw_tref(p, pk)
+        ut = dw_tref(p, uk)
+        return 1
+    }
+    pt = dw_tfind(p, pk)
+    ut = dw_tfind(p, uk)
+    write_str(w, "    .uleb128 5\n    .string \"")
+    write_str(w, t)
+    write_str(w, "\"\n    .uleb128 16\n")
+    if (pt != NONE) {
+        write_str(w, "    .uleb128 6\n    .string \"ptr\"\n    .long ")
+        dw_tlabel(w, pt)
+        write_str(w, " - .Ldbg_info\n    .uleb128 0\n")
+    }
+    if (ut != NONE) {
+        write_str(w, "    .uleb128 6\n    .string \"len\"\n    .long ")
+        dw_tlabel(w, ut)
+        write_str(w, " - .Ldbg_info\n    .uleb128 8\n")
+    }
+    write_str(w, "    .byte 0\n")
+    return 1
+}
+
+// --- dwarf.sections ---
+
+fn dw_loc_head(w: ptr<Writer>, n: u64) {
+    write_str(w, ".Ldbg_loc")
+    write_u64(w, n)
+}
+
+fn dw_count(p: ptr<P>, head: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = head
+    while (k != NIL) {
+        n += 1
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+fn dw_info_body(p: ptr<P>, w: ptr<Writer>) {
+    var loc: u64 = 2
+    var fr: u64 = DBG_FNS
+    while (fr != NIL) {
+        var fname: u64 = get(p, fr, 2)
+        var ret: u64 = NONE
+        if (get(p, fr, 3) != NONE) {
+            ret = dw_tref(p, get(p, fr, 3))
+        }
+        if (ret != NONE) {
+            write_str(w, "    .uleb128 9\n    .string \"")
+        } else {
+            write_str(w, "    .uleb128 10\n    .string \"")
+        }
+        w_ref(p, w, fname)
+        write_str(w, "\"\n    .uleb128 ")
+        write_u64(w, get(p, fr, 4))
+        write_str(w, "\n    .uleb128 ")
+        write_u64(w, get(p, fr, 1))
+        write_str(w, "\n    .quad ")
+        w_ref(p, w, fname)
+        write_str(w, "\n    .quad .Ldbg_end_")
+        w_ref(p, w, fname)
+        write_str(w, " - ")
+        w_ref(p, w, fname)
+        write_byte(w, '\n')
+        if (ret != NONE) {
+            write_str(w, "    .long ")
+            dw_tlabel(w, ret)
+            write_str(w, " - .Ldbg_info\n")
+        }
+        var vr: u64 = get(p, fr, 5)
+        while (vr != NIL) {
+            var target: u64 = dw_tref(p, get(p, vr, 3))
+            if (target != NONE && get(p, vr, 6) != NONE) {
+                if (get(p, vr, 4) == 1) {
+                    write_str(w, "    .uleb128 13\n    .string \"")
+                } else {
+                    write_str(w, "    .uleb128 14\n    .string \"")
+                }
+                w_ref(p, w, get(p, vr, 2))
+                write_str(w, "\"\n    .uleb128 ")
+                write_u64(w, get(p, fr, 4))
+                write_str(w, "\n    .uleb128 ")
+                write_u64(w, get(p, vr, 1))
+                write_str(w, "\n    .long ")
+                dw_tlabel(w, target)
+                write_str(w, " - .Ldbg_info\n    .long ")
+                dw_loc_head(w, loc)
+                write_byte(w, '\n')
+                set(p, vr, 0, loc)             // sa liste : écrite après, sous ce numéro
+                loc += 2 + 4 * dw_count(p, get(p, vr, 5))
+            } else {
+                set(p, vr, 0, NONE)
+            }
+            vr = get(p, vr, 7)
+        }
+        write_str(w, "    .byte 0\n")
+        fr = get(p, fr, 7)
+    }
+}
+
+fn dw_loc(p: ptr<P>, w: ptr<Writer>) {
+    write_str(w, "\n    .section .debug_loc,\"\",@progbits\n")
+    var base: u64 = get(p, DBG_FNS, 2)
+    var fr: u64 = DBG_FNS
+    while (fr != NIL) {
+        var fname: u64 = get(p, fr, 2)
+        var ni: u64 = get(p, fr, 6)
+        var vr: u64 = get(p, fr, 5)
+        while (vr != NIL) {
+            if (get(p, vr, 0) != NONE) {
+                dw_loc_head(w, get(p, vr, 0))
+                write_str(w, ":\n")
+                var pl: u64 = get(p, vr, 6)
+                var blen: u64 = get(p, pl, 2)
+                var r: u64 = get(p, vr, 5)
+                while (r != NIL) {
+                    write_str(w, "    .quad ")
+                    dw_label(w, p, fname, get(p, r, 2), ni)
+                    write_str(w, " - ")
+                    w_ref(p, w, base)
+                    write_str(w, "\n    .quad ")
+                    dw_label(w, p, fname, get(p, r, 3), ni)
+                    write_str(w, " - ")
+                    w_ref(p, w, base)
+                    write_str(w, "\n    .short ")
+                    write_u64(w, blen)
+                    write_str(w, "\n    .byte ")
+                    for (var b: u64 = 0; b < blen; b += 1) {
+                        if (b > 0) {
+                            write_str(w, ", ")
+                        }
+                        var word: u64 = get(p, pl, 3)
+                        var sh: u64 = b
+                        if (b >= 8) {
+                            word = get(p, pl, 4)
+                            sh = b - 8
+                        }
+                        write_u64(w, (word >> (8 * sh)) & 0xFF)
+                    }
+                    write_byte(w, '\n')
+                    r = get(p, r, 7)
+                }
+                write_str(w, "    .quad 0, 0\n")
+            }
+            vr = get(p, vr, 7)
+        }
+        fr = get(p, fr, 7)
+    }
+}
+
+// dwarf._quoted : \ et " seulement
+fn dw_quoted(p: ptr<P>, w: ptr<Writer>, r: u64) {
+    var s: slice<u8> = text_of(p, r)
+    write_byte(w, '"')
+    for (var k: u64 = 0; k < s.len; k += 1) {
+        if (s[k] == '\\' || s[k] == '"') {
+            write_byte(w, '\\')
+        }
+        write_byte(w, s[k])
+    }
+    write_byte(w, '"')
+}
+
+fn dw_sections(p: ptr<P>, w: ptr<Writer>) {
+    if (DBG_FNS == NIL) {
+        return
+    }
+    dw_abbrev(w)
+    var first: u64 = get(p, DBG_FNS, 2)
+    var last: u64 = get(p, last_of(p, DBG_FNS), 2)
+    write_str(w, "\n    .section .debug_info,\"\",@progbits\n.Ldbg_info:\n    .long .Ldbg_info_end - .Ldbg_info_start\n")
+    write_str(w, ".Ldbg_info_start:\n    .short 4\n    .long .Ldbg_abbrev\n    .byte 8\n    .uleb128 1\n")
+    write_str(w, "    .string \"cpu-lang\"\n    .short 12\n    .string ")
+    dw_quoted(p, w, DBG_MAIN)
+    write_str(w, "\n    .string ")
+    dw_quoted(p, w, DBG_CWD)
+    write_str(w, "\n    .quad ")
+    w_ref(p, w, first)
+    write_str(w, "\n    .quad .Ldbg_end_")
+    w_ref(p, w, last)
+    write_str(w, " - ")
+    w_ref(p, w, first)
+    write_str(w, "\n    .long .Ldbg_line\n")
+    dw_info_body(p, w)
+    var t: u64 = DBG_TOUT
+    while (t != NIL) {
+        dw_tlabel(w, get(p, t, 3))
+        write_str(w, ":\n")
+        dw_die(p, get(p, t, 2), w, 1)
+        t = get(p, t, 7)
+    }
+    write_str(w, "    .byte 0\n.Ldbg_info_end:\n\n    .section .debug_line,\"\",@progbits\n.Ldbg_line:\n")
+    dw_loc(p, w)
+}
+// dwarf._ABBREVS : les abréviations, écrites telles quelles
+fn dw_abbrev(w: ptr<Writer>) {
+    write_str(w, "\n    .section .debug_abbrev,\"\",@progbits\n.Ldbg_abbrev:\n")
+    write_str(w, "    .uleb128 1\n    .uleb128 17\n    .byte 1\n    .uleb128 37, 8\n    .uleb128 19, 5\n    .uleb128 3, 8\n    .uleb128 27, 8\n    .uleb128 17, 1\n    .uleb128 18, 7\n    .uleb128 16, 23\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 2\n    .uleb128 36\n    .byte 0\n    .uleb128 3, 8\n    .uleb128 62, 11\n    .uleb128 11, 11\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 3\n    .uleb128 15\n    .byte 0\n    .uleb128 11, 11\n    .uleb128 73, 19\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 4\n    .uleb128 15\n    .byte 0\n    .uleb128 11, 11\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 5\n    .uleb128 19\n    .byte 1\n    .uleb128 3, 8\n    .uleb128 11, 15\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 6\n    .uleb128 13\n    .byte 0\n    .uleb128 3, 8\n    .uleb128 73, 19\n    .uleb128 56, 15\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 7\n    .uleb128 1\n    .byte 1\n    .uleb128 73, 19\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 8\n    .uleb128 33\n    .byte 0\n    .uleb128 55, 15\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 9\n    .uleb128 46\n    .byte 1\n    .uleb128 63, 25\n    .uleb128 3, 8\n    .uleb128 58, 15\n    .uleb128 59, 15\n    .uleb128 17, 1\n    .uleb128 18, 7\n    .uleb128 73, 19\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 10\n    .uleb128 46\n    .byte 1\n    .uleb128 63, 25\n    .uleb128 3, 8\n    .uleb128 58, 15\n    .uleb128 59, 15\n    .uleb128 17, 1\n    .uleb128 18, 7\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 11\n    .uleb128 5\n    .byte 0\n    .uleb128 3, 8\n    .uleb128 58, 15\n    .uleb128 59, 15\n    .uleb128 73, 19\n    .uleb128 2, 24\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 12\n    .uleb128 52\n    .byte 0\n    .uleb128 3, 8\n    .uleb128 58, 15\n    .uleb128 59, 15\n    .uleb128 73, 19\n    .uleb128 2, 24\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 13\n    .uleb128 5\n    .byte 0\n    .uleb128 3, 8\n    .uleb128 58, 15\n    .uleb128 59, 15\n    .uleb128 73, 19\n    .uleb128 2, 23\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 14\n    .uleb128 52\n    .byte 0\n    .uleb128 3, 8\n    .uleb128 58, 15\n    .uleb128 59, 15\n    .uleb128 73, 19\n    .uleb128 2, 23\n    .byte 0, 0\n")
+    write_str(w, "    .uleb128 15\n    .uleb128 1\n    .byte 1\n    .uleb128 73, 19\n    .uleb128 8455, 25\n    .byte 0, 0\n")
+    write_str(w, "    .byte 0\n")
+}
+
+// codegen._emit sous debug, avant l'instruction n : .loc (sa ligne, prologue_end), l'état de la pile
+// après un ret, la marque de dwarf.plan
+fn as_debug_before(p: ptr<P>, w: ptr<Writer>, e: ptr<AE>, n: u64, pv: u64) {
+    var line: u64 = get(p, n, 1)
+    if (pv == NIL || get(p, pv, 1) != line) {
+        var end: u64 = 0
+        if (e[0].prologue == 1 && line != e[0].entry) {
+            end = 1
+        }
+        write_str(w, "    .loc ")
+        write_u64(w, e[0].dbg)
+        write_byte(w, ' ')
+        write_u64(w, line)
+        if (end == 1) {
+            write_str(w, " prologue_end")
+            e[0].prologue = 0
+            dc_mark_body(e[0].dc)
+        }
+        write_byte(w, '\n')
+    }
+    if (e[0].after_ret == 1) {
+        dc_resume(w, e[0].dc)
+        e[0].after_ret = 0
+    }
+    if (vget(e[0].marks, e[0].k) == 1) {
+        dw_label(w, p, e[0].fname, e[0].k, NONE)
+        write_str(w, ":\n")
+    }
+    e[0].k += 1
+}
+
+// --debug, une fonction écrite : exprs.allocate calcule ses durées de vie comme ailleurs (dwarf.plan)
+fn dw_raw_spans(c: ptr<C>, body: u64) {
+    var p: ptr<P> = c[0].p
+    vec_init(u64, &c[0].calls)
+    vec_init(u64, &c[0].dcalls)
+    vec_init(u64, &c[0].vlate)
+    vec_init(u64, &c[0].ccalls)
+    c[0].colddepth = 0
+    c[0].tails = 0
+    vec_init(u64, &c[0].divs)
+    vec_init(u64, &c[0].turns)
+    pos_reset(c)
+    vec_init(u64, &c[0].use)
+    vec_init(u64, &c[0].defs)
+    vec_init(u64, &c[0].succ)
+    c[0].npos = 1
+    grow(c, 0)
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 1) {
+            touch1(c, 0, v, 1)
+        }
+    }
+    c[0].ovbits = 0
+    c[0].nrf = 0
+    if (no_ranges(p, c[0].f, body)) {
+        c[0].nrf = 1
+    }
+    DBG_ARR = DBG                              // --debug : les tableaux locaux aussi, dans les bits du haut
+    for (var da: u64 = 0; da < 32; da += 1) {
+        DBG_ADECL[da] = NONE
+    }
+    if (DBG == 1 && c[0].nv + c[0].nla > MAXV) {
+        unsupported("asm --debug : trop de variables et de tableaux locaux")
+    }
+    visit(c, body)
+    DBG_ARR = 0
+    c[0].ovbits = 0
+    var start: u64 = flow(c, body, NONE, NONE, NONE)
+    edge(c, 0, start)
+    liveness(c)
 }
