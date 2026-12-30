@@ -41,9 +41,10 @@ def wider(kind: str | None, want: str | None) -> str | None:
 def _lanes_of(kind: str | None) -> str | None:
     """The element of a vector type (f32x4: f32), None for anything else."""
     from cpu_lang import exprs  # noqa: PLC0415
+    from cpu_lang.registers import RegClass  # noqa: PLC0415
 
     t = exprs.TYPES.get(kind or "")
-    return t.elem if t is not None and t.cls is exprs.RegClass.VEC and not t.scalar else None
+    return t.elem if t is not None and t.cls is RegClass.VEC and not t.scalar else None
 
 
 def _leaves(e: s.Expr) -> bool:
