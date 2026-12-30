@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rich import box
@@ -16,8 +17,6 @@ from cpu_lang.ir import Diagnostic, Level, Program
 from cpu_lang.mca import McaResult
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from cpu_lang.advise import Advice
     from cpu_lang.against import Against
     from cpu_lang.calibrate import Estimate
