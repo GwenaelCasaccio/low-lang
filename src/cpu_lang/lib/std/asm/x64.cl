@@ -208,6 +208,10 @@ fn x64_mnemonic(s: slice<u8>, cc: ptr<u64>) -> u64 {
         skip = 4
     }
     if (fam == XM_BAD) {
+        var v: u64 = x64_vfind(s)
+        if (v != XR_NONE) {
+            return XM_VEX + v
+        }
         return XM_BAD
     }
     var c: slice<u8> = "o0 no1 b2 c2 nae2 ae3 nb3 nc3 e4 z4 ne5 nz5 be6 na6 a7 nbe7 s8 ns9 p10 pe10 np11 po11 l12 nge12 ge13 nl13 le14 ng14 g15 nle15 "
@@ -817,6 +821,226 @@ fn x64_bmi2(x: ptr<X64>, pp: u64) -> u64 {
     return 0
 }
 
+// --- vecteurs (AVX, AVX2, FMA) ----------------------------------------------------------------
+//
+// Une ligne de la table : nom, pp (0, 1 : 66, 2 : f3, 3 : f2), carte (1 : 0f, 2 : 0f38, 3 : 0f3a),
+// opcode, second opcode (le stockage d'un move, le /chiffre d'un décalage), W, forme :
+//   v reg, vvvv, r/m          m reg, r/m             i reg, vvvv, r/m, imm8
+//   b reg, vvvv, r/m, is4     I reg, r/m, imm8       x r/m, reg, imm8 (vextract)
+//   h vvvv, r/m, imm8 (/n)    M move (charger, ranger) S vmovss, vmovsd
+//   c vcvtsi2s* (W : le gpr)  t vcvt*2si (W : le gpr) k vmaskmov
+//   d vmovd                   q vmovq                z vzeroupper
+// (la table est recopiée dans x64_vfind et x64_vfield : une chaîne littérale reste locale.)
+// gas : VEX à 2 octets dès que possible (carte 0f, W0, ni X ni B) ; un move entre registres dont
+// la source est haute (8..15) et la destination basse prend la forme « ranger » pour cela.
+const XM_VEX = 1000
+
+fn x64_hex(c: u8) -> u64 {
+    if (c <= '9') {
+        return u64(c) - 48
+    }
+    return u64(c) - 87
+}
+
+// la ligne de la table qui nomme s : son début (XR_NONE : aucune)
+fn x64_vfind(s: slice<u8>) -> u64 {
+    var t: slice<u8> = "vmovups 0 1 10 11 0 M;vmovupd 1 1 10 11 0 M;vmovaps 0 1 28 29 0 M;vmovapd 1 1 28 29 0 M;vmovdqa 1 1 6f 7f 0 M;vmovdqu 2 1 6f 7f 0 M;vmovss 2 1 10 11 0 S;vmovsd 3 1 10 11 0 S;vaddps 0 1 58 0 0 v;vaddpd 1 1 58 0 0 v;vaddss 2 1 58 0 0 v;vaddsd 3 1 58 0 0 v;vmulps 0 1 59 0 0 v;vmulpd 1 1 59 0 0 v;vmulss 2 1 59 0 0 v;vmulsd 3 1 59 0 0 v;vsubps 0 1 5c 0 0 v;vsubpd 1 1 5c 0 0 v;vsubss 2 1 5c 0 0 v;vsubsd 3 1 5c 0 0 v;vminps 0 1 5d 0 0 v;vminpd 1 1 5d 0 0 v;vminss 2 1 5d 0 0 v;vminsd 3 1 5d 0 0 v;vdivps 0 1 5e 0 0 v;vdivpd 1 1 5e 0 0 v;vdivss 2 1 5e 0 0 v;vdivsd 3 1 5e 0 0 v;vmaxps 0 1 5f 0 0 v;vmaxpd 1 1 5f 0 0 v;vmaxss 2 1 5f 0 0 v;vmaxsd 3 1 5f 0 0 v;vandps 0 1 54 0 0 v;vandpd 1 1 54 0 0 v;vandnps 0 1 55 0 0 v;vandnpd 1 1 55 0 0 v;vorps 0 1 56 0 0 v;vorpd 1 1 56 0 0 v;vxorps 0 1 57 0 0 v;vxorpd 1 1 57 0 0 v;vsqrtps 0 1 51 0 0 m;vcmpps 0 1 c2 0 0 i;vsqrtpd 1 1 51 0 0 m;vcmppd 1 1 c2 0 0 i;vsqrtss 2 1 51 0 0 v;vcmpss 2 1 c2 0 0 i;vsqrtsd 3 1 51 0 0 v;vcmpsd 3 1 c2 0 0 i;vpaddb 1 1 fc 0 0 v;vpaddw 1 1 fd 0 0 v;vpaddd 1 1 fe 0 0 v;vpaddq 1 1 d4 0 0 v;vpsubb 1 1 f8 0 0 v;vpsubw 1 1 f9 0 0 v;vpsubd 1 1 fa 0 0 v;vpsubq 1 1 fb 0 0 v;vpand 1 1 db 0 0 v;vpandn 1 1 df 0 0 v;vpor 1 1 eb 0 0 v;vpxor 1 1 ef 0 0 v;vpcmpeqb 1 1 74 0 0 v;vpcmpeqw 1 1 75 0 0 v;vpcmpeqd 1 1 76 0 0 v;vpcmpgtb 1 1 64 0 0 v;vpcmpgtw 1 1 65 0 0 v;vpcmpgtd 1 1 66 0 0 v;vpminub 1 1 da 0 0 v;vpmaxub 1 1 de 0 0 v;vpsadbw 1 1 f6 0 0 v;vunpckhpd 1 1 15 0 0 v;vunpcklpd 1 1 14 0 0 v;vpmullw 1 1 d5 0 0 v;vunpckhps 0 1 15 0 0 v;vunpcklps 0 1 14 0 0 v;vmovhlps 0 1 12 0 0 v;vmovlhps 0 1 16 0 0 v;vhaddps 3 1 7c 0 0 v;vhaddpd 1 1 7c 0 0 v;vmovshdup 2 1 16 0 0 m;vmovsldup 2 1 12 0 0 m;vpcmpeqq 1 2 29 0 0 v;vpcmpgtq 1 2 37 0 0 v;vpmulld 1 2 40 0 0 v;vpshufb 1 2 0 0 0 v;vpermd 1 2 36 0 0 v;vpermps 1 2 16 0 0 v;vptest 1 2 17 0 0 m;vpshufd 1 1 70 0 0 I;vpermilps 1 3 4 0 0 I;vroundps 1 3 8 0 0 I;vroundpd 1 3 9 0 0 I;vroundss 1 3 a 0 0 i;vroundsd 1 3 b 0 0 i;vshufps 0 1 c6 0 0 i;vshufpd 1 1 c6 0 0 i;vperm2f128 1 3 6 0 0 i;vperm2i128 1 3 46 0 0 i;vinsertf128 1 3 18 0 0 i;vinserti128 1 3 38 0 0 i;vpalignr 1 3 f 0 0 i;vpclmulqdq 1 3 44 0 0 i;vblendps 1 3 c 0 0 i;vblendpd 1 3 d 0 0 i;vblendvps 1 3 4a 0 0 b;vblendvpd 1 3 4b 0 0 b;vpblendvb 1 3 4c 0 0 b;vextractf128 1 3 19 0 0 x;vextracti128 1 3 39 0 0 x;vbroadcastss 1 2 18 0 0 m;vbroadcastsd 1 2 19 0 0 m;vpbroadcastb 1 2 78 0 0 m;vpbroadcastw 1 2 79 0 0 m;vpbroadcastd 1 2 58 0 0 m;vpbroadcastq 1 2 59 0 0 m;vfmadd132ps 1 2 98 0 0 v;vfmadd132pd 1 2 98 0 1 v;vfmadd132ss 1 2 99 0 0 v;vfmadd132sd 1 2 99 0 1 v;vfmsub132ps 1 2 9a 0 0 v;vfmsub132pd 1 2 9a 0 1 v;vfmsub132ss 1 2 9b 0 0 v;vfmsub132sd 1 2 9b 0 1 v;vfnmadd132ps 1 2 9c 0 0 v;vfnmadd132pd 1 2 9c 0 1 v;vfnmadd132ss 1 2 9d 0 0 v;vfnmadd132sd 1 2 9d 0 1 v;vfnmsub132ps 1 2 9e 0 0 v;vfnmsub132pd 1 2 9e 0 1 v;vfnmsub132ss 1 2 9f 0 0 v;vfnmsub132sd 1 2 9f 0 1 v;vfmadd213ps 1 2 a8 0 0 v;vfmadd213pd 1 2 a8 0 1 v;vfmadd213ss 1 2 a9 0 0 v;vfmadd213sd 1 2 a9 0 1 v;vfmsub213ps 1 2 aa 0 0 v;vfmsub213pd 1 2 aa 0 1 v;vfmsub213ss 1 2 ab 0 0 v;vfmsub213sd 1 2 ab 0 1 v;vfnmadd213ps 1 2 ac 0 0 v;vfnmadd213pd 1 2 ac 0 1 v;vfnmadd213ss 1 2 ad 0 0 v;vfnmadd213sd 1 2 ad 0 1 v;vfnmsub213ps 1 2 ae 0 0 v;vfnmsub213pd 1 2 ae 0 1 v;vfnmsub213ss 1 2 af 0 0 v;vfnmsub213sd 1 2 af 0 1 v;vfmadd231ps 1 2 b8 0 0 v;vfmadd231pd 1 2 b8 0 1 v;vfmadd231ss 1 2 b9 0 0 v;vfmadd231sd 1 2 b9 0 1 v;vfmsub231ps 1 2 ba 0 0 v;vfmsub231pd 1 2 ba 0 1 v;vfmsub231ss 1 2 bb 0 0 v;vfmsub231sd 1 2 bb 0 1 v;vfnmadd231ps 1 2 bc 0 0 v;vfnmadd231pd 1 2 bc 0 1 v;vfnmadd231ss 1 2 bd 0 0 v;vfnmadd231sd 1 2 bd 0 1 v;vfnmsub231ps 1 2 be 0 0 v;vfnmsub231pd 1 2 be 0 1 v;vfnmsub231ss 1 2 bf 0 0 v;vfnmsub231sd 1 2 bf 0 1 v;vucomiss 0 1 2e 0 0 m;vucomisd 1 1 2e 0 0 m;vcomiss 0 1 2f 0 0 m;vcomisd 1 1 2f 0 0 m;vcvtsi2ss 2 1 2a 0 0 c;vcvtsi2sd 3 1 2a 0 0 c;vcvttss2si 2 1 2c 0 0 t;vcvttsd2si 3 1 2c 0 0 t;vcvtss2si 2 1 2d 0 0 t;vcvtsd2si 3 1 2d 0 0 t;vcvtsd2ss 3 1 5a 0 0 v;vcvtss2sd 2 1 5a 0 0 v;vcvtdq2ps 0 1 5b 0 0 m;vcvttps2dq 2 1 5b 0 0 m;vcvtps2dq 1 1 5b 0 0 m;vcvtdq2pd 2 1 e6 0 0 m;vcvtps2pd 0 1 5a 0 0 m;vcvtpd2ps 1 1 5a 0 0 m;vpmovmskb 1 1 d7 0 0 m;vmovmskps 0 1 50 0 0 m;vmovmskpd 1 1 50 0 0 m;vmaskmovps 1 2 2c 2e 0 k;vmaskmovpd 1 2 2d 2f 0 k;vpsrlw 1 1 71 2 0 h;vpsrld 1 1 72 2 0 h;vpsrlq 1 1 73 2 0 h;vpsllw 1 1 71 6 0 h;vpslld 1 1 72 6 0 h;vpsllq 1 1 73 6 0 h;vpsraw 1 1 71 4 0 h;vpsrad 1 1 72 4 0 h;vmovd 1 1 6e 7e 0 d;vmovq 1 1 6e 7e 1 q;vzeroupper 0 1 77 0 0 z;"
+    var at: u64 = 0
+    while (at < t.len) {
+        var e: u64 = at
+        while (t[e] != ' ') {
+            e += 1
+        }
+        if (x64_word_eq(s, t, at, e - at) == 1) {
+            return e + 1
+        }
+        while (t[e] != ';') {
+            e += 1
+        }
+        at = e + 1
+    }
+    return XR_NONE
+}
+
+// le champ k (0 : pp ... 5 : forme) de la ligne qui commence à at
+fn x64_vfield(at: u64, k: u64) -> u64 {
+    var t: slice<u8> = "vmovups 0 1 10 11 0 M;vmovupd 1 1 10 11 0 M;vmovaps 0 1 28 29 0 M;vmovapd 1 1 28 29 0 M;vmovdqa 1 1 6f 7f 0 M;vmovdqu 2 1 6f 7f 0 M;vmovss 2 1 10 11 0 S;vmovsd 3 1 10 11 0 S;vaddps 0 1 58 0 0 v;vaddpd 1 1 58 0 0 v;vaddss 2 1 58 0 0 v;vaddsd 3 1 58 0 0 v;vmulps 0 1 59 0 0 v;vmulpd 1 1 59 0 0 v;vmulss 2 1 59 0 0 v;vmulsd 3 1 59 0 0 v;vsubps 0 1 5c 0 0 v;vsubpd 1 1 5c 0 0 v;vsubss 2 1 5c 0 0 v;vsubsd 3 1 5c 0 0 v;vminps 0 1 5d 0 0 v;vminpd 1 1 5d 0 0 v;vminss 2 1 5d 0 0 v;vminsd 3 1 5d 0 0 v;vdivps 0 1 5e 0 0 v;vdivpd 1 1 5e 0 0 v;vdivss 2 1 5e 0 0 v;vdivsd 3 1 5e 0 0 v;vmaxps 0 1 5f 0 0 v;vmaxpd 1 1 5f 0 0 v;vmaxss 2 1 5f 0 0 v;vmaxsd 3 1 5f 0 0 v;vandps 0 1 54 0 0 v;vandpd 1 1 54 0 0 v;vandnps 0 1 55 0 0 v;vandnpd 1 1 55 0 0 v;vorps 0 1 56 0 0 v;vorpd 1 1 56 0 0 v;vxorps 0 1 57 0 0 v;vxorpd 1 1 57 0 0 v;vsqrtps 0 1 51 0 0 m;vcmpps 0 1 c2 0 0 i;vsqrtpd 1 1 51 0 0 m;vcmppd 1 1 c2 0 0 i;vsqrtss 2 1 51 0 0 v;vcmpss 2 1 c2 0 0 i;vsqrtsd 3 1 51 0 0 v;vcmpsd 3 1 c2 0 0 i;vpaddb 1 1 fc 0 0 v;vpaddw 1 1 fd 0 0 v;vpaddd 1 1 fe 0 0 v;vpaddq 1 1 d4 0 0 v;vpsubb 1 1 f8 0 0 v;vpsubw 1 1 f9 0 0 v;vpsubd 1 1 fa 0 0 v;vpsubq 1 1 fb 0 0 v;vpand 1 1 db 0 0 v;vpandn 1 1 df 0 0 v;vpor 1 1 eb 0 0 v;vpxor 1 1 ef 0 0 v;vpcmpeqb 1 1 74 0 0 v;vpcmpeqw 1 1 75 0 0 v;vpcmpeqd 1 1 76 0 0 v;vpcmpgtb 1 1 64 0 0 v;vpcmpgtw 1 1 65 0 0 v;vpcmpgtd 1 1 66 0 0 v;vpminub 1 1 da 0 0 v;vpmaxub 1 1 de 0 0 v;vpsadbw 1 1 f6 0 0 v;vunpckhpd 1 1 15 0 0 v;vunpcklpd 1 1 14 0 0 v;vpmullw 1 1 d5 0 0 v;vunpckhps 0 1 15 0 0 v;vunpcklps 0 1 14 0 0 v;vmovhlps 0 1 12 0 0 v;vmovlhps 0 1 16 0 0 v;vhaddps 3 1 7c 0 0 v;vhaddpd 1 1 7c 0 0 v;vmovshdup 2 1 16 0 0 m;vmovsldup 2 1 12 0 0 m;vpcmpeqq 1 2 29 0 0 v;vpcmpgtq 1 2 37 0 0 v;vpmulld 1 2 40 0 0 v;vpshufb 1 2 0 0 0 v;vpermd 1 2 36 0 0 v;vpermps 1 2 16 0 0 v;vptest 1 2 17 0 0 m;vpshufd 1 1 70 0 0 I;vpermilps 1 3 4 0 0 I;vroundps 1 3 8 0 0 I;vroundpd 1 3 9 0 0 I;vroundss 1 3 a 0 0 i;vroundsd 1 3 b 0 0 i;vshufps 0 1 c6 0 0 i;vshufpd 1 1 c6 0 0 i;vperm2f128 1 3 6 0 0 i;vperm2i128 1 3 46 0 0 i;vinsertf128 1 3 18 0 0 i;vinserti128 1 3 38 0 0 i;vpalignr 1 3 f 0 0 i;vpclmulqdq 1 3 44 0 0 i;vblendps 1 3 c 0 0 i;vblendpd 1 3 d 0 0 i;vblendvps 1 3 4a 0 0 b;vblendvpd 1 3 4b 0 0 b;vpblendvb 1 3 4c 0 0 b;vextractf128 1 3 19 0 0 x;vextracti128 1 3 39 0 0 x;vbroadcastss 1 2 18 0 0 m;vbroadcastsd 1 2 19 0 0 m;vpbroadcastb 1 2 78 0 0 m;vpbroadcastw 1 2 79 0 0 m;vpbroadcastd 1 2 58 0 0 m;vpbroadcastq 1 2 59 0 0 m;vfmadd132ps 1 2 98 0 0 v;vfmadd132pd 1 2 98 0 1 v;vfmadd132ss 1 2 99 0 0 v;vfmadd132sd 1 2 99 0 1 v;vfmsub132ps 1 2 9a 0 0 v;vfmsub132pd 1 2 9a 0 1 v;vfmsub132ss 1 2 9b 0 0 v;vfmsub132sd 1 2 9b 0 1 v;vfnmadd132ps 1 2 9c 0 0 v;vfnmadd132pd 1 2 9c 0 1 v;vfnmadd132ss 1 2 9d 0 0 v;vfnmadd132sd 1 2 9d 0 1 v;vfnmsub132ps 1 2 9e 0 0 v;vfnmsub132pd 1 2 9e 0 1 v;vfnmsub132ss 1 2 9f 0 0 v;vfnmsub132sd 1 2 9f 0 1 v;vfmadd213ps 1 2 a8 0 0 v;vfmadd213pd 1 2 a8 0 1 v;vfmadd213ss 1 2 a9 0 0 v;vfmadd213sd 1 2 a9 0 1 v;vfmsub213ps 1 2 aa 0 0 v;vfmsub213pd 1 2 aa 0 1 v;vfmsub213ss 1 2 ab 0 0 v;vfmsub213sd 1 2 ab 0 1 v;vfnmadd213ps 1 2 ac 0 0 v;vfnmadd213pd 1 2 ac 0 1 v;vfnmadd213ss 1 2 ad 0 0 v;vfnmadd213sd 1 2 ad 0 1 v;vfnmsub213ps 1 2 ae 0 0 v;vfnmsub213pd 1 2 ae 0 1 v;vfnmsub213ss 1 2 af 0 0 v;vfnmsub213sd 1 2 af 0 1 v;vfmadd231ps 1 2 b8 0 0 v;vfmadd231pd 1 2 b8 0 1 v;vfmadd231ss 1 2 b9 0 0 v;vfmadd231sd 1 2 b9 0 1 v;vfmsub231ps 1 2 ba 0 0 v;vfmsub231pd 1 2 ba 0 1 v;vfmsub231ss 1 2 bb 0 0 v;vfmsub231sd 1 2 bb 0 1 v;vfnmadd231ps 1 2 bc 0 0 v;vfnmadd231pd 1 2 bc 0 1 v;vfnmadd231ss 1 2 bd 0 0 v;vfnmadd231sd 1 2 bd 0 1 v;vfnmsub231ps 1 2 be 0 0 v;vfnmsub231pd 1 2 be 0 1 v;vfnmsub231ss 1 2 bf 0 0 v;vfnmsub231sd 1 2 bf 0 1 v;vucomiss 0 1 2e 0 0 m;vucomisd 1 1 2e 0 0 m;vcomiss 0 1 2f 0 0 m;vcomisd 1 1 2f 0 0 m;vcvtsi2ss 2 1 2a 0 0 c;vcvtsi2sd 3 1 2a 0 0 c;vcvttss2si 2 1 2c 0 0 t;vcvttsd2si 3 1 2c 0 0 t;vcvtss2si 2 1 2d 0 0 t;vcvtsd2si 3 1 2d 0 0 t;vcvtsd2ss 3 1 5a 0 0 v;vcvtss2sd 2 1 5a 0 0 v;vcvtdq2ps 0 1 5b 0 0 m;vcvttps2dq 2 1 5b 0 0 m;vcvtps2dq 1 1 5b 0 0 m;vcvtdq2pd 2 1 e6 0 0 m;vcvtps2pd 0 1 5a 0 0 m;vcvtpd2ps 1 1 5a 0 0 m;vpmovmskb 1 1 d7 0 0 m;vmovmskps 0 1 50 0 0 m;vmovmskpd 1 1 50 0 0 m;vmaskmovps 1 2 2c 2e 0 k;vmaskmovpd 1 2 2d 2f 0 k;vpsrlw 1 1 71 2 0 h;vpsrld 1 1 72 2 0 h;vpsrlq 1 1 73 2 0 h;vpsllw 1 1 71 6 0 h;vpslld 1 1 72 6 0 h;vpsllq 1 1 73 6 0 h;vpsraw 1 1 71 4 0 h;vpsrad 1 1 72 4 0 h;vmovd 1 1 6e 7e 0 d;vmovq 1 1 6e 7e 1 q;vzeroupper 0 1 77 0 0 z;"
+    var p: u64 = at
+    for (var j: u64 = 0; j < k; j += 1) {
+        while (t[p] != ' ') {
+            p += 1
+        }
+        p += 1
+    }
+    if (k == 5) {
+        return u64(t[p])
+    }
+    var v: u64 = 0
+    while (t[p] != ' ' && t[p] != ';') {
+        v = v * 16 + x64_hex(t[p])
+        p += 1
+    }
+    return v
+}
+
+// le préfixe VEX : 2 octets (c5) si la carte est 0f, W0, et ni index ni base hauts ; sinon 3 (c4)
+fn x64_vex(x: ptr<X64>, map: u64, pp: u64, w: u64, l: u64, vvvv: u64, reg: u64, j: u64) {
+    var xx: u64 = 0
+    var bb: u64 = 0
+    if (j != XR_NONE) {
+        if (x[0].k[j] == XK_REG) {
+            bb = x[0].r[j] & 8
+        } else {
+            if (x[0].index != XR_NONE) {
+                xx = x[0].index & 8
+            }
+            if (x[0].base != XR_NONE && (x[0].base & XR_RIP) == 0) {
+                bb = x[0].base & 8
+            }
+        }
+    }
+    var rbar: u64 = 0x80
+    if ((reg & 8) != 0) {
+        rbar = 0
+    }
+    var last: u64 = (((vvvv & 15) ^ 15) << 3) | (l << 2) | pp
+    if (map == 1 && w == 0 && xx == 0 && bb == 0) {
+        xb(x, 0xC5)
+        xb(x, rbar | last)
+        return
+    }
+    var b1: u64 = rbar | map
+    if (xx == 0) {
+        b1 = b1 | 0x40
+    }
+    if (bb == 0) {
+        b1 = b1 | 0x20
+    }
+    xb(x, 0xC4)
+    xb(x, b1)
+    xb(x, (w << 7) | last)
+}
+
+// une instruction VEX complète : préfixe, opcode, ModRM (reg, r/m j)
+fn x64_vop(x: ptr<X64>, map: u64, pp: u64, w: u64, l: u64, vvvv: u64, reg: u64, j: u64, op: u64) {
+    x64_vex(x, map, pp, w, l, vvvv, reg, j)
+    xb(x, op)
+    x64_modrm(x, reg, j)
+}
+
+fn x64_is_y(x: ptr<X64>) -> u64 {
+    for (var j: u64 = 0; j < x[0].n; j += 1) {
+        if (x[0].k[j] == XK_REG && (x[0].r[j] & XR_VEC) != 0 && x[0].sz[j] == 32) {
+            return 1
+        }
+        if (x[0].k[j] == XK_MEM && x[0].sz[j] == 32) {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn x64_hi(x: ptr<X64>, j: u64) -> u64 {
+    if (x[0].k[j] == XK_REG && (x[0].r[j] & 8) != 0) {
+        return 1
+    }
+    return 0
+}
+
+fn x64_venc(x: ptr<X64>) -> u64 {
+    var at: u64 = x[0].mn - XM_VEX
+    var pp: u64 = x64_vfield(at, 0)
+    var map: u64 = x64_vfield(at, 1)
+    var op: u64 = x64_vfield(at, 2)
+    var op2: u64 = x64_vfield(at, 3)
+    var w: u64 = x64_vfield(at, 4)
+    var form: u64 = x64_vfield(at, 5)
+    var l: u64 = x64_is_y(x)
+    var r0: u64 = x[0].r[0]
+    var r1: u64 = x[0].r[1]
+    if (form == 'v') {
+        x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+    } else if (form == 'm' || form == 'u') {
+        x64_vop(x, map, pp, w, l, 0, r0, 1, op)
+    } else if (form == 'i') {
+        x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+        x64_imm(x, x[0].imm[3], 1)
+    } else if (form == 'b') {
+        x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+        x64_imm(x, (x[0].r[3] & 15) << 4, 1)
+    } else if (form == 'I') {
+        x64_vop(x, map, pp, w, l, 0, r0, 1, op)
+        x64_imm(x, x[0].imm[2], 1)
+    } else if (form == 'x') {
+        x64_vop(x, map, pp, w, 1, 0, r1, 0, op)
+        x64_imm(x, x[0].imm[2], 1)
+    } else if (form == 'h') {
+        x64_vop(x, map, pp, w, l, r0, op2, 1, op)
+        x64_imm(x, x[0].imm[2], 1)
+    } else if (form == 'M') {
+        if (x[0].k[0] == XK_MEM) {
+            x64_vop(x, map, pp, w, l, 0, r1, 0, op2)
+        } else if (x[0].k[1] == XK_REG && x64_hi(x, 1) == 1 && x64_hi(x, 0) == 0) {
+            x64_vop(x, map, pp, w, l, 0, r1, 0, op2)
+        } else {
+            x64_vop(x, map, pp, w, l, 0, r0, 1, op)
+        }
+    } else if (form == 'S') {
+        if (x[0].k[0] == XK_MEM) {
+            x64_vop(x, map, pp, w, 0, 0, r1, 0, op2)
+        } else if (x[0].k[1] == XK_MEM) {
+            x64_vop(x, map, pp, w, 0, 0, r0, 1, op)
+        } else if (x64_hi(x, 2) == 1 && x64_hi(x, 0) == 0) {
+            x64_vop(x, map, pp, w, 0, r1, x[0].r[2], 0, op2)
+        } else {
+            x64_vop(x, map, pp, w, 0, r1, r0, 2, op)
+        }
+    } else if (form == 'c') {
+        x64_vop(x, map, pp, x64_w(x[0].sz[2]), 0, r1, r0, 2, op)
+    } else if (form == 't') {
+        x64_vop(x, map, pp, x64_w(x[0].sz[0]), 0, 0, r0, 1, op)
+    } else if (form == 'k') {
+        if (x[0].k[0] == XK_MEM) {
+            x64_vop(x, map, pp, w, l, r1, x[0].r[2], 0, op2)
+        } else {
+            x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+        }
+    } else if (form == 'd' || form == 'q') {
+        var vec0: u64 = 0
+        if (x[0].k[0] == XK_REG && (r0 & XR_VEC) != 0) {
+            vec0 = 1
+        }
+        var vec1: u64 = 0
+        if (x[0].k[1] == XK_REG && (r1 & XR_VEC) != 0) {
+            vec1 = 1
+        }
+        if (form == 'q' && vec0 == 1 && vec1 == 1) {
+            if (x64_hi(x, 1) == 1 && x64_hi(x, 0) == 0) {
+                x64_vop(x, 1, 1, 0, 0, 0, r1, 0, 0xD6)
+            } else {
+                x64_vop(x, 1, 2, 0, 0, 0, r0, 1, 0x7E)
+            }
+        } else if (form == 'q' && vec0 == 1 && x[0].k[1] == XK_MEM) {
+            x64_vop(x, 1, 2, 0, 0, 0, r0, 1, 0x7E)
+        } else if (form == 'q' && x[0].k[0] == XK_MEM) {
+            x64_vop(x, 1, 1, 0, 0, 0, r1, 0, 0xD6)
+        } else if (vec0 == 1) {
+            x64_vop(x, 1, 1, w, 0, 0, r0, 1, op)
+        } else if (vec1 == 1) {
+            x64_vop(x, 1, 1, w, 0, 0, r1, 0, op2)
+        } else {
+            return 1
+        }
+    } else if (form == 'z') {
+        xb(x, 0xC5)
+        xb(x, 0xF8)
+        xb(x, 0x77)
+    } else {
+        return 1
+    }
+    return 0
+}
+
 // encode x (x64_clear puis les opérandes) : 0, ou 1 si la forme n'est pas connue
 fn x64_encode(x: ptr<X64>) -> u64 {
     var mn: u64 = x[0].mn
@@ -827,6 +1051,8 @@ fn x64_encode(x: ptr<X64>) -> u64 {
     var size: u64 = x64_size(x)
     if (mn <= XM_CMP) {
         err = x64_alu(x, mn)
+    } else if (mn >= XM_VEX && mn != XM_BAD) {
+        err = x64_venc(x)
     } else if (mn == XM_MOV) {
         err = x64_mov(x)
     } else if (mn == XM_LEA) {
