@@ -1,0 +1,64 @@
+"""The bootstrap's oracle (cpu_lang.bootstrap_oracle, #254): a built compiler that prints Python's text
+passes, a refusal (exit code 3, `ir : ...`) is counted but passes, any other text fails the run, and
+--inject makes a faithful compiler fail (what shows the CI job can catch a divergence)."""
+
+from __future__ import annotations
+
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+
+from cpu_lang import bootstrap_oracle
+
+ROOT = Path(__file__).parent.parent
+SOURCE = ROOT / "tests" / "data" / "bootstrap" / "ir" / "loop.cl"
+
+
+def _fake(tmp_path: Path, body: str) -> str:
+    """A stand-in for the built compiler: a Python script calling the CLI (or not)."""
+    exe = tmp_path / "fake.py"
+    exe.write_text(
+        "import sys\n"
+        "from typer.testing import CliRunner\n"
+        "from cpu_lang.cli import app\n"
+        "args = sys.argv[1:]\n"
+        "path, target = args[0], args[args.index('--target') + 1]\n"
+        "mode = 'asm' if '--asm' in sys.argv else 'ir'\n"
+        "res = CliRunner().invoke(app, [mode, path, '--target', target])\n"
+        "out = res.stderr + res.stdout\n" + body
+    )
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    return f"{sys.executable} {exe}"
+
+
+def _run(exe: str, *extra: str) -> int:
+    return bootstrap_oracle.main([exe, "--only", str(SOURCE), "--jobs", "2", *extra])
+
+
+def test_a_faithful_compiler_passes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _run(_fake(tmp_path, "sys.stdout.write(out)\n")) == 0
+    text = capsys.readouterr().out
+    assert "ir x86_64 : identiques 1, différents 0" in text
+    assert "asm aarch64 : identiques 1, différents 0" in text
+
+
+def test_an_injected_divergence_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _run(_fake(tmp_path, "sys.stdout.write(out)\n"), "--inject", "--mode", "ir") == 1
+    assert "1 différent(s)" in capsys.readouterr().out
+
+
+def test_another_text_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = tmp_path / "diffs"
+    fake = _fake(tmp_path, "sys.stdout.write(out.replace('ret', 'rex'))\n")
+    assert _run(fake, "--mode", "asm", "--out", str(out)) == 1
+    assert "DIFFÉRENT" in capsys.readouterr().out
+    assert any(out.glob("*.cl.txt"))
+
+
+def test_a_refusal_is_counted_not_failed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    body = "sys.stderr.write('ir : pas encore\\n')\nsys.exit(3)\n"
+    assert _run(_fake(tmp_path, body), "--mode", "ir") == 0
+    text = capsys.readouterr().out
+    assert "refusés 1" in text and "refus 2 × pas encore" in text
