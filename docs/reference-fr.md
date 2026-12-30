@@ -8752,6 +8752,22 @@ runner Neoverse N2).
 Sur x86-64, l'étape 2 et l'étape 3 ont le même sha256 ; leur texte est celui de `cpu-lang asm`. Le
 DWARF de `build` (`--debug` par défaut) n'entre pas dans la chaîne : l'étape 1 sert seulement à
 compiler, les étapes 2 et 3 sont liées sans `-g` (pas de chemin absolu, pas de comp_dir).
+L'oracle bit à bit (#254) compare les deux compilateurs : pour chaque fichier, cible (x86-64,
+aarch64) et sortie (`ir`, `asm`), le texte de `cpu-lang ir|asm FICHIER --target T` contre celui de
+`ir FICHIER --target T --lib LIB [--asm]`, sorties d'erreur comprises. Un refus (code 3, `ir : ...`)
+est compté, un fichier que Python refuse est écarté ; toute autre différence fait échouer le run.
+
+```sh
+uv run cpu-lang build bootstrap/ir.cl -o ir-cl
+uv run python -m cpu_lang.bootstrap_oracle ./ir-cl                  # le corpus : tests du bootstrap, exemples, bancs, std
+uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --set fuzz --seed 7 --count 40   # les programmes de cpu-lang fuzz
+uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --set self      # ir.cl lui-même
+```
+
+`--part K/N` partage le corpus, `--out DOSSIER` y garde chaque divergence (source, deux sorties),
+`--inject` ajoute un octet à la première sortie d'ir.cl : le run doit alors échouer. La CI lance le
+job `bootstrap` à chaque commit (le corpus en trois parts, 40 graines de fuzz nouvelles par run,
+ir.cl sur lui-même), après avoir vérifié qu'une divergence injectée est vue.
 
 ## Développement
 
