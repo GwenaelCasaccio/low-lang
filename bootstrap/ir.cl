@@ -17289,10 +17289,7 @@ fn field_of(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
         if (pair != NONE) {
             sz = 16
             fa = 8
-        } else if (inner != NONE && inner != st) {    // une struct par valeur : ses champs aplatis (val.len)
-            if (get(p, inner, 3) == 1 && (get(p, inner, 6) & NICHE_BIT) == 0) {
-                unsupported("une union par valeur dans une struct (exprs.register_structs : pas encore)")
-            }
+        } else if (inner != NONE && inner != st) {    // une struct ou une union par valeur : ses champs aplatis (val.len, val.tag)
             sz = struct_size(p, inner)
             fa = struct_align(p, inner)
         } else if (af_field(p, fk)) {          // [T; n] tenu par valeur (arrayfields) : comme en C
@@ -17371,7 +17368,7 @@ fn struct_align(p: ptr<P>, st: u64) -> u64 {
         var fa: u64 = 0
         if (sl_elem(p, get(p, f, 3)) != NONE) {
             fa = 8
-        } else if (inner != NONE && inner != st && (get(p, inner, 3) != 1 || (get(p, inner, 6) & NICHE_BIT) != 0)) {
+        } else if (inner != NONE && inner != st) {   // une union : max(son tag, ses variantes)
             fa = struct_align(p, inner)
         } else if (af_field(p, get(p, f, 3))) {
             fa = af_elem_align(p, arr_elem(p, get(p, f, 3)))
@@ -35435,6 +35432,7 @@ global NMODS: u64 = 0
 global WSRC: [u64; 512]                        // le fichier d'un avertissement d'une fonction importée (Diagnostic.file) ; 0 : le fichier compilé
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
+global RU_WHY: u64 = 0                         // regunions : le cas refusé (le message)
 global SV_WHY: u64 = 0                         // structvars : le cas refusé (le message)
 global MU_MEM: u64 = 0                         // memunions : les unions en mémoire (N_PAIR a nom, c suivante)
 global MU_REN: u64 = 0                         // memunions : x -> __oN.Ok (N_PAIR a, b, c suivante)
@@ -53836,6 +53834,7 @@ fn ru_declare(p: ptr<P>, ru: ptr<RU>, name: u64, k: u64, param: u64) {
         if (same_text(p, get(p, e, 2), name) && !same_text(p, get(p, e, 3), k)) {
             if (ru_of_kind(p, rs, k) != NONE || ru_of_kind(p, rs, get(p, e, 3)) != NONE) {
                 ru[0].bad = 1
+                RU_WHY = 1
             }
         }
         e = get(p, e, 4)
@@ -54003,14 +54002,19 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
                 out = 1
                 if (rs[0].ok[u] != 1) {
                     ru[0].bad = 1
+                    RU_WHY = 2
                 }
             }
         } else if (kd == N_ASSIGN && get(p, get(p, k, 4), 0) == N_INDEX && ru_elem(p, l, ru, get(p, k, 4)) != NONE) {
-            out = 1                            // p[i] = v d'une union : regunions.store, pas encore
-            ru[0].bad = 1
+            out = 1                            // p[i] = v d'une union : regunions.store
+            if (rs[0].ok[ru_elem(p, l, ru, get(p, k, 4))] != 1) {
+                ru[0].bad = 1
+                RU_WHY = 3
+            }
         } else if (kd == N_CONVERT && ru_of_kind(p, rs, get(p, k, 2)) != NONE) {
             out = 1
             ru[0].bad = 1
+            RU_WHY = 4
         } else if (kd == N_TRY) {
             out = out | 1                      // f(a)? : regunions._Function.try_
         } else if (kd == N_MATCH && ru_tag_match(p, get(p, k, 4))) {
@@ -54230,6 +54234,7 @@ fn ru_expr(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
     }
     if (kd == N_TRY) {
         ru[0].bad = 1
+        RU_WHY = 5
         return e
     }
     if (kd == N_FNCALL && ru_takes(p, ru[0].rs, get(p, e, 2))) {
@@ -54268,6 +54273,7 @@ fn ru_expr(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
     var rr: u64 = child_roles(kd)
     if (rr == NONE) {
         ru[0].bad = 1
+        RU_WHY = 6
         return e
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -54362,6 +54368,7 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
     }
     if (kd == N_INDEX && ru_elem(p, l, ru, v) != NONE) {
         ru[0].bad = 1                          // un élément en mémoire : pas encore
+        RU_WHY = 7
         out[0] = imm_node(p, 0, 0)
         out[1] = imm_node(p, 0, 0)
         return 0
@@ -54414,6 +54421,69 @@ fn ru_assign(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, var_name: u64, v: u64, l
     }
     var first: u64 = ru_assign_node(p, tag, two[0], line)
     return append(p, first, ru_assign_node(p, carrier, two[1], line))
+}
+
+// le champ name de p[i] (ou de p[i].val) : regunions._Function.at
+fn ru_at(p: ptr<P>, target: u64, name: slice<u8>) -> u64 {
+    var fl: u64 = get(p, target, 3)
+    var m: u64 = mark(p)
+    if (fl != NONE && fl != NIL && fl != 0) {
+        put_ref(p, fl)
+        put_byte(p, '.')
+    }
+    put_str(p, name)
+    return since(p, m)
+}
+
+// la variante la plus large du porteur (ELEM_SIZE, la première à égalité) : regunions.widest
+fn ru_widest(p: ptr<P>, rs: ptr<RS>, u: u64) -> u64 {
+    var best: u64 = NONE
+    var size: u64 = 0
+    var f: u64 = get(p, get(p, rs[0].st[u], 4), 7)
+    while (f != NIL) {
+        var ks: slice<u8> = text_of(p, get(p, f, 3))
+        var sz: u64 = 8
+        if (word_is(ks, "u8") || word_is(ks, "i8") || word_is(ks, "bool")) {
+            sz = 1
+        } else if (word_is(ks, "u16") || word_is(ks, "i16")) {
+            sz = 2
+        } else if (word_is(ks, "u32") || word_is(ks, "i32") || word_is(ks, "f32")) {
+            sz = 4
+        }
+        if (best == NONE || sz > size) {
+            best = f
+            size = sz
+        }
+        f = get(p, f, 7)
+    }
+    return best
+}
+
+// p[i] = v d'une union : var tryN, puis son tag et son porteur rangés (regunions._Function.store)
+fn ru_store(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, target: u64, value: u64, line: u64) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    var index: u64 = ru_expr(p, l, ru, get(p, target, 4))
+    ru[0].count += 1
+    var m: u64 = mark(p)
+    put_str(p, "try")
+    put_number(p, ru[0].count)
+    var tmp: u64 = since(p, m)
+    var stmts: u64 = ru_decl(p, ru, u, tmp, line)
+    stmts = append(p, stmts, ru_assign(p, l, ru, u, tmp, value, line))
+    var base: u64 = get(p, target, 2)
+    if (rs[0].empty[u] == NONE) {
+        var tcell: u64 = node(p, N_INDEX, 0, base, ru_at(p, target, "tag"), dcopy(p, index), 0, 0)
+        stmts = append(p, stmts, ru_assign_node(p, tcell, ru_named(p, ru_part(p, tmp, "tag")), line))
+    }
+    var w: u64 = ru_widest(p, rs, u)
+    var wname: slice<u8> = text_of(p, get(p, w, 2))
+    var wkind: u64 = get(p, w, 3)
+    var stored: u64 = ru_named(p, ru_cpart(p, rs, u, tmp))
+    if (!same_text(p, wkind, rs[0].carrier[u])) {
+        stored = node(p, N_CONVERT, 0, wkind, 0, stored, 0, 0)
+    }
+    var ccell: u64 = node(p, N_INDEX, 0, base, ru_at(p, target, wname), dcopy(p, index), 0, 0)
+    return append(p, stmts, ru_assign_node(p, ccell, stored, line))
 }
 
 // regunions._Function.decl
@@ -54495,6 +54565,7 @@ fn ru_try(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64, line: u64, value: ptr<u64>)
     }
     if (rs[0].ok[callee] != 1) {
         ru[0].bad = 1                          // une union en mémoire (memunions) : pas encore
+        RU_WHY = 8
         return NIL
     }
     ru[0].count += 1
@@ -54597,6 +54668,10 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
             return NIL                         // l'autre variante : sa valeur, écrite ensuite, le dit
         }
     }
+    var sop: slice<u8> = text_of(p, get(p, st, 2))
+    if (kd == N_ASSIGN && sop.len == 0 && ru_elem(p, l, ru, get(p, st, 4)) != NONE) {
+        return ru_store(p, l, ru, ru_elem(p, l, ru, get(p, st, 4)), get(p, st, 4), get(p, st, 5), line)
+    }
     if (kd == N_VARDECL) {
         var u: u64 = ru_of_kind(p, rs, get(p, st, 3))
         if (u != NONE) {
@@ -54683,6 +54758,7 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
     var rr: u64 = child_roles(kd)
     if (rr == NONE || kd == N_MATCH || kd == N_ARM) {
         ru[0].bad = 1
+        RU_WHY = 9
         return st
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -54693,6 +54769,7 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
                     var got1: u64 = ru_stmt(p, l, ru, one)
                     if (got1 == NIL || get(p, got1, 7) != NIL) {
                         ru[0].bad = 1
+                        RU_WHY = 10
                     }
                     set(p, st, fd, got1)
                 }
@@ -55015,6 +55092,7 @@ fn mu_args(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, line: u64, before: ptr<u64
     var rr: u64 = child_roles(kd)
     if (rr == NONE) {
         ru[0].bad = 1
+        RU_WHY = 11
         return e
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -55240,6 +55318,7 @@ fn mu_stmt(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
     var rr: u64 = child_roles(kd)
     if (rr == NONE || kd == N_ARM) {
         ru[0].bad = 1
+        RU_WHY = 12
         return st
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -55332,6 +55411,7 @@ fn mu_decls(p: ptr<P>, ru: ptr<RU>, e: u64, chain: u64) {
         var rr: u64 = walk_roles(kd)
         if (rr == NONE) {
             ru[0].bad = 1
+            RU_WHY = 13
             return
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -55555,6 +55635,7 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
             touched = 1
             if (ru.ret == NONE || rs[0].ok[ru.ret] != 1) {
                 ru.bad = 1
+                RU_WHY = 14
             }
         }
         var pr: u64 = get(p, f, 4)
@@ -55565,6 +55646,7 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
                 touched = 1
                 if (pu == NONE || rs[0].ok[pu] != 1) {
                     ru.bad = 1
+                    RU_WHY = 15
                 }
             }
             pr = get(p, pr, 7)
@@ -57450,7 +57532,16 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     var wt: slice<u8> = text_of(&p, since(&p, wm))
                     unsupported(wt)
                 } else if (why == 7) {
-                    unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
+                    var rum: u64 = mark(&p)
+                    put_str(&p, "regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire) dans ")
+                    put_ref(&p, get(&p, rf[j], 2))
+                    if (RU_WHY != 0) {
+                        put_str(&p, " (cas ")
+                        put_number(&p, RU_WHY)
+                        put_str(&p, ")")
+                    }
+                    var rut: slice<u8> = text_of(&p, since(&p, rum))
+                    unsupported(rut)
                 } else if (why == 10) {
                     unsupported("arrayfields : une forme pas encore parcourue (sum, parallel, for ... in)")
                 } else if (why % 100 == 9) {
