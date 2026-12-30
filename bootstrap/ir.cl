@@ -16709,6 +16709,45 @@ fn clet_value(p: ptr<P>, k: u64) -> u64 {
     return v
 }
 
+global FR_FN: u64 = 0                          // la fonction dont front_block passe le corps
+
+// name déclaré par la fonction elle-même (paramètre, var), pas par _with_globals (var G = &G) :
+// il masque la globale du même nom (#850)
+fn fr_declared(p: ptr<P>, head: u64, name: u64) -> u64 {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), name)) {
+            var vi: u64 = get(p, k, 4)
+            if (vi == NIL || get(p, vi, 0) != N_ADDROF || !same_text(p, get(p, vi, 2), name)) {
+                return 1
+            }
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && fr_declared(p, get(p, k, fd), name) == 1) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn fr_shadowed(p: ptr<P>, name: u64) -> u64 {
+    var prm: u64 = get(p, FR_FN, 4)
+    while (prm != NIL) {
+        if (same_text(p, get(p, prm, 2), name)) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return fr_declared(p, get(p, FR_FN, 5), name)
+}
+
 fn front_block(p: ptr<P>, head: u64) -> u64 {
     var k: u64 = head
     var prev: u64 = NIL
@@ -16801,7 +16840,7 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
             }
         } else if (kd == N_ASSIGN) {
             var tg: u64 = get(p, k, 4)
-            if (get(p, tg, 0) == N_NAME && global_named(p, get(p, tg, 2)) != NONE) {
+            if (get(p, tg, 0) == N_NAME && global_named(p, get(p, tg, 2)) != NONE && fr_shadowed(p, get(p, tg, 2)) == 0) {
                 if (!mutable_global(p, global_named(p, get(p, tg, 2)))) {
                     unsupported("une affectation à une const ou à un tableau global")
                 }
@@ -40922,6 +40961,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     p[0].clets = NIL
     with_globals(p, f)                         // comptime._with_globals : var G: ptr<T> = &G
     fn_addrs(p, m, f, get(p, f, 5), 1)         // &f : l'adresse de la fonction
+    FR_FN = f
     var body: u64 = front_block(p, get(p, f, 5))
     if (p[0].fn_sized > 0 && p[0].known_ifs > 0) {
         unsupported("un if décidé par une taille (exprs._decided)")
