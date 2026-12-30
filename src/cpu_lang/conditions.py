@@ -38,6 +38,14 @@ def wider(kind: str | None, want: str | None) -> str | None:
     return want if 0 < INT_BITS.get(kind or "", 0) < INT_BITS.get(want or "", 0) else kind or want
 
 
+def _lanes_of(kind: str | None) -> str | None:
+    """The element of a vector type (f32x4: f32), None for anything else."""
+    from cpu_lang import exprs  # noqa: PLC0415
+
+    t = exprs.TYPES.get(kind or "")
+    return t.elem if t is not None and t.cls is exprs.RegClass.VEC and not t.scalar else None
+
+
 def _leaves(e: s.Expr) -> bool:
     """e may leave the type of what it reads: the type it is computed in changes its value."""
     match e:
@@ -194,6 +202,8 @@ class _Hoister:
         held = "bool" if isinstance(e, s.BinOp) and e.op in s.COMPARISONS else self.kinds.of(e) or kind
         if least is not None and held != "bool":
             held = wider(held, least) or kind
+        if isinstance(e, s.Index) and _lanes_of(kind) == held:
+            held = kind  # acc / b[0], acc: f32x4: b[0] read as the lanes from b[0] on, not one f32 (#829)
         self.kinds.vars[name] = held
         out.append((name, held, e))
         return s.Name(name)

@@ -18140,6 +18140,24 @@ fn passed(p: ptr<P>, h: ptr<H>, call: u64, line: u64, pre: ptr<u64>) -> u64 {
 }
 
 // e dans une variable de son type (kind s'il est inconnu), ou de least s'il est plus large (named)
+// kind un vecteur (f32x4...) dont l'élément est held (f32) : conditions._lanes_of
+fn hs_lanes_of(p: ptr<P>, kind: u64, held: u64) -> u64 {
+    if (kind == NONE || kind == NIL || held == NONE || held == NIL || vec_bits(p, kind) == 0) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    var ht: slice<u8> = text_of(p, held)
+    if (ht.len + 1 >= kt.len || kt[ht.len] != 'x') {
+        return 0
+    }
+    for (var j: u64 = 0; j < ht.len; j += 1) {
+        if (kt[j] != ht[j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
 fn hoisted_name(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, least: u64, line: u64, pre: ptr<u64>) -> u64 {
     var name: u64 = flag_name(p, h, line)
     var held: u64 = kind_of(p, h, e)
@@ -18151,6 +18169,9 @@ fn hoisted_name(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, least: u64, line: u64, 
         if (held == NONE) {
             held = kind
         }
+    }
+    if (get(p, e, 0) == N_INDEX && hs_lanes_of(p, kind, held) == 1) {
+        held = kind                            // acc / b[0], acc: f32x4 : b[0] lu comme ses voies (#829)
     }
     kind_add(h, name, held)
     pre[0] = append(p, pre[0], temp_decl(p, line, name, held, e))
