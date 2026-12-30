@@ -1828,6 +1828,9 @@ fn child_roles(kd: u64) -> u64 {
     if (kd == N_NAME || kd == N_IMM || kd == N_STR || kd == N_ADDROF || kd == N_FLOAT || kd == N_BREAK || kd == N_CONTINUE) {
         return 0
     }
+    if (kd == N_OPTMODE || kd == N_OPTPASS) {  // @opt(flatten(it)) : ses passes, leurs noms
+        return 1 << 12
+    }
     if (kd == N_MTERM) {
         return 0
     }
