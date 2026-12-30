@@ -26220,6 +26220,7 @@ fn lower_ivec(c: ptr<C>, st: u64, target: u64, value: u64, tv: u64) {
     if (!is_kind(p, target, N_NAME) || !iv_ok(c, value, kind, ib, 1)) {
         refuse_in(c, "un vecteur entier d'une autre forme (calcul : pas encore)", c[0].vname[tv])
     }
+    IVK = kind
     c[0].fint = ib
     var e: u64 = f_indexed(c, value)
     c[0].fint = 0
@@ -26336,6 +26337,9 @@ fn iv_ok(c: ptr<C>, e: u64, kind: u64, ib: u64, top: u64) -> bool {
     if (kd == N_NAME) {
         var v: u64 = v_var(c, e)
         return v != NONE && same_text(p, c[0].vkind[v], kind) && c[0].vreg[v] != NONE
+    }
+    if (kd == N_IMM && top == 0 && get(p, e, 3) == 0 && get(p, e, 2) != 0) {   // une constante dans chaque voie (.LCk), positive
+        return ib == 64 || (ib == 32 && (get(p, e, 2) >> 31) == 0)   // u8x32 : 0 seulement (une erreur pour check)
     }
     if (kd == N_IMM) {
         return top == 1 && get(p, e, 2) == 0
@@ -26665,7 +26669,7 @@ fn f_const(c: ptr<C>, e: u64) -> u64 {
     var name: u64 = NONE
     var q: u64 = m[0].lcs
     while (q != NIL) {
-        if (get(p, q, 2) == t && get(p, q, 5) == lanes && same_text(p, get(p, q, 3), rep)) {
+        if (get(p, q, 6) == 0 && get(p, q, 2) == t && get(p, q, 5) == lanes && same_text(p, get(p, q, 3), rep)) {
             name = get(p, q, 4)
             break
         }
@@ -26691,12 +26695,68 @@ fn f_const(c: ptr<C>, e: u64) -> u64 {
     return node(p, O_MEM, 0, G_RIP, name, size, NONE, 0)
 }
 
-// (Global ".LC0" "f64" 1 ["1.5"] 1 ligne) : après les autres globales
+// une constante entière dans chaque voie du vecteur IVK (exprs.Lowerer.constant, clé (i32, 8, v)) :
+// dans le même pool que les flottants, son élément au champ 6
+fn f_iconst(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var m: ptr<M> = c[0].m
+    var kt: slice<u8> = text_of(p, IVK)
+    var xat: u64 = 0
+    while (xat < kt.len && kt[xat] != 'x') {
+        xat += 1
+    }
+    var elem: u64 = text_ref(IVK >> 24, xat)
+    var lanes: u64 = c[0].fvec / c[0].fint
+    var vm: u64 = mark(p)
+    put_number(p, get(p, e, 2))
+    var rep: u64 = since(p, vm)
+    var name: u64 = NONE
+    var q: u64 = m[0].lcs
+    while (q != NIL) {
+        if (get(p, q, 6) != 0 && same_text(p, get(p, q, 6), elem) && get(p, q, 5) == lanes && same_text(p, get(p, q, 3), rep)) {
+            name = get(p, q, 4)
+            break
+        }
+        q = get(p, q, 7)
+    }
+    if (name == NONE) {
+        var mk: u64 = mark(p)
+        put_str(p, ".LC")
+        put_number(p, m[0].nlc)
+        name = since(p, mk)
+        m[0].nlc += 1
+        var lc: u64 = node(p, N_PAIR, c[0].line, c[0].fint, rep, name, lanes, elem)
+        set(p, lc, 7, NIL)
+        m[0].lcs = append(p, m[0].lcs, lc)
+    }
+    return node(p, O_MEM, 0, G_RIP, name, 0, NONE, 0)
+}
+
+// (Global ".LC0" "f64" 1 ["1.5"] 1 ligne) : après les autres globales ; (Global ".LC1" "i32" 8 [5 ...])
 fn dump_pool(p: ptr<P>, m: ptr<M>, w: ptr<Writer>) {
     var q: u64 = m[0].lcs
     while (q != NIL) {
         write_str(w, "(Global ")
         quoted_ref(p, w, get(p, q, 4))
+        if (get(p, q, 6) != 0) {
+            write_str(w, " ")
+            quoted_ref(p, w, get(p, q, 6))
+            write_str(w, " ")
+            write_u64(w, get(p, q, 5))
+            write_str(w, " [")
+            for (var k: u64 = 0; k < get(p, q, 5); k += 1) {
+                if (k > 0) {
+                    write_byte(w, ' ')
+                }
+                var irs: slice<u8> = text_of(p, get(p, q, 3))
+                write_str(w, irs)
+            }
+            write_str(w, "] 1 ")
+            write_u64(w, get(p, q, 1))
+            write_str(w, ")\n")
+            q = get(p, q, 7)
+            continue
+        }
         if (get(p, q, 2) == 32) {
             write_str(w, " \"f32\" ")
         } else {
@@ -27188,6 +27248,12 @@ fn f_source(c: ptr<C>, e: u64, memory: u64, temps: ptr<u64>, nt: ptr<u64>) -> u6
     var p: ptr<P> = c[0].p
     if (is_kind(p, e, N_NAME)) {
         return reg_op(p, reg_of(c, e), fw(c))
+    }
+    if (c[0].fint != 0 && is_kind(p, e, N_IMM) && get(p, e, 2) != 0) {
+        if (memory == 0) {
+            unsupported("une constante entière en premier opérande d'un vecteur (pas encore)")
+        }
+        return f_iconst(c, e)
     }
     if (memory == 1 && f_is_mem(p, e)) {
         return f_operand(c, e)
@@ -35250,6 +35316,7 @@ global GM_RET: u64 = 0                         // son type rendu ; NONE : aucun
 global VIAS: u64 = 0                           // fnptrs : la liste des appels indirects (mx.vias)
 global AW_N: u64 = 0                           // asyncs._awaits : les frames attendues, champs await1.. de la sienne
 global AW_K: [u64; 64]
+global IVK: u64 = 0                            // le type du vecteur entier en cours (lower_ivec), pour ses constantes
 global MODS: [u64; 64]                         // les chemins des modules lus (l.path)
 global NMODS: u64 = 0
 global WSRC: [u64; 512]                        // le fichier d'un avertissement d'une fonction importée (Diagnostic.file) ; 0 : le fichier compilé
@@ -48171,8 +48238,47 @@ fn a_vvalue(c: ptr<C>, e: u64, kind: u64, dest: u64) -> u64 {
         a_emit3(c, imn, reg_op(p, iout, inames), reg_op(p, ia & 0xFFFF, inames), reg_op(p, ib & 0xFFFF, inames))
         return a_val(iout, dest)
     }
+    if (isint == 1 && kd == N_IMM && lk != AV_16B) {   // splat(k) : la constante dans un registre général, puis dup (i32, i64)
+        var ka: u64 = a_value(c, e, word_ref(p, "u64"), NONE)
+        a_release(c, ka)
+        var ko: u64 = a_fdest(c, dest)
+        var kw: u64 = 32
+        var kln: slice<u8> = a64_vec_lane(p, kind)
+        if (word_is(kln, "i64")) {
+            kw = 64
+        }
+        a_emit2(c, "dup", reg_op(p, ko, lk), reg_op(p, ka & 0xFFFF, kw))
+        return a_val(ko, dest)
+    }
     if (isint == 1 && kd != N_INDEX) {
         unsupported("aarch64 : une expression vecteur entière d'une autre forme")
+    }
+    if (kd == N_BINOP && is_cmp(p, e)) {       // _FP_MASKS : v > lim, un masque (fcmgt, fcmge, fcmeq ; != : puis mvn)
+        var co: slice<u8> = text_of(p, get(p, e, 2))
+        var cmn: slice<u8> = "fcmeq"
+        var swapped: u64 = 0
+        if (word_is(co, ">") || word_is(co, "<")) {
+            cmn = "fcmgt"
+        } else if (word_is(co, ">=") || word_is(co, "<=")) {
+            cmn = "fcmge"
+        }
+        if (word_is(co, "<") || word_is(co, "<=")) {
+            swapped = 1
+        }
+        var ca: u64 = a_vvalue(c, get(p, e, 4), kind, NONE)
+        var cb: u64 = a_vvalue(c, get(p, e, 5), kind, NONE)
+        a_release(c, ca)
+        a_release(c, cb)
+        var cout: u64 = a_fdest(c, dest)
+        if (swapped == 1) {
+            a_emit3(c, cmn, reg_op(p, cout, lk), reg_op(p, cb & 0xFFFF, lk), reg_op(p, ca & 0xFFFF, lk))
+        } else {
+            a_emit3(c, cmn, reg_op(p, cout, lk), reg_op(p, ca & 0xFFFF, lk), reg_op(p, cb & 0xFFFF, lk))
+        }
+        if (word_is(co, "!=")) {
+            a_emit2(c, "mvn", reg_op(p, cout, AV_16B), reg_op(p, cout, AV_16B))
+        }
+        return a_val(cout, dest)
     }
     if (kd == N_BINOP) {
         var o: slice<u8> = text_of(p, get(p, e, 2))
@@ -48294,7 +48400,33 @@ fn a_popcount(c: ptr<C>, arg: u64, dest: u64) -> u64 {
     if (is_kind(p, arg, N_NAME)) {
         pv = vindex(c, get(p, arg, 2))
     }
-    if (pv == NONE || c[0].vflt[pv] != 0 || a_vec_name(c, arg) != NONE) {
+    var mv: u64 = a_vec_name(c, arg)
+    if (mv != NONE && a_vlk(p, c[0].vkind[mv]) != 0) {   // un masque (voies 0 ou -1) : leur somme entière, moins le compte
+        var mk: u64 = c[0].vkind[mv]
+        var wide: u64 = 0
+        if (a_vlk(p, mk) == AV_2D) {
+            wide = 1
+        }
+        var mr: u64 = a_vvalue(c, arg, mk, NONE)
+        a_release(c, mr)
+        var x: u64 = a_ftemp(c)
+        var mo: u64 = a_dest(c, dest)
+        if (wide == 1) {
+            a_emit2(c, "addp", reg_op(p, x, 65), reg_op(p, mr & 0xFFFF, AV_2D))
+            a_emit2(c, "fmov", a_reg(c, mo), reg_op(p, x, 65))
+        } else {
+            a_emit2(c, "addv", reg_op(p, x, 33), reg_op(p, mr & 0xFFFF, AV_4S))
+            a_emit2(c, "fmov", reg_op(p, mo, 32), reg_op(p, x, 33))
+        }
+        a_release(c, x | A_T)
+        if (wide == 1) {
+            a_emit3(c, "sub", a_reg(c, mo), a_reg(c, A_ZR), a_reg(c, mo))
+        } else {
+            a_emit3(c, "sub", reg_op(p, mo, 32), reg_op(p, A_ZR, 32), reg_op(p, mo, 32))
+        }
+        return a_val(mo, dest)
+    }
+    if (pv == NONE || c[0].vflt[pv] != 0 || mv != NONE) {
         unsupported("aarch64 : popcount d'autre chose qu'une variable entière (un masque : pas encore)")
     }
     var pw: u64 = int_bits(p, c[0].vkind[pv])
