@@ -24424,9 +24424,6 @@ fn allocate(c: ptr<C>, free_params: u64) {
         c[0].vmoved[v] = 0
         if (c[0].vparam[v] == 1 && c[0].vflt[v] == 0) {
             if (nparams >= 6) {                // System V : au-delà du 6e entier, la pile (arg_locations)
-                if (int_bits(c[0].p, c[0].vkind[v]) != 64) {
-                    refuse_in(c, "un paramètre de pile étroit ou dont l'adresse est prise", c[0].vname[v])
-                }
                 c[0].abi[v] = STK_ARG | (8 * (nparams - 5))
                 nparams += 1
                 c[0].vmoved[v] = 1             // placé comme une variable, chargé après le prologue
@@ -28620,6 +28617,7 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
                 lok = 1 - c[0].short
                 c[0].xty = side_type(c, lhs)
                 gen_typed(c, unspill(c, x_indexed(c, lhs)), tl)
+                release_index_temps(c)         // ses indices rendus aussitôt (lower_cond_sides) : libres pour la constante
                 lop = reg_op(p, tl, 64)
             }
             tr = temp(c)
@@ -34544,10 +34542,7 @@ fn stack_arg(c: ptr<C>, fname: u64, k: u64, a: u64) {
     if (kd == N_NAME) {
         var v: u64 = vindex(c, get(p, a, 2))
         if (v != NONE && c[0].slot[v] == NONE && c[0].vreg[v] != NONE && c[0].vflt[v] == 0 && arr_index(c, get(p, a, 2)) == NONE) {
-            if (int_bits(p, c[0].vkind[v]) != 64) {
-                refuse_in(c, "un argument de pile plus étroit que 64 bits", get(p, a, 2))
-            }
-            x_check(c, a, param_kind(p, c[0].m, fname, k))
+            x_check(c, a, param_kind(p, c[0].m, fname, k))   // étroit : son registre entier, déjà étendu
             emit2(c, "mov", slot, reg_op(p, c[0].vreg[v], 64))
             return
         }
@@ -64470,24 +64465,6 @@ fn as_data_size(p: ptr<P>, w: ptr<Writer>, name: u64, total: u64) {
     write_byte(w, '\n')
 }
 
-// repr(float(v)) d'une valeur écrite (un entier : N.0, au-delà de 10^16 refusé)
-fn as_float_value(p: ptr<P>, w: ptr<Writer>, v: u64) {
-    if (get(p, v, 0) == N_FLOAT) {
-        w_ref(p, w, get(p, v, 2))
-        return
-    }
-    var x: u64 = get(p, v, 2)
-    if (get(p, v, 3) != 0) {
-        write_byte(w, '-')
-        x = 0 - x
-    }
-    if (x >= 10000000000000000) {
-        unsupported("asm : un grand entier dans une globale flottante (repr en exposant, pas encore)")
-    }
-    write_u64(w, x)
-    write_str(w, ".0")
-}
-
 // une globale de p.globals dans sa section (pass : 0 .rodata, 1 .data, 2 .bss) ; 1 si écrite
 fn as_global(p: ptr<P>, w: ptr<Writer>, g: u64, pass: u64, any: u64) -> u64 {
     var flags: u64 = get(p, g, 6)
@@ -64591,10 +64568,12 @@ fn as_global(p: ptr<P>, w: ptr<Writer>, g: u64, pass: u64, any: u64) -> u64 {
             if (vv != vh) {
                 write_str(w, ", ")
             }
-            if (fk != 0) {
-                as_float_value(p, w, vv)
-            } else if (get(p, vv, 0) == N_FLOAT) {
-                unsupported("asm : un flottant dans une globale entière")
+            if (fk != 0 || get(p, vv, 0) == N_FLOAT) {
+                var fl: u64 = 0                // repr(float(v)) ou str(int(v)), comme aarch64
+                if (fk != 0) {
+                    fl = 1
+                }
+                asm_value(p, w, vv, fl)
             } else if (get(p, vv, 3) != 0) {
                 signed_out(w, get(p, vv, 2))
             } else {
