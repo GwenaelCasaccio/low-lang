@@ -24,3 +24,4 @@ htmlcov/
 .idea/
 .vscode/
 !src/cpu_lang/lib/harness/*.s
+!tests/data/bootstrap/elf/**/*.s
