@@ -794,24 +794,22 @@ fn fdata(at: u64, end: u64, n: u64) {
         }
         var bits: u64 = 0
         if (n == 8) {
-            var (x: f64, used: u64) = float_parse(slice(&SRC[p], ve - p))
+            var (x: u64, used: u64) = float_parse_bits(slice(&SRC[p], ve - p))
             if (used != ve - p || used == 0) {
                 fail(".double")
             }
-            bits = bitcast(x)
+            bits = x
         } else {
-            var (y: f32, used2: u64) = float_parse_f32(slice(&SRC[p], ve - p))
+            var (y: u64, used2: u64) = float_parse_f32_bits(slice(&SRC[p], ve - p))
             if (used2 != ve - p || used2 == 0) {
                 fail(".float")
             }
-            var (z: f64, used3: u64) = float_parse(slice(&SRC[p], ve - p))
-            var zb: u64 = bitcast(z)
+            var (zb: u64, used3: u64) = float_parse_bits(slice(&SRC[p], ve - p))
             var ze: u64 = (zb >> 52) & 2047
             if (ze >= 897 && ze < 1151 && (zb & 0x1FFFFFFF) == 0x10000000) {
                 fail(".float : au milieu de deux f32, gas n'arrondit pas au pair")
             }
-            var b32: u32 = bitcast(y)
-            bits = u64(b32)
+            bits = y
         }
         for (var b: u64 = 0; b < n; b += 1) {
             pool_put(u8((bits >> (8 * b)) & 255))
@@ -898,6 +896,9 @@ fn ascii(at: u64, end: u64, zero: u64) {
 fn section(at: u64, end: u64) {
     var p: u64 = skip(at, end)
     var e: u64 = word_end(p, end)
+    while (e < end && SRC[e] == '-') {         // .note.GNU-stack
+        e = word_end(e + 1, end)
+    }
     var s: u64 = sec_find(p, e - p)
     if (s == 0) {
         var flags: u64 = 0

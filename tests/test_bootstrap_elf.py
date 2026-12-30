@@ -73,9 +73,7 @@ def _object(path: Path) -> Object:
 
 def _same(gas: Path, ours: Path) -> None:
     a, b = _object(gas), _object(ours)
-    shown = {n for n, s in a[0].items() if s[2] or n in b[0]}  # gas keeps empty .data, .bss
-    assert {n: a[0][n] for n in shown} == {n: b[0][n] for n in shown if n in b[0]}
-    assert set(b[0]) - set(a[0]) <= {n for n, s in b[0].items() if s[2] == 0}
+    assert a[0] == b[0]  # .note.GNU-stack too: without it, ld makes the stack executable
     assert a[1] == b[1]
     assert a[2] == b[2]
 
