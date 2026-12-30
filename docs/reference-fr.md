@@ -8717,11 +8717,13 @@ l'assembleur de Python ; ce qui n'est pas encore écrit est refusé (`ir : asm :
 importé), un `.loc` par ligne (`prologue_end` à la première ligne du corps), les `.cfi_*` qui suivent
 `push`, `pop`, `rsp` et `rbp` (l'état du corps rétabli après chaque `ret` ou `jmp`), l'étiquette de
 fin de chaque fonction ; puis `.debug_abbrev`, `.debug_info` (chaque fonction, ses paramètres et ses
-variables, leurs types : entiers, flottants, bool, pointeurs, tableaux, structs, unions à tag, la
+variables, leurs types : entiers, flottants, bool, pointeurs, tableaux, structs, unions (à tag ou niche de pointeur), la
 `slice__T` d'un champ slice, vecteurs) et `.debug_loc` (où chacune a sa valeur : sa durée de vie, un
 registre ou une case du cadre depuis le CFA, un registre non gardé rendu à un appel). Le `comp_dir`
-est le répertoire courant (`sys_getcwd` de std.sys), comme chez Python. Seulement sur x86-64 pour
-l.instant ; une variante slice est refusée (`ir : asm --debug : ...`).
+est le répertoire courant (`sys_getcwd` de std.sys), comme chez Python. Une variante slice est refusée
+(`ir : asm --debug : ...`). Sur aarch64, `aarch64.generate(debug=...)` n'écrit que les `.file` (après
+les `.arch_extension`, le chemin sans échappement) et un `.loc` à chaque changement de ligne (le corps
+d'une boucle repart sans ligne) : `ir FICHIER --target aarch64 --asm --debug` écrit le même texte.
 
 ### L'assembleur aarch64 (#253)
 
