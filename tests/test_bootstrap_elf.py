@@ -1,7 +1,7 @@
 """The assembler written in cpu-lang (bootstrap/elf.cl, #257) and its x86-64 encoder (std/asm/x64.cl,
 #232): the object it writes has the section bytes, relocations and symbols of the GNU assembler's,
 for the text of `cpu-lang asm` and for hand-written forms (every encoding path, jumps short until
-they do not fit, nops of an alignment, cross-section differences, TLS, floating data). ld links it
+they do not fit, nops of an alignment, cross-section differences, TLS, floating data, AVX2 and FMA). ld links it
 and the program runs. What it does not assemble yet is refused (exit code 3), never assembled
 differently."""
 
@@ -23,7 +23,8 @@ DATA = ROOT / "tests" / "data" / "bootstrap"
 FORMS = sorted((DATA / "elf" / "x86").glob("*.s"))
 # compiled programs: their `cpu-lang asm` text, assembled both ways
 PROGRAMS = [
-    ROOT / "examples" / f"{name}.cl" for name in ("atomics", "tail", "threads", "vm", "flow", "generators", "rc")
+    ROOT / "examples" / f"{name}.cl"
+    for name in ("atomics", "tail", "threads", "vm", "flow", "generators", "rc", "gemm", "reduce", "stdlib", "expr")
 ] + [DATA / "ir" / f"{name}.cl" for name in ("calls", "divs", "globals", "spills", "types", "strings")]
 needs_binutils = pytest.mark.skipif(
     shutil.which(X86_64.assemble[0]) is None or shutil.which(X86_64.linker) is None or not X86_64.native,
@@ -98,7 +99,8 @@ def _both(elfas: Path, source: Path, tmp: Path) -> tuple[Path, Path]:
 def test_hand_written_forms_are_gas_s(elfas: Path, source: Path, tmp_path: Path) -> None:
     """forms.s: each encoding path; relax.s: jumps around 127 / 128 bytes, a chain that grows, nops
     after an instruction and after data; data.s: sections, symbols, relocations; floats.s: the nearest
-    double or float."""
+    double or float; vforms.s: each row of the vector table (VEX on 2 or 3 bytes, a move between
+    registers written as a store when that keeps 2 bytes, as gas does)."""
     _same(*_both(elfas, source, tmp_path))
 
 
@@ -139,7 +141,7 @@ def test_the_object_links_and_runs(elfas: Path, tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        "    .intel_syntax noprefix\n    .text\n    vaddps ymm0, ymm1, ymm2\n",
+        "    .intel_syntax noprefix\n    .text\n    cvtsi2sd xmm0, rax\n",
         "    .text\n    .cfi_startproc\n",
         "    .section .rodata\n    .float 16777217.0\n",  # a tie between two f32: gas does not round to even
     ],

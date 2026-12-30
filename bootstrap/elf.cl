@@ -659,7 +659,7 @@ fn insn(at: u64, end: u64) {
         while (oe > q && is_space(SRC[oe - 1]) == 1) {
             oe -= 1
         }
-        if (j >= 3) {
+        if (j >= 4) {
             fail("trop d'opérandes")
         }
         operand(j, q, oe)

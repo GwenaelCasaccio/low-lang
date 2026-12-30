@@ -8815,9 +8815,12 @@ gas décide :
   deux `f32` est refusé : gas ne l'arrondit pas au pair.
 
 Ce qui n'est pas encore écrit est refusé (`elfas : ligne N : ...`, code 3), jamais assemblé autrement.
-Écrits : les instructions entières, BMI2, les sections, données et symboles, TLS. Pas encore : les
-vecteurs (SSE, AVX), aarch64, et les informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`,
-#860) qu'écrit `cpu-lang build` par défaut.
+Écrits : les instructions entières, BMI2, les vecteurs (AVX, AVX2, FMA : une table de
+`std.asm.x64`, nom, préfixe, carte, opcode, W et forme des opérandes ; VEX sur 2 octets dès que
+possible, et comme gas un move entre registres dont la source est haute et la destination basse
+prend la forme « ranger » pour les garder), les sections, données et symboles, TLS. Pas encore :
+SSE sans VEX (le compilateur ne l'émet pas), aarch64, et les informations de débogage (`.cfi_*`,
+`.loc`, sections `.debug_*`, #860) qu'écrit `cpu-lang build` par défaut.
 
 ## Développement
 
