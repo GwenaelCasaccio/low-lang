@@ -8727,7 +8727,7 @@ Les notes en tête de fonction : chaque générateur fusionné dans une boucle, 
 et en haut de `__spawn_f` la pile que demande `f` (`stacks.check`, en comptant le `b` d'un `return
 tail g(x)`, et le bloc des `tls var` de chaque thread).
 
-### Le point fixe (#255)
+### Le point fixe (#255) et la double compilation (#256)
 
 ir.cl démarre à son propre `@entry fn _start` (main, puis `sys_exit_group`) : `cpu-lang build` n'en
 ajoute pas, et le texte que donne `ir ir.cl --asm` est exactement celui qui est lié. `@entry` est
@@ -8736,7 +8736,7 @@ porté dans ir.cl comme dans sema (x86-64 : argc, argv, envp chargés depuis la 
 ce que `parser._check_entry` refuse (un `return`, un résultat, d'autres paramètres) est refusé.
 
 ```sh
-uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out DIR [--stage1 EXE]
+uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out DIR [--stage1 EXE] [--ddc [--check BINAIRE]]
 ```
 
 - étape 1 : ir.cl bâti par Python (`cpu-lang build bootstrap/ir.cl`) ;
@@ -8748,6 +8748,18 @@ L'étape 2 et l'étape 3 doivent être identiques octet pour octet, leur texte p
 le compilateur se compile en lui-même. Le texte de l'étape 2 doit aussi être celui de `cpu-lang asm
 bootstrap/ir.cl`. Un job de la CI le vérifie à chaque commit, sur x86-64 et sur aarch64 (natif, le
 runner Neoverse N2).
+
+`--ddc` est la double compilation de Wheeler contre « Trusting Trust » : le second compilateur,
+indépendant, que demande la technique est le compilateur Python. Le binaire sous test (`--check
+BINAIRE`, venu d'ailleurs : une graine, une version publiée ; l'étape 3 sans lui) doit être l'étape 2
+rebâtie depuis Python, octet pour octet, et compiler chaque source du compilateur
+(`bootstrap/*.cl`) dans le texte que donnent la chaîne issue de Python (l'étape 1) et `cpu-lang asm`
+lui-même. Leur égalité dit que ce binaire est ce que dit son source, rien de caché dedans. Le job de
+la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
+
+```sh
+uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out /tmp/ddc --check ./ir-cl
+```
 
 Sur x86-64, l'étape 2 et l'étape 3 ont le même sha256 ; leur texte est celui de `cpu-lang asm`. Le
 DWARF de `build` (`--debug` par défaut) n'entre pas dans la chaîne : l'étape 1 sert seulement à
