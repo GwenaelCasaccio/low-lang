@@ -9,10 +9,15 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import codegen, testing
+from cpu_lang.target import AARCH64
 
 from .conftest import compile_ok
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+needs_qemu = pytest.mark.skipif(
+    shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
+    reason="aarch64-linux-gnu-gcc ou qemu-aarch64 absent",
+)
 
 SIX = """\
 fn six(x: KIND, y: KIND) -> u64 {
@@ -103,4 +108,46 @@ def test_two_spilled_variables_compare(tmp_path: Path) -> None:
     path = tmp_path / "s.cl"
     path.write_text(source)
     results = testing.run(path)[0]
+    assert results and all(r.ok for r in results), results
+
+
+def _spilled_floats(kind: str) -> tuple[str, int]:
+    """More live floats than xmm registers, compared into bools by every operator, a spilled
+    variable on either side; the result packs the bits."""
+    n = 17
+    ops = ["<", "<=", ">", ">=", "==", "!="]
+    values = [float((k * 7) % 5) for k in range(n)]
+    lines = [f"    var v{k}: {kind} = a[{k}]" for k in range(n)]
+    lines += ["    var r: u64 = 0", "    var b: bool"]
+    want = 0
+    for k in range(n - 1):
+        for j, op in enumerate(ops):
+            x, y = (k, k + 1) if j % 2 == 0 else (k + 1, k)
+            lines += [f"    b = v{x} {op} v{y}", "    r = (r * 2 + u64(b)) & 0xFFFFFFFFFFFF"]
+            want = (want * 2 + int(eval(f"{values[x]} {op} {values[y]}"))) & 0xFFFFFFFFFFFF
+    lines += [f"    r += u64(v{k})" for k in range(n)]
+    want += sum(int(v) for v in values)
+    source = (
+        f"global A: [{kind}; {n}] = [{', '.join(map(str, values))}]\n"
+        f"fn f(a: ptr<{kind}>) -> u64 {{\n" + "\n".join(lines) + "\n    return r\n}\n"
+        f'test "flottants en pile" {{\n    var r: u64 = f(A)\n    assert(r == {want})\n}}\n'
+    )
+    return source, want
+
+
+@needs_cc
+@pytest.mark.parametrize("kind", ["f32", "f64"])
+@pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
+def test_spilled_floats_compare_into_bools(tmp_path: Path, kind: str, target: str) -> None:
+    """#823: a float comparison kept in a bool with a spilled side was an integer cmp on an xmm
+    register (it does not assemble); vucomis / vcmp read the slot, loaded first when it must be
+    the first operand."""
+    source, _ = _spilled_floats(kind)
+    if target == "x86_64":
+        asm = codegen.generate(compile_ok(source))
+        assert re.search(r"vucomis[sd] xmm\d+, (?:dword|qword) ptr \[rsp", asm), asm
+        assert not re.search(r"\bcmp xmm", asm), asm
+    path = tmp_path / "f.cl"
+    path.write_text(source)
+    results = testing.run(path, target=target)[0]
     assert results and all(r.ok for r in results), results
