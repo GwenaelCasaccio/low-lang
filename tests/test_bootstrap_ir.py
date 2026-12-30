@@ -439,6 +439,26 @@ def test_a_stale_profile_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
     assert got.stderr.decode().startswith("ir : pgo.apply : la fonction a changé"), got.stderr
 
 
+ENTRY_ERRORS = [
+    "@entry\nfn _start(argc: u64) {\n    if (argc > 3) {\n        return\n    }\n    syscall(60, argc)\n}\n",
+    "@entry\nfn _start(argc: u32) {\n    syscall(60, 0)\n}\n",
+    "@entry\nfn _start() -> u64 {\n    syscall(60, 0)\n}\n",
+]
+
+
+@pytest.mark.parametrize("k", range(len(ENTRY_ERRORS)))
+def test_what_an_entry_cannot_be_is_refused(tmp_path: Path, x86_ir: list[str], k: int) -> None:
+    """@entry (parser._check_entry): a return (nothing to return to), a result, parameters other
+    than (argc: u64, argv, envp): an error for Python, refused by ir.cl, never lowered."""
+    path = tmp_path / "e.cl"
+    path.write_text(ENTRY_ERRORS[k])
+    with pytest.raises(parser.ParseError):
+        parser.parse(path.read_text(), base=path.parent)
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:200]
+    assert got.stderr.startswith(b"ir : "), got.stderr
+
+
 IMPORTED_BOOL_ERRORS = [
     "fn f(n: u8) -> bool {\n    var c: bool = n\n    return c\n}\n",
     "fn f() -> bool {\n    return 2\n}\n",
