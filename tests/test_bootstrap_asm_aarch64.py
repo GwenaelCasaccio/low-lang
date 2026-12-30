@@ -64,5 +64,24 @@ def test_the_aarch64_assembly_of_files_importing_the_std(ir_cl: list[str], sourc
     """The std imported (--lib): its strings (.LstrN), its globals and tables, scope { } and
     std.thread's cl_clone3 when called; generators, async fn and spawn with their notes;
     spawn_frames.cl: the stack of a function reached by a tail call (stacks._callees counts the b of
-    `return tail g(x)`), the frame of two local arrays past 4 KiB (sub sp in two)."""
+    `return tail g(x)`), the frame of two local arrays past 4 KiB (sub sp in two); spawn_tls.cl: spawn
+    with tls var, the room of each thread's block in the note and in cl_clone3."""
     _check(ir_cl, source)
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_spawn_stack_without_room_for_the_tls_block_is_refused(ir_cl: list[str], tmp_path: Path, target: str) -> None:
+    """stacks.check counts each thread's tls block (codegen.tls_block's room) in what a spawn needs:
+    stack = 100 holds the function and its arguments but not the block, an error for Python, a refusal
+    for ir.cl (never an output)."""
+    source = tmp_path / "spawn_tls.cl"
+    source.write_text((DATA / "ir" / "std" / "spawn_tls.cl").read_text().replace("stack = 65536", "stack = 100"))
+    want = CliRunner().invoke(app, ["ir", str(source), "--target", target])
+    assert want.exit_code != 0
+    assert "pour ses tls var" in want.output
+    got = subprocess.run(
+        [*ir_cl, str(source), "--target", target, "--lib", str(LIB)], capture_output=True, check=False, timeout=60
+    )
+    assert got.returncode == 3, got.stdout[-200:]
+    assert got.stderr.decode().startswith("ir : spawn : stack trop petit")

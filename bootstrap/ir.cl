@@ -40218,6 +40218,40 @@ fn stack_need(p: ptr<P>, m: ptr<M>, g: u64) -> u64 {
     return m[0].x[0].sneed[g]
 }
 
+// codegen.tls_block(...).room : le bloc des tls var d'un thread (chacune à son alignement, le tout
+// arrondi au plus grand) ; 0 sans tls var
+fn tls_room(p: ptr<P>, a64: u64) -> u64 {
+    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
+    var ntls: u64 = 0
+    var align: u64 = 16
+    var data: u64 = 0
+    for (var g: u64 = 0; g < gs.len; g += 1) {
+        if ((get(p, gs[g], 6) & G_TLS) != 0) {
+            ntls += 1
+            var ga: u64 = asm_galign(p, gs[g])
+            if (ga > align) {
+                align = ga
+            }
+            var cnt: u64 = global_count(p, gs[g])
+            if (cnt == NONE) {
+                cnt = 1
+            }
+            data += asm_elem(p, get(p, gs[g], 3)) * cnt + ga
+        }
+    }
+    if (ntls == 0) {
+        return 0
+    }
+    data = (data + align - 1) / align * align
+    if (a64 == 1) {
+        return align + data                    // TlsBlock(0, max(align, 16) + data, align)
+    }
+    if (align > 64) {
+        return data + align                    // TlsBlock(data, data + max(align, 64), align)
+    }
+    return data + 64
+}
+
 // stacks.check : chaque spawn contre la pile de sa fonction ; après les avertissements triés
 fn stack_check(p: ptr<P>, m: ptr<M>, l: ptr<L>) {
     m[0].nsort = m[0].nmw
@@ -40257,9 +40291,10 @@ fn stack_check(p: ptr<P>, m: ptr<M>, l: ptr<L>) {
         put_str(p, ") prend au plus ")
         put_number(p, need)
         put_str(p, " octets, et 64 pour ses arguments")
-        if (TLS_ROOM != 0) {
+        var room: u64 = tls_room(p, m[0].a64)  // le bloc des tls var, en bas de sa pile
+        if (room != 0) {
             put_str(p, ", ")
-            put_number(p, TLS_ROOM)
+            put_number(p, room)
             put_str(p, " pour ses tls var")
         }
         var snote: u64 = since(p, sn)
@@ -40268,7 +40303,7 @@ fn stack_check(p: ptr<P>, m: ptr<M>, l: ptr<L>) {
         put_ref(p, fname)
         asm_note(p, since(p, swn), snote, 1)
         var given: u64 = get(p, get(p, site, 3), 2)
-        if (given < need + 64 + TLS_ROOM) {    // TOP : la fonction, six arguments, un mot vide ; le bloc tls
+        if (given < need + 64 + room) {        // TOP : la fonction, six arguments, un mot vide
             unsupported("spawn : stack trop petit (stacks.check : une erreur)")
         }
     }
@@ -60046,7 +60081,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             }
         }
     }
-    tls_block(&p, m[0].a64)                    // codegen.tls_block : le bloc des tls var d'un thread
+    tls_block(&p)                              // codegen.tls_block : le bloc des tls var d'un thread
     stack_check(&p, m, &ld)
     print_variant_warnings(&p, &ld)
     print_warnings(&p, m)
@@ -60070,11 +60105,6 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             write_str(&w, "\n    .section .note.GNU-stack,\"\",@progbits\n")
             writer_flush(&w)
             return 0
-        }
-        for (var g: u64 = 0; g < gs.len; g += 1) {
-            if ((get(&p, gs[g], 6) & G_TLS) != 0 && ld.sps.len > 0) {
-                unsupported("--asm : la note de pile d'un spawn avec des tls var (pas encore)")
-            }
         }
         var aw: Writer                         // les fonctions, gardées : les .arch_extension viennent avant
         var abuf: ptr<u8> = alloc_or_exit(u8, &p.heap, 1 << 30)
@@ -60936,9 +60966,9 @@ fn as_galign(p: ptr<P>, g: u64) -> u64 {
     return align
 }
 
-// codegen.tls_block (x86-64 ; aarch64 en bas) : chaque tls var à son alignement, le tout arrondi ; le pointeur de
+// codegen.tls_block (x86-64) : chaque tls var à son alignement, le tout arrondi ; le pointeur de
 // thread au bout des variables, puis au moins 64 octets
-fn tls_block(p: ptr<P>, a64: u64) {
+fn tls_block(p: ptr<P>) {
     var gs: slice<u64> = vec_slice(u64, &p[0].globals)
     var align: u64 = 16
     var data: u64 = 0
@@ -60970,14 +61000,6 @@ fn tls_block(p: ptr<P>, a64: u64) {
     TLS_TP = data
     TLS_ROOM = data + top
     TLS_ALIGN = align
-    if (a64 == 1) {                            // aarch64 (variante I) : 16 octets réservés, puis les variables
-        var lead: u64 = 16
-        if (align > 16) {
-            lead = align
-        }
-        TLS_TP = 0
-        TLS_ROOM = lead + data
-    }
     if (TLS_ROOM + align > 1048576) {
         unsupported("tls var : plus que le bloc d'un thread du banc (une erreur pour Python)")
     }

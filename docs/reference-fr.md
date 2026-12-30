@@ -8725,7 +8725,7 @@ les globales : `.rodata`, `.data`, `.bss`, `.tbss` (`%object`, le tableau d'une 
 Les notes en tête de fonction : chaque générateur fusionné dans une boucle, la machine à états de
 `next(&g)` ou d'un async fn (ses points de reprise et leurs lignes), la tâche `X__task` de std.task,
 et en haut de `__spawn_f` la pile que demande `f` (`stacks.check`, en comptant le `b` d'un `return
-tail g(x)`). Pas encore : un spawn dans un programme qui a des `tls var` (refusé).
+tail g(x)`, et le bloc des `tls var` de chaque thread).
 
 ## Développement
 
