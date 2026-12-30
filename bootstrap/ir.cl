@@ -51956,13 +51956,38 @@ fn asm_at(s: slice<u8>, k: u64, word: slice<u8>) -> bool {
     return 1
 }
 
+// str(int(x)) d'un f64 (ses bits) : la partie entière, tronquée vers zéro
+fn asm_trunc(w: ptr<Writer>, bits: u64) {
+    var field: u64 = (bits >> 52) & 0x7FF
+    if (field == 2047 || field >= 1023 + 63) {
+        unsupported("--asm : un flottant hors des u64 dans une globale entière")
+    }
+    if (field < 1023) {                        // |x| < 1
+        write_byte(w, '0')
+        return
+    }
+    var m: u64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    var e: u64 = field - 1023
+    var x: u64 = 0
+    if (e >= 52) {
+        x = m << (e - 52)
+    } else {
+        x = m >> (52 - e)
+    }
+    if ((bits >> 63) != 0) {
+        write_byte(w, '-')
+    }
+    write_u64(w, x)
+}
+
 // une valeur : un entier, ou repr(float(v)) d'une globale f32 / f64
 fn asm_value(p: ptr<P>, w: ptr<Writer>, v: u64, fl: u64) {
     if (get(p, v, 0) == N_FLOAT) {
-        if (fl == 0) {
-            unsupported("--asm : un flottant dans une globale entière")
-        }
         var t: slice<u8> = text_of(p, get(p, v, 2))
+        if (fl == 0) {                         // str(int(v)) : tronqué vers zéro
+            asm_trunc(w, f64_bits_of(t))
+            return
+        }
         write_str(w, t)
         return
     }
@@ -51972,11 +51997,12 @@ fn asm_value(p: ptr<P>, w: ptr<Writer>, v: u64, fl: u64) {
         write_byte(w, '-')
         x = 0 - x
     }
+    if (fl == 1 && x >= (1 << 53)) {           // repr(float(v)) : arrondi au f64 le plus proche, 1e+16
+        write_str(w, text_of(p, f64_repr(p, f64_of(x, 0, 0))))
+        return
+    }
     write_u64(w, x)
     if (fl == 1) {
-        if (x >= 10000000000000000) {
-            unsupported("--asm : un grand entier dans une globale flottante (repr en notation e)")
-        }
         write_str(w, ".0")
     }
 }
