@@ -293,6 +293,7 @@ struct C {
     trapped: u64            // 1 : un saut vers le piège .Lf_overflow (fn.trap_used)
     dyn: u64                // #373 : les octets des tableaux `on stack @max` au plus (exprs.stack_allocs), 0 sans
     wscale: u64             // usage : 64^(profondeur @cold) par occurrence hors de tout bloc froid
+    wflt: u64               // 1 : les poids sont des f64 (pgo.apply : les passages de chaque bloc par appel)
     ndg: u64                // les avertissements de la fonction : ligne, message (texte)
     dgl: [u64; 64]
     dgm: [u64; 64]
@@ -672,7 +673,7 @@ fn hot_before(c: ptr<C>, a: u64, b: u64) -> bool {
     if (ha != hb) {
         return ha == 1
     }
-    return c[0].weight[a] > c[0].weight[b]
+    return w_gt(c, a, b)
 }
 
 fn check_in_register(c: ptr<C>) {
@@ -3710,7 +3711,10 @@ fn cf_list(p: ptr<P>, l: ptr<L>, head: u64, vars: u64) -> u64 {
                 var nv: u64 = node(p, N_PAIR, 0, name, v, vars, 0, 0)
                 var bad: u64 = l[0].gbad
                 l[0].gbad = 0
+                var tw_was: u64 = TW_ON
+                TW_ON = 1
                 var copy: u64 = gen_copy(p, l, get(p, k, 6), 1)
+                TW_ON = tw_was
                 if (l[0].gbad == 1) {
                     unsupported("comptime for : une instruction pas encore copiée dans le corps")
                 }
@@ -8639,6 +8643,10 @@ fn gen_copy(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) -> u64 {
         var rr: u64 = gen_roles(kd)
         var n: u64 = node(p, kd, get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
         copy_expects(p, k, n)
+        if (TW_ON == 1 && (kd == N_BREAK || kd == N_CONTINUE) && get(p, k, 6) == 0) {
+            set(p, k, 6, k + 1)                // champ 6 : le modèle commun, recopié par les copies d'après
+            set(p, n, 6, k + 1)
+        }
         if (kd == N_CFOR && extra_of(p, k) != NIL) {
             put_extra(p, n, extra_of(p, k))    // comptime for f in fields(T) : son T
         }
@@ -17289,10 +17297,7 @@ fn field_of(p: ptr<P>, st: u64, name: u64, off: ptr<u64>) -> u64 {
         if (pair != NONE) {
             sz = 16
             fa = 8
-        } else if (inner != NONE && inner != st) {    // une struct par valeur : ses champs aplatis (val.len)
-            if (get(p, inner, 3) == 1 && (get(p, inner, 6) & NICHE_BIT) == 0) {
-                unsupported("une union par valeur dans une struct (exprs.register_structs : pas encore)")
-            }
+        } else if (inner != NONE && inner != st) {    // une struct ou une union par valeur : ses champs aplatis (val.len, val.tag)
             sz = struct_size(p, inner)
             fa = struct_align(p, inner)
         } else if (af_field(p, fk)) {          // [T; n] tenu par valeur (arrayfields) : comme en C
@@ -17371,7 +17376,7 @@ fn struct_align(p: ptr<P>, st: u64) -> u64 {
         var fa: u64 = 0
         if (sl_elem(p, get(p, f, 3)) != NONE) {
             fa = 8
-        } else if (inner != NONE && inner != st && (get(p, inner, 3) != 1 || (get(p, inner, 6) & NICHE_BIT) != 0)) {
+        } else if (inner != NONE && inner != st) {   // une union : max(son tag, ses variantes)
             fa = struct_align(p, inner)
         } else if (af_field(p, get(p, f, 3))) {
             fa = af_elem_align(p, arr_elem(p, get(p, f, 3)))
@@ -18715,6 +18720,7 @@ fn pos_reset(c: ptr<C>) {
         ev[tv[j]] = NONE
     }
     x[0].ptouch.len = 0
+    TW_N = 0
     var count_nodes: u64 = p[0].nodes.len / NW
     while (x[0].posv.len < count_nodes) {
         vec_push_or_exit(u64, &x[0].posv, &p[0].heap, NONE)
@@ -18726,10 +18732,30 @@ fn pos_reset(c: ptr<C>) {
     c[0].loop_end = x[0].endv
 }
 
-// pos[k] = at, noté pour pos_reset
+// pos[k] = at, noté pour pos_reset ; un break / continue d'une copie de comptime for : toutes ses
+// jumelles aussi (positions[id(st)] : le même objet, la dernière position gagne)
 fn pos_put(c: ptr<C>, k: u64, at: u64) {
     vput(&c[0].pos, k, at)
     vec_push_or_exit(u64, &c[0].m[0].x[0].ptouch, &c[0].p[0].heap, k)
+    var kd: u64 = get(c[0].p, k, 0)
+    if (kd != N_BREAK && kd != N_CONTINUE) {
+        return
+    }
+    var r: u64 = get(c[0].p, k, 6)
+    if (r == 0 || SC_FRESH == 1) {
+        return
+    }
+    for (var j: u64 = 0; j < TW_N; j += 1) {
+        if (TW_ROOT[j] == r && TW_NODE[j] != k) {
+            vput(&c[0].pos, TW_NODE[j], at)
+        }
+    }
+    if (TW_N == 2048) {
+        unsupported("comptime for : plus de 2048 break / continue recopiés dans une fonction")
+    }
+    TW_NODE[TW_N] = k
+    TW_ROOT[TW_N] = r
+    TW_N += 1
 }
 
 fn end_put(c: ptr<C>, k: u64, at: u64) {
@@ -18937,6 +18963,8 @@ fn visit(c: ptr<C>, head: u64) {
             }
         } else if (kd == N_GOTO) {             // sans durées de vie ensuite (nolive)
             touch_reads(c, at, get(p, k, 4))
+        } else if (kd == N_INSTR && op_is(p, k, "jmp") && get(p, k, 4) != NIL && get(p, get(p, k, 4), 7) == NIL && is_kind(p, get(p, k, 4), N_NAME)) {
+            k = k                              // jmp f.1.end : une étiquette, pas une lecture (même si une variable a ce nom)
         } else if (kd == N_INSTR) {            // live_ranges : les noms lus, le premier écrit entier (_written_whole)
             var wv: u64 = instr_whole(c, k)
             var ir: [u64; 6]
@@ -20320,7 +20348,7 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
     if (kd == N_NAME) {
         var v: u64 = vindex_own(c, get(p, e, 2))
         if (v != NONE) {
-            c[0].weight[v] += w
+            w_add(c, v, w)
         }
     } else if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP) {
         count_names(c, get(p, e, 4), w)
@@ -20330,20 +20358,20 @@ fn count_names(c: ptr<C>, e: u64, w: u64) {
     } else if (kd == N_INDEX) {
         var bv: u64 = vindex_own(c, get(p, e, 2))
         if (bv != NONE) {
-            c[0].weight[bv] += w
+            w_add(c, bv, w)
         }
         count_names(c, get(p, e, 4), w)
     } else if (kd == N_MASKED) {               // masked(a[i], on) : le masque, puis le lieu
         var mv: u64 = vindex_own(c, get(p, e, 2))
         if (mv != NONE) {
-            c[0].weight[mv] += w
+            w_add(c, mv, w)
         }
         count_names(c, get(p, e, 4), w)
     } else if (kd == N_FNCALL || kd == N_ATOMIC || kd == N_VALUES) {
         if (kd == N_FNCALL) {                  // un appel indirect lit la variable qui tient l'adresse
             var fv: u64 = vindex_own(c, get(p, e, 2))   // fnptrs : une variable fn(...) seulement (via) ;
             if (fv != NONE && kt_starts(p, c[0].vkind[fv], "fn(")) {   // text(p, w, a) et var text : direct
-                c[0].weight[fv] += w
+                w_add(c, fv, w)
             }
         }
         var a: u64 = get(p, e, 4)
@@ -20415,7 +20443,7 @@ fn usage(c: ptr<C>, head: u64, w: u64) {
                 instr_reads(c, uo, &ub[0])
                 for (var uv: u64 = 0; uv < c[0].nv; uv += 1) {
                     if (vs_has(&ub[0], uv)) {
-                        c[0].weight[uv] += w
+                        w_add(c, uv, w)
                     }
                 }
                 uo = get(p, uo, 7)
@@ -20547,6 +20575,10 @@ fn allocate_all(c: ptr<C>) {
             return
         }
     }
+    if (c[0].wflt == 1) {
+        retry_params_f(c)
+        return
+    }
     var most: u64 = 0
     var spilled: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -20586,6 +20618,121 @@ fn allocate_all(c: ptr<C>) {
     }
     if (again >= spilled) {
         allocate(c, 0)
+    }
+}
+
+// la même chose, les poids en f64 (pgo.apply)
+fn retry_params_f(c: ptr<C>) {
+    var most: u64 = 0
+    var spilled: u64 = 0
+    var any: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
+            any = 1
+            spilled = sf_add(spilled, c[0].weight[v])
+            if (sf_lt(most, c[0].weight[v])) {
+                most = c[0].weight[v]
+            }
+        }
+    }
+    if (any == 0) {
+        return
+    }
+    var least: u64 = NONE
+    for (var v2: u64 = 0; v2 < c[0].nv; v2 += 1) {
+        if (c[0].vparam[v2] == 1 && c[0].vreg[v2] != NONE && (least == NONE || sf_lt(c[0].weight[v2], least))) {
+            least = c[0].weight[v2]
+        }
+    }
+    if (least == NONE || sf_le(most, least)) {
+        return
+    }
+    allocate(c, 1)
+    var again: u64 = 0
+    for (var v3: u64 = 0; v3 < c[0].nv; v3 += 1) {
+        if (c[0].slot[v3] != NONE && c[0].vglob[v3] == NONE) {
+            again = sf_add(again, c[0].weight[v3])
+        }
+    }
+    if (!sf_lt(again, spilled)) {
+        allocate(c, 0)
+    }
+}
+
+// usage : un poids de plus pour la variable v
+fn w_add(c: ptr<C>, v: u64, w: u64) {
+    if (c[0].wflt == 1) {
+        c[0].weight[v] = sf_add(c[0].weight[v], w)
+    } else {
+        c[0].weight[v] += w
+    }
+}
+
+// le poids de a plus grand que celui de b
+fn w_gt(c: ptr<C>, a: u64, b: u64) -> bool {
+    if (c[0].wflt == 1) {
+        return sf_lt(c[0].weight[b], c[0].weight[a])
+    }
+    return c[0].weight[a] > c[0].weight[b]
+}
+
+// weight >= LOOP_WEIGHT (8.0) : une occurrence dans une boucle
+fn w_loop(c: ptr<C>, v: u64) -> bool {
+    if (c[0].wflt == 1) {
+        return !sf_lt(c[0].weight[v], SF_EIGHT)
+    }
+    return c[0].weight[v] >= 8 * c[0].wscale
+}
+
+// exprs.usage avec un profil : chaque occurrence pèse les passages de son bloc par appel
+fn pg_usage(c: ptr<C>, head: u64, st: u64, here: u64) {
+    var p: ptr<P> = c[0].p
+    var w: u64 = PG_W[st + here]
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            count_names(c, get(p, k, 4), w)
+            count_names(c, get(p, k, 5), w)
+        } else if (kd == N_VARDECL || kd == N_RETURN || kd == N_CALLSTMT || kd == N_GOTO) {
+            count_names(c, get(p, k, 4), w)
+        } else if (kd == N_INSTR) {
+            var uo: u64 = get(p, k, 4)
+            while (uo != NIL) {
+                var ub: [u64; 6]
+                vs_zero(&ub[0])
+                instr_reads(c, uo, &ub[0])
+                for (var uv: u64 = 0; uv < c[0].nv; uv += 1) {
+                    if (vs_has(&ub[0], uv)) {
+                        w_add(c, uv, w)
+                    }
+                }
+                uo = get(p, uo, 7)
+            }
+        } else if (kd == N_LOOP) {
+            PG_BLOCK += 1
+            var inner: u64 = PG_BLOCK
+            pg_usage(c, get(p, k, 5), st, inner)
+            pg_usage(c, get(p, k, 6), st, inner)
+            count_names(c, get(p, k, 4), PG_W[st + inner])
+        } else if (kd == N_IF) {
+            count_names(c, get(p, k, 4), w)
+            PG_BLOCK += 1
+            pg_usage(c, get(p, k, 5), st, PG_BLOCK)
+            if (get(p, k, 6) != NIL) {
+                PG_BLOCK += 1
+                pg_usage(c, get(p, k, 6), st, PG_BLOCK)
+            }
+        } else if (kd == N_MATCH) {
+            count_names(c, get(p, k, 4), w)
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                PG_BLOCK += 1
+                pg_usage(c, get(p, am, 5), st, PG_BLOCK)
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
     }
 }
 
@@ -20652,7 +20799,7 @@ fn allocate(c: ptr<C>, free_params: u64) {
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
             if (vs_has(&holders[0], v)) {
                 var j: u64 = nb
-                while (j > 0 && c[0].weight[byuse[j - 1]] > c[0].weight[v]) {
+                while (j > 0 && w_gt(c, byuse[j - 1], v)) {
                     byuse[j] = byuse[j - 1]
                     j -= 1
                 }
@@ -20914,7 +21061,7 @@ fn raw_before(c: ptr<C>, raw: ptr<u64>, a: u64, b: u64) -> bool {
     if (ra != rb) {
         return ra == 1
     }
-    return c[0].weight[a] > c[0].weight[b]
+    return w_gt(c, a, b)
 }
 
 // allocate : les @hot d'abord (puis les plus utilisées, puis l'ordre des déclarations)
@@ -20964,7 +21111,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
     var eligible: [u64; 384]
     var ne: u64 = 0
     for (var i: u64 = 0; i < n; i += 1) {
-        if (c[0].vreg[order[i]] == NONE && (calling_now(c) || c[0].weight[order[i]] >= 8 * c[0].wscale || vs_has(&raw[0], order[i]) || vs_has(&c[0].hot[0], order[i]))) {
+        if (c[0].vreg[order[i]] == NONE && (calling_now(c) || w_loop(c, order[i]) || vs_has(&raw[0], order[i]) || vs_has(&c[0].hot[0], order[i]))) {
             eligible[ne] = order[i]
             ne += 1
         }
@@ -21019,7 +21166,7 @@ fn place_failed(c: ptr<C>, order: ptr<u64>, n: u64, kept: u64, holders: ptr<u64>
                 if (!vs_has(&raw[0], v)) {
                     key += 1
                 }
-                if (key == pass && (calling_now(c) || c[0].weight[v] >= 8 * c[0].wscale || vs_has(&raw[0], v) || vs_has(&c[0].hot[0], v))) {
+                if (key == pass && (calling_now(c) || w_loop(c, v) || vs_has(&raw[0], v) || vs_has(&c[0].hot[0], v))) {
                     eligible[ne] = v
                     ne += 1
                 }
@@ -23140,7 +23287,7 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
             stride[0] = c[0].lesz[ba]          // &s[0].f d'une struct par valeur : son adresse seule
             return lf
         }
-        if (lf == NONE || int_bits(p, lf) == 0) {
+        if (lf == NONE || (int_bits(p, lf) == 0 && float_bits(p, lf) == 0)) {
             refuse_in(c, "un champ inconnu ou dans une struct intérieure", get(p, e, 3))
         }
         stride[0] = c[0].lesz[ba]
@@ -25480,12 +25627,19 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
             release(c, t1)
         }
     } else {
+        var byruns: u64 = 0                    // pgo.apply : les bras les plus passés comparés d'abord
+        if (ar[0].what == 0 && PG_NF > 0) {
+            byruns = pg_sort_arms(p, st, vals, varm, nv)
+        }
         var om2: u64 = mark(p)
         put_str(p, what_word(ar))
         put_expr(p, value)
         put_str(p, ")  [")
         put_number(p, nv)
         put_str(p, " comparaison(s) : valeurs dispersées")
+        if (byruns == 1) {
+            put_str(p, ", les plus fréquentes d'abord (profil)")
+        }
         put_ref(p, notes)
         put_byte(p, ']')
         c[0].origin = since(p, om2)
@@ -25528,6 +25682,39 @@ fn match_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, tlabel: u64, copy: u64) -> 
         }
     }
     return out
+}
+
+// les valeurs triées par passages de leur bras, décroissants, stable (exprs : sorted(-(runs or 0.0)))
+fn pg_sort_arms(p: ptr<P>, st: u64, vals: ptr<u64>, varm: ptr<u64>, nv: u64) -> u64 {
+    var runs: [u64; 256]
+    var any: u64 = 0
+    var na: u64 = 0
+    var a: u64 = get(p, st, 5)
+    while (a != NIL && na < 256) {
+        runs[na] = 0
+        if ((get(p, a, 3) & 1) != 0) {
+            runs[na] = get(p, a, 2)
+            any = 1
+        }
+        na += 1
+        a = get(p, a, 7)
+    }
+    if (any == 0) {
+        return 0
+    }
+    for (var x: u64 = 1; x < nv; x += 1) {
+        var v: u64 = vals[x]
+        var r: u64 = varm[x]
+        var i: u64 = x
+        while (i > 0 && sf_lt(runs[varm[i - 1]], runs[r])) {
+            vals[i] = vals[i - 1]
+            varm[i] = varm[i - 1]
+            i -= 1
+        }
+        vals[i] = v
+        varm[i] = r
+    }
+    return 1
 }
 
 fn what_word(ar: ptr<Arms>) -> slice<u8> {
@@ -25747,7 +25934,25 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
     ar.jump = 0
     var out: u64 = match_dispatch(c, st, &ar, tlabel, NONE)
     mark_dispatch(p, out, NIL)
+    var lastin: u64 = NONE                     // le dernier bras sur le chemin (les rares : après la fonction)
+    for (var j0: u64 = 0; j0 < na; j0 += 1) {
+        if (thr == 1 || (get(p, arms[j0], 3) & 2) == 0) {
+            lastin = j0
+        }
+    }
     for (var j: u64 = 0; j < na; j += 1) {
+        if (thr == 0 && (get(p, arms[j], 3) & 2) != 0) {
+            var rblock: u64 = append(p, ir_label(c, arm_labels[j]), lower_block(c, get(p, arms[j], 5)))
+            if (!last_jumps(p, rblock)) {
+                var rlab: u64 = node(p, O_LABEL, 0, end, 0, 0, 0, 0)
+                rblock = append(p, rblock, node(p, I_INSTR, get(p, arms[j], 1), word_ref(p, "jmp"), word_ref(p, "jmp <retour du bras rare>"), rlab, NONE, P_NONE))
+            }
+            var rend: u64 = suffixed(p, arm_labels[j], "_end")
+            rblock = append(p, rblock, ir_label(c, rend))
+            c[0].coldb = append(p, c[0].coldb, rblock)
+            c[0].coldn = append(p, c[0].coldn, node(p, N_PAIR, 0, arm_labels[j], rend, 0, 0, 0))
+            continue
+        }
         out = append(p, out, ir_label(c, arm_labels[j]))
         var body: u64 = lower_block(c, get(p, arms[j], 5))
         out = append(p, out, body)
@@ -25760,7 +25965,7 @@ fn lower_match(c: ptr<C>, st: u64) -> u64 {
             out = append(p, out, tail)
             continue
         }
-        if (j + 1 < na && !last_jumps(p, body)) {
+        if (j != lastin && !last_jumps(p, body)) {
             var lab: u64 = node(p, O_LABEL, 0, end, 0, 0, 0, 0)
             var jmp: u64 = node(p, I_INSTR, get(p, arms[j], 1), word_ref(p, "jmp"), word_ref(p, "jmp <fin du match>"), lab, NONE, P_NONE_D)
             out = append(p, out, jmp)
@@ -26457,6 +26662,44 @@ fn lower_vec(c: ptr<C>, st: u64) -> u64 {
 }
 
 // le type flottant de e (32, 64) ; 0 : pas un flottant ; NONE : un littéral (le type de l'autre côté)
+// un champ flottant d'une struct lu ou écrit, p[i].x (gen_roles : les fils de chaque nœud, bit fd
+// un nœud seul, bit fd + 8 une liste)
+fn f_field_in(c: ptr<C>, head: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        if (f_field_one(c, k) == 1) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn f_field_one(c: ptr<C>, k: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (k == NIL || k == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_INDEX && get(p, k, 3) != NONE && !is_view(p, k) && f_type(c, k) != 0) {
+        return 1
+    }
+    var rr: u64 = gen_roles(kd)
+    if (rr == NONE) {
+        return 0
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0 && f_field_one(c, get(p, k, fd)) == 1) {
+            return 1
+        }
+        if (((rr >> (fd + 8)) & 1) != 0 && f_field_in(c, get(p, k, fd)) == 1) {
+            return 1
+        }
+    }
+    return 0
+}
+
 fn f_type(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
@@ -26485,6 +26728,18 @@ fn f_type(c: ptr<C>, e: u64) -> u64 {
     }
     if (kd == N_INDEX && get(p, e, 3) == NONE && arr_index(c, get(p, e, 2)) != NONE && !f_mentions(c, get(p, e, 4))) {
         return float_bits(p, c[0].lelem[arr_index(c, get(p, e, 2))])   // a[i] d'un tableau local de flottants
+    }
+    if (kd == N_INDEX && get(p, e, 3) != NONE && arr_index(c, get(p, e, 2)) != NONE && !is_view(p, e) && !f_mentions(c, get(p, e, 4))) {
+        var lst: u64 = struct_named(p, c[0].lelem[arr_index(c, get(p, e, 2))])   // s[0].x d'un tableau local de structs
+        if (lst == NONE || get(p, lst, 3) == 1 || af_inside_at(p, get(p, e, 3)) != NONE) {
+            return 0
+        }
+        var loff: u64 = 0
+        var lk: u64 = field_of(p, lst, get(p, e, 3), &loff)
+        if (lk == NONE) {
+            return 0
+        }
+        return float_bits(p, lk)
     }
     if (kd == N_INDEX) {
         if (arr_index(c, get(p, e, 2)) != NONE || is_view(p, e) || is_gview(p, e)) {
@@ -27939,7 +28194,7 @@ fn f_allocate(c: ptr<C>, free_params: u64) {
         for (var i: u64 = 1; i < n; i += 1) {  // les plus utilisées d'abord
             var x: u64 = order[i]
             var j: u64 = i
-            while (j > 0 && c[0].weight[order[j - 1]] < c[0].weight[x]) {
+            while (j > 0 && w_gt(c, x, order[j - 1])) {
                 order[j] = order[j - 1]
                 j -= 1
             }
@@ -28246,12 +28501,19 @@ fn x_struct_copy(c: ptr<C>, target: u64, value: u64) {
     var src: u64 = index_mem(c, value)
     c[0].whole = 0
     var gpr: u64 = NONE
+    var vec: u64 = NONE
     var first: u64 = 1
     for (var k: u64 = 0; k < np; k += 1) {
         var n: u64 = copy_piece(size, k, &off)
-        var rn: u64 = 16                       // ymm0 / xmm0 : aucune autre valeur vecteur ici
+        var rn: u64 = 16
         var code: u64 = 7
         var mn: slice<u8> = "vmovups"
+        if (n >= 16) {
+            if (vec == NONE) {
+                vec = ftemp(c)                 // fn.temp(VEC) : le premier que rien de la fonction ne tient
+            }
+            rn = vec
+        }
         if (n == 32) {
             code = 8
             c[0].uses_ymm = 1
@@ -28285,6 +28547,9 @@ fn x_struct_copy(c: ptr<C>, target: u64, value: u64) {
     }
     if (gpr != NONE) {
         release(c, gpr)
+    }
+    if (vec != NONE) {
+        release(c, vec)
     }
 }
 
@@ -33280,6 +33545,9 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
             if (get(p, prof, 4) != 0) {
                 write_str(w, " bounds=1")     // @branch(check) : BranchProfile(0.0, bounds=True)
             }
+            if (get(p, prof, 5) == 1) {
+                write_str(w, " measured=1")   // pgo.apply : la part comptée
+            }
             write_byte(w, ')')
         }
         if (kd == I_BR0) {
@@ -35435,6 +35703,7 @@ global NMODS: u64 = 0
 global WSRC: [u64; 512]                        // le fichier d'un avertissement d'une fonction importée (Diagnostic.file) ; 0 : le fichier compilé
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
+global RU_WHY: u64 = 0                         // regunions : le cas refusé (le message)
 global SV_WHY: u64 = 0                         // structvars : le cas refusé (le message)
 global MU_MEM: u64 = 0                         // memunions : les unions en mémoire (N_PAIR a nom, c suivante)
 global MU_REN: u64 = 0                         // memunions : x -> __oN.Ok (N_PAIR a, b, c suivante)
@@ -35449,6 +35718,25 @@ global SF_LINE: u64 = 0
 global PROF_AT: [u64; 8]                       // pgo.apply : les X.profile lus (adresse, longueur), pas encore portés
 global PROF_LEN: [u64; 8]
 global PROF_N: u64 = 0
+global PG_IN: [u64; 4096]                      // pgo.apply : les passages par appel de la fonction en cours (f64)
+global PG_NIN: u64 = 0
+global PG_K: u64 = 0                           // annotate : le bloc lu
+global PG_OUT: [u64; 4096]                     // annotate : les passages dans l'ordre du corps nouveau
+global PG_NOUT: u64 = 0
+global PG_TMP: [u64; 4096]
+global PG_FN: [u64; 256]                       // les fonctions profilées : le nœud, le début de leurs poids dans PG_W, leur nombre
+global PG_START: [u64; 256]
+global PG_LEN: [u64; 256]
+global PG_NF: u64 = 0
+global PG_W: [u64; 16384]
+global PG_NW: u64 = 0
+global PG_BLOCK: u64 = 0
+global TW_ON: u64 = 0                          // comptime._block : break / continue gardés tels quels dans chaque copie
+global TW_NODE: [u64; 2048]                    // les break / continue numérotés de la fonction et leur jumeau (champ 6)
+global TW_ROOT: [u64; 2048]
+global TW_N: u64 = 0
+global SC_FRESH: u64 = 0                       // structcalls.rewrite a des signatures : tous les nœuds recréés
+global SC_SIGS: u64 = 0                        // N_PAIR (nom) : les fonctions à struct par valeur (avant reached_only)
 global SF_ALL: u64 = 0                         // 1 : sf_raw les garde toutes (SF_SEEN), sans s'arrêter
 global SF_SEEN: u64 = 0                        // (ligne, nœud) des opérations brutes hors de unsafe (N_PAIR a, b)
 
@@ -40010,6 +40298,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     var body: u64 = get(p, f, 5)              // déjà récrit (prepare)
     collect(c, body)
+    if (m[0].a64 == 0 && c[0].floats == 0 && f_field_in(c, body) == 1) {
+        c[0].floats = 1                        // p[i].x = 2.5 : un champ flottant passe par xmm
+    }
     var typed: u64 = 0
     var pinned: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -40174,10 +40465,21 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         c[0].weight[v] = 0
     }
     c[0].wscale = 1
-    for (var cd: u64 = cold_depth(p, body); cd > 0; cd -= 1) {
-        c[0].wscale = c[0].wscale * 64
+    c[0].wflt = 0
+    var pgk: u64 = pg_of(c[0].f)
+    if (pgk != NONE) {                         // pgo.apply : les passages par appel, en f64
+        c[0].wflt = 1
+        PG_BLOCK = 0
+        pg_usage(c, body, PG_START[pgk], 0)
+        if (PG_BLOCK + 1 != PG_LEN[pgk]) {
+            unsupported("pgo.apply : les blocs du corps abaissé ne sont plus ceux du profil")
+        }
+    } else {
+        for (var cd: u64 = cold_depth(p, body); cd > 0; cd -= 1) {
+            c[0].wscale = c[0].wscale * 64
+        }
+        usage(c, body, c[0].wscale)
     }
-    usage(c, body, c[0].wscale)
     hot_vars(c)
     if (m[0].a64 == 1) {
         a_function(c, w, shown)
@@ -43159,8 +43461,8 @@ fn promote_copies(p: ptr<P>, f: u64) {
 
 // views.fold, après inline.py (sema.front, puis l'abaissement)
 fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
-    if (PROF_N > 0 && prof_listed(p, get(p, m[0].fnode[j], 2))) {
-        unsupported("pgo.apply : une fonction profilée (X.profile à côté de son source), pas encore")
+    if (PROF_N > 0 && m[0].x[0].sraw[j] == 1 && prof_listed(p, get(p, m[0].fnode[j], 2))) {
+        unsupported("pgo.apply : une fonction profilée écrite en registres, pas encore")
     }
     if (m[0].x[0].sraw[j] == 1) {
         promote_copies(p, m[0].fnode[j])       // fields.promote passe sur toutes les fonctions (les jmp de generators.fuse)
@@ -43171,6 +43473,9 @@ fn prepare_views(p: ptr<P>, m: ptr<M>, j: u64) {
     }
     var f: u64 = m[0].fnode[j]
     promote_copies(p, f)                       // fields.promote : après inline.py, avant views.fold
+    if (PROF_N > 0) {
+        pgo_apply(p, f, m[0].a64)              // pgo.apply : la fin de sema.front
+    }
     var body: u64 = get(p, f, 5)
     var als: u64 = NIL                          // aarch64, views.aliases : d -> root, sans déclaration
     body = fold_views(p, f, body, m[0].a64)    // views.fold
@@ -45184,8 +45489,16 @@ const AV_8B = 8
 const AV_8H = 9
 const AV_4H = 10
 const AV_D1 = 11                               // v.d[1] : la voie haute (umov)
+const AV_1Q = 13                               // pmull d.1q, a.1d, b.1d
+const AV_1D = 14
 
 fn a64_lanes(bits: u64) -> slice<u8> {
+    if (bits == AV_1Q) {
+        return ".1q"
+    }
+    if (bits == AV_1D) {
+        return ".1d"
+    }
     var t: slice<u8> = ".4s  .2d  .16b .2s  .s[0].d[0].8b  .8h  .4h  .d[1]"
     if (bits < 2 || bits > 11) {
         return ""
@@ -45207,7 +45520,7 @@ fn a64_reg(r: u64, bits: u64) -> slice<u8> {
             qs = "b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10b11b12b13b14b15b16b17b18b19b20b21b22b23b24b25b26b27b28b29b30b31"
         } else if (bits == 33) {
             qs = "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10s11s12s13s14s15s16s17s18s19s20s21s22s23s24s25s26s27s28s29s30s31"
-        } else if (bits >= 1 && bits <= 11) {  // v<k>, et ses voies (a64_lanes)
+        } else if ((bits >= 1 && bits <= 11) || bits == AV_1Q || bits == AV_1D) {  // v<k>, et ses voies (a64_lanes)
             qs = "v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10v11v12v13v14v15v16v17v18v19v20v21v22v23v24v25v26v27v28v29v30v31"
         }
         var kq: u64 = (r - AQ) * 3
@@ -49579,6 +49892,10 @@ fn a_raw_vec(c: ptr<C>, st: u64) {
         a_emit3(c, "shrn", reg_op(p, regs[0], narrow), reg_op(p, regs[1], wide), a_imm(c, imm_v))
         return
     }
+    if (word_is(mn, "pmull")) {                // les qwords bas multipliés sans retenue (x86 : vpclmulqdq d, a, b, 0)
+        a_emit3(c, "pmull", reg_op(p, regs[0], AV_1Q), reg_op(p, regs[1], AV_1D), reg_op(p, regs[2], AV_1D))
+        return
+    }
     if (word_is(mn, "udot")) {                 // chaque voie 32 bits de d plus les produits de ses 4 octets
         a_emit3(c, "udot", reg_op(p, regs[0], AV_4S), reg_op(p, regs[1], AV_16B), reg_op(p, regs[2], AV_16B))
         return
@@ -49670,7 +49987,7 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var mn: slice<u8> = text_of(p, get(p, st, 2))
     var fm: bool = word_is(mn, "fmov")         // fmov x <- d, ou retour (les 64 bits bas d'un vecteur)
-    if (word_is(mn, "ushr") || word_is(mn, "cnt") || word_is(mn, "udot") || word_is(mn, "tbl") || word_is(mn, "ext") || word_is(mn, "addp") || word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge") || word_is(mn, "uaddw") || word_is(mn, "saddw") || word_is(mn, "uaddw2") || word_is(mn, "saddw2") || word_is(mn, "bit") || word_is(mn, "smax") || word_is(mn, "smin") || word_is(mn, "umax") || word_is(mn, "umin")) {
+    if (word_is(mn, "ushr") || word_is(mn, "cnt") || word_is(mn, "udot") || word_is(mn, "tbl") || word_is(mn, "ext") || word_is(mn, "addp") || word_is(mn, "pmull") || word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge") || word_is(mn, "uaddw") || word_is(mn, "saddw") || word_is(mn, "uaddw2") || word_is(mn, "saddw2") || word_is(mn, "bit") || word_is(mn, "smax") || word_is(mn, "smin") || word_is(mn, "umax") || word_is(mn, "umin")) {
         a_raw_vec(c, st)
         return
     }
@@ -49957,6 +50274,9 @@ fn a_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, origin: u64, shared: u64) -> u6
     if (nv < MIN_TABLE || span > 2 * nv) {
         sparse = 1
     }
+    if (sparse == 1 && ar[0].what == 0 && PG_NF > 0) {
+        a_rank_arms(p, st, vals, varm, nv)     // pgo.apply : les valeurs des bras les plus passés d'abord
+    }
     if (sparse == 1) {
         for (var x: u64 = 0; x < nv; x += 1) {
             var kv: u64 = vals[x]
@@ -50038,6 +50358,49 @@ fn a_dispatch(c: ptr<C>, st: u64, ar: ptr<Arms>, origin: u64, shared: u64) -> u6
 }
 
 // match (aarch64.py) : l'aiguillage (dispatch), puis chaque bras sous son label, b vers la fin
+// aarch64.py dispatch : sorted(cases, key=-(rank or 0.0)), cases dans l'ordre des bras puis de leurs
+// valeurs (stable), quand un bras au moins a ses passages
+fn a_rank_arms(p: ptr<P>, st: u64, vals: ptr<u64>, varm: ptr<u64>, nv: u64) {
+    var runs: [u64; 256]
+    var any: u64 = 0
+    var na: u64 = 0
+    var a: u64 = get(p, st, 5)
+    while (a != NIL && na < 256) {
+        runs[na] = 0
+        if ((get(p, a, 3) & 1) != 0) {
+            runs[na] = get(p, a, 2)
+            any = 1
+        }
+        na += 1
+        a = get(p, a, 7)
+    }
+    if (any == 0) {
+        return
+    }
+    for (var x: u64 = 1; x < nv; x += 1) {
+        var v: u64 = vals[x]
+        var r: u64 = varm[x]
+        var i: u64 = x
+        while (i > 0 && a_ranked_before(runs[r], r, v, runs[varm[i - 1]], varm[i - 1], vals[i - 1])) {
+            vals[i] = vals[i - 1]
+            varm[i] = varm[i - 1]
+            i -= 1
+        }
+        vals[i] = v
+        varm[i] = r
+    }
+}
+
+fn a_ranked_before(ra: u64, arma: u64, va: u64, rb: u64, armb: u64, vb: u64) -> bool {
+    if (ra != rb) {
+        return sf_lt(rb, ra)
+    }
+    if (arma != armb) {
+        return arma < armb
+    }
+    return va < vb
+}
+
 fn a_match(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var thr: u64 = 0
@@ -50112,6 +50475,23 @@ fn a_match(c: ptr<C>, st: u64) {
         mark_dispatch(p, get(p, start, 7), NIL)
     }
     for (var j: u64 = 0; j < na; j += 1) {
+        if (thr == 0 && (get(p, arms[j], 3) & 2) != 0) {   // rare (pgo.apply) : après la fonction
+            var hot: u64 = c[0].out
+            c[0].out = NIL
+            a_place(c, arm_labels[j])
+            a_block(c, get(p, arms[j], 5))
+            var lastr: u64 = last_of(p, c[0].out)
+            if (!(instr_kind(p, lastr) && (mnemonic_is(p, lastr, "b") || mnemonic_is(p, lastr, "ret")))) {
+                a_branch(c, end)
+            }
+            var rend: u64 = suffixed(p, arm_labels[j], "_end")
+            a_place(c, rend)
+            c[0].coldb = append(p, c[0].coldb, c[0].out)
+            c[0].coldn = append(p, c[0].coldn, node(p, N_PAIR, 0, arm_labels[j], rend, 0, 0, 0))
+            c[0].out = hot
+            a_forget(c, NONE)
+            continue
+        }
         a_place(c, arm_labels[j])
         a_block(c, get(p, arms[j], 5))
         var before: u64 = last_of(p, c[0].out)
@@ -51318,6 +51698,485 @@ fn prof_map(path: slice<u8>) {
     PROF_AT[PROF_N] = u64(src)
     PROF_LEN[PROF_N] = u64(got)
     PROF_N += 1
+}
+
+// --- pgo.apply : les passages de chaque bloc par appel, lus dans X.profile ----------------------
+//
+// Le profil (json.dumps, indent=1, sort_keys) : " cible": {, puis "  nom": {, "   counts": [, un
+// nombre par ligne. Le hash de la fonction (sha256 de l'arbre de Python) n'est pas recalculé : seul
+// le nombre de blocs est vérifié (un profil périmé est une erreur pour Python).
+
+// i : la position juste après `\n` + n espaces + `"` + w + `"` dans src, à partir de from ; NONE sinon
+fn pg_find(src: ptr<u8>, len: u64, from: u64, to: u64, n: u64, w: slice<u8>) -> u64 {
+    var j: u64 = from
+    while (j + n + w.len + 3 <= to && j + n + w.len + 3 <= len) {
+        if (src[j] == 10) {
+            var ok: u64 = 1
+            for (var s: u64 = 0; s < n; s += 1) {
+                if (src[j + 1 + s] != ' ') {
+                    ok = 0
+                }
+            }
+            if (ok == 1 && src[j + 1 + n] == '"' && src[j + 2 + n + w.len] == '"') {
+                for (var i: u64 = 0; i < w.len; i += 1) {
+                    if (src[j + 2 + n + i] != w[i]) {
+                        ok = 0
+                        break
+                    }
+                }
+                if (ok == 1) {
+                    return j + 3 + n + w.len
+                }
+            }
+        }
+        j += 1
+    }
+    return NONE
+}
+
+// la fin d'un objet ouvert à la profondeur n : `\n` + n espaces + `}`
+fn pg_close(src: ptr<u8>, len: u64, from: u64, n: u64) -> u64 {
+    var j: u64 = from
+    while (j + n + 2 <= len) {
+        if (src[j] == 10 && src[j + 1 + n] == '}') {
+            var ok: u64 = 1
+            for (var s: u64 = 0; s < n; s += 1) {
+                if (src[j + 1 + s] != ' ') {
+                    ok = 0
+                }
+            }
+            if (ok == 1) {
+                return j
+            }
+        }
+        j += 1
+    }
+    return len
+}
+
+// les comptes de la fonction name pour la cible dans PG_IN (entiers) ; leur nombre, 0 sans entrée
+fn pg_counts(p: ptr<P>, name: u64, a64: u64) -> u64 {
+    var nt: slice<u8> = text_of(p, name)
+    var target: slice<u8> = "x86_64"
+    if (a64 == 1) {
+        target = "aarch64"
+    }
+    for (var k: u64 = 0; k < PROF_N; k += 1) {
+        var src: ptr<u8> = ptr<u8>(PROF_AT[k])
+        var len: u64 = PROF_LEN[k]
+        var sec: u64 = pg_find(src, len, 0, len, 1, target)
+        if (sec == NONE) {
+            continue
+        }
+        var send: u64 = pg_close(src, len, sec, 1)
+        var at: u64 = pg_find(src, len, sec, send, 2, nt)
+        if (at == NONE) {
+            continue
+        }
+        var fend: u64 = pg_close(src, len, at, 2)
+        var cs: u64 = pg_find(src, len, at, fend, 3, "counts")
+        if (cs == NONE) {
+            return 0
+        }
+        while (cs < fend && src[cs] != '[') {
+            cs += 1
+        }
+        var n: u64 = 0
+        var x: u64 = 0
+        var digits: u64 = 0
+        while (cs < fend && src[cs] != ']') {
+            var chr: u8 = src[cs]
+            if (chr >= '0' && chr <= '9') {
+                x = x * 10 + u64(chr) - 48
+                digits = 1
+            } else if (digits == 1) {
+                if (n < 4096) {
+                    PG_IN[n] = x
+                }
+                n += 1
+                x = 0
+                digits = 0
+            }
+            cs += 1
+        }
+        if (digits == 1) {
+            if (n < 4096) {
+                PG_IN[n] = x
+            }
+            n += 1
+        }
+        if (n > 4096) {
+            unsupported("pgo.apply : plus de 4096 blocs dans une fonction")
+        }
+        return n
+    }
+    return 0
+}
+
+// pgo.count_blocks : l'entrée, puis chaque côté d'un if, chaque bras, chaque corps de boucle
+fn pg_blocks(p: ptr<P>, head: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF) {
+            n += 1 + pg_blocks(p, get(p, k, 5))
+            if (get(p, k, 6) != NIL) {
+                n += 1 + pg_blocks(p, get(p, k, 6))
+            }
+        } else if (kd == N_MATCH) {
+            var a: u64 = get(p, k, 5)
+            while (a != NIL) {
+                n += 1 + pg_blocks(p, get(p, a, 5))
+                a = get(p, a, 7)
+            }
+        } else if (kd == N_LOOP) {
+            n += 1 + pg_blocks(p, get(p, k, 5)) + pg_blocks(p, get(p, k, 6))
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+const PG_RARE = 0x3F90000000000000              // 1/64
+
+// a <= b (finis)
+fn sf_le(a: u64, b: u64) -> bool {
+    return !sf_lt(b, a)
+}
+
+// pgo._exits : if (c) { break } ou { continue }, sans else
+fn pg_exits(p: ptr<P>, st: u64) -> bool {
+    var then: u64 = get(p, st, 5)
+    if (get(p, st, 6) != NIL || then == NIL || get(p, then, 7) != NIL) {
+        return 0
+    }
+    return get(p, then, 0) == N_BREAK || get(p, then, 0) == N_CONTINUE
+}
+
+fn pg_push(w: u64) {
+    if (PG_NOUT == 4096) {
+        unsupported("pgo.apply : plus de 4096 blocs dans une fonction")
+    }
+    PG_OUT[PG_NOUT] = w
+    PG_NOUT += 1
+}
+
+// sema.normalize : la comparaison contraire
+fn pg_negated(p: ptr<P>, op: u64) -> u64 {
+    var o: slice<u8> = text_of(p, op)
+    if (word_is(o, "<")) {
+        return word_ref(p, ">=")
+    } else if (word_is(o, "<=")) {
+        return word_ref(p, ">")
+    } else if (word_is(o, ">")) {
+        return word_ref(p, "<=")
+    } else if (word_is(o, ">=")) {
+        return word_ref(p, "<")
+    } else if (word_is(o, "==")) {
+        return word_ref(p, "!=")
+    } else if (word_is(o, "!=")) {
+        return word_ref(p, "==")
+    }
+    unsupported("pgo.apply : une comparaison d'une autre forme retournée")
+    return op
+}
+
+// pgo.annotate : les if et les match d'après le profil, les passages dans l'ordre du corps nouveau
+fn pg_visit(p: ptr<P>, head: u64, reach: u64) {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF) {
+            PG_K += 1
+            var runs: u64 = PG_IN[PG_K]
+            var o1: u64 = PG_NOUT
+            pg_push(runs)
+            pg_visit(p, get(p, k, 5), runs)
+            var o2: u64 = PG_NOUT
+            var total: u64 = reach
+            var orelse: u64 = get(p, k, 6)
+            if (orelse != NIL) {
+                PG_K += 1
+                var other: u64 = PG_IN[PG_K]
+                total = sf_add(runs, other)
+                pg_push(other)
+                pg_visit(p, orelse, other)
+            }
+            var prof: u64 = get(p, k, 2)
+            var noprof: u64 = 0
+            if (prof == 0 || prof == NIL) {
+                noprof = 1
+            }
+            var cold: u64 = 0
+            if (get(p, k, 3) == 1) {
+                cold = 1
+            }
+            var cond: u64 = get(p, k, 4)
+            var simple: u64 = 0
+            if (is_kind(p, cond, N_COND)) {
+                simple = 1
+            }
+            var pos: u64 = 0
+            if (sf_lt(0, total)) {
+                pos = 1
+            }
+            var share: u64 = NONE
+            if (pos == 1) {
+                share = sf_div(runs, total)
+                if (sf_lt(SF_ONE, share)) {
+                    share = SF_ONE
+                }
+            }
+            var rare: u64 = sf_mul(total, PG_RARE)
+            if (pos == 1 && cold == 0 && sf_le(runs, rare) && !pg_exits(p, k)) {
+                set(p, k, 3, 1)
+            } else if (orelse != NIL && pos == 1 && cold == 0 && sf_lt(rare, runs) && sf_le(sf_sub(total, runs), rare) && simple == 1 && noprof == 1) {
+                set(p, cond, 2, pg_negated(p, get(p, cond, 2)))   // le else rare : le test retourné, placé froid
+                var oldthen: u64 = get(p, k, 5)
+                set(p, k, 5, orelse)
+                set(p, k, 6, oldthen)
+                set(p, k, 3, 1)
+                share = sf_sub(SF_ONE, share)
+                var part: u64 = o2 - o1             // then_part : ses passages en tête, mis à la fin
+                var nt: u64 = PG_NOUT - o1
+                for (var q: u64 = 0; q < nt; q += 1) {
+                    PG_TMP[q] = PG_OUT[o1 + q]
+                }
+                for (var q2: u64 = 0; q2 < nt; q2 += 1) {
+                    PG_OUT[o1 + q2] = PG_TMP[(q2 + part) % nt]
+                }
+            }
+            if (share != NONE && noprof == 1 && simple == 1) {
+                var rm: u64 = f64_repr(p, share)
+                set(p, k, 2, node(p, N_PROFILE, 0, rm, NONE, 0, 1, 0))   // measured=1
+            }
+        } else if (kd == N_MATCH) {
+            var a: u64 = get(p, k, 5)
+            while (a != NIL) {
+                PG_K += 1
+                var aruns: u64 = PG_IN[PG_K]
+                var arare: u64 = 0
+                if (sf_lt(0, reach) && sf_le(aruns, sf_mul(reach, PG_RARE))) {
+                    arare = 2
+                }
+                pg_push(aruns)
+                pg_visit(p, get(p, a, 5), aruns)
+                set(p, a, 2, aruns)
+                set(p, a, 3, 1 | arare)            // runs connus ; bit 1 : rare, après la fonction
+                a = get(p, a, 7)
+            }
+        } else if (kd == N_LOOP) {
+            PG_K += 1
+            var lruns: u64 = PG_IN[PG_K]
+            pg_push(lruns)
+            pg_visit(p, get(p, k, 5), lruns)
+            pg_visit(p, get(p, k, 6), lruns)
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// pgo.apply sur une fonction : ses passages par appel (s.Function.counts), son corps annoté
+fn pgo_apply(p: ptr<P>, f: u64, a64: u64) {
+    var at: u64 = get(p, f, 6)
+    if (at != NIL && at != 0 && (get(p, at, 5) & F_ENTRY) != 0) {
+        return                                 // @entry : pas compté (pgo._countable)
+    }
+    var n: u64 = pg_counts(p, get(p, f, 2), a64)
+    if (n == 0) {
+        return
+    }
+    if (n != 1 + pg_blocks(p, get(p, f, 5))) {
+        unsupported("pgo.apply : la fonction a changé depuis son profil (une erreur pour Python)")
+    }
+    var calls: u64 = sf_from_u64(PG_IN[0])
+    if (calls == 0) {
+        calls = SF_ONE
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        PG_IN[j] = sf_div(sf_from_u64(PG_IN[j]), calls)
+    }
+    PG_K = 0
+    PG_NOUT = 0
+    pg_push(PG_IN[0])
+    pg_visit(p, get(p, f, 5), PG_IN[0])
+    if (PG_NF == 256 || PG_NW + PG_NOUT > 16384) {
+        unsupported("pgo.apply : trop de fonctions profilées")
+    }
+    PG_FN[PG_NF] = f
+    PG_START[PG_NF] = PG_NW
+    PG_LEN[PG_NF] = PG_NOUT
+    PG_NF += 1
+    for (var q: u64 = 0; q < PG_NOUT; q += 1) {
+        PG_W[PG_NW] = PG_OUT[q]
+        PG_NW += 1
+    }
+}
+
+// le rang de f dans PG_FN, NONE sans profil
+fn pg_of(f: u64) -> u64 {
+    for (var j: u64 = 0; j < PG_NF; j += 1) {
+        if (PG_FN[j] == f) {
+            return j
+        }
+    }
+    return NONE
+}
+
+// --- repr d'un f64 (float_repr_style short) : le décimal le plus court qui redonne le f64 ---------
+
+// (n, d) : d le plus proche de m 2^q 10^s (moitié : pair) ; n chiffres demandés, sans retenue gérée ici
+fn pg_digits(m: u64, q: i64, s: i64) -> u64 {
+    var a: [u64; 48]
+    var b: [u64; 48]
+    var t: [u64; 48]
+    a[0] = m & 0xFFFFFFFF
+    a[1] = m >> 32
+    var an: u64 = 2
+    if (a[1] == 0) {
+        an = 1
+    }
+    b[0] = 1
+    var bn: u64 = 1
+    if (q >= 0) {
+        an = big_shl(&a[0], an, u64(q))
+    } else {
+        bn = big_shl(&b[0], bn, u64(0 - q))
+    }
+    if (s >= 0) {
+        for (var j: i64 = 0; j < s; j += 1) {
+            an = big_mul(&a[0], an, 10)
+        }
+    } else {
+        for (var j2: i64 = 0; j2 < 0 - s; j2 += 1) {
+            bn = big_mul(&b[0], bn, 10)
+        }
+    }
+    var d: u64 = 0
+    var bit: u64 = 62
+    while (bit > 0) {
+        bit -= 1
+        for (var j3: u64 = 0; j3 < bn; j3 += 1) {
+            t[j3] = b[j3]
+        }
+        var tn: u64 = big_shl(&t[0], bn, bit)
+        if (big_cmp(&a[0], an, &t[0], tn) != 0) {
+            an = big_sub(&a[0], an, &t[0], tn)
+            d = d | (1 << bit)
+        }
+    }
+    an = big_shl(&a[0], an, 1)                 // 2 r contre b
+    var c: u64 = big_cmp(&a[0], an, &b[0], bn)
+    if (c == 2 || (c == 1 && (d & 1) == 1)) {
+        d += 1
+    }
+    return d
+}
+
+// le texte de repr(x) pour un f64 fini positif ou nul (une part, un poids)
+fn f64_repr(p: ptr<P>, bits: u64) -> u64 {
+    if (bits == 0) {
+        return word_ref(p, "0.0")
+    }
+    var field: u64 = (bits >> 52) & 0x7FF
+    if ((bits >> 63) != 0 || field == 0 || field == 2047) {
+        unsupported("pgo.apply : repr d'un f64 négatif, sous-normal ou infini")
+    }
+    var m: u64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    var q: i64 = i64(field) - 1075
+    var e2: i64 = q + 52
+    var k: i64 = 0                             // 10^(k - 1) <= x < 10^k
+    if (e2 >= 0) {
+        k = i64((u64(e2) * 78913) >> 18) + 1
+    } else {
+        k = 0 - i64((u64(0 - e2) * 78913 + 262143) >> 18) + 1
+    }
+    while (dec_cmp(m, q, 1, k) != 0) {
+        k += 1
+    }
+    while (dec_cmp(m, q, 1, k - 1) == 0) {
+        k -= 1
+    }
+    var d: u64 = 0
+    var nd: i64 = 1
+    var decpt: i64 = k
+    while (nd <= 17) {
+        d = pg_digits(m, q, nd - k)
+        decpt = k
+        var lim: u64 = 1
+        for (var z: i64 = 0; z < nd; z += 1) {
+            lim = lim * 10
+        }
+        if (d == lim) {                        // 9.99 -> 10.0 : un chiffre de plus en tête
+            d = d / 10
+            decpt = k + 1
+        }
+        if (f64_of(d, u64(decpt - nd), 0) == bits) {
+            break
+        }
+        nd += 1
+    }
+    while (d != 0 && d % 10 == 0 && nd > 1) {
+        d = d / 10
+        nd -= 1
+    }
+    var dg: [u8; 24]
+    var n: i64 = 0
+    var dd: u64 = d
+    while (dd != 0) {
+        dg[n] = u8(48 + dd % 10)
+        dd = dd / 10
+        n += 1
+    }
+    var mk: u64 = mark(p)
+    if (decpt > -4 && decpt <= 16) {
+        if (decpt <= 0) {
+            put_str(p, "0.")
+            for (var z2: i64 = 0; z2 < 0 - decpt; z2 += 1) {
+                put_byte(p, '0')
+            }
+            for (var i: i64 = n - 1; i >= 0; i -= 1) {
+                put_byte(p, dg[i])
+            }
+        } else if (decpt >= n) {
+            for (var i2: i64 = n - 1; i2 >= 0; i2 -= 1) {
+                put_byte(p, dg[i2])
+            }
+            for (var z3: i64 = 0; z3 < decpt - n; z3 += 1) {
+                put_byte(p, '0')
+            }
+            put_str(p, ".0")
+        } else {
+            for (var i3: i64 = 0; i3 < n; i3 += 1) {
+                if (i3 == decpt) {
+                    put_byte(p, '.')
+                }
+                put_byte(p, dg[n - 1 - i3])
+            }
+        }
+    } else {
+        put_byte(p, dg[n - 1])
+        if (n > 1) {
+            put_byte(p, '.')
+            for (var i4: i64 = n - 2; i4 >= 0; i4 -= 1) {
+                put_byte(p, dg[i4])
+            }
+        }
+        var ex: i64 = decpt - 1
+        put_byte(p, 'e')
+        if (ex < 0) {
+            put_byte(p, '-')
+            ex = 0 - ex
+        } else {
+            put_byte(p, '+')
+        }
+        if (ex < 10) {
+            put_byte(p, '0')
+        }
+        put_number(p, u64(ex))
+    }
+    return since(p, mk)
 }
 
 // pgo.apply : la fonction name a une entrée dans un profil lu (\n  "name": {)
@@ -53836,6 +54695,7 @@ fn ru_declare(p: ptr<P>, ru: ptr<RU>, name: u64, k: u64, param: u64) {
         if (same_text(p, get(p, e, 2), name) && !same_text(p, get(p, e, 3), k)) {
             if (ru_of_kind(p, rs, k) != NONE || ru_of_kind(p, rs, get(p, e, 3)) != NONE) {
                 ru[0].bad = 1
+                RU_WHY = 1
             }
         }
         e = get(p, e, 4)
@@ -54003,14 +54863,19 @@ fn ru_scan(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, chain: u64) -> u64 {
                 out = 1
                 if (rs[0].ok[u] != 1) {
                     ru[0].bad = 1
+                    RU_WHY = 2
                 }
             }
         } else if (kd == N_ASSIGN && get(p, get(p, k, 4), 0) == N_INDEX && ru_elem(p, l, ru, get(p, k, 4)) != NONE) {
-            out = 1                            // p[i] = v d'une union : regunions.store, pas encore
-            ru[0].bad = 1
+            out = 1                            // p[i] = v d'une union : regunions.store
+            if (rs[0].ok[ru_elem(p, l, ru, get(p, k, 4))] != 1) {
+                ru[0].bad = 1
+                RU_WHY = 3
+            }
         } else if (kd == N_CONVERT && ru_of_kind(p, rs, get(p, k, 2)) != NONE) {
             out = 1
             ru[0].bad = 1
+            RU_WHY = 4
         } else if (kd == N_TRY) {
             out = out | 1                      // f(a)? : regunions._Function.try_
         } else if (kd == N_MATCH && ru_tag_match(p, get(p, k, 4))) {
@@ -54230,6 +55095,7 @@ fn ru_expr(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
     }
     if (kd == N_TRY) {
         ru[0].bad = 1
+        RU_WHY = 5
         return e
     }
     if (kd == N_FNCALL && ru_takes(p, ru[0].rs, get(p, e, 2))) {
@@ -54268,6 +55134,7 @@ fn ru_expr(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64) -> u64 {
     var rr: u64 = child_roles(kd)
     if (rr == NONE) {
         ru[0].bad = 1
+        RU_WHY = 6
         return e
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -54362,6 +55229,7 @@ fn ru_parts(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, v: u64, out: ptr<u64>) ->
     }
     if (kd == N_INDEX && ru_elem(p, l, ru, v) != NONE) {
         ru[0].bad = 1                          // un élément en mémoire : pas encore
+        RU_WHY = 7
         out[0] = imm_node(p, 0, 0)
         out[1] = imm_node(p, 0, 0)
         return 0
@@ -54414,6 +55282,69 @@ fn ru_assign(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, var_name: u64, v: u64, l
     }
     var first: u64 = ru_assign_node(p, tag, two[0], line)
     return append(p, first, ru_assign_node(p, carrier, two[1], line))
+}
+
+// le champ name de p[i] (ou de p[i].val) : regunions._Function.at
+fn ru_at(p: ptr<P>, target: u64, name: slice<u8>) -> u64 {
+    var fl: u64 = get(p, target, 3)
+    var m: u64 = mark(p)
+    if (fl != NONE && fl != NIL && fl != 0) {
+        put_ref(p, fl)
+        put_byte(p, '.')
+    }
+    put_str(p, name)
+    return since(p, m)
+}
+
+// la variante la plus large du porteur (ELEM_SIZE, la première à égalité) : regunions.widest
+fn ru_widest(p: ptr<P>, rs: ptr<RS>, u: u64) -> u64 {
+    var best: u64 = NONE
+    var size: u64 = 0
+    var f: u64 = get(p, get(p, rs[0].st[u], 4), 7)
+    while (f != NIL) {
+        var ks: slice<u8> = text_of(p, get(p, f, 3))
+        var sz: u64 = 8
+        if (word_is(ks, "u8") || word_is(ks, "i8") || word_is(ks, "bool")) {
+            sz = 1
+        } else if (word_is(ks, "u16") || word_is(ks, "i16")) {
+            sz = 2
+        } else if (word_is(ks, "u32") || word_is(ks, "i32") || word_is(ks, "f32")) {
+            sz = 4
+        }
+        if (best == NONE || sz > size) {
+            best = f
+            size = sz
+        }
+        f = get(p, f, 7)
+    }
+    return best
+}
+
+// p[i] = v d'une union : var tryN, puis son tag et son porteur rangés (regunions._Function.store)
+fn ru_store(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, u: u64, target: u64, value: u64, line: u64) -> u64 {
+    var rs: ptr<RS> = ru[0].rs
+    var index: u64 = ru_expr(p, l, ru, get(p, target, 4))
+    ru[0].count += 1
+    var m: u64 = mark(p)
+    put_str(p, "try")
+    put_number(p, ru[0].count)
+    var tmp: u64 = since(p, m)
+    var stmts: u64 = ru_decl(p, ru, u, tmp, line)
+    stmts = append(p, stmts, ru_assign(p, l, ru, u, tmp, value, line))
+    var base: u64 = get(p, target, 2)
+    if (rs[0].empty[u] == NONE) {
+        var tcell: u64 = node(p, N_INDEX, 0, base, ru_at(p, target, "tag"), dcopy(p, index), 0, 0)
+        stmts = append(p, stmts, ru_assign_node(p, tcell, ru_named(p, ru_part(p, tmp, "tag")), line))
+    }
+    var w: u64 = ru_widest(p, rs, u)
+    var wname: slice<u8> = text_of(p, get(p, w, 2))
+    var wkind: u64 = get(p, w, 3)
+    var stored: u64 = ru_named(p, ru_cpart(p, rs, u, tmp))
+    if (!same_text(p, wkind, rs[0].carrier[u])) {
+        stored = node(p, N_CONVERT, 0, wkind, 0, stored, 0, 0)
+    }
+    var ccell: u64 = node(p, N_INDEX, 0, base, ru_at(p, target, wname), dcopy(p, index), 0, 0)
+    return append(p, stmts, ru_assign_node(p, ccell, stored, line))
 }
 
 // regunions._Function.decl
@@ -54495,6 +55426,7 @@ fn ru_try(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, t: u64, line: u64, value: ptr<u64>)
     }
     if (rs[0].ok[callee] != 1) {
         ru[0].bad = 1                          // une union en mémoire (memunions) : pas encore
+        RU_WHY = 8
         return NIL
     }
     ru[0].count += 1
@@ -54597,6 +55529,10 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
             return NIL                         // l'autre variante : sa valeur, écrite ensuite, le dit
         }
     }
+    var sop: slice<u8> = text_of(p, get(p, st, 2))
+    if (kd == N_ASSIGN && sop.len == 0 && ru_elem(p, l, ru, get(p, st, 4)) != NONE) {
+        return ru_store(p, l, ru, ru_elem(p, l, ru, get(p, st, 4)), get(p, st, 4), get(p, st, 5), line)
+    }
     if (kd == N_VARDECL) {
         var u: u64 = ru_of_kind(p, rs, get(p, st, 3))
         if (u != NONE) {
@@ -54683,6 +55619,7 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
     var rr: u64 = child_roles(kd)
     if (rr == NONE || kd == N_MATCH || kd == N_ARM) {
         ru[0].bad = 1
+        RU_WHY = 9
         return st
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -54693,6 +55630,7 @@ fn ru_stmt_in(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
                     var got1: u64 = ru_stmt(p, l, ru, one)
                     if (got1 == NIL || get(p, got1, 7) != NIL) {
                         ru[0].bad = 1
+                        RU_WHY = 10
                     }
                     set(p, st, fd, got1)
                 }
@@ -55015,6 +55953,7 @@ fn mu_args(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, e: u64, line: u64, before: ptr<u64
     var rr: u64 = child_roles(kd)
     if (rr == NONE) {
         ru[0].bad = 1
+        RU_WHY = 11
         return e
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -55240,6 +56179,7 @@ fn mu_stmt(p: ptr<P>, l: ptr<L>, ru: ptr<RU>, st: u64) -> u64 {
     var rr: u64 = child_roles(kd)
     if (rr == NONE || kd == N_ARM) {
         ru[0].bad = 1
+        RU_WHY = 12
         return st
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -55332,6 +56272,7 @@ fn mu_decls(p: ptr<P>, ru: ptr<RU>, e: u64, chain: u64) {
         var rr: u64 = walk_roles(kd)
         if (rr == NONE) {
             ru[0].bad = 1
+            RU_WHY = 13
             return
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -55555,6 +56496,7 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
             touched = 1
             if (ru.ret == NONE || rs[0].ok[ru.ret] != 1) {
                 ru.bad = 1
+                RU_WHY = 14
             }
         }
         var pr: u64 = get(p, f, 4)
@@ -55565,6 +56507,7 @@ fn regunions_all(p: ptr<P>, l: ptr<L>) {
                 touched = 1
                 if (pu == NONE || rs[0].ok[pu] != 1) {
                     ru.bad = 1
+                    RU_WHY = 15
                 }
             }
             pr = get(p, pr, 7)
@@ -56900,6 +57843,8 @@ fn arrayfields_all(p: ptr<P>, l: ptr<L>) {
 }
 
 fn structvars_all(p: ptr<P>, l: ptr<L>) {
+    SC_FRESH = 0
+    SC_SIGS = NIL
     if (l[0].sts.len == 0) {
         return
     }
@@ -56926,6 +57871,7 @@ fn structvars_all(p: ptr<P>, l: ptr<L>) {
             pr = get(p, pr, 7)
         }
         if (rk != NONE || bits != 0) {
+            SC_SIGS = node(p, N_PAIR, 0, get(p, f, 2), 0, SC_SIGS, 0, 0)
             if (generic_fn(p, f) || un != 0) {
                 byval = node(p, N_PAIR, 0, get(p, f, 2), 0, byval, 0, 0)
             } else {
@@ -57405,6 +58351,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var fmods: Vec<u64>
     var gmods: Vec<u64>
     reached_only(&p, &ld, km, &fmods, &gmods)
+    var scf: slice<u64> = vec_slice(u64, &p.functions)
+    for (var sq: u64 = 0; sq < scf.len; sq += 1) {   // structcalls.rewrite sur les atteintes seules
+        if (sc_has(&p, SC_SIGS, get(&p, scf[sq], 2))) {
+            SC_FRESH = 1                       // ses _blocks récrivent tout : chaque copie son objet
+        }
+    }
     NMODS = ld.nm
     for (var mj: u64 = 0; mj < ld.nm; mj += 1) {
         MODS[mj] = ld.path[mj]
@@ -57450,7 +58402,16 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     var wt: slice<u8> = text_of(&p, since(&p, wm))
                     unsupported(wt)
                 } else if (why == 7) {
-                    unsupported("regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire)")
+                    var rum: u64 = mark(&p)
+                    put_str(&p, "regunions : une union d'une forme pas encore portée (niche, flottant, ?, match, élément en mémoire) dans ")
+                    put_ref(&p, get(&p, rf[j], 2))
+                    if (RU_WHY != 0) {
+                        put_str(&p, " (cas ")
+                        put_number(&p, RU_WHY)
+                        put_str(&p, ")")
+                    }
+                    var rut: slice<u8> = text_of(&p, since(&p, rum))
+                    unsupported(rut)
                 } else if (why == 10) {
                     unsupported("arrayfields : une forme pas encore parcourue (sum, parallel, for ... in)")
                 } else if (why % 100 == 9) {
