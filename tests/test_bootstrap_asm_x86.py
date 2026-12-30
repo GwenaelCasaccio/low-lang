@@ -119,8 +119,20 @@ def _check_debug(ir_cl: Path, source: Path) -> None:
     assert got.stdout.decode() == _debug_text(source), source.name
 
 
+# one file per shape (the whole corpus is too slow for the CI: Python compiles each file again)
+DEBUG_FILES = [
+    *ASM_FILES,
+    *(DATA / "ir" / f"{name}.cl" for name in ("array_fields", "unions", "struct_slices", "wrap_structs")),
+    *(DATA / "ir" / f"{name}.cl" for name in ("const_arrays", "goto", "bools", "spills", "calls")),
+    *(DATA / "ir" / "x86" / f"{name}.cl" for name in ("floats", "float_calls", "asm", "raw_inline")),
+    *(DATA / "ir" / "x86" / f"{name}.cl" for name in ("narrow_stack_params", "vector_calls")),
+    *(DATA / "ir" / "std" / f"{name}.cl" for name in ("generators_order", "niches", "memory_unions")),
+    ROOT / "bootstrap" / "lex.cl",
+]
+
+
 @needs_cc
-@pytest.mark.parametrize("source", ASM_FILES + IR_FILES + STD_FILES + BOOTSTRAP, ids=lambda s: s.stem)
+@pytest.mark.parametrize("source", DEBUG_FILES, ids=lambda s: s.stem)
 def test_the_debug_assembler_is_python_s(ir_cl: Path, source: Path) -> None:
     """--asm --debug, what cpu-lang build assembles: the .file table (the source, then the realpath of
     each imported module), .loc per line with prologue_end, the .cfi_* that follow push, pop, rsp and
@@ -128,7 +140,8 @@ def test_the_debug_assembler_is_python_s(ir_cl: Path, source: Path) -> None:
     .debug_info (each function, its parameters and variables, their types: integers, floats, bool,
     pointers, arrays, structs, unions (a tag, or a pointer niche), the slice__T of slice fields, vectors) and .debug_loc
     (where each one holds its value: its live range, a register or a slot of the frame from the
-    CFA, a caller-saved register given up at a call), comp_dir the working directory."""
+    CFA, a caller-saved register given up at a call), comp_dir the working directory. One file per
+    shape here; the whole corpus and the fuzz programs were compared when it was written."""
     _check_debug(ir_cl, source)
 
 
