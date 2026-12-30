@@ -8858,6 +8858,38 @@ NEON et les flottants. Pas encore : SSE sans VEX (le compilateur ne l'émet pas)
 informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`, #860) qu'écrit `cpu-lang build` par
 défaut.
 
+### Le compilateur comme banc d'essai (#259)
+
+`python -m cpu_lang.bootstrap_bench EXE` mesure ir.cl bâti (`EXE`) comme un programme : ce qu'il
+coûte en instructions et en cycles selon la taille du source, et sa vitesse contre `cpu-lang ir`.
+
+```sh
+uv run python -m cpu_lang.bootstrap_bench ./ir-cl --instructions      # les instructions seules
+uv run python -m cpu_lang.bootstrap_bench ./ir-cl --markdown          # temps, cycles, × Python
+```
+
+Deux séries de sources : le corpus (les sources du bootstrap, `examples/luavm.cl`, `std.json`), dont
+on compte les lexèmes avec ceux des modules importés, chacun une fois ; et une rampe de programmes
+générés de 1, 2, 4… 2^k fonctions (une même fonction renommée, chacune appelant la précédente). Les
+instructions et les cycles de la rampe sont ajustés à une droite `a × lexèmes + b`. Le rapport donne
+aussi la pente log-log (1 : linéaire, 2 : quadratique), globale puis entre les deux plus grands
+points. C'est une linéarité *constatée*, pas prouvée : la preuve serait un contrat `@cost` sur les
+décomptes (#174), qui n'existe pas encore.
+
+Les instructions retirées (perf, espace utilisateur, sur un P-core) ne dépendent pas de la charge de
+la machine : `--instructions` ne compte qu'elles et se lance n'importe quand. Les temps et les
+cycles, eux, en dépendent. Sans `--unchecked`, le banc refuse de démarrer si la charge moyenne
+dépasse `--max-load` (2). Il refuse aussi son résultat si la charge a monté pendant la mesure, ou
+si l'autre hyperthread du cœur épinglé a travaillé plus de 10 % du temps. Avec `--unchecked`, le
+résultat est marqué NON PUBLIABLE. Chaque mesure est la médiane de `--reps` essais (5), épinglés par
+taskset sur `--cpu` (par défaut le dernier P-core).
+
+Premier constat, en instructions (#879) : la rampe coûte environ 20 000 instructions par lexème
+jusqu'à 256 fonctions, puis la pente monte (environ 1,4 entre 1 024 et 2 048 fonctions). Sur les
+gros fichiers réels, l'écart est bien plus grand : 557 000 instructions par lexème pour `std.json`,
+2,6 millions pour ir.cl lui-même. Presque tout ce coût vient de l'allocation de registres, qui
+reparcourt le corps de la fonction pour chaque paire de variables (`copy_of`).
+
 ## Développement
 
 ```sh
