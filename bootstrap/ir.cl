@@ -17790,8 +17790,8 @@ fn hs_select(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) 
     if (lanes == NONE) {
         lanes = kind
     }
-    var flanes: u64 = 0                        // #381 : f32 / f64 scalaires, vblendv, fcsel
-    if (lanes != NONE && float_bits(p, lanes) != 0) {
+    var flanes: u64 = 0                        // #381 : f32 / f64 (vblendv, fcsel), f32x8... (vblendv, bit)
+    if (lanes != NONE && (float_bits(p, lanes) != 0 || vec_elem(p, lanes) != 0)) {
         flanes = 1
     }
     if (lanes == NONE || (flanes == 0 && int_bits(p, lanes) == 0 && ptr_elem(p, lanes) == NONE)) {
@@ -26338,7 +26338,7 @@ fn iv_ok(c: ptr<C>, e: u64, kind: u64, ib: u64, top: u64) -> bool {
         var v: u64 = v_var(c, e)
         return v != NONE && same_text(p, c[0].vkind[v], kind) && c[0].vreg[v] != NONE
     }
-    if (kd == N_IMM && top == 0 && get(p, e, 3) == 0 && get(p, e, 2) != 0) {   // une constante dans chaque voie (.LCk), positive
+    if (kd == N_IMM && get(p, e, 3) == 0 && get(p, e, 2) != 0) {   // une constante dans chaque voie (.LCk), positive
         return ib == 64 || (ib == 32 && (get(p, e, 2) >> 31) == 0)   // u8x32 : 0 seulement (une erreur pour check)
     }
     if (kd == N_IMM) {
@@ -26363,6 +26363,9 @@ fn iv_ok(c: ptr<C>, e: u64, kind: u64, ib: u64, top: u64) -> bool {
     }
     if (!iv_op(o, ib)) {
         return 0
+    }
+    if (is_kind(p, get(p, e, 4), N_IMM) && get(p, get(p, e, 4), 2) == 0 && get(p, get(p, e, 4), 3) == 0) {
+        return iv_ok(c, get(p, e, 5), kind, ib, 0)   // 0 - x : le zéro dans la cible (vxorps), puis vpsub
     }
     return iv_ok(c, get(p, e, 4), kind, ib, 0) && iv_ok(c, get(p, e, 5), kind, ib, 0)
 }
@@ -27099,6 +27102,14 @@ fn v_ok(c: ptr<C>, e: u64, kind: u64) -> bool {
     if (kd == N_BUILTIN && op_is(p, e, "bitcast")) {
         return v_bitcast_ok(c, e, kind)
     }
+    if (kd == N_BINOP && op_is(p, e, "select")) {   // #381 : vec_select, le masque de vcmpps puis vblendvps
+        var vsc: u64 = get(p, e, 4)
+        var vsk: u64 = get(p, e, 5)
+        if (!is_kind(p, vsc, N_BINOP) || !is_cmp(p, vsc) || !is_kind(p, vsk, N_BINOP)) {
+            return 0
+        }
+        return v_ok(c, get(p, vsc, 4), kind) && v_ok(c, get(p, vsc, 5), kind) && v_ok(c, get(p, vsk, 4), kind) && v_ok(c, get(p, vsk, 5), kind)
+    }
     if (kd == N_BINOP && op_is(p, e, "fma")) {  // #631 : fma(a * b, c), vfmadd231ps
         var vp: u64 = get(p, e, 4)
         if (!is_kind(p, vp, N_BINOP) || !op_is(p, vp, "*")) {
@@ -27169,6 +27180,9 @@ fn gen_f(c: ptr<C>, e: u64, t: u64) {
     var kd: u64 = get(p, e, 0)
     if (kd == N_BINOP) {
         f_binop(c, e, t)
+    } else if (kd == N_IMM && c[0].fint != 0 && get(p, e, 2) != 0) {
+        var icm: slice<u8> = f_mov_mem(c)       // x = 1 d'un i64x4 : vmovupd x, [.LCk]
+        emit2(c, icm, reg_op(p, t, fw(c)), f_iconst(c, e))
     } else if (kd == N_IMM) {
         emit3(c, "vxorps", reg_op(p, t, fw(c)), reg_op(p, t, fw(c)), reg_op(p, t, fw(c)))   // le zéro
     } else if (kd == N_NAME) {
@@ -30788,6 +30802,8 @@ fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
         fl = 3
     } else if (c[0].floats == 1 && f_target(c, k)) {
         fl = 1
+    } else if (c[0].floats == 1 && kd == N_RETURN && c[0].fret != 0 && is_kind(p, get(p, k, 4), N_FNCALL) && il_mode(p, get(p, k, 4)) == 3) {
+        fl = 0                                 // return tail f(x) : lower_tail, ses arguments en place
     } else if (c[0].floats == 1 && kd == N_RETURN && c[0].fret != 0) {
         fl = 2
     } else if (c[0].floats == 1 && kd == N_RETURN && c[0].nrets > 0) {
@@ -45739,10 +45755,29 @@ fn float_text_short(s: slice<u8>) -> bool {
 // le f64 positif normal `bits` comparé exactement à d × 10^k : 0 plus petit, 1 égal, 2 plus grand
 // (m × 2^q contre d × 10^k, chacun multiplié par ce qui manque à l'autre)
 fn f64_cmp_dec(bits: u64, d: u64, k: i64) -> u64 {
-    var l: [u64; 48]
-    var r: [u64; 48]
     var m: u64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
     var q: i64 = i64((bits >> 52) & 0x7FF) - 1075
+    return dec_cmp(m, q, d, k)
+}
+
+// d × 10^k dans l'intervalle (bornes comprises) des réels qui s'arrondissent vers le f64 normal
+// positif bits : entre ses deux milieux (en bas d'une binade, le milieu d'en dessous est plus près)
+fn f64_rounds_to(bits: u64, d: u64, k: i64) -> bool {
+    var m: u64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    var q: i64 = i64((bits >> 52) & 0x7FF) - 1075
+    if (dec_cmp(2 * m + 1, q - 1, d, k) == 0) {
+        return 0                               // au-dessus du milieu d'en haut
+    }
+    if ((bits & 0xFFFFFFFFFFFFF) == 0 && ((bits >> 52) & 0x7FF) > 1) {
+        return dec_cmp(4 * m - 1, q - 2, d, k) != 2
+    }
+    return dec_cmp(2 * m - 1, q - 1, d, k) != 2
+}
+
+// m × 2^q comparé exactement à d × 10^k : 0 plus petit, 1 égal, 2 plus grand
+fn dec_cmp(m: u64, q: i64, d: u64, k: i64) -> u64 {
+    var l: [u64; 48]
+    var r: [u64; 48]
     l[0] = m & 0xFFFFFFFF
     l[1] = m >> 32
     var ln: u64 = 2
@@ -45821,12 +45856,12 @@ fn float_shortest(s: slice<u8>) -> bool {
         nd += 1
         dd = dd / 10
     }
-    if (e > 290 || nd + e < -306) {            // près de l'infini ou des sous-normaux (2.2e-308) : f64_of refuserait un voisin
+    if (nd + e > 309 || nd + e < -307) {       // l'infini, ou un sous-normal (sous 2.2e-308) : f64_of refuse
         return 0
     }
     var bits: u64 = f64_of(d, u64(e), 0)
-    if (f64_of(d / 10, u64(e + 1), 0) == bits || f64_of(d / 10 + 1, u64(e + 1), 0) == bits) {
-        return 0
+    if (f64_rounds_to(bits, d / 10, e + 1) || f64_rounds_to(bits, d / 10 + 1, e + 1)) {
+        return 0                               // un décimal plus court redonne ce f64 (ou en est au milieu)
     }
     if (f64_cmp_dec(bits, d * 10 + 5, e - 1) != 0 || f64_cmp_dec(bits, d * 10 - 5, e - 1) != 2) {
         return 0
@@ -48252,6 +48287,22 @@ fn a_vvalue(c: ptr<C>, e: u64, kind: u64, dest: u64) -> u64 {
     }
     if (isint == 1 && kd != N_INDEX) {
         unsupported("aarch64 : une expression vecteur entière d'une autre forme")
+    }
+    if (kd == N_BINOP && op_is(p, e, "select") && is_kind(p, get(p, e, 5), N_BINOP)) {
+        var bpk: u64 = get(p, e, 5)            // #381 : le masque, puis bit (x là où le masque est à un)
+        var bm: u64 = a_vvalue(c, get(p, e, 4), kind, NONE)
+        var bx: u64 = a_vvalue(c, get(p, bpk, 4), kind, NONE)
+        var bo: u64 = a_ftemp(c)
+        a_vvalue(c, get(p, bpk, 5), kind, bo)
+        a_emit3(c, "bit", reg_op(p, bo, AV_16B), reg_op(p, bx & 0xFFFF, AV_16B), reg_op(p, bm & 0xFFFF, AV_16B))
+        a_release(c, bm)
+        a_release(c, bx)
+        if (dest != NONE) {
+            a_vmov(c, dest, bo)
+            a_release(c, bo | A_T)
+            return dest
+        }
+        return bo | A_T
     }
     if (kd == N_BINOP && is_cmp(p, e)) {       // _FP_MASKS : v > lim, un masque (fcmgt, fcmge, fcmeq ; != : puis mvn)
         var co: slice<u8> = text_of(p, get(p, e, 2))
