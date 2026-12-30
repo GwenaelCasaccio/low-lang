@@ -25103,8 +25103,11 @@ fn cold_calls_in(p: ptr<P>, e: u64, chain: u64) -> bool {
     var k: u64 = e
     while (k != NIL && k != NONE) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_FNCALL || kd == N_SPAWN || kd == N_ATOMIC || (kd == N_INSTR && op_is(p, k, "call"))) {
-            return 1
+        if (kd == N_FNCALL || kd == N_SPAWN || (kd == N_INSTR && op_is(p, k, "call"))) {
+            return 1                           // fence, rc_dec, cas : pas un appel (exprs._call_of)
+        }
+        if (kd == N_ATOMIC) {
+            return 0
         }
         var rr: u64 = child_roles(kd)
         if (kd == N_INSTR) {
@@ -28514,8 +28517,17 @@ fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
     if (word_is(fname, "atomic_load") || word_is(fname, "atomic_store") || word_is(fname, "atomic_add") || word_is(fname, "atomic_swap") || word_is(fname, "cas")) {
         known = 1
     }
+    if (word_is(fname, "rc_inc") || word_is(fname, "rc_dec")) {
+        known = 1
+    }
     if (known == 0) {
-        unsupported("cette opération atomique (cas, rc_inc, rc_dec, stack_*)")
+        unsupported("cette opération atomique (stack_*)")
+    }
+    if (word_is(fname, "rc_dec") && result == NIL) {
+        unsupported("rc_dec sans variable pour le compte (une erreur pour exprs)")
+    }
+    if (word_is(fname, "rc_inc") && result != NIL) {
+        unsupported("rc_inc qui rend quelque chose (une erreur pour exprs)")
     }
     if (word_is(fname, "atomic_store") && result != NIL) {
         unsupported("atomic_store qui rend quelque chose")
@@ -28556,6 +28568,10 @@ fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
         return
     }
     var mem: u64 = atomic_cell(c, cell)
+    if (word_is(fname, "rc_inc") || word_is(fname, "rc_dec")) {
+        x_rc_op(c, word_is(fname, "rc_inc"), word_is(ord, "shared"), mem, cell, result)
+        return
+    }
     if (word_is(fname, "atomic_load")) {
         var home: u64 = unspill(c, result)
         var dest: u64 = NONE
@@ -28617,6 +28633,82 @@ fn lower_atomic(c: ptr<C>, target: u64, o: slice<u8>, e: u64) {
         if (result != NIL) {
             finish_reg(c, result, dst, 0)
         }
+        release(c, dst)
+    }
+}
+
+// la dernière instruction émise, ou NIL
+fn out_last(c: ptr<C>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var last: u64 = c[0].out
+    while (last != NIL && get(p, last, 7) != NIL) {
+        last = get(p, last, 7)
+    }
+    return last
+}
+
+// la première instruction émise après before (out_last d'avant) : marquée rc=1
+fn rc_mark(c: ptr<C>, before: u64) {
+    var first: u64 = c[0].out
+    if (before != NIL) {
+        first = get(c[0].p, before, 7)
+    }
+    if (first == NIL) {
+        return
+    }
+    if (NRC >= 1024) {
+        unsupported("plus de 1024 rc_inc / rc_dec")
+    }
+    RCN[NRC] = first
+    NRC += 1
+}
+
+fn is_rc(n: u64) -> bool {
+    for (var k: u64 = 0; k < NRC; k += 1) {
+        if (RCN[k] == n) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// rc_inc(c[i]) : add qword [c], 1 ; n = rc_dec(c[i]) : mov n, [c] ; sub n, 1 ; mov [c], n.
+// shared : lock add ; mov n, -1 ; lock xadd [c], n ; sub n, 1 (exprs.Lowerer.rc_op)
+fn x_rc_op(c: ptr<C>, inc: bool, shared: bool, mem: u64, cell: u64, result: u64) {
+    var p: ptr<P> = c[0].p
+    var before: u64 = out_last(c)
+    if (inc) {
+        if (shared) {
+            raw2(c, "lock add", mem, imm_op(p, 1, 0))
+        } else {
+            raw2(c, "add", mem, imm_op(p, 1, 0))
+        }
+        rc_mark(c, before)
+        return
+    }
+    var rhome: u64 = unspill(c, result)
+    var in_place: u64 = 0
+    if (is_kind(p, rhome, N_NAME) && (cell_regs(c, cell) & (1 << reg_of(c, rhome))) == 0) {
+        in_place = 1
+    }
+    var dst: u64 = NONE
+    if (in_place == 1) {
+        dst = reg_of(c, rhome)
+    } else {
+        dst = temp(c)
+    }
+    if (shared) {
+        raw2(c, "mov", reg_op(p, dst, 64), imm_op(p, 0xFFFFFFFFFFFFFFFF, 1))
+        raw2(c, "lock xadd", mem, reg_op(p, dst, 64))   // dst : le compte d'avant
+        raw2(c, "sub", reg_op(p, dst, 64), imm_op(p, 1, 0))
+    } else {
+        raw2(c, "mov", reg_op(p, dst, 64), mem)
+        raw2(c, "sub", reg_op(p, dst, 64), imm_op(p, 1, 0))
+        raw2(c, "mov", copy_node(p, mem), reg_op(p, dst, 64))
+    }
+    rc_mark(c, before)
+    if (in_place == 0) {
+        finish_reg(c, result, dst, 0)
         release(c, dst)
     }
 }
@@ -33283,6 +33375,9 @@ fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
         }
         cm = get(p, cm, 7)
     }
+    if (kd == I_INSTR && NRC > 0 && is_rc(n)) {
+        write_str(w, " rc=1")
+    }
     if (rd != NIL && get(p, rd, 3) > get(p, rd, 2)) {
         write_str(w, " reads=[")
         for (var k: u64 = get(p, rd, 2); k < get(p, rd, 3); k += 1) {
@@ -35332,6 +35427,8 @@ global GM_RET: u64 = 0                         // son type rendu ; NONE : aucun
 global VIAS: u64 = 0                           // fnptrs : la liste des appels indirects (mx.vias)
 global AW_N: u64 = 0                           // asyncs._awaits : les frames attendues, champs await1.. de la sienne
 global AW_K: [u64; 64]
+global RCN: [u64; 1024]                        // la première instruction de chaque rc_inc / rc_dec : rc=1
+global NRC: u64 = 0
 global IVK: u64 = 0                            // le type du vecteur entier en cours (lower_ivec), pour ses constantes
 global MODS: [u64; 64]                         // les chemins des modules lus (l.path)
 global NMODS: u64 = 0
@@ -48696,6 +48793,55 @@ fn a_ordered(fname: slice<u8>, ord: slice<u8>) -> slice<u8> {
     return ""
 }
 
+// rc_inc(c[i]) : ldr + add + str ; n = rc_dec(c[i]) : ldr + sub + str, n le compte d'après.
+// shared : ldadd (relaxed) ; ldaddl de -1 (release), puis sub (aarch64.rc_op)
+fn a_rc_op(c: ptr<C>, op: u64, e: u64, result: u64) {
+    var p: ptr<P> = c[0].p
+    var inc: bool = word_is(text_of(p, get(p, e, 2)), "rc_inc")
+    var shared: bool = word_is(text_of(p, get(p, e, 3)), "shared")
+    var cell: u64 = get(p, e, 4)
+    if (!is_kind(p, cell, N_INDEX)) {
+        unsupported("rc_inc / rc_dec sur autre chose qu'un élément c[i] (une erreur pour aarch64)")
+    }
+    if (!inc && result == NIL) {
+        unsupported("rc_dec sans variable pour le compte (une erreur pour aarch64)")
+    }
+    if (inc && result != NIL) {
+        unsupported("rc_inc qui rend quelque chose (une erreur pour aarch64)")
+    }
+    var before: u64 = out_last(c)
+    var one: u64 = node(p, N_IMM, 0, 1, 0, 0, 0, 0)
+    if (shared) {
+        var add1: u64 = node(p, N_IMM, 0, 1, 0, 0, 0, 0)
+        if (!inc) {
+            set(p, add1, 2, 0xFFFFFFFFFFFFFFFF)   // -1
+            set(p, add1, 3, 1)
+        }
+        var rcl: u64 = copy_node(p, cell)
+        set(p, rcl, 7, add1)
+        var at: u64 = copy_node(p, e)
+        set(p, at, 2, word_ref(p, "atomic_add"))
+        if (inc) {
+            set(p, at, 3, word_ref(p, "relaxed"))
+        } else {
+            set(p, at, 3, word_ref(p, "release"))
+        }
+        set(p, at, 4, rcl)
+        if (inc) {
+            a_atomic(c, node(p, N_VALUES, 0, 0, 0, NIL, 0, 0), op, at)
+        } else {
+            a_atomic(c, result, op, at)
+            a_store(c, var_of(c, result), node(p, N_BINOP, 0, word_ref(p, "-"), 0, result, one, 0))
+        }
+    } else if (inc) {
+        a_store_index(c, cell, node(p, N_BINOP, 0, word_ref(p, "+"), 0, cell, one, 0))
+    } else {
+        a_store(c, var_of(c, result), node(p, N_BINOP, 0, word_ref(p, "-"), 0, cell, one, 0))
+        a_store_index(c, cell, result)
+    }
+    rc_mark(c, before)
+}
+
 fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
     var p: ptr<P> = c[0].p
     var fname: slice<u8> = text_of(p, get(p, e, 2))
@@ -48746,9 +48892,13 @@ fn a_atomic(c: ptr<C>, target: u64, op: u64, e: u64) {
         a_stack_mark(c, 0, NIL, get(p, e, 4))
         return
     }
+    if (word_is(fname, "rc_inc") || word_is(fname, "rc_dec")) {
+        a_rc_op(c, op, e, result)
+        return
+    }
     var mn: slice<u8> = a_ordered(fname, ord)
     if (mn.len == 0) {
-        unsupported("cette opération atomique, ou cet ordre (cas, rc_inc, rc_dec, stack_*)")
+        unsupported("cette opération atomique, ou cet ordre (cas, stack_*)")
     }
     if (word_is(fname, "atomic_store") && result != NIL) {
         unsupported("atomic_store qui rend quelque chose")
