@@ -26142,6 +26142,10 @@ fn lower_ivec(c: ptr<C>, st: u64, target: u64, value: u64, tv: u64) {
         }
         return
     }
+    if (aop == 0 && is_kind(p, target, N_NAME) && v_bitcast_ok(c, value, kind)) {
+        v_bitcast(c, get(p, value, 4), c[0].vreg[tv])
+        return
+    }
     if (aop == 0 && is_kind(p, target, N_NAME) && is_kind(p, value, N_BUILTIN) && op_is(p, value, "splat")) {
         var arg: u64 = get(p, value, 4)
         var av: u64 = NONE
@@ -26876,6 +26880,38 @@ fn ftemp(c: ptr<C>) -> u64 {
     return XR
 }
 
+// bitcast(v) d'un vecteur de autant de bits, en registre (vec_bitcast : le même registre, lu avec
+// d'autres voies)
+fn v_bitcast_ok(c: ptr<C>, e: u64, kind: u64) -> bool {
+    var p: ptr<P> = c[0].p
+    if (!is_kind(p, e, N_BUILTIN) || !op_is(p, e, "bitcast") || !is_kind(p, get(p, e, 4), N_NAME)) {
+        return 0
+    }
+    var av: u64 = vindex(c, get(p, get(p, e, 4), 2))
+    if (av == NONE || c[0].vreg[av] == NONE || c[0].valias[av] != 0) {
+        return 0
+    }
+    var ak: u64 = c[0].vkind[av]
+    return vec_bits(p, ak) != 0 && vec_bits(p, ak) == vec_bits(p, kind) && !same_text(p, ak, kind)
+}
+
+// vec_bitcast entre vecteurs : gen_vec de la source sous son type (vmovaps / vmovapd)
+fn v_bitcast(c: ptr<C>, a: u64, t: u64) {
+    var p: ptr<P> = c[0].p
+    var av: u64 = vindex(c, get(p, a, 2))
+    var ak: u64 = c[0].vkind[av]
+    var was: u64 = c[0].fkind
+    c[0].fkind = vec_elem(p, ak)
+    if (c[0].fkind == 0) {
+        c[0].fkind = ivec_elem(p, ak)
+    }
+    if (c[0].fkind != 64) {
+        c[0].fkind = 32
+    }
+    f_mov(c, t, c[0].vreg[av])
+    c[0].fkind = was
+}
+
 fn f_mov(c: ptr<C>, t: u64, r: u64) {
     var p: ptr<P> = c[0].p
     if (c[0].fkind == 32) {
@@ -27000,6 +27036,16 @@ fn v_ok(c: ptr<C>, e: u64, kind: u64) -> bool {
     if (kd == N_FLOAT) {
         return f_ok(c, e, eb)                  // 0.5 : la valeur dans chaque voie (.LCk)
     }
+    if (kd == N_BUILTIN && op_is(p, e, "bitcast")) {
+        return v_bitcast_ok(c, e, kind)
+    }
+    if (kd == N_BINOP && op_is(p, e, "fma")) {  // #631 : fma(a * b, c), vfmadd231ps
+        var vp: u64 = get(p, e, 4)
+        if (!is_kind(p, vp, N_BINOP) || !op_is(p, vp, "*")) {
+            return 0
+        }
+        return v_ok(c, vp, kind) && v_ok(c, get(p, e, 5), kind)
+    }
     if (kd == N_BINOP) {
         var o: slice<u8> = text_of(p, get(p, e, 2))
         if (!(word_is(o, "+") || word_is(o, "-") || word_is(o, "*") || word_is(o, "/") || word_is(o, "&") || word_is(o, "|") || word_is(o, "^") || word_is(o, "max") || word_is(o, "min"))) {
@@ -27073,6 +27119,8 @@ fn gen_f(c: ptr<C>, e: u64, t: u64) {
     } else if (kd == I_MEM || kd == N_FLOAT || kd == I_SLOT) {
         var mm: slice<u8> = f_mov_mem(c)
         emit2(c, mm, reg_op(p, t, fw(c)), f_operand(c, e))
+    } else if (kd == N_BUILTIN && op_is(p, e, "bitcast") && c[0].fvec != 0) {
+        v_bitcast(c, get(p, e, 4), t)
     } else if (kd == N_BUILTIN && op_is(p, e, "bitcast") && c[0].fvec == 0) {
         var ga: u64 = get(p, e, 4)              // #381 vec_bitcast : l'entier dans un registre général, vmovd / vmovq
         var gat: u64 = x_source(c, ga)
@@ -35202,6 +35250,9 @@ global GM_RET: u64 = 0                         // son type rendu ; NONE : aucun
 global VIAS: u64 = 0                           // fnptrs : la liste des appels indirects (mx.vias)
 global AW_N: u64 = 0                           // asyncs._awaits : les frames attendues, champs await1.. de la sienne
 global AW_K: [u64; 64]
+global MODS: [u64; 64]                         // les chemins des modules lus (l.path)
+global NMODS: u64 = 0
+global WSRC: [u64; 512]                        // le fichier d'un avertissement d'une fonction importée (Diagnostic.file) ; 0 : le fichier compilé
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
 global SV_WHY: u64 = 0                         // structvars : le cas refusé (le message)
@@ -39523,6 +39574,29 @@ fn line_end(out: slice<u8>, ls: u64, width: u64) -> u64 {
     return n
 }
 
+// le chemin du module importé name (std.math : .../std/math.cl parmi ceux lus) ; 0 : aucun
+fn mod_source(p: ptr<P>, name: u64) -> u64 {
+    if (name == NONE || name == NIL) {
+        return 0
+    }
+    var tail: u64 = module_file(p, word_ref(p, "/"), name)
+    var ts: slice<u8> = text_of(p, tail)
+    var found: u64 = 0
+    for (var j: u64 = 0; j < NMODS; j += 1) {
+        var ps: slice<u8> = text_of(p, MODS[j])
+        if (ps.len >= ts.len && bytes_same(ps[ps.len - ts.len..ps.len], ts)) {
+            if (found != 0) {
+                unsupported("deux modules du même nom (le fichier d'un avertissement)")
+            }
+            found = MODS[j]
+        }
+    }
+    if (found == 0) {
+        unsupported("le fichier d'un module importé introuvable (un avertissement)")
+    }
+    return found
+}
+
 // les avertissements de la fonction, gardés dans le module (aarch64 : chacun une fois par fonction)
 fn flush_warnings(c: ptr<C>) {
     var p: ptr<P> = c[0].p
@@ -39545,6 +39619,7 @@ fn flush_warnings(c: ptr<C>) {
         m[0].mwl[m[0].nmw] = c[0].dgl[j]
         m[0].mwm[m[0].nmw] = c[0].dgm[j]
         m[0].mwf[m[0].nmw] = c[0].me
+        WSRC[m[0].nmw] = mod_source(p, m[0].fmod[c[0].me])
         m[0].nmw += 1
     }
 }
@@ -39652,7 +39727,11 @@ fn print_warnings(p: ptr<P>, m: ptr<M>) {
     for (var j: u64 = 0; j < m[0].nmw; j += 1) {
         var k: u64 = order[j]
         var mk: u64 = mark(p)
-        put_str(p, p[0].path)
+        if (WSRC[k] != 0) {
+            put_ref(p, WSRC[k])
+        } else {
+            put_str(p, p[0].path)
+        }
         put_byte(p, ':')
         put_number(p, m[0].mwl[k])
         put_str(p, ": avertissement: ")
@@ -39736,6 +39815,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             c[0].vret = vec_bits(p, ret)       // -> f32x8 : ymm0 (exprs.return_register)
             c[0].fret = vec_elem(p, ret)
             c[0].floats = 1
+        } else if (m[0].a64 == 1 && vec_bits(p, ret) == 128 && vec_elem(p, ret) != 0) {
+            c[0].vret = 128                    // aarch64 : -> f32x4 dans v0
+            c[0].fret = vec_elem(p, ret)
         } else if (int_bits(p, ret) == 0) {
             unsupported("une fonction qui ne rend pas un entier")
         }
@@ -45666,7 +45748,13 @@ fn float_shortest(s: slice<u8>) -> bool {
         d = d / 10
         e += 1
     }
-    if (e > 290 || e < -300) {                 // près de l'infini ou des sous-normaux : f64_of refuserait un voisin
+    var nd: i64 = 0                            // la valeur est d × 10^e, entre 10^(nd + e - 1) et 10^(nd + e)
+    var dd: u64 = d
+    while (dd != 0) {
+        nd += 1
+        dd = dd / 10
+    }
+    if (e > 290 || nd + e < -306) {            // près de l'infini ou des sous-normaux (2.2e-308) : f64_of refuserait un voisin
         return 0
     }
     var bits: u64 = f64_of(d, u64(e), 0)
@@ -48013,6 +48101,16 @@ fn a_vvalue(c: ptr<C>, e: u64, kind: u64, dest: u64) -> u64 {
         a_emit2(c, "movi", reg_op(p, zr, AV_2D), a_imm(c, 0))
         return a_val(zr, dest)
     }
+    if (kd == N_BUILTIN && op_is(p, e, "bitcast")) {   // #381 : le même registre, d'autres voies
+        var bk: u64 = a_type(c, get(p, e, 4))
+        if (bk == NONE) {
+            bk = kind
+        }
+        return a_vvalue(c, get(p, e, 4), bk, dest)
+    }
+    if (kd == N_BINOP && op_is(p, e, "fma") && is_kind(p, get(p, e, 4), N_BINOP) && op_is(p, get(p, e, 4), "*")) {
+        return a_vfma(c, get(p, e, 4), get(p, e, 5), kind, dest)   // #631 : fmla, comme c + a * b
+    }
     var fma_ok: u64 = 1                        // fmla, mla : pas sur des i64
     if (isint == 1 && lk == AV_2D) {
         fma_ok = 0
@@ -48976,6 +49074,8 @@ fn a_statement(c: ptr<C>, st: u64) {
             }
             if (float_bits(p, rt) != 0) {      // un flottant : dans d0
                 a_value(c, get(p, st, 4), rt, AQ)
+            } else if (vec_bits(p, rt) == 128) {   // un vecteur NEON : dans v0 (mov v0.16b)
+                a_vvalue(c, get(p, st, 4), rt, AQ)
             } else {
                 a_value(c, get(p, st, 4), rt, AR)
                 a_narrowed(c, AR, rt, get(p, st, 4))
@@ -56972,6 +57072,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var fmods: Vec<u64>
     var gmods: Vec<u64>
     reached_only(&p, &ld, km, &fmods, &gmods)
+    NMODS = ld.nm
+    for (var mj: u64 = 0; mj < ld.nm; mj += 1) {
+        MODS[mj] = ld.path[mj]
+    }
     closures_last(&p, &fmods)                 // les copies des schedules viennent après les closures
     for (var tq: u64 = 0; tq < ld.tst.len; tq += 1) {   // un test empoisonné : ses instances manqueraient
         var tn: u64 = vget(&ld.tst, tq)
