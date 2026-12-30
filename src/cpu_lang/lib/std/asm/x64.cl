@@ -90,6 +90,7 @@ const XM_INT3 = 54
 const XM_CQO = 55
 const XM_CDQ = 56
 const XM_BT = 57
+const XM_ANDN = 58                             // BMI1 : andn d, a, b = ~a & b
 const XM_JCC = 100                             // jcc, setcc, cmovcc : la condition dans cc
 const XM_SETCC = 101
 const XM_CMOVCC = 102
@@ -181,7 +182,7 @@ fn x64_word_eq(s: slice<u8>, t: slice<u8>, at: u64, n: u64) -> u64 {
 
 // l'identifiant de s (XM_*), et la condition dans cc[0] pour jcc, setcc, cmovcc ; XM_BAD sinon
 fn x64_mnemonic(s: slice<u8>, cc: ptr<u64>) -> u64 {
-    var t: slice<u8> = "add or adc sbb and sub xor cmp mov lea test movzx movsx movsxd push pop rol ror shl shr sal sar imul mul div idiv neg not inc dec jmp call ret syscall ud2 pause mfence lfence sfence cmpxchg xadd xchg tzcnt lzcnt popcnt bsf bsr bswap shlx shrx sarx rorx prefetcht0 nop int3 cqo cdq bt "
+    var t: slice<u8> = "add or adc sbb and sub xor cmp mov lea test movzx movsx movsxd push pop rol ror shl shr sal sar imul mul div idiv neg not inc dec jmp call ret syscall ud2 pause mfence lfence sfence cmpxchg xadd xchg tzcnt lzcnt popcnt bsf bsr bswap shlx shrx sarx rorx prefetcht0 nop int3 cqo cdq bt andn "
     var id: u64 = 0
     var at: u64 = 0
     while (at < t.len) {
@@ -798,6 +799,16 @@ fn x64_xchg(x: ptr<X64>) -> u64 {
 }
 
 fn x64_pushpop(x: ptr<X64>, op: u64) -> u64 {
+    if (op == 0x50 && x[0].k[0] == XK_IMM) {
+        if (x64_fits8(x[0].imm[0], 8) == 1) {   // push imm8 (6a), étendu sur son signe
+            xb(x, 0x6A)
+            x64_imm(x, x[0].imm[0], 1)
+        } else {
+            xb(x, 0x68)
+            x64_imm(x, x[0].imm[0], 4)
+        }
+        return 0
+    }
     if (x[0].k[0] != XK_REG || x[0].sz[0] != 8) {
         return 1
     }
@@ -1051,9 +1062,9 @@ fn x64_encode(x: ptr<X64>) -> u64 {
     var size: u64 = x64_size(x)
     // nombres d'opérandes admis, un masque hexadécimal par mnémonique (bit n : n opérandes) ; gas
     // accepte d'autres formes (adc à trois opérandes d'APX, idiv eax, m) qu'on refuse plutôt que mal coder
-    var arity: slice<u8> = "4444444444444422666666e22222222211111114444444428888211114"
+    var arity: slice<u8> = "4444444444444422666666e222222222111111144444444288882111148"
     var allowed: u64 = 0
-    if (mn <= XM_BT) {
+    if (mn <= XM_ANDN) {
         allowed = x64_hex(arity[mn])
     } else if (mn == XM_SETCC) {
         allowed = 2
@@ -1206,6 +1217,10 @@ fn x64_encode(x: ptr<X64>) -> u64 {
         } else {
             x64_rm(x, size, 0x0FA3, x[0].r[1], 0)
         }
+    } else if (mn == XM_ANDN) {
+        x64_vex3(x, 2, 0, x64_w(x[0].sz[0]), x[0].r[1], x[0].r[0], 2)
+        xb(x, 0xF2)
+        x64_modrm(x, x[0].r[0], 2)
     } else if (mn == XM_SETCC) {
         x64_rm(x, 1, 0x0F90 + x[0].cc, 0, 0)
     } else if (mn == XM_CMOVCC) {

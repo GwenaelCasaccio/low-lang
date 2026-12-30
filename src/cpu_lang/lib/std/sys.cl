@@ -221,3 +221,13 @@ fn sys_membarrier(cmd: i32, flags: u32) -> i64 for x86_64 {
 fn sys_membarrier(cmd: i32, flags: u32) -> i64 for aarch64 {
     return syscall(283, cmd, flags, 0)
 }
+
+// getcwd : le répertoire courant dans buf, terminé par 0 ; sa longueur avec le 0, ou une erreur
+// négative (-34, ERANGE : buf trop petit)
+fn sys_getcwd(buf: ptr<u8>, n: u64) -> i64 for x86_64 {
+    return syscall(79, buf, n)
+}
+
+fn sys_getcwd(buf: ptr<u8>, n: u64) -> i64 for aarch64 {
+    return syscall(17, buf, n)
+}
