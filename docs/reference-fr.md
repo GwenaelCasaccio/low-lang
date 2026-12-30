@@ -8727,6 +8727,45 @@ Les notes en tête de fonction : chaque générateur fusionné dans une boucle, 
 et en haut de `__spawn_f` la pile que demande `f` (`stacks.check`, en comptant le `b` d'un `return
 tail g(x)`, et le bloc des `tls var` de chaque thread).
 
+### L'objet ELF sans `as` (#257)
+
+`bootstrap/elf.cl` est l'assembleur de cpu-lang, écrit en cpu-lang : `elfas prog.s -o prog.o` lit le
+texte de `cpu-lang asm` (ou de `ir --asm`) et écrit l'objet ELF que donnerait `as prog.s -o prog.o` :
+mêmes octets dans chaque section, mêmes réadressages, mêmes symboles. L'éditeur de liens du système
+(`ld`, ou `cc`) fait toujours l'exécutable. Les instructions x86-64 passent par l'encodeur
+`std.asm.x64` (#232), écrit pour servir aussi au JIT :
+
+```
+var x: X64
+x64_clear(&x)
+var cc: u64 = 0
+x.mn = x64_mnemonic("add", &cc)
+x64_reg_op(&x, 0, x64_reg("rax"))
+x64_imm_op(&x, 1, 1000)
+x64_encode(&x)                                 // x.out[0..x.len] : 48 05 e8 03 00 00
+```
+
+Les choix sont ceux de gas, sans `-O` : la forme courte de l'accumulateur, l'immédiat sur un octet
+dès qu'il tient, `d1` pour un décalage de 1, `90+r` pour `xchg` avec `rax`, `mov r64, imm32` étendu
+avant `movabs`, `[rbp]` écrit `[rbp + 0]`, BMI2 en VEX à 3 octets. L'assembleur refait aussi ce que
+gas décide :
+
+- les sauts vers une étiquette de la section commencent courts et s'allongent tant que l'un d'eux ne
+  tient pas (un point fixe ; les alignements sont recalculés à chaque tour) ;
+- `.p2align` dans le code se remplit des nop de gas (de 1 à 11 octets, le reste d'abord ; après une
+  donnée, un `90` d'abord) ;
+- un `call` vers un symbole global ou absent garde un `R_X86_64_PLT32` ; un saut vers un symbole de
+  la section est résolu, `[rip + s]` aussi si `s` est local ;
+- un réadressage vers un symbole local passe par le symbole de sa section ; `.long A - B` entre deux
+  sections devient `R_X86_64_PC32` ;
+- `.double` et `.float` : le nombre le plus proche (`std.float`). Un texte exactement au milieu de
+  deux `f32` est refusé : gas ne l'arrondit pas au pair.
+
+Ce qui n'est pas encore écrit est refusé (`elfas : ligne N : ...`, code 3), jamais assemblé autrement.
+Écrits : les instructions entières, BMI2, les sections, données et symboles, TLS. Pas encore : les
+vecteurs (SSE, AVX), aarch64, et les informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`,
+#860) qu'écrit `cpu-lang build` par défaut.
+
 ## Développement
 
 ```sh
