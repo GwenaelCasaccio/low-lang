@@ -8727,6 +8727,31 @@ Les notes en tête de fonction : chaque générateur fusionné dans une boucle, 
 et en haut de `__spawn_f` la pile que demande `f` (`stacks.check`, en comptant le `b` d'un `return
 tail g(x)`, et le bloc des `tls var` de chaque thread).
 
+### Le point fixe (#255)
+
+ir.cl démarre à son propre `@entry fn _start` (main, puis `sys_exit_group`) : `cpu-lang build` n'en
+ajoute pas, et le texte que donne `ir ir.cl --asm` est exactement celui qui est lié. `@entry` est
+porté dans ir.cl comme dans sema (x86-64 : argc, argv, envp chargés depuis la pile, `push 0`, chaque
+`ret` devenu `ud2` ; aarch64 : `ldr x0, [sp]`, `mov x30, xzr`, un cadre toujours, `brk #1` à la fin) ;
+ce que `parser._check_entry` refuse (un `return`, un résultat, d'autres paramètres) est refusé.
+
+```sh
+uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out DIR [--stage1 EXE]
+```
+
+- étape 1 : ir.cl bâti par Python (`cpu-lang build bootstrap/ir.cl`) ;
+- étape 2 : ir.cl compilé par l'étape 1 (`--asm`), lié comme `build` lie un programme sans libc
+  (`cc -nostdlib -static`) ;
+- étape 3 : la même chose par l'étape 2.
+
+L'étape 2 et l'étape 3 doivent être identiques octet pour octet, leur texte puis leur exécutable :
+le compilateur se compile en lui-même. Le texte de l'étape 2 doit aussi être celui de `cpu-lang asm
+bootstrap/ir.cl`. Un job de la CI le vérifie à chaque commit, sur x86-64 et sur aarch64 (natif, le
+runner Neoverse N2).
+
+Sur x86-64, l'étape 2 et l'étape 3 ont le même sha256 ; leur texte est celui de `cpu-lang asm`. Le
+DWARF de `build` (`--debug` par défaut) n'entre pas dans la chaîne : l'étape 1 sert seulement à
+compiler, les étapes 2 et 3 sont liées sans `-g` (pas de chemin absolu, pas de comp_dir).
 L'oracle bit à bit (#254) compare les deux compilateurs : pour chaque fichier, cible (x86-64,
 aarch64) et sortie (`ir`, `asm`), le texte de `cpu-lang ir|asm FICHIER --target T` contre celui de
 `ir FICHIER --target T --lib LIB [--asm]`, sorties d'erreur comprises. Un refus (code 3, `ir : ...`)

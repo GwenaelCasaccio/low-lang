@@ -37,6 +37,7 @@ simulateur = [
 "benchrun" = ["bench", "bench_tsc", "against", "against_values", "harness"]
 "bindings" = ["external_iterators", "option"]
 "boolflags" = ["boolflags", "bool_comparisons", "select", "overflow", "rotations", "debug"]
+"bootstrap_fixpoint" = ["bootstrap_fixpoint"]
 "borrows" = ["borrows", "aliasing", "ref"]
 "calibrate" = ["calibrate"]
 "calls" = ["calls", "fncalls", "nested_calls", "liveness", "spill", "races"]
