@@ -64038,8 +64038,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         if (ASM_MODE == 0 || m[0].a64 == 1) {
             unsupported("--debug : seulement avec --asm, sur x86-64")
         }
-        if (nlow > 2048) {
-            unsupported("asm --debug : plus de 2048 fonctions")
+        if (nlow > FMAX) {
+            unsupported("asm --debug : plus de FMAX fonctions")
         }
     }
     for (var j: u64 = 0; j < nlow; j += 1) {
@@ -65085,7 +65085,7 @@ global DBG_CWD: u64 = 0                        // Path.cwd() : le comp_dir de l'
 global DBG_FILES: u64 = 0                      // NIL : N_PAIR a chemin, b numéro (.file), dans l'ordre
 global DBG_NF: u64 = 0
 global DBG_FNS: u64 = 0                        // NIL : N_PAIR par fonction écrite (dw_record)
-global DBG_DV: [u64; 2048]                     // par fonction : ses déclarations écrites (avant views.fold)
+global DBG_DV: [u64; 4096]                     // par fonction (FMAX) : ses déclarations écrites (avant views.fold)
 global DBG_GONE: u64 = 0                       // boolflags.reuse : les setcc retirés (N_PAIR a pos, b registre)
 global DBG_TYPES: u64 = 0                      // _Types.labels : N_PAIR a type, b numéro ; NIL
 global DBG_NT: u64 = 0
