@@ -624,6 +624,17 @@ fn a64_encode(a: ptr<A64>) -> u64 {
     var b: u64 = a[0].base
     var r0: u64 = a[0].r[0]
     var d: u64 = a64_num(r0)
+    var target: u64 = 9                        // l'opérande cible des sauts et d'adr : un symbole
+    if (f == 'b' || f == 'j') {
+        target = 0
+    } else if (f == 'z' || f == 'p') {
+        target = 1
+    } else if (f == 't') {
+        target = 2
+    }
+    if (target != 9 && (a[0].n != target + 1 || a[0].k[target] != AK_SYM)) {
+        return 1                               // adr x0, #12 : une adresse absolue pour gas
+    }
     var n: u64 = a64_num(a[0].r[1])
     var m: u64 = a64_num(a[0].r[2])
     var sf: u64 = a64_sf(r0)
@@ -644,6 +655,9 @@ fn a64_encode(a: ptr<A64>) -> u64 {
     } else if (f == 'N') {
         return a64_logic(a, b, d, 31, 1, sf)
     } else if (f == 'M') {
+        if (a[0].n != 2) {
+            return 1                           // mov x, x, lsl #n : orr décalé, pas encore
+        }
         if (a[0].k[1] == AK_IMM) {
             var w: u64 = a64_movi(sf, d, a[0].imm[1])
             if (w == A_NONE) {
@@ -786,6 +800,12 @@ fn a64_encode(a: ptr<A64>) -> u64 {
             a[0].word = b | ((a[0].imm[1] & 0xFFFF) << 5) | d
         }
     } else if (f == 'F') {
+        if (a[0].k[1] != AK_MEM || a[0].mindex != A_NONE || a[0].mode != 0 || a[0].lo12 != 0) {
+            return 1                           // prfm [x, x] : pas encore
+        }
+        if ((a[0].ofs & 7) != 0 || a[0].ofs >= 32768) {
+            return 1                           // prfum : pas encore
+        }
         a[0].word = b | ((a[0].ofs >> 3) << 10) | (a64_num(a[0].mbase) << 5) | (a[0].imm[0] & 31)
     } else {
         return 1
@@ -909,8 +929,8 @@ fn a64_venc(a: ptr<A64>) -> u64 {
         a[0].word = b | (a64_q(r0) << 30) | (m << 16) | (n << 5) | d
     } else if (f == 'f') {
         if (a64_isv(a, 0) == 1) {
-            if (b == 0) {
-                return 1
+            if (b == 0 || a64_isv(a, 1) == 0 || a64_isv(a, 2) == 0) {
+                return 1                       // fcmeq v, v, #0 : pas encore
             }
             a[0].word = b | (a64_q(r0) << 30) | ((a64_esz(r0) & 1) << 22) | (m << 16) | (n << 5) | d
             return 0
@@ -943,7 +963,7 @@ fn a64_venc(a: ptr<A64>) -> u64 {
         a[0].word = b2 | (ty2 << 22) | (n << 5) | d
     } else if (f == 'H') {
         if (a64_isv(a, 0) == 1) {
-            if (b == 0) {
+            if (b == 0 || a[0].n != 2) {       // scvtf v, v, #fbits : pas encore
                 return 1
             }
             a[0].word = b | (a64_q(r0) << 30) | ((a64_esz(r0) & 1) << 22) | (n << 5) | d

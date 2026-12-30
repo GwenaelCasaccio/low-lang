@@ -8808,6 +8808,16 @@ NEON et les flottants. Pas encore : SSE sans VEX (le compilateur ne l'émet pas)
 informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`, #860) qu'écrit `cpu-lang build` par
 défaut.
 
+`tests/test_asm_fuzz.py` le vérifie instruction par instruction : il tire des lignes de chaque
+mnémonique des tables de `std.asm.x64` et `std.asm.a64` (sur aarch64, il cherche d'abord quelles
+formes d'opérandes gas prend pour chacun), garde celles que gas assemble, puis compare les octets de
+`.text` et les réadressages des deux objets ; une différence est réduite à sa ligne seule. Les formes
+que gas prend et qu'on ne code pas encore sont refusées : un nombre d'opérandes inattendu (`adc` à
+trois opérandes d'APX, `idiv eax, m`), `jmp dword ptr` (lointain), `movsx r, r32`, `push r16`,
+`mov x, x, lsl #n`, `prfum`, `scvtf v, v, #fbits`, `fcmeq v, v, #0`, `adr x, #imm`. Comme gas, un
+immédiat de 32 bits s'étend sur son signe avant le choix de l'octet (`and si, 0xFFFFFFFF` : `83 /4 ff`),
+mais `-65535` garde son immédiat de 16 bits ; `lock` vient après `66`.
+
 ## Développement
 
 ```sh
