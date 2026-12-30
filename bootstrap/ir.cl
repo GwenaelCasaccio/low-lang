@@ -18742,7 +18742,7 @@ fn pos_put(c: ptr<C>, k: u64, at: u64) {
         return
     }
     var r: u64 = get(c[0].p, k, 6)
-    if (r == 0) {
+    if (r == 0 || SC_FRESH == 1) {
         return
     }
     for (var j: u64 = 0; j < TW_N; j += 1) {
@@ -18963,6 +18963,8 @@ fn visit(c: ptr<C>, head: u64) {
             }
         } else if (kd == N_GOTO) {             // sans durées de vie ensuite (nolive)
             touch_reads(c, at, get(p, k, 4))
+        } else if (kd == N_INSTR && op_is(p, k, "jmp") && get(p, k, 4) != NIL && get(p, get(p, k, 4), 7) == NIL && is_kind(p, get(p, k, 4), N_NAME)) {
+            k = k                              // jmp f.1.end : une étiquette, pas une lecture (même si une variable a ce nom)
         } else if (kd == N_INSTR) {            // live_ranges : les noms lus, le premier écrit entier (_written_whole)
             var wv: u64 = instr_whole(c, k)
             var ir: [u64; 6]
@@ -23285,7 +23287,7 @@ fn index_place(c: ptr<C>, e: u64, stride: ptr<u64>, off: ptr<u64>) -> u64 {
             stride[0] = c[0].lesz[ba]          // &s[0].f d'une struct par valeur : son adresse seule
             return lf
         }
-        if (lf == NONE || int_bits(p, lf) == 0) {
+        if (lf == NONE || (int_bits(p, lf) == 0 && float_bits(p, lf) == 0)) {
             refuse_in(c, "un champ inconnu ou dans une struct intérieure", get(p, e, 3))
         }
         stride[0] = c[0].lesz[ba]
@@ -26660,6 +26662,44 @@ fn lower_vec(c: ptr<C>, st: u64) -> u64 {
 }
 
 // le type flottant de e (32, 64) ; 0 : pas un flottant ; NONE : un littéral (le type de l'autre côté)
+// un champ flottant d'une struct lu ou écrit, p[i].x (gen_roles : les fils de chaque nœud, bit fd
+// un nœud seul, bit fd + 8 une liste)
+fn f_field_in(c: ptr<C>, head: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        if (f_field_one(c, k) == 1) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn f_field_one(c: ptr<C>, k: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (k == NIL || k == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_INDEX && get(p, k, 3) != NONE && !is_view(p, k) && f_type(c, k) != 0) {
+        return 1
+    }
+    var rr: u64 = gen_roles(kd)
+    if (rr == NONE) {
+        return 0
+    }
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        if (((rr >> fd) & 1) != 0 && f_field_one(c, get(p, k, fd)) == 1) {
+            return 1
+        }
+        if (((rr >> (fd + 8)) & 1) != 0 && f_field_in(c, get(p, k, fd)) == 1) {
+            return 1
+        }
+    }
+    return 0
+}
+
 fn f_type(c: ptr<C>, e: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, e, 0)
@@ -26688,6 +26728,18 @@ fn f_type(c: ptr<C>, e: u64) -> u64 {
     }
     if (kd == N_INDEX && get(p, e, 3) == NONE && arr_index(c, get(p, e, 2)) != NONE && !f_mentions(c, get(p, e, 4))) {
         return float_bits(p, c[0].lelem[arr_index(c, get(p, e, 2))])   // a[i] d'un tableau local de flottants
+    }
+    if (kd == N_INDEX && get(p, e, 3) != NONE && arr_index(c, get(p, e, 2)) != NONE && !is_view(p, e) && !f_mentions(c, get(p, e, 4))) {
+        var lst: u64 = struct_named(p, c[0].lelem[arr_index(c, get(p, e, 2))])   // s[0].x d'un tableau local de structs
+        if (lst == NONE || get(p, lst, 3) == 1 || af_inside_at(p, get(p, e, 3)) != NONE) {
+            return 0
+        }
+        var loff: u64 = 0
+        var lk: u64 = field_of(p, lst, get(p, e, 3), &loff)
+        if (lk == NONE) {
+            return 0
+        }
+        return float_bits(p, lk)
     }
     if (kd == N_INDEX) {
         if (arr_index(c, get(p, e, 2)) != NONE || is_view(p, e) || is_gview(p, e)) {
@@ -28449,12 +28501,19 @@ fn x_struct_copy(c: ptr<C>, target: u64, value: u64) {
     var src: u64 = index_mem(c, value)
     c[0].whole = 0
     var gpr: u64 = NONE
+    var vec: u64 = NONE
     var first: u64 = 1
     for (var k: u64 = 0; k < np; k += 1) {
         var n: u64 = copy_piece(size, k, &off)
-        var rn: u64 = 16                       // ymm0 / xmm0 : aucune autre valeur vecteur ici
+        var rn: u64 = 16
         var code: u64 = 7
         var mn: slice<u8> = "vmovups"
+        if (n >= 16) {
+            if (vec == NONE) {
+                vec = ftemp(c)                 // fn.temp(VEC) : le premier que rien de la fonction ne tient
+            }
+            rn = vec
+        }
         if (n == 32) {
             code = 8
             c[0].uses_ymm = 1
@@ -28488,6 +28547,9 @@ fn x_struct_copy(c: ptr<C>, target: u64, value: u64) {
     }
     if (gpr != NONE) {
         release(c, gpr)
+    }
+    if (vec != NONE) {
+        release(c, vec)
     }
 }
 
@@ -35673,6 +35735,8 @@ global TW_ON: u64 = 0                          // comptime._block : break / cont
 global TW_NODE: [u64; 2048]                    // les break / continue numérotés de la fonction et leur jumeau (champ 6)
 global TW_ROOT: [u64; 2048]
 global TW_N: u64 = 0
+global SC_FRESH: u64 = 0                       // structcalls.rewrite a des signatures : tous les nœuds recréés
+global SC_SIGS: u64 = 0                        // N_PAIR (nom) : les fonctions à struct par valeur (avant reached_only)
 global SF_ALL: u64 = 0                         // 1 : sf_raw les garde toutes (SF_SEEN), sans s'arrêter
 global SF_SEEN: u64 = 0                        // (ligne, nœud) des opérations brutes hors de unsafe (N_PAIR a, b)
 
@@ -40234,6 +40298,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     }
     var body: u64 = get(p, f, 5)              // déjà récrit (prepare)
     collect(c, body)
+    if (m[0].a64 == 0 && c[0].floats == 0 && f_field_in(c, body) == 1) {
+        c[0].floats = 1                        // p[i].x = 2.5 : un champ flottant passe par xmm
+    }
     var typed: u64 = 0
     var pinned: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -45422,8 +45489,16 @@ const AV_8B = 8
 const AV_8H = 9
 const AV_4H = 10
 const AV_D1 = 11                               // v.d[1] : la voie haute (umov)
+const AV_1Q = 13                               // pmull d.1q, a.1d, b.1d
+const AV_1D = 14
 
 fn a64_lanes(bits: u64) -> slice<u8> {
+    if (bits == AV_1Q) {
+        return ".1q"
+    }
+    if (bits == AV_1D) {
+        return ".1d"
+    }
     var t: slice<u8> = ".4s  .2d  .16b .2s  .s[0].d[0].8b  .8h  .4h  .d[1]"
     if (bits < 2 || bits > 11) {
         return ""
@@ -45445,7 +45520,7 @@ fn a64_reg(r: u64, bits: u64) -> slice<u8> {
             qs = "b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10b11b12b13b14b15b16b17b18b19b20b21b22b23b24b25b26b27b28b29b30b31"
         } else if (bits == 33) {
             qs = "s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10s11s12s13s14s15s16s17s18s19s20s21s22s23s24s25s26s27s28s29s30s31"
-        } else if (bits >= 1 && bits <= 11) {  // v<k>, et ses voies (a64_lanes)
+        } else if ((bits >= 1 && bits <= 11) || bits == AV_1Q || bits == AV_1D) {  // v<k>, et ses voies (a64_lanes)
             qs = "v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10v11v12v13v14v15v16v17v18v19v20v21v22v23v24v25v26v27v28v29v30v31"
         }
         var kq: u64 = (r - AQ) * 3
@@ -49817,6 +49892,10 @@ fn a_raw_vec(c: ptr<C>, st: u64) {
         a_emit3(c, "shrn", reg_op(p, regs[0], narrow), reg_op(p, regs[1], wide), a_imm(c, imm_v))
         return
     }
+    if (word_is(mn, "pmull")) {                // les qwords bas multipliés sans retenue (x86 : vpclmulqdq d, a, b, 0)
+        a_emit3(c, "pmull", reg_op(p, regs[0], AV_1Q), reg_op(p, regs[1], AV_1D), reg_op(p, regs[2], AV_1D))
+        return
+    }
     if (word_is(mn, "udot")) {                 // chaque voie 32 bits de d plus les produits de ses 4 octets
         a_emit3(c, "udot", reg_op(p, regs[0], AV_4S), reg_op(p, regs[1], AV_16B), reg_op(p, regs[2], AV_16B))
         return
@@ -49908,7 +49987,7 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
     var p: ptr<P> = c[0].p
     var mn: slice<u8> = text_of(p, get(p, st, 2))
     var fm: bool = word_is(mn, "fmov")         // fmov x <- d, ou retour (les 64 bits bas d'un vecteur)
-    if (word_is(mn, "ushr") || word_is(mn, "cnt") || word_is(mn, "udot") || word_is(mn, "tbl") || word_is(mn, "ext") || word_is(mn, "addp") || word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge") || word_is(mn, "uaddw") || word_is(mn, "saddw") || word_is(mn, "uaddw2") || word_is(mn, "saddw2") || word_is(mn, "bit") || word_is(mn, "smax") || word_is(mn, "smin") || word_is(mn, "umax") || word_is(mn, "umin")) {
+    if (word_is(mn, "ushr") || word_is(mn, "cnt") || word_is(mn, "udot") || word_is(mn, "tbl") || word_is(mn, "ext") || word_is(mn, "addp") || word_is(mn, "pmull") || word_is(mn, "mvn") || word_is(mn, "shrn") || word_is(mn, "cmeq") || word_is(mn, "fcmeq") || word_is(mn, "fcmgt") || word_is(mn, "fcmge") || word_is(mn, "and") || word_is(mn, "orr") || word_is(mn, "cmhs") || word_is(mn, "cmhi") || word_is(mn, "cmgt") || word_is(mn, "cmge") || word_is(mn, "uaddw") || word_is(mn, "saddw") || word_is(mn, "uaddw2") || word_is(mn, "saddw2") || word_is(mn, "bit") || word_is(mn, "smax") || word_is(mn, "smin") || word_is(mn, "umax") || word_is(mn, "umin")) {
         a_raw_vec(c, st)
         return
     }
@@ -57764,6 +57843,8 @@ fn arrayfields_all(p: ptr<P>, l: ptr<L>) {
 }
 
 fn structvars_all(p: ptr<P>, l: ptr<L>) {
+    SC_FRESH = 0
+    SC_SIGS = NIL
     if (l[0].sts.len == 0) {
         return
     }
@@ -57790,6 +57871,7 @@ fn structvars_all(p: ptr<P>, l: ptr<L>) {
             pr = get(p, pr, 7)
         }
         if (rk != NONE || bits != 0) {
+            SC_SIGS = node(p, N_PAIR, 0, get(p, f, 2), 0, SC_SIGS, 0, 0)
             if (generic_fn(p, f) || un != 0) {
                 byval = node(p, N_PAIR, 0, get(p, f, 2), 0, byval, 0, 0)
             } else {
@@ -58269,6 +58351,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var fmods: Vec<u64>
     var gmods: Vec<u64>
     reached_only(&p, &ld, km, &fmods, &gmods)
+    var scf: slice<u64> = vec_slice(u64, &p.functions)
+    for (var sq: u64 = 0; sq < scf.len; sq += 1) {   // structcalls.rewrite sur les atteintes seules
+        if (sc_has(&p, SC_SIGS, get(&p, scf[sq], 2))) {
+            SC_FRESH = 1                       // ses _blocks récrivent tout : chaque copie son objet
+        }
+    }
     NMODS = ld.nm
     for (var mj: u64 = 0; mj < ld.nm; mj += 1) {
         MODS[mj] = ld.path[mj]
