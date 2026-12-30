@@ -64470,24 +64470,6 @@ fn as_data_size(p: ptr<P>, w: ptr<Writer>, name: u64, total: u64) {
     write_byte(w, '\n')
 }
 
-// repr(float(v)) d'une valeur écrite (un entier : N.0, au-delà de 10^16 refusé)
-fn as_float_value(p: ptr<P>, w: ptr<Writer>, v: u64) {
-    if (get(p, v, 0) == N_FLOAT) {
-        w_ref(p, w, get(p, v, 2))
-        return
-    }
-    var x: u64 = get(p, v, 2)
-    if (get(p, v, 3) != 0) {
-        write_byte(w, '-')
-        x = 0 - x
-    }
-    if (x >= 10000000000000000) {
-        unsupported("asm : un grand entier dans une globale flottante (repr en exposant, pas encore)")
-    }
-    write_u64(w, x)
-    write_str(w, ".0")
-}
-
 // une globale de p.globals dans sa section (pass : 0 .rodata, 1 .data, 2 .bss) ; 1 si écrite
 fn as_global(p: ptr<P>, w: ptr<Writer>, g: u64, pass: u64, any: u64) -> u64 {
     var flags: u64 = get(p, g, 6)
@@ -64591,10 +64573,12 @@ fn as_global(p: ptr<P>, w: ptr<Writer>, g: u64, pass: u64, any: u64) -> u64 {
             if (vv != vh) {
                 write_str(w, ", ")
             }
-            if (fk != 0) {
-                as_float_value(p, w, vv)
-            } else if (get(p, vv, 0) == N_FLOAT) {
-                unsupported("asm : un flottant dans une globale entière")
+            if (fk != 0 || get(p, vv, 0) == N_FLOAT) {
+                var fl: u64 = 0                // repr(float(v)) ou str(int(v)), comme aarch64
+                if (fk != 0) {
+                    fl = 1
+                }
+                asm_value(p, w, vv, fl)
             } else if (get(p, vv, 3) != 0) {
                 signed_out(w, get(p, vv, 2))
             } else {
