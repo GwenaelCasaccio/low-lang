@@ -348,6 +348,8 @@ class _Fn:
                 if op in s.COMPARISONS:
                     return TYPES["bool"]
                 a, b = self.type_of(lhs), self.type_of(rhs)
+                if a is not None and b is not None and _is_vec(b) and not _is_vec(a):
+                    return b  # min(a[0], v * v): a vector, a[0] its lanes (as on x86, #829)
                 if op in ("<<", ">>") or a is None or b is None or RegClass.VEC in (a.cls, b.cls):
                     return a or b
                 return b if a.width < b.width else a  # u16 + u32: the widest, whatever the order
@@ -465,7 +467,9 @@ class _Fn:
         src = self.type_of(e)
         if src is None:
             return
-        if src.cls is not t.cls or (t.cls is RegClass.VEC and (src.elem, src.bits) != (t.elem, t.bits)):
+        if src.cls is not t.cls or (
+            t.cls is RegClass.VEC and (src.elem, src.bits, src.scalar) != (t.elem, t.bits, t.scalar)
+        ):  # f64x2 in an f64 computation: only its lane 0 would be computed (#829)
             hint = "" if _is_vec(src) or _is_vec(t) else f" ; convertis avec {t.name}({e})"
             raise self.fail(f"types incompatibles : '{e}' est {src.name}, l'expression est {t.name}{hint}")
         if t.cls is not RegClass.GPR:

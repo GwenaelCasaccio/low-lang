@@ -20387,6 +20387,45 @@ fn clet_value(p: ptr<P>, k: u64) -> u64 {
     return v
 }
 
+global FR_FN: u64 = 0                          // la fonction dont front_block passe le corps
+
+// name déclaré par la fonction elle-même (paramètre, var), pas par _with_globals (var G = &G) :
+// il masque la globale du même nom (#850)
+fn fr_declared(p: ptr<P>, head: u64, name: u64) -> u64 {
+    var k: u64 = head
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), name)) {
+            var vi: u64 = get(p, k, 4)
+            if (vi == NIL || get(p, vi, 0) != N_ADDROF || !same_text(p, get(p, vi, 2), name)) {
+                return 1
+            }
+        }
+        var rr: u64 = gen_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> (fd + 8)) & 1) != 0 && fr_declared(p, get(p, k, fd), name) == 1) {
+                return 1
+            }
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn fr_shadowed(p: ptr<P>, name: u64) -> u64 {
+    var prm: u64 = get(p, FR_FN, 4)
+    while (prm != NIL) {
+        if (same_text(p, get(p, prm, 2), name)) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    return fr_declared(p, get(p, FR_FN, 5), name)
+}
+
 fn front_block(p: ptr<P>, head: u64) -> u64 {
     var k: u64 = head
     var prev: u64 = NIL
@@ -20479,7 +20518,7 @@ fn front_block(p: ptr<P>, head: u64) -> u64 {
             }
         } else if (kd == N_ASSIGN) {
             var tg: u64 = get(p, k, 4)
-            if (get(p, tg, 0) == N_NAME && global_named(p, get(p, tg, 2)) != NONE) {
+            if (get(p, tg, 0) == N_NAME && global_named(p, get(p, tg, 2)) != NONE && fr_shadowed(p, get(p, tg, 2)) == 0) {
                 if (!mutable_global(p, global_named(p, get(p, tg, 2)))) {
                     unsupported("une affectation à une const ou à un tableau global")
                 }
@@ -21384,7 +21423,12 @@ fn kind_of(p: ptr<P>, h: ptr<H>, e: u64) -> u64 {
         if (get(p, e, 3) != NONE) {
             return NONE
         }
-        return ptr_elem(p, kind_of_name(p, h, get(p, e, 2)))
+        var bk: u64 = kind_of_name(p, h, get(p, e, 2))
+        var pe: u64 = ptr_elem(p, bk)
+        if (pe == NONE) {
+            pe = arr_elem(p, bk)               // un tableau local [T; n] : T (Kinds.of, #848)
+        }
+        return pe
     }
     if (kd == N_BINOP && op_is(p, e, "select")) {
         return kind_of(p, h, get(p, e, 5))     // Kinds.of : le test, une comparaison, n'a pas de type
@@ -21774,6 +21818,24 @@ fn passed(p: ptr<P>, h: ptr<H>, call: u64, line: u64, pre: ptr<u64>) -> u64 {
 }
 
 // e dans une variable de son type (kind s'il est inconnu), ou de least s'il est plus large (named)
+// kind un vecteur (f32x4...) dont l'élément est held (f32) : conditions._lanes_of
+fn hs_lanes_of(p: ptr<P>, kind: u64, held: u64) -> u64 {
+    if (kind == NONE || kind == NIL || held == NONE || held == NIL || vec_bits(p, kind) == 0) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    var ht: slice<u8> = text_of(p, held)
+    if (ht.len + 1 >= kt.len || kt[ht.len] != 'x') {
+        return 0
+    }
+    for (var j: u64 = 0; j < ht.len; j += 1) {
+        if (kt[j] != ht[j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
 fn hoisted_name(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, least: u64, line: u64, pre: ptr<u64>) -> u64 {
     var name: u64 = flag_name(p, h, line)
     var held: u64 = kind_of(p, h, e)
@@ -21785,6 +21847,9 @@ fn hoisted_name(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, least: u64, line: u64, 
         if (held == NONE) {
             held = kind
         }
+    }
+    if (get(p, e, 0) == N_INDEX && hs_lanes_of(p, kind, held) == 1) {
+        held = kind                            // acc / b[0], acc: f32x4 : b[0] lu comme ses voies (#829)
     }
     kind_add(h, name, held)
     pre[0] = append(p, pre[0], temp_decl(p, line, name, held, e))
@@ -37516,6 +37581,9 @@ fn plain_attrs(p: ptr<P>, a: u64) -> bool {
     if ((flags & F_COMPTIME) != 0) {           // @comptime : aussi une fonction ordinaire
         flags = flags - F_COMPTIME
     }
+    if ((flags & F_ENTRY) != 0) {              // @entry : as_entry (x86), a_entry_shim (aarch64)
+        flags = flags - F_ENTRY
+    }
     if (flags != 0) {                          // @hot : hot_vars
         return 0
     }
@@ -42573,6 +42641,114 @@ fn with_stack_args(c: ptr<C>, body: u64) -> u64 {
     return append(p, append(p, body, loads), after)
 }
 
+// @entry : le noyau saute ici (pas d'appelant) ; refusé avec des tls var (threads.tls_entries, pas encore)
+fn fn_entry(p: ptr<P>, f: u64) -> bool {
+    var at: u64 = get(p, f, 6)
+    if (at == NIL || at == 0 || (get(p, at, 5) & F_ENTRY) == 0) {
+        return 0
+    }
+    if (tls_room(p, 0) != 0) {
+        unsupported("@entry avec des tls var (threads.tls_entries, pas encore)")
+    }
+    var bad: u64 = 0                           // parser._check_entry : une erreur pour Python
+    if (get(p, f, 3) != NONE || il_count(p, get(p, f, 5), 1, N_RETURN) > 0) {
+        bad = 1
+    }
+    var k: u64 = get(p, f, 4)
+    var j: u64 = 0
+    while (k != NIL && k != 0) {
+        var kt: slice<u8> = text_of(p, get(p, k, 3))
+        if (j > 2 || (j == 0 && !word_is(kt, "u64")) || (j > 0 && !word_is(kt, "ptr<ptr<u8>>"))) {
+            bad = 1
+        }
+        j += 1
+        k = get(p, k, 7)
+    }
+    if (bad == 1) {
+        unsupported("@entry : un return, un résultat ou des paramètres autres que (argc, argv, envp) (une erreur pour Python)")
+    }
+    return 1
+}
+
+fn param_count(p: ptr<P>, f: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = get(p, f, 4)
+    while (k != NIL && k != 0) {
+        n += 1
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+fn entry_instr(c: ptr<C>, mn: slice<u8>, text: slice<u8>, ops: u64, origin: slice<u8>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var k: u64 = node(p, I_INSTR, get(p, c[0].f, 1), word_ref(p, mn), word_ref(p, text), ops, word_ref(p, origin), P_NONE)
+    set(p, k, 7, NIL)
+    return k
+}
+
+// sema._as_entry : argc, argv, envp dans les registres des premiers paramètres, push 0 (la pile
+// d'un appel, une adresse de retour nulle) ; chaque ret devient ud2
+fn as_entry(c: ptr<C>, body: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var np: u64 = param_count(p, c[0].f)
+    var shim: u64 = NIL
+    if (np >= 1) {
+        var o1: u64 = reg_op(p, R_DI, 64)
+        set(p, o1, 7, mem_op(p, R_SP, NONE, 1, 0, 1))
+        shim = append(p, shim, entry_instr(c, "mov", "mov rdi, qword [rsp]", o1, "@entry : argc, au sommet de la pile que le noyau a préparée"))
+    }
+    if (np >= 2) {
+        var o2: u64 = reg_op(p, R_SI, 64)
+        set(p, o2, 7, mem_op(p, R_SP, NONE, 1, 8, 0))
+        shim = append(p, shim, entry_instr(c, "lea", "lea rsi, [rsp + 8]", o2, "@entry : argv, les adresses des arguments, juste au-dessus"))
+    }
+    if (np >= 3) {
+        var o3: u64 = reg_op(p, R_DX, 64)
+        set(p, o3, 7, mem_op(p, R_SP, R_DI, 8, 16, 0))
+        shim = append(p, shim, entry_instr(c, "lea", "lea rdx, [rsp + rdi*8 + 16]", o3, "@entry : envp, après argv et son 0 final"))
+    }
+    shim = append(p, shim, entry_instr(c, "push", "push 0", imm_op(p, 0, 0), "@entry : une adresse de retour nulle, la pile d'un appel (gdb s'arrête là)"))
+    entry_traps(c, body)
+    return append(p, shim, body)
+}
+
+fn entry_traps(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        if (get(p, k, 0) == I_LOOP) {
+            entry_traps(c, get(p, k, 4))
+        } else if (instr_kind(p, k) && mnemonic_is(p, k, "ret")) {
+            var n: u64 = node(p, I_INSTR, get(p, k, 1), word_ref(p, "ud2"), word_ref(p, "ud2"), NIL, word_ref(p, "fin de @entry : personne où revenir ; un appel système exit doit venir avant"), P_NONE)
+            for (var j: u64 = 0; j < 7; j += 1) {
+                set(p, k, j, get(p, n, j))
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// aarch64._entry_shim : argc, argv, envp dans x0-x2 depuis la pile du noyau ; x30 nul
+fn a_entry_shim(c: ptr<C>) {
+    var p: ptr<P> = c[0].p
+    var np: u64 = param_count(p, c[0].f)
+    c[0].origin = word_ref(p, "@entry : argc, au sommet de la pile que le noyau a préparée")
+    a_emit2(c, "ldr", a_reg(c, AR), a_mem(c, A_SP, 0, 0))
+    if (np >= 2) {
+        c[0].origin = word_ref(p, "@entry : argv, les adresses des arguments, juste au-dessus")
+        a_emit3(c, "add", a_reg(c, AR + 1), a_reg(c, A_SP), a_imm(c, 8))
+    }
+    if (np >= 3) {
+        c[0].origin = word_ref(p, "@entry : envp, après argv et son 0 final")
+        a_emit3(c, "add", a_reg(c, AR + 2), a_reg(c, A_SP), a_imm(c, 16))
+        a_emit4(c, "add", a_reg(c, AR + 2), a_reg(c, AR + 2), a_reg(c, AR), a_imm(c, 3))
+        set(p, last_of(p, c[0].out), 3, word_ref(p, "add x2, x2, x0, lsl #3"))
+    }
+    c[0].origin = word_ref(p, "@entry : pas d'appelant, une adresse de retour nulle (la pile s'arrête là pour gdb)")
+    a_emit2(c, "mov", a_reg(c, A_LR), a_reg(c, A_ZR))
+}
+
 fn has_narrow_param(c: ptr<C>) -> bool {
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].vparam[v] == 1 && int_bits(c[0].p, c[0].vkind[v]) < 64 && c[0].vreg[v] != NONE && c[0].vflt[v] == 0) {
@@ -44413,6 +44589,9 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (c[0].nmoves > 0 || has_narrow_param(c)) {
         ir = with_entry_moves(c, ir)
     }
+    if (fn_entry(p, c[0].f)) {
+        ir = as_entry(c, ir)
+    }
     if (shown == 0) {
         stack_info(c, ir)
         m[0].writes[me] = written_by(c, ir)
@@ -44663,6 +44842,7 @@ fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
     p[0].clets = NIL
     with_globals(p, f)                         // comptime._with_globals : var G: ptr<T> = &G
     fn_addrs(p, m, f, get(p, f, 5), 1)         // &f : l'adresse de la fonction
+    FR_FN = f
     var body: u64 = front_block(p, get(p, f, 5))
     if (p[0].fn_sized > 0 && p[0].known_ifs > 0) {
         unsupported("un if décidé par une taille (exprs._decided)")
@@ -55137,7 +55317,11 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         }
     }
     var frame: u64 = (end + 15) / 16 * 16
-    if (end == 16 && c[0].calling == 0 && c[0].dyn == 0) {   // une feuille sans rien dans le cadre : pas de cadre
+    var entry: u64 = 0
+    if (fn_entry(p, f)) {
+        entry = 1
+    }
+    if (end == 16 && c[0].calling == 0 && c[0].dyn == 0 && entry == 0) {   // une feuille sans rien dans le cadre : pas de cadre
         frame = 0
     }
     c[0].aframe = frame
@@ -55147,6 +55331,10 @@ fn a_attempt(c: ptr<C>, spare: u64) {
     c[0].out = NIL
     c[0].line = get(p, f, 1)
     c[0].origin = word_ref(p, "")
+    if (entry == 1) {                          // le noyau a sauté ici, sp sur argc : pas d'appelant, x30 nul
+        a_entry_shim(c)
+        c[0].origin = word_ref(p, "")
+    }
     if (frame != 0 && frame <= 504) {
         a_emit3(c, "stp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0 - frame, 2))
     } else if (frame != 0) {
@@ -55208,7 +55396,13 @@ fn a_attempt(c: ptr<C>, spare: u64) {
         a_emit3(c, "ldp", a_reg(c, A_FP), a_reg(c, A_LR), a_mem(c, A_SP, 0, 0))
         a_emit3(c, "add", a_reg(c, A_SP), a_reg(c, A_SP), a_imm(c, frame))
     }
-    a_emit(c, "ret", NIL)
+    if (entry == 1) {
+        c[0].origin = word_ref(p, "fin de @entry : personne où revenir ; un appel système exit doit venir avant")
+        a_emit(c, "brk", a_imm(c, 1))
+        c[0].origin = word_ref(p, "")
+    } else {
+        a_emit(c, "ret", NIL)
+    }
     if (c[0].coldb != NIL) {                   // @cold : après le code de la fonction
         c[0].out = append(p, c[0].out, c[0].coldb)
     }
@@ -63469,6 +63663,15 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
             vec_push_or_exit(u64, gm, &p[0].heap, m)
         }
     }
+}
+
+// le noyau démarre ici, sans libc : main(argc, argv), son code à exit_group. Écrit plutôt qu'ajouté
+// par cpu-lang build (nolibc.py) : le texte que --asm donne de ce fichier est alors celui qui est lié
+// (le point fixe du bootstrap, #255)
+@entry
+fn _start(argc: u64, argv: ptr<ptr<u8>>) {
+    var code: i32 = main(i32(argc), argv)
+    sys_exit_group(code)
 }
 
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {

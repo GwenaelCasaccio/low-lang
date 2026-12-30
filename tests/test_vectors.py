@@ -7,15 +7,20 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import codegen
+from cpu_lang import codegen, parser, sema, testing
 from cpu_lang.ir import Level
 from cpu_lang.sim import analyze_loop
 from cpu_lang.sim.analysis import vector_shape
+from cpu_lang.target import AARCH64, X86_64
 from cpu_lang.uarch import GOLDEN_COVE
 
 from .conftest import compile_ok, compile_source
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+needs_qemu = pytest.mark.skipif(
+    shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
+    reason="aarch64-linux-gnu-gcc ou qemu-aarch64 absent",
+)
 
 SRC = """fn packed(a: ptr<f32>, b: ptr<f32>, c: ptr<f32>, n: u64) {
     @expect(vector_bits == 256)
@@ -195,3 +200,52 @@ def test_masked_tail_only_for_vectors() -> None:
 
     with pytest.raises(ParseError, match="tail = mask pour des vecteurs"):
         compile_source(src)
+
+
+LANES_829 = """\
+global A: [f64; 4] = [5.0, 10.0, 2.0, 3.0]
+global B: [f32; 4] = [2.0, 4.0, 8.0, 1.0]
+global C: [f32; 4] = [8.0, 8.0, 8.0, 8.0]
+
+fn f0(a: ptr<f64>) {
+    var v: f64x2 = a[2]
+    a[0] = min(a[0], v * v)
+}
+
+fn f2(b: ptr<f32>, c: ptr<f32>) -> f32 {
+    var acc: f32x4 = c[0]
+    var v0: f32x4 = acc / b[0] - acc
+    return hmin(v0)
+}
+
+test "a[0] = min(a[0], v * v): every lane" {
+    f0(A)
+    assert(A[0] == 4.0)
+    assert(A[1] == 9.0)
+}
+
+test "acc / b[0]: b[0] read as lanes" {
+    var r: f32 = f2(B, C)
+    assert(r == -7.0)
+}
+"""
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
+def test_an_element_in_a_vector_expression_is_its_lanes(tmp_path: Path, target: str) -> None:
+    """#829: on aarch64 a vector read in a scalar float statement computed lane 0 only, and the
+    temporary of conditions.hoist held b[0] as one f32 (then read as 4 lanes); as on x86, both
+    are vectors."""
+    path = tmp_path / "l.cl"
+    path.write_text(LANES_829)
+    results = testing.run(path, target=target)[0]
+    assert len(results) == 2 and all(r.ok for r in results), results
+
+
+def test_a_scalar_float_is_not_a_vector_on_aarch64() -> None:
+    """#829: f64x2 where an f64 is computed is refused on aarch64, as on x86."""
+    source = "fn f(a: ptr<f64>, s: f64) -> f64 {\n    var v: f64x2 = a[0]\n    var x: f64 = s * v\n    return x\n}\n"
+    for target in (X86_64, AARCH64):
+        _, diags = sema.analyze(parser.parse(source), target=target)
+        assert any(d.level is Level.ERROR and "types incompatibles" in d.message for d in diags), (target, diags)
