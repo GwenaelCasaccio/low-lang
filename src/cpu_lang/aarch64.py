@@ -103,7 +103,7 @@ _NARROW = {"16b": ("8h", "8b"), "4s": ("4s", "4h"), "2d": ("2d", "2s")}
 _PREFETCH = frozenset({"pldl1keep", "pldl2keep", "pldl1strm"})  # prfm: load, into L1 or L2, kept or passing
 _RAW = frozenset({"cmeq", "fcmeq", "fcmgt", "fcmge", "mvn", "and", "orr", "shrn", "ushr", "fmov", "rbit", "clz",
                   "rev", "cnt", "udot", "uaddw", "uaddw2", "saddw", "saddw2", "cmgt", "cmhi", "cmge", "cmhs", "bit",
-                  "umov", "tbl", "ext", "pmull", "addp",
+                  "umov", "tbl", "ext", "pmull", "addp", "dc", "ic", "dsb", "isb",
                   *(f"{s_}{m}{v}" for s_ in "su" for m in ("max", "min") for v in ("", "v"))})  # fmt: skip
 _INT_LANES = ("i32", "i64")
 # v > lim, a mask of float lanes: (instruction, operands swapped). != is fcmeq, then mvn
@@ -2119,6 +2119,20 @@ class _Fn:
         if mnemonic in {"rbit", "clz", "rev"}:
             (d, _), (a, _) = reg(ops[0]), reg(ops[1])
             self.emit(mnemonic, RegOp(d), RegOp(a))
+        elif mnemonic in {"dc", "ic"}:  # std.jit: a cache line cleaned (dc cvau) or invalidated (ic ivau)
+            want = "cvau" if mnemonic == "dc" else "ivau"
+            if len(ops) != 2 or ops[0] != s.Name(want):
+                raise self.fail(f"{mnemonic} {want}, a : a, l'adresse de la ligne dans une variable")
+            (a, _) = reg(ops[1])
+            self.emit(mnemonic, LabelOp(want), RegOp(a))
+        elif mnemonic == "dsb":  # std.jit: wait for the cache maintenance, inner shareable domain
+            if ops != (s.Name("ish"),):
+                raise self.fail("dsb ish")
+            self.emit("dsb", LabelOp("ish"))
+        elif mnemonic == "isb":  # std.jit: the pipeline refetched after the new code
+            if ops:
+                raise self.fail("isb, sans opérande")
+            self.emit("isb")
         elif mnemonic == "fmov":  # the low 64 bits of a vector into a general register, or back
             (d, dt), (a, at) = reg(ops[0]), reg(ops[1])
             if any(t.name == "f32" or (t.cls is RegClass.GPR and t.width == 32) for t in (dt, at)):  # 32 bits
