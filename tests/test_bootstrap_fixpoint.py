@@ -54,10 +54,14 @@ def test_a_different_executable_is_found_even_with_the_same_text(tmp_path: Path)
 
 @pytest.mark.skipif(shutil.which("cc") is None or not X86_64.native, reason="cc x86-64 absent")
 def test_a_stage_is_linked_as_build_links_it(tmp_path: Path) -> None:
-    """cc -nostdlib -static, started at _start: twice the same bytes (a reproducible link)."""
+    """Assembled into ir.o, then cc -nostdlib -static, started at _start: the same bytes from
+    another file name in another folder (a reproducible link, the object's name is fixed)."""
     asm = tmp_path / "exit7.s"
     asm.write_text(EXIT_7)
+    other = tmp_path / "other.s"  # another name, another folder: the same bytes
+    other.write_text(EXIT_7)
     link(X86_64, asm, tmp_path / "a")
-    link(X86_64, asm, tmp_path / "b")
-    assert (tmp_path / "a").read_bytes() == (tmp_path / "b").read_bytes()
+    (tmp_path / "sub").mkdir()
+    link(X86_64, other, tmp_path / "sub" / "b")
+    assert (tmp_path / "a").read_bytes() == (tmp_path / "sub" / "b").read_bytes()
     assert subprocess.run([str(tmp_path / "a")], check=False).returncode == 7

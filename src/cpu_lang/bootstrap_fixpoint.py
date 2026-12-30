@@ -43,9 +43,9 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _run(cmd: list[str], *, timeout: int, stdout: Path | None = None) -> None:
+def _run(cmd: list[str], *, timeout: int, stdout: Path | None = None, cwd: Path | None = None) -> None:
     if stdout is None:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, cwd=cwd)
         err = res.stderr + res.stdout
     else:
         with stdout.open("wb") as out:
@@ -74,11 +74,16 @@ def python_asm(target: Target, out: Path, *, timeout: int = 1800) -> Path:
 
 
 def link(target: Target, asm: Path, exe: Path) -> None:
-    """As `cpu-lang build` links a program without the libc: cc -nostdlib -static."""
+    """As `cpu-lang build` links a program without the libc (cc -nostdlib -static), but assembled
+    first into an object of a fixed name: ld writes the name of each object into the symbol table
+    (a FILE symbol), and cc's own is a random temporary (ccXXXXXX.o, #155)."""
     tool = shutil.which(target.compiler)
     if tool is None:
         raise FixpointError(f"{target.compiler} introuvable")
-    _run([tool, "-nostdlib", "-static", "-o", str(exe), str(asm)], timeout=300)
+    work = exe.parent / f"{exe.name}.o.d"
+    work.mkdir(parents=True, exist_ok=True)
+    _run([*target.assemble, "-o", "ir.o", str(asm.resolve())], timeout=300, cwd=work)
+    _run([tool, "-nostdlib", "-static", "-o", str(exe.resolve()), "ir.o"], timeout=300, cwd=work)
 
 
 def compile_with(compiler: Stage, target: Target, name: str, out: Path, *, timeout: int = 1800) -> Stage:
