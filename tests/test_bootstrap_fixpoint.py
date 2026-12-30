@@ -1,4 +1,5 @@
-"""The fixed point of the bootstrap (#255): stage 2 and stage 3 compared, text then executable.
+"""The fixed point of the bootstrap (#255): stage 2 and stage 3 compared, text then executable;
+diverse double-compiling (#256).
 
 The whole chain (Python builds ir.cl, which compiles itself twice) runs in its own CI job; here,
 the comparison and the link, on small files."""
@@ -11,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang.bootstrap_fixpoint import FixpointError, Stage, compare, link
+from cpu_lang import bootstrap_fixpoint as fixpoint_module
+from cpu_lang.bootstrap_fixpoint import FixpointError, Stage, compare, ddc, link
 from cpu_lang.target import X86_64
 
 EXIT_7 = """    .intel_syntax noprefix
@@ -65,3 +67,53 @@ def test_a_stage_is_linked_as_build_links_it(tmp_path: Path) -> None:
     link(X86_64, other, tmp_path / "sub" / "b")
     assert (tmp_path / "a").read_bytes() == (tmp_path / "sub" / "b").read_bytes()
     assert subprocess.run([str(tmp_path / "a")], check=False).returncode == 7
+
+
+def _compiler(tmp_path: Path, name: str, text: str) -> Path:
+    """A stand-in for a binary of ir.cl: prints `text` as the assembly of any source."""
+    exe = tmp_path / name
+    exe.write_text(f"#!/bin/sh\nprintf '{text}'\n")
+    exe.chmod(0o755)
+    return exe
+
+
+def _ddc_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, python_text: str) -> None:
+    source = tmp_path / "one.cl"
+    source.write_text("fn main() -> i32 {\n    return 0\n}\n")
+    monkeypatch.setattr(fixpoint_module, "SOURCES", [source])
+
+    def python_asm(target: object, out: Path, src: Path = source, *, timeout: int = 0) -> Path:
+        asm = out / f"{src.stem}.python.s"
+        asm.write_text(python_text)
+        return asm
+
+    monkeypatch.setattr(fixpoint_module, "python_asm", python_asm)
+
+
+@pytest.mark.skipif(not X86_64.native, reason="sh scripts run as x86-64 compilers")
+def test_diverse_double_compiling_agrees(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#256: the binary under test is stage 2 rebuilt from Python, and it compiles each source of
+    the compiler as stage 1 and the Python compiler do."""
+    _ddc_setup(tmp_path, monkeypatch, "same\n")
+    trusted = Stage("stage1", None, _compiler(tmp_path, "s1", "same\\n"), 0.0)
+    tested = _compiler(tmp_path, "s3", "same\\n")
+    regenerated = Stage("stage2", None, tmp_path / "s2", 0.0)
+    regenerated.exe.write_bytes(tested.read_bytes())
+    lines = ddc(X86_64, tmp_path, trusted, regenerated, tested)
+    assert "identique au stage2 rebâti depuis Python" in lines[0]
+    assert "one.cl, le même texte" in lines[1]
+
+
+@pytest.mark.skipif(not X86_64.native, reason="sh scripts run as x86-64 compilers")
+def test_diverse_double_compiling_finds_a_hidden_difference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A binary that is not stage 2 is refused; one that compiles a source differently too."""
+    _ddc_setup(tmp_path, monkeypatch, "same\n")
+    trusted = Stage("stage1", None, _compiler(tmp_path, "s1", "same\\n"), 0.0)
+    tested = _compiler(tmp_path, "s3", "other\\n")
+    regenerated = Stage("stage2", None, tmp_path / "s2", 0.0)
+    regenerated.exe.write_bytes(b"not the binary under test")
+    with pytest.raises(FixpointError, match="pas le stage2 rebâti"):
+        ddc(X86_64, tmp_path, trusted, regenerated, tested)
+    regenerated.exe.write_bytes(tested.read_bytes())
+    with pytest.raises(FixpointError, match=r"one\.cl compilé par s3 diffère"):
+        ddc(X86_64, tmp_path, trusted, regenerated, tested)

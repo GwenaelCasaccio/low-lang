@@ -146,10 +146,8 @@ def test_the_debug_assembler_is_python_s(ir_cl: Path, source: Path) -> None:
 
 
 @needs_cc
-def test_debug_is_refused_on_aarch64_and_without_asm(ir_cl: Path) -> None:
-    """--debug describes the x86-64 assembler only, for now."""
-    source = ASM_FILES[0]
-    for extra in (["--target", "aarch64", "--asm"], ["--target", "x86_64"]):
-        got = subprocess.run([str(ir_cl), str(source), *extra, "--debug"], capture_output=True, check=False)
-        assert got.returncode == 3, extra
-        assert got.stderr.startswith(b"ir : --debug : "), got.stderr
+def test_debug_is_refused_without_asm(ir_cl: Path) -> None:
+    """--debug describes the assembler: without --asm (the IR) it is refused."""
+    got = subprocess.run([str(ir_cl), str(ASM_FILES[0]), "--debug"], capture_output=True, check=False)
+    assert got.returncode == 3
+    assert got.stderr.startswith(b"ir : --debug : "), got.stderr
