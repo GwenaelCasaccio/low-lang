@@ -1291,3 +1291,17 @@ fn _float_to_bits32(x: f32) -> u32 for aarch64 {
     fmov y, x
     return y
 }
+
+// Les bits du f64 le plus proche du nombre en tête de s, et le nombre d'octets lus (float_parse) :
+// pour un programme qui ne manipule pas de flottants (l'assembleur bootstrap/elf.cl).
+fn float_parse_bits(s: slice<u8>) -> (u64, u64) {
+    var (x: f64, used: u64) = float_parse(s)
+    return (_float_to_bits(x), used)
+}
+
+// Pareil, les bits du f32 le plus proche (float_parse_f32).
+fn float_parse_f32_bits(s: slice<u8>) -> (u64, u64) {
+    var (y: f32, used: u64) = float_parse_f32(s)
+    var b: u32 = bitcast(y)
+    return (u64(b), used)
+}
