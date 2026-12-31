@@ -267,3 +267,25 @@ def test_the_interpreter_resumes_from_a_snapshot() -> None:
     assert run.iterations == 4  # from i = 4 to 8
     taken = [t for _, k, t in run.branches if loop.instrs()[k].mnemonic not in ("jb", "jae")]
     assert taken == [True, False, True, False]  # skips the add for 3 and 4: the bytes of the run, not @data
+
+
+def test_hot_lines_of_an_imported_module_are_named(tmp_path: Path) -> None:
+    """A hot line in another file (an imported module) shows as file:line, its own as the line."""
+    from collections import Counter
+    from io import StringIO
+
+    from rich.console import Console
+
+    from cpu_lang import report
+
+    program = _program(SOURCE)
+    total = program.function("total")
+    assert total is not None
+    source = tmp_path / "p.cl"
+    source.write_text(SOURCE)
+    lines = Counter({(str(tmp_path / "lexer.cl"), 12): 60, (str(source.resolve()), 7): 40})
+    spot = profile_mod.Spot(total, None, own=100, instructions=150, total=100, lines=lines)
+    prof = profile_mod.Profile(UARCHS["golden_cove"], 2, 1, 100, 150, 0, [spot])
+    out = StringIO()
+    report.print_profile(Console(file=out, width=200), prof, source)
+    assert "lexer.cl:12 (60%)" in out.getvalue() and "7 (40%)" in out.getvalue()
