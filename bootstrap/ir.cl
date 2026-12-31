@@ -34419,6 +34419,11 @@ fn lower_call_in(c: ptr<C>, st: u64, call: u64, tv: u64) -> u64 {
                 shared = 1
             }
         }
+        for (var j: u64 = 0; j < ns; j += 1) {   // les arguments de pile aussi (low.reads de chaque argument, #898)
+            if ((reg_reads(c, sa[j]) & (1 << c[0].vreg[tv])) != 0) {
+                shared = 1
+            }
+        }
         if (shared == 0) {
             c[0].spare = 1 << c[0].vreg[tv]
         }
