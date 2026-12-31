@@ -64597,6 +64597,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         ir_flush_or_exit(&w)
         return 0
     }
+    write_str(&w, "cpu-lang-ir 1\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
