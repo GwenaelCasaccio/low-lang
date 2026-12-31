@@ -8754,9 +8754,13 @@ uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out DIR [--stage1
 ```
 
 - étape 1 : ir.cl bâti par Python (`cpu-lang build bootstrap/ir.cl`) ;
-- étape 2 : ir.cl compilé par l'étape 1 (`--asm`), lié comme `build` lie un programme sans libc
+- étape 2 : ir.cl compilé par l'étape 1 (`--asm`), assemblé par elfas (`bootstrap/elfas.cl`,
+  celui de `cpu-lang build`) puis lié comme `build` lie un programme sans libc
   (`cc -nostdlib -static`) ;
 - étape 3 : la même chose par l'étape 2.
+
+Aucune étape ne passe par `as` (#888) : `as` ne sert qu'une fois, à bâtir elfas₁ (l'amorce, gardée
+en cache ou donnée par `$CPU_LANG_ELFAS`).
 
 L'étape 2 et l'étape 3 doivent être identiques octet pour octet, leur texte puis leur exécutable :
 le compilateur se compile en lui-même. Le texte de l'étape 2 doit aussi être celui de `cpu-lang asm
@@ -8768,8 +8772,11 @@ indépendant, que demande la technique est le compilateur Python. Le binaire sou
 BINAIRE`, venu d'ailleurs : une graine, une version publiée ; l'étape 3 sans lui) doit être l'étape 2
 rebâtie depuis Python, octet pour octet, et compiler chaque source du compilateur
 (`bootstrap/*.cl`) dans le texte que donnent la chaîne issue de Python (l'étape 1) et `cpu-lang asm`
-lui-même. Leur égalité dit que ce binaire est ce que dit son source, rien de caché dedans. Le job de
-la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
+lui-même. Leur égalité dit que ce binaire est ce que dit son source, rien de caché dedans. `--ddc`
+assemble aussi elfas par lui-même : le texte d'elfas (celui que `cpu-lang build bootstrap/elfas.cl`
+assemble, `_start` compris), assemblé par elfas₁, donne elfas₂ ; le même texte assemblé par elfas₂
+donne elfas₃. Les deux objets et les deux exécutables doivent être identiques : une fois amorcé,
+l'assembleur se reproduit sans `as`. Le job de la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
 
 ```sh
 uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out /tmp/ddc --check ./ir-cl

@@ -13,6 +13,11 @@ rebuilt from Python, byte for byte, and that it compiles every source of the com
 (bootstrap/*.cl) into the text that the chain issued from Python (stage 1) and the Python compiler
 itself give. Their equality says the binary is what its source says, nothing hidden in it.
 
+The stages are assembled by elfas (bootstrap/elfas.cl, #257, #888), not by `as`: elfas₁ is the one
+of `cpu-lang build` (the cache, or $CPU_LANG_ELFAS), built once by the Python compiler and `as`.
+`--ddc` also assembles elfas by itself: elfas₂ is elfas's text assembled by elfas₁, elfas₃ the same
+text by elfas₂, and the two objects and executables must be equal (no `as` left in the chain).
+
     python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out DIR [--stage1 EXE] [--ddc [--check BINARY]]
 """
 
@@ -27,6 +32,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from cpu_lang import elfas
 from cpu_lang.target import TARGETS, Target
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -39,7 +45,7 @@ import sys
 from pathlib import Path
 from cpu_lang import cli, codegen
 source = Path(sys.argv[1])
-program, _ = cli._load(source, None, sys.argv[2], False)
+program, _ = cli._load(source, None, sys.argv[2], False, entry=len(sys.argv) > 3)
 sys.stdout.write(codegen.generate(program, source.name, debug=str(source.resolve())))
 """
 LIB = ROOT / "src" / "cpu_lang" / "lib"
@@ -105,19 +111,30 @@ def asm_by(compiler: Path, target: Target, source: Path, asm: Path, *, timeout: 
     return asm
 
 
-def link(target: Target, asm: Path, exe: Path) -> None:
+def assembler() -> list[str]:
+    """elfas₁: the one `cpu-lang build` uses, built by Python and `as` if the cache misses it."""
+    try:
+        return [str(elfas.binary())]
+    except elfas.ElfasError as e:
+        raise FixpointError(str(e)) from e
+
+
+def link(target: Target, asm: Path, exe: Path, *, by: list[str] | None = None, obj: str = "ir.o") -> Path:
     """As `cpu-lang build` links a program without the libc (cc -nostdlib -static), but assembled
-    first into an object of a fixed name: ld writes the name of each object into the symbol table
-    (a FILE symbol), and cc's own is a random temporary (ccXXXXXX.o, #155). as runs from the root of
-    the checkout, as the stages do: given .loc but no DWARF of its own (aarch64), gas writes the
-    .debug_info itself, with its working directory as DW_AT_comp_dir."""
+    first by elfas (`by`, elfas₁ by default) into an object of a fixed name: ld writes the name of
+    each object into the symbol table (a FILE symbol), and cc's own is a random temporary
+    (ccXXXXXX.o, #155). elfas runs from the root of the checkout, as the stages do: given .loc but no
+    DWARF of its own (aarch64), it writes the .debug_info itself, as gas does, with its working
+    directory as DW_AT_comp_dir. Returns the object."""
     tool = shutil.which(target.compiler)
     if tool is None:
         raise FixpointError(f"{target.compiler} introuvable")
     work = exe.parent / f"{exe.name}.o.d"
     work.mkdir(parents=True, exist_ok=True)
-    _run([*target.assemble, "-o", str((work / "ir.o").resolve()), str(asm.resolve())], timeout=300)
-    _run([tool, "-nostdlib", "-static", "-o", str(exe.resolve()), "ir.o"], timeout=300, cwd=work)
+    out = (work / obj).resolve()
+    _run([*(by or assembler()), str(asm.resolve()), "-o", str(out), "--target", target.name], timeout=600)
+    _run([tool, "-nostdlib", "-static", "-o", str(exe.resolve()), obj], timeout=300, cwd=work)
+    return out
 
 
 def compile_with(compiler: Stage, target: Target, name: str, out: Path, *, timeout: int = 1800) -> Stage:
@@ -141,6 +158,24 @@ def compare(target: Target, s2: Stage, s3: Stage, where: Path) -> str:
     if not same(s2.exe, s3.exe):
         raise FixpointError(f"{target.name} : {s2.name} et {s3.name} diffèrent, pas leur texte ({where})")
     return f"{target.name} : point fixe, {s2.name} = {s3.name} ({digest(s2.exe)})"
+
+
+def self_assembled(target: Target, out: Path) -> list[str]:
+    """elfas assembled by itself: its text (what `cpu-lang build bootstrap/elfas.cl` assembles, its
+    _start added) by elfas₁ into elfas₂, then by elfas₂ into elfas₃; the objects and the executables
+    must be equal. elfas₂ runs on the target (under its emulator elsewhere)."""
+    where = out / "elfas"
+    where.mkdir(parents=True, exist_ok=True)
+    source = ROOT / "bootstrap" / "elfas.cl"
+    asm = where / "elfas.s"
+    _run([sys.executable, "-c", BUILD_TEXT, str(source), target.name, "entry"], timeout=1800, stdout=asm)
+    obj2 = link(target, asm, where / "elfas2", obj="elfas.o")
+    obj3 = link(target, asm, where / "elfas3", by=[*target.emulator, str(where / "elfas2")], obj="elfas.o")
+    if not same(obj2, obj3):
+        raise FixpointError(f"{target.name} : elfas₁ et elfas₂ n'assemblent pas le même objet ({where})")
+    if not same(where / "elfas2", where / "elfas3"):
+        raise FixpointError(f"{target.name} : elfas2 et elfas3 diffèrent, pas leur objet ({where})")
+    return [f"{target.name} : elfas assemblé par lui-même, elfas2 = elfas3 ({digest(where / 'elfas2')[:16]})"]
 
 
 def ddc(target: Target, out: Path, trusted: Stage, regenerated: Stage, tested: Path) -> list[str]:
@@ -181,6 +216,7 @@ def fixpoint(
     lines.append(f"{target.name} : stage2.s = le texte de {how} bootstrap/ir.cl (le compilateur Python)")
     if check_ddc:
         lines += ddc(target, out, s1, s2, tested if tested is not None else s3.exe)
+        lines += self_assembled(target, out)
     return lines
 
 
