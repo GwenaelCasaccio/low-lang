@@ -8347,8 +8347,8 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 
 Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
 écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
-l'assembleur est tiré (`irdump.py`) : une fonction par ligne, puis une globale par ligne, puis
-`externs=[...]` et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
+l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 1`), une fonction par
+ligne, puis une globale par ligne, puis `externs=[...]` et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
 leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
 instruction avec ses opérandes, sa ligne, son texte source et son origine) et ses tables de
 saut. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, `@data`,
@@ -8356,6 +8356,15 @@ saut. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées d
 le même partout. `cpu-lang ir --front FICHIER` écrit à la place l'arbre que l'abaissement
 reçoit, après les passes communes (`sema.prepared`) : un `while` y est un `if` autour d'un
 `do-while`. Les passes auto-hébergées se vérifient là, l'abaissement sur l'IR.
+
+Ce texte est aussi le format d'échange des outils Python (#260) : `irload.load(texte)` en refait le
+`Program` (l'inverse d'`irdump`), quel que soit le compilateur qui l'a écrit. Chaque valeur est
+relue selon le type du champ qu'elle remplit (un flottant s'écrit entre guillemets, un dict
+`[[clé valeur] ...]`) : `irdump.dump(irload.load(t)) == t`, et les champs écrits sont égaux à ceux
+du programme de départ ; les autres (les analyses) gardent leur valeur par défaut, la cible d'une
+fonction est celle du programme. La première ligne porte la version : elle monte quand un champ
+est ajouté, retiré ou écrit autrement, et `irload` refuse une version qu'il ne connaît pas, comme
+une ligne mal formée (`IrFormatError`, avec la ligne et la colonne).
 
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
 `./ir FICHIER` écrit l'IR de `cpu-lang ir`, octet pour octet. Pour chaque fonction, comme
@@ -8787,6 +8796,8 @@ L'oracle bit à bit (#254) compare les deux compilateurs : pour chaque fichier, 
 aarch64) et sortie (`ir`, `asm`), le texte de `cpu-lang ir|asm FICHIER --target T` contre celui de
 `ir FICHIER --target T --lib LIB [--asm]`, sorties d'erreur comprises. Un refus (code 3, `ir : ...`)
 est compté, un fichier que Python refuse est écarté ; toute autre différence fait échouer le run.
+L'IR de Python est aussi relu par `irload` : un texte qui ne redonne pas le même texte compte comme
+une divergence (`irload : ...`).
 
 ```sh
 uv run cpu-lang build bootstrap/ir.cl -o ir-cl

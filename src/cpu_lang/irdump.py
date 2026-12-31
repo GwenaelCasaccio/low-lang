@@ -1,5 +1,8 @@
 """The IR as text (#251): the format the self-hosted compiler prints too, byte for byte.
 
+The first line, `cpu-lang-ir N`, is the version of the format (#260): it goes up when a field
+is added, removed or written differently; irload reads back this version only.
+
 What the assembler is written from: for each function, its name, line, parameters, frame,
 instructions (labels and loops in place), jump tables; then the globals and the externs. An
 S-expression a line, the values written as in astdump (`(Class field ...)`, a field at its
@@ -13,6 +16,9 @@ from typing import Any
 
 from cpu_lang import astdump
 from cpu_lang.ir import IrFunction, Program
+
+VERSION = 1
+HEADER = f"cpu-lang-ir {VERSION}\n"
 
 # the fields of a function that its code depends on, in this order
 FUNCTION_FIELDS = (
@@ -45,10 +51,11 @@ def function(f: IrFunction) -> str:
 
 
 def dump(program: Program) -> str:
-    """One function a line, then one global a line, then `externs=[...]` and `target=...`."""
+    """The version line, one function a line, then one global a line, then `externs=[...]` and
+    `target=...`."""
     lines = [function(f) for f in program.functions]
     lines += [node(g) for g in program.globals]
     if program.externs:
         lines.append(f"externs={node(program.externs)}")
     lines.append(f"target={node(program.target)}")
-    return "".join(f"{x}\n" for x in lines)
+    return HEADER + "".join(f"{x}\n" for x in lines)
