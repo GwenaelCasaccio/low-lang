@@ -15,12 +15,50 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    name: lint · types · tests qui mesurent
+  elfas:
+    name: elfas (l'assembleur de cpu-lang, bâti une fois par clé)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+      - uses: jdx/mise-action@v3
+      - run: uv sync --locked
+      - name: La clé (le hash des sources d'elfas)
+        id: key
+        run: echo "key=$(uv run python -m cpu_lang.elfas key)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: elfas-bin
+          key: elfas-${{ steps.key.outputs.key }}
+      - name: Compilateur croisé aarch64 (si le cache manque)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: elfas pour x86_64 et aarch64, bâtis par le compilateur Python et as (si le cache manque)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          uv run python -m cpu_lang.elfas build x86_64 elfas-bin/elfas-x86_64 & x86=$!
+          uv run python -m cpu_lang.elfas build aarch64 elfas-bin/elfas-aarch64 & a64=$!
+          wait $x86 && wait $a64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+          retention-days: 1
+
+  check:
+    name: lint · types · tests qui mesurent
+    runs-on: ubuntu-latest
+    needs: elfas
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3  # python 3.14 and uv, from mise.toml
       - name: CPU
         run: grep -m1 "model name" /proc/cpuinfo; grep -o -w -E "avx2|bmi2|avx512f" /proc/cpuinfo | sort -u | tr '\n' ' '
@@ -43,6 +81,7 @@ jobs:
   tests:
     name: tests, part ${{ matrix.part }} sur 4
     runs-on: ubuntu-latest
+    needs: elfas
     timeout-minutes: 30
     strategy:
       fail-fast: false  # une part en échec ne cache pas les autres
@@ -50,6 +89,12 @@ jobs:
         part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - name: gdb, valgrind, compilateur croisé aarch64 et qemu (tests du débogage, de --memcheck, d'aarch64)
@@ -60,12 +105,19 @@ jobs:
   fuzz:
     name: fuzz, graines ${{ matrix.seed }}${{ github.run_number }} à +299 (compilé contre l'évaluation Python)
     runs-on: ubuntu-latest
+    needs: elfas
     timeout-minutes: 30
     strategy:
       matrix:
         seed: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - name: 300 programmes aléatoires, à partir de la graine ${{ matrix.seed }}${{ github.run_number }}
@@ -86,9 +138,16 @@ jobs:
   fuzz-aarch64:
     name: fuzz aarch64, graines ${{ github.run_number }}0 à +299 (sous qemu, contre l'évaluation Python)
     runs-on: ubuntu-latest
+    needs: elfas
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - name: compilateur croisé et qemu
@@ -111,9 +170,16 @@ jobs:
   arm64:
     name: arm64 natif (Neoverse N2) · tests et mesure contre le simulateur
     runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 (Neoverse N2), parfois un Neoverse V3 : contrats non vérifiés (#391)
+    needs: elfas
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - name: CPU
         run: |
@@ -144,6 +210,7 @@ jobs:
   arm64-std:
     name: arm64 natif (Neoverse N2) · la std contre C, part ${{ matrix.part }} sur 2
     runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 (Neoverse N2), parfois un Neoverse V3 : contrats non vérifiés (#391)
+    needs: elfas
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -151,6 +218,12 @@ jobs:
         part: [1, 2]
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - name: CPU
         run: |
@@ -198,6 +271,7 @@ jobs:
   bootstrap:
     name: bootstrap · ${{ matrix.set }} ${{ matrix.part }} (ir.cl bâti contre le compilateur Python, octet pour octet)
     runs-on: ubuntu-latest
+    needs: elfas
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -210,6 +284,12 @@ jobs:
           - {set: self, part: 1/1}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - name: ir.cl bâti par le compilateur Python
@@ -234,6 +314,7 @@ jobs:
   fixpoint:
     name: bootstrap · point fixe ${{ matrix.target }} (étape 2 = étape 3, double compilation)
     runs-on: ${{ matrix.runner }}
+    needs: elfas
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -245,6 +326,12 @@ jobs:
             runner: ubuntu-24.04-arm  # natif : ir.cl se compile lui-même sans qemu
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - name: Étape 1 (Python bâtit ir.cl), étape 2 (par l'étape 1), étape 3 (par l'étape 2) ; étape 2 = étape 3 et = cpu-lang asm ; double compilation (Wheeler) des sources du compilateur
@@ -260,9 +347,16 @@ jobs:
   demo:
     name: démo (simulation des exemples)
     runs-on: ubuntu-latest
+    needs: elfas
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - run: mise run demo

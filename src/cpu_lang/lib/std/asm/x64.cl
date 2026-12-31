@@ -91,6 +91,9 @@ const XM_CQO = 55
 const XM_CDQ = 56
 const XM_BT = 57
 const XM_ANDN = 58                             // BMI1 : andn d, a, b = ~a & b
+const XM_RDTSC = 59                            // le compteur de temps (harnais de bench)
+const XM_RDTSCP = 60
+const XM_LAST = 60                             // le dernier de la table des noms
 const XM_JCC = 100                             // jcc, setcc, cmovcc : la condition dans cc
 const XM_SETCC = 101
 const XM_CMOVCC = 102
@@ -182,7 +185,7 @@ fn x64_word_eq(s: slice<u8>, t: slice<u8>, at: u64, n: u64) -> u64 {
 
 // l'identifiant de s (XM_*), et la condition dans cc[0] pour jcc, setcc, cmovcc ; XM_BAD sinon
 fn x64_mnemonic(s: slice<u8>, cc: ptr<u64>) -> u64 {
-    var t: slice<u8> = "add or adc sbb and sub xor cmp mov lea test movzx movsx movsxd push pop rol ror shl shr sal sar imul mul div idiv neg not inc dec jmp call ret syscall ud2 pause mfence lfence sfence cmpxchg xadd xchg tzcnt lzcnt popcnt bsf bsr bswap shlx shrx sarx rorx prefetcht0 nop int3 cqo cdq bt andn "
+    var t: slice<u8> = "add or adc sbb and sub xor cmp mov lea test movzx movsx movsxd push pop rol ror shl shr sal sar imul mul div idiv neg not inc dec jmp call ret syscall ud2 pause mfence lfence sfence cmpxchg xadd xchg tzcnt lzcnt popcnt bsf bsr bswap shlx shrx sarx rorx prefetcht0 nop int3 cqo cdq bt andn rdtsc rdtscp "
     var id: u64 = 0
     var at: u64 = 0
     while (at < t.len) {
@@ -1063,9 +1066,9 @@ fn x64_encode(x: ptr<X64>) -> u64 {
     var size: u64 = x64_size(x)
     // nombres d'opérandes admis, un masque hexadécimal par mnémonique (bit n : n opérandes) ; gas
     // accepte d'autres formes (adc à trois opérandes d'APX, idiv eax, m) qu'on refuse plutôt que mal coder
-    var arity: slice<u8> = "4444444444444422666666e222222222111111144444444288882111148"
+    var arity: slice<u8> = "4444444444444422666666e22222222211111114444444428888211114811"
     var allowed: u64 = 0
-    if (mn <= XM_ANDN) {
+    if (mn <= XM_LAST) {
         allowed = x64_hex(arity[mn])
     } else if (mn == XM_SETCC) {
         allowed = 2
@@ -1154,6 +1157,13 @@ fn x64_encode(x: ptr<X64>) -> u64 {
     } else if (mn == XM_PAUSE) {
         xb(x, 0xF3)
         xb(x, 0x90)
+    } else if (mn == XM_RDTSC) {
+        xb(x, 0x0F)
+        xb(x, 0x31)
+    } else if (mn == XM_RDTSCP) {
+        xb(x, 0x0F)
+        xb(x, 0x01)
+        xb(x, 0xF9)
     } else if (mn == XM_MFENCE || mn == XM_LFENCE || mn == XM_SFENCE) {
         xb(x, 0x0F)
         xb(x, 0xAE)

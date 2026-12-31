@@ -295,8 +295,11 @@ fn sym_of(at: u64, n: u64) -> u64 {
     return id
 }
 
+global EL_ATT: u64 = 0                           // .att_syntax : une instruction y est refusée
+global EL_KEEPL: u64 = 0                         // -L : les étiquettes .L restent dans la table
+
 fn sym_is_l(k: u64) -> u64 {
-    if (SY_LEN[k] >= 2 && sym_byte(k, 0) == '.' && sym_byte(k, 1) == 'L') {
+    if (EL_KEEPL == 0 && SY_LEN[k] >= 2 && sym_byte(k, 0) == '.' && sym_byte(k, 1) == 'L') {
         return 1
     }
     return 0
@@ -1792,7 +1795,11 @@ fn directive(at: u64, end: u64) {
         CUR = 3
     } else if (src_eq(at, n, ".section") == 1) {
         section(p, end)
-    } else if (src_eq(at, n, ".intel_syntax") == 1 || src_eq(at, n, ".arch_extension") == 1 || src_eq(at, n, ".arch") == 1) {
+    } else if (src_eq(at, n, ".intel_syntax") == 1) {
+        EL_ATT = 0
+    } else if (src_eq(at, n, ".att_syntax") == 1 && A64T == 0) {
+        EL_ATT = 1                               // des données seulement (benchrun : .quad f)
+    } else if (src_eq(at, n, ".arch_extension") == 1 || src_eq(at, n, ".arch") == 1) {
         return
     } else if (src_eq(at, n, ".globl") == 1 || src_eq(at, n, ".global") == 1) {
         var s: u64 = sym_of(p, word_end(p, end) - p)
@@ -1952,6 +1959,8 @@ fn read_all() {
                 directive(s, end)
             } else if (A64T == 1) {
                 a_insn(s, end)
+            } else if (EL_ATT == 1) {
+                el_fail("syntaxe AT&T : seulement des données")
             } else {
                 insn(s, end)
             }
@@ -3315,6 +3324,7 @@ fn elfas_begin(a64: u64) {
     NB_N = 0
     RL_N = 0
     NEED_GOT = 0
+    EL_ATT = 0
     OB_N = 0
     MP_N = 0
     SH_N = 0

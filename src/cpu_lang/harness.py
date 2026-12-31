@@ -19,7 +19,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import codegen, exprs, parser, sema, structcalls, variants
+from cpu_lang import codegen, elfas, exprs, parser, sema, structcalls, variants
 from cpu_lang.target import TARGETS, Target
 
 FOLDER = Path(__file__).parent / "lib" / "harness"
@@ -167,9 +167,21 @@ def _run(cmd: list[str]) -> None:
 
 
 def missing(machine: Target, *, libc: bool) -> str | None:
-    """The first tool this machine does not have to build an executable of the target."""
-    tools = [machine.compiler] if libc else [machine.assemble[0], machine.linker]
+    """The first tool this machine does not have to build an executable of the target (elfas
+    assembles; `as` only builds elfas itself, once)."""
+    tools = [machine.compiler] if libc else [machine.linker]
+    if not elfas.ready():
+        tools.append(elfas.host().assemble[0])
     return next((t for t in tools if shutil.which(t) is None), None)
+
+
+def _assemble(machine: Target, source: Path, obj: Path, *, keep_labels: bool) -> None:
+    try:
+        res = elfas.assemble(machine, source, obj, keep_labels=keep_labels)
+    except elfas.ElfasError as e:
+        raise HarnessError(str(e)) from e
+    if res.returncode != 0:
+        raise HarnessError(res.stderr)
 
 
 def link(
@@ -190,11 +202,11 @@ def link(
     for k, text in enumerate(texts):
         sources.append(out.parent / f"{out.name}{k}.s")
         sources[-1].write_text(text)
-    if libc:
-        labels = ("-no-pie", "-Wa,-L") if keep_labels else ()
-        _run([machine.compiler, *cc_flags, *labels, "-o", str(out), *map(str, sources), *sources_of_c])
-        return
     objects = [p.with_suffix(".o") for p in sources]
     for p, o in zip(sources, objects, strict=True):
-        _run([*machine.assemble, *(["-L"] if keep_labels else []), "-o", str(o), str(p)])
+        _assemble(machine, p, o, keep_labels=keep_labels)
+    if libc:
+        labels = ("-no-pie",) if keep_labels else ()
+        _run([machine.compiler, *cc_flags, *labels, "-o", str(out), *map(str, objects), *sources_of_c])
+        return
     _run([machine.linker, "-static", "-e", entry, "-o", str(out), *map(str, objects)])

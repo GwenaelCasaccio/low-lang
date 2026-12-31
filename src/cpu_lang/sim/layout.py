@@ -1,9 +1,9 @@
 """Code layout: byte offset and length of each instruction of a loop.
 
-The function is assembled with GNU `as` (the generated code is valid GAS),
-with a local label before each loop instruction; `--keep-locals` keeps those
-labels in the symbol table, which gives exact offsets, including the size of
-jumps after relaxation (rel8 or rel32) and the alignment padding.
+The function is assembled by elfas (the assembler of cpu-lang, cpu_lang.elfas: the bytes of GNU
+`as`), with a local label before each loop instruction; `-L` keeps those labels in the symbol
+table, which gives exact offsets, including the size of jumps after relaxation (rel8 or rel32)
+and the alignment padding.
 
 Functions are aligned on 64 bytes and loops on 16 bytes, as the code generator does.
 """
@@ -18,8 +18,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from cpu_lang import codegen
+from cpu_lang import codegen, elfas
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop
+from cpu_lang.target import X86_64
 
 CACHE_LINE = 64
 
@@ -55,7 +56,8 @@ class Layout:
 
 
 def available() -> bool:
-    return shutil.which("as") is not None and shutil.which("nm") is not None
+    """nm, and elfas or what builds it (as)."""
+    return shutil.which("nm") is not None and (elfas.ready() or shutil.which("as") is not None)
 
 
 def code_layout(functions: list[IrFunction], instrs: list[IrInstr], loop: int) -> Layout:
@@ -100,15 +102,16 @@ def loop_layout(fn: IrFunction, loop: IrLoop) -> Layout:
 @functools.lru_cache(maxsize=256)
 def _assemble(source: str) -> dict[str, int]:
     if not available():
-        raise LayoutError("GNU as/nm introuvables (paquet binutils)")
+        raise LayoutError("nm, ou elfas et as pour le bâtir, introuvables (paquet binutils)")
     with tempfile.TemporaryDirectory(prefix="cpu-lang-") as tmp:
-        obj = Path(tmp) / "f.o"
-        asm = subprocess.run(
-            ["as", "--64", "--keep-locals", "-o", str(obj), "-"],
-            input=source, capture_output=True, text=True, check=False,
-        )  # fmt: skip
+        text, obj = Path(tmp) / "f.s", Path(tmp) / "f.o"
+        text.write_text(source)
+        try:
+            asm = elfas.assemble(X86_64, text, obj, keep_labels=True)
+        except elfas.ElfasError as e:
+            raise LayoutError(str(e)) from e
         if asm.returncode != 0:
-            raise LayoutError(f"as a refusé le code: {asm.stderr.strip().splitlines()[:1]}")
+            raise LayoutError(f"elfas a refusé le code: {asm.stderr.strip().splitlines()[:1]}")
         nm = subprocess.run(["nm", "--defined-only", str(obj)], capture_output=True, text=True, check=True)
     symbols: dict[str, int] = {}
     for line in nm.stdout.splitlines():

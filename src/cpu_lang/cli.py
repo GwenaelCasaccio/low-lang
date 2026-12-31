@@ -21,6 +21,7 @@ from cpu_lang import against as against_mod
 from cpu_lang import (
     astdump,
     codegen,
+    elfas,
     equivalence,
     expand,
     irdump,
@@ -483,21 +484,26 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
     executable = not obj and program.function("main") is not None
     users, added = _LIBC.get(file, ([], False))
     alone = executable and not users  # no extern fn: linked without the libc, started at its @entry
-    name = machine.compiler if executable else machine.assemble[0]
-    tool = shutil.which(name)
-    if tool is None:
+    name = machine.compiler if executable else None  # the object: elfas alone
+    tool = shutil.which(name) if name is not None else None
+    if name is not None and tool is None:
         err.print(f"[bold red]erreur:[/] {name} introuvable")
         raise typer.Exit(2)
     out = output or (file.with_suffix("") if executable else file.with_suffix(".o"))
     text = codegen.generate(program, file.name, debug=str(file.resolve()) if debug else None)
-    with tempfile.NamedTemporaryFile("w", suffix=".s") as tmp:
-        tmp.write(text)
-        tmp.flush()
-        flags = ("-nostdlib", "-static") if alone else ()
-        cmd = [tool, *(flags if executable else machine.assemble[1:]), "-o", str(out), tmp.name]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    with tempfile.TemporaryDirectory() as work:
+        source, made = Path(work, "prog.s"), Path(work, "prog.o")
+        source.write_text(text)
+        try:
+            res = elfas.assemble(machine, source, made if executable else out)
+        except elfas.ElfasError as e:
+            err.print(f"[bold red]erreur:[/] {e}")
+            raise typer.Exit(2) from e
+        if res.returncode == 0 and tool is not None:  # the object linked by cc
+            flags = ("-nostdlib", "-static") if alone else ()
+            res = subprocess.run([tool, *flags, "-o", str(out), str(made)], capture_output=True, text=True, check=False)
     if res.returncode != 0:
-        err.print(res.stderr.replace(tmp.name, file.with_suffix(".s").name))
+        err.print(res.stderr.replace(str(source), file.with_suffix(".s").name))
         raise typer.Exit(1)
     if not executable:
         how = ""
