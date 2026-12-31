@@ -44587,7 +44587,13 @@ fn mod_source(p: ptr<P>, name: u64) -> u64 {
     }
     for (var j: u64 = 0; j < NMODS; j += 1) {
         var ps: slice<u8> = text_of(p, MODS[j])
-        if (ps.len >= ts.len && bytes_same(ps[ps.len - ts.len..ps.len], ts)) {
+        var whole: u64 = 0                     // mods/m.cl : le fichier lu depuis le dossier courant
+        if (ps.len + 1 == ts.len) {
+            if (bytes_same(ps, ts[1..ts.len])) {
+                whole = 1
+            }
+        }
+        if ((ps.len >= ts.len && bytes_same(ps[ps.len - ts.len..ps.len], ts)) || whole == 1) {
             if (found != 0 && !same_text(p, found, MODS[j])) {
                 unsupported("deux modules du même nom (le fichier d'un avertissement)")
             }
@@ -44800,7 +44806,7 @@ fn fn_names(c: ptr<C>, w: ptr<Writer>, f: u64) {
         }
         prm = get(p, prm, 7)
     }
-    var dv: u64 = DBG_DV[c[0].me]
+    var dv: u64 = DBG_DL[c[0].me]
     while (dv != NIL) {
         nw = src_name(c, w, get(p, dv, 2), get(p, dv, 3), nw, f, dv)
         dv = get(p, dv, 7)
@@ -44832,7 +44838,7 @@ fn src_named_before(p: ptr<P>, f: u64, name: u64, until: u64) -> u64 {
 fn src_name(c: ptr<C>, w: ptr<Writer>, name: u64, kind: u64, nw: u64, f: u64, dv: u64) -> u64 {
     var p: ptr<P> = c[0].p
     if (dv != NIL) {
-        DBG_DV_HEAD = DBG_DV[c[0].me]
+        DBG_DV_HEAD = DBG_DL[c[0].me]
         if (src_named_before(p, f, name, dv) == 1) {
             return nw
         }
@@ -66310,6 +66316,7 @@ global DBG_FILES: u64 = 0                      // NIL : N_PAIR a chemin, b numé
 global DBG_NF: u64 = 0
 global DBG_FNS: u64 = 0                        // NIL : N_PAIR par fonction écrite (dw_record)
 global DBG_DV_HEAD: u64 = 0                     // fn_names : la liste DBG_DV parcourue
+global DBG_DL: [u64; 4096]                     // les mêmes dans l'ordre de l'abaissement (fn_names)
 global DBG_DV: [u64; 4096]                     // par fonction (FMAX) : ses déclarations écrites (avant views.fold)
 global DBG_GONE: u64 = 0                       // boolflags.reuse : les setcc retirés (N_PAIR a pos, b registre)
 global DBG_TYPES: u64 = 0                      // _Types.labels : N_PAIR a type, b numéro ; NIL
@@ -66470,7 +66477,9 @@ fn dw_write_files(p: ptr<P>, w: ptr<Writer>, quoted: u64) {
 
 // --- les déclarations écrites (sema : ir.variables, avant views.fold) ---
 
-fn dw_collect(p: ptr<P>, head: u64, out: u64) -> u64 {
+// lowered : 1 dans l'ordre de l'abaissement (sema._lower_if : un if @cold abaisse son else avant son
+// corps, ce qui fait l'ordre de fn.names), 0 dans l'ordre écrit (exprs.walk : ir.variables)
+fn dw_collect(p: ptr<P>, head: u64, out: u64, lowered: u64) -> u64 {
     var list: u64 = out
     var k: u64 = head
     while (k != NIL && k != NONE) {
@@ -66479,13 +66488,16 @@ fn dw_collect(p: ptr<P>, head: u64, out: u64) -> u64 {
             var nd: u64 = node(p, N_PAIR, get(p, k, 1), get(p, k, 2), get(p, k, 3), 0, 0, 0)
             set(p, nd, 7, NIL)
             list = append(p, list, nd)
+        } else if (kd == N_IF && lowered == 1 && get(p, k, 3) == 1) {
+            list = dw_collect(p, get(p, k, 6), list, lowered)
+            list = dw_collect(p, get(p, k, 5), list, lowered)
         } else if (kd == N_IF || kd == N_LOOP) {
-            list = dw_collect(p, get(p, k, 5), list)
-            list = dw_collect(p, get(p, k, 6), list)
+            list = dw_collect(p, get(p, k, 5), list, lowered)
+            list = dw_collect(p, get(p, k, 6), list, lowered)
         } else if (kd == N_MATCH) {
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
-                list = dw_collect(p, get(p, am, 5), list)
+                list = dw_collect(p, get(p, am, 5), list, lowered)
                 am = get(p, am, 7)
             }
         }
@@ -66496,7 +66508,8 @@ fn dw_collect(p: ptr<P>, head: u64, out: u64) -> u64 {
 
 // sema.lower_function(written_f) : les déclarations de la fonction j avant views.fold
 fn dw_declared(p: ptr<P>, m: ptr<M>, j: u64) {
-    DBG_DV[j] = dw_collect(p, get(p, m[0].fnode[j], 5), NIL)  // --debug et ir.variables (#260)
+    DBG_DV[j] = dw_collect(p, get(p, m[0].fnode[j], 5), NIL, 0)  // --debug et ir.variables (#260)
+    DBG_DL[j] = dw_collect(p, get(p, m[0].fnode[j], 5), NIL, 1)  // ir.names
 }
 
 // --- .cfi (codegen._Cfi) ---

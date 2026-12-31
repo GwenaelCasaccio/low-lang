@@ -8379,7 +8379,8 @@ du simulateur) n'en font pas partie : les outils les recalculent. Aucun chemin d
 le même partout. `source` est donc relatif : `std/sys.cl` pour un module de la bibliothèque
 (depuis son dossier), `mods/couleurs.cl` pour un module de l'utilisateur (depuis le dossier du
 fichier compilé), `../ailleurs/m.cl` pour un module hors de ce dossier (un lien symbolique : le
-chemin est résolu, comme Python lit l'import). `cpu-lang ir --front FICHIER` écrit à la place l'arbre que l'abaissement
+chemin est résolu, comme Python lit l'import ; `bootstrap/ir.cl` refuse un module atteint par un
+lien plutôt que d'écrire un autre chemin). `cpu-lang ir --front FICHIER` écrit à la place l'arbre que l'abaissement
 reçoit, après les passes communes (`sema.prepared`) : un `while` y est un `if` autour d'un
 `do-while`. Les passes auto-hébergées se vérifient là, l'abaissement sur l'IR.
 
