@@ -8717,11 +8717,13 @@ l'assembleur de Python ; ce qui n'est pas encore écrit est refusé (`ir : asm :
 importé), un `.loc` par ligne (`prologue_end` à la première ligne du corps), les `.cfi_*` qui suivent
 `push`, `pop`, `rsp` et `rbp` (l'état du corps rétabli après chaque `ret` ou `jmp`), l'étiquette de
 fin de chaque fonction ; puis `.debug_abbrev`, `.debug_info` (chaque fonction, ses paramètres et ses
-variables, leurs types : entiers, flottants, bool, pointeurs, tableaux, structs, unions à tag, la
+variables, leurs types : entiers, flottants, bool, pointeurs, tableaux, structs, unions (à tag ou niche de pointeur), la
 `slice__T` d'un champ slice, vecteurs) et `.debug_loc` (où chacune a sa valeur : sa durée de vie, un
 registre ou une case du cadre depuis le CFA, un registre non gardé rendu à un appel). Le `comp_dir`
-est le répertoire courant (`sys_getcwd` de std.sys), comme chez Python. Seulement sur x86-64 pour
-l.instant ; une variante slice est refusée (`ir : asm --debug : ...`).
+est le répertoire courant (`sys_getcwd` de std.sys), comme chez Python. Une variante slice est refusée
+(`ir : asm --debug : ...`). Sur aarch64, `aarch64.generate(debug=...)` n'écrit que les `.file` (après
+les `.arch_extension`, le chemin sans échappement) et un `.loc` à chaque changement de ligne (le corps
+d'une boucle repart sans ligne) : `ir FICHIER --target aarch64 --asm --debug` écrit le même texte.
 
 ### L'assembleur aarch64 (#253)
 
@@ -8823,16 +8825,38 @@ gas décide :
   la section est résolu, `[rip + s]` aussi si `s` est local ;
 - un réadressage vers un symbole local passe par le symbole de sa section ; `.long A - B` entre deux
   sections devient `R_X86_64_PC32` ;
-- `.double` et `.float` : le nombre le plus proche (`std.float`). Un texte exactement au milieu de
-  deux `f32` est refusé : gas ne l'arrondit pas au pair.
+- `.double` et `.float` : le nombre le plus proche (`float_parse_bits`, `float_parse_f32_bits` de
+  `std.float`, qui rendent ses bits : `elf.cl` reste dans cpu-lang 0, sans `f64`). Un texte
+  exactement au milieu de deux `f32` est refusé : gas ne l'arrondit pas au pair.
+
+Sur aarch64 (`elfas prog.s -o prog.o --target aarch64`), l'encodeur `std.asm.a64` lit une table (nom,
+forme des opérandes, opcode de base) et fait les choix de gas : `mov x, #imm` en `movz`, puis `movn`,
+puis `orr` (un masque logique) ; `add #-n` devient `sub #n`, `bic #m` devient `and #~m` ; `lsl #12`
+dès que l'immédiat le demande ; `ldr` / `str` au déplacement aligné non signé, `ldur` / `stur` sinon ;
+`sp` prend la forme étendue (`uxtx`) ; `uxtb` et `uxth` toujours sur `w`. Une étiquette nommée comme un
+registre (`bl h3`, `adrp x0, w6`) reste une étiquette. Les réadressages : `b`, `bl`, `b.cond`, `cbz`,
+`tbz` vers un local de la section sont résolus, sinon `JUMP26`, `CALL26`, `CONDBR19`, `TSTBR14` ;
+`adrp` et `:lo12:` (`ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`, `LDST8` à `LDST128_ABS_LO12_NC` selon
+l'accès), `:tprel_hi12:` et `:tprel_lo12_nc:` (TLS, contre le symbole lui-même), `.quad s`
+(`ABS64`), `.word A - B` entre sections (`PREL32`). Les symboles de correspondance `$x` et `$d`
+suivent gas : une instruction, `.zero` et `.p2align` changent l'état de la section ; `.word`,
+`.asciz`... seulement dans une section de code ou après un premier état ; un alignement de code dont
+le bourrage n'est pas un multiple de 4 commence par des zéros (`$d`) puis des `nop` (`$x`) ; de deux
+symboles à la même adresse, le dernier reste ; celui de la fin d'une section disparaît. Chaque
+section a son symbole de section. Les vecteurs et flottants ont leur table (`a64_vector`) : un
+mnémonique partagé (`add`, `orr`, `mov`, `mvn`...) la prend quand ses opérandes sont des registres
+`v`, `b`, `h`, `s`, `d` ou `q` ; `mov` devient `orr` (v.16b), `ins`, `umov` ou `dup` selon ses
+opérandes ; `fmov #1.0` écrit l'immédiat sur 8 bits ; les listes `{v0.16b, v1.16b}` de `tbl`.
 
 Ce qui n'est pas encore écrit est refusé (`elfas : ligne N : ...`, code 3), jamais assemblé autrement.
 Écrits : les instructions entières, BMI2, les vecteurs (AVX, AVX2, FMA : une table de
 `std.asm.x64`, nom, préfixe, carte, opcode, W et forme des opérandes ; VEX sur 2 octets dès que
 possible, et comme gas un move entre registres dont la source est haute et la destination basse
-prend la forme « ranger » pour les garder), les sections, données et symboles, TLS. Pas encore :
-SSE sans VEX (le compilateur ne l'émet pas), aarch64, et les informations de débogage (`.cfi_*`,
-`.loc`, sections `.debug_*`, #860) qu'écrit `cpu-lang build` par défaut.
+prend la forme « ranger » pour les garder), les sections, données et symboles, TLS ; sur aarch64,
+les instructions entières, LSE, les accès acquire / release, les barrières et registres système,
+NEON et les flottants. Pas encore : SSE sans VEX (le compilateur ne l'émet pas), et les
+informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`, #860) qu'écrit `cpu-lang build` par
+défaut.
 
 ## Développement
 

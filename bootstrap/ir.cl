@@ -55672,8 +55672,18 @@ fn asm_nodes(p: ptr<P>, w: ptr<Writer>, head: u64) {
             var lp: slice<u8> = text_of(p, get(p, k, 2))
             write_str(w, lp)
             write_str(w, ":\n")
+            DBG_LAST = NONE                    // aarch64._text : le corps d'une boucle repart sans ligne
             asm_nodes(p, w, get(p, k, 4))
+            DBG_LAST = NONE
         } else if (kd == I_INSTR || kd == I_BR0 || kd == I_BR1) {
+            if (DBG_A64 == 1 && get(p, k, 1) != DBG_LAST) {
+                write_str(w, "    .loc ")
+                write_u64(w, DBG_NUM)
+                write_byte(w, ' ')
+                write_u64(w, get(p, k, 1))
+                write_byte(w, '\n')
+                DBG_LAST = get(p, k, 1)
+            }
             var src: slice<u8> = text_of(p, get(p, k, 3))
             asm_mark(src)
             var org: u64 = get(p, k, 5)
@@ -55751,6 +55761,10 @@ fn asm_function(c: ptr<C>, w: ptr<Writer>) {
             write_str(w, " : noalias, déduit de mut (emprunt exclusif, vérifié à chaque appel)\n")
         }
         prm = get(p, prm, 7)
+    }
+    DBG_LAST = NONE
+    if (DBG_A64 == 1) {
+        DBG_NUM = dw_file_number(p, dw_source(p, c[0].m, c[0].me))
     }
     asm_nodes(p, w, c[0].out)
     write_str(w, "    .size ")
@@ -56291,6 +56305,9 @@ fn asm_finish(p: ptr<P>, m: ptr<M>, w: ptr<Writer>, aw: ptr<Writer>, gs: slice<u
     }
     if ((ASM_EXT & 8) != 0) {
         write_str(w, "    .arch_extension rcpc  // ldapr: ARMv8.3 acquire load (the N2 has it)\n")
+    }
+    if (DBG_A64 == 1) {
+        dw_write_files(p, w, 0)
     }
     var body: ptr<u8> = aw[0].buf
     write_str(w, body[0..aw[0].len])
@@ -64040,10 +64057,14 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle
+    if (DBG == 1 && ASM_MODE == 0) {
+        unsupported("--debug : seulement avec --asm")
+    }
+    if (DBG == 1 && m[0].a64 == 1) {           // aarch64.generate(debug=) : .file et .loc seulement
+        DBG = 0
+        DBG_A64 = 1
+    }
     if (DBG == 1) {
-        if (ASM_MODE == 0 || m[0].a64 == 1) {
-            unsupported("--debug : seulement avec --asm, sur x86-64")
-        }
         if (nlow > 2048) {
             unsupported("asm --debug : plus de 2048 fonctions")
         }
@@ -64079,7 +64100,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             write_str(&w, slice(&name[base], len - base))
             write_str(&w, "\n    .intel_syntax noprefix\n    .text\n")
             if (DBG == 1) {
-                dw_files(&p, m, &w, nlow, slice(name, len))
+                dw_files(&p, m, nlow, slice(name, len))
+                dw_write_files(&p, &w, 1)
             }
             for (var j: u64 = 0; j < nlow; j += 1) {
                 lower_function(&p, m, j, &w, 1, debug)
@@ -64097,6 +64119,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         var aw: Writer                         // les fonctions, gardées : les .arch_extension viennent avant
         var abuf: ptr<u8> = alloc_or_exit(u8, &p.heap, 1 << 30)
         writer_init(&aw, -1, abuf[0..1 << 30])
+        if (DBG_A64 == 1) {
+            dw_files(&p, m, nlow, slice(name, len))
+        }
         for (var j: u64 = 0; j < nlow; j += 1) {
             lower_function(&p, m, j, &aw, 1, debug)
         }
@@ -65086,6 +65111,9 @@ fn as_data(p: ptr<P>, m: ptr<M>, w: ptr<Writer>) {
 // (chaque fonction, ses paramètres et ses variables, là où l'allocateur les a mis).
 
 global DBG: u64 = 0                            // --debug
+global DBG_A64: u64 = 0                        // --debug sur aarch64 : .file et .loc (aarch64.generate)
+global DBG_LAST: u64 = 0                       // aarch64._text : la ligne du dernier .loc
+global DBG_NUM: u64 = 0                        // le numéro .file de la fonction écrite
 global DBG_MAIN: u64 = 0                       // le chemin du fichier (file.resolve())
 global DBG_CWD: u64 = 0                        // Path.cwd() : le comp_dir de l'unité
 global DBG_FILES: u64 = 0                      // NIL : N_PAIR a chemin, b numéro (.file), dans l'ordre
@@ -65209,7 +65237,7 @@ fn dw_source(p: ptr<P>, m: ptr<M>, j: u64) -> u64 {
 }
 
 // codegen.generate : le fichier puis ceux des fonctions importées, chacun son .file
-fn dw_files(p: ptr<P>, m: ptr<M>, w: ptr<Writer>, nlow: u64, name: slice<u8>) {
+fn dw_files(p: ptr<P>, m: ptr<M>, nlow: u64, name: slice<u8>) {
     DBG_CWD = dw_cwd(p)
     var nm: u64 = mark(p)
     put_str(p, name)
@@ -65227,13 +65255,23 @@ fn dw_files(p: ptr<P>, m: ptr<M>, w: ptr<Writer>, nlow: u64, name: slice<u8>) {
         var src: u64 = dw_source(p, m, j)
         dw_add_file(p, src)
     }
+}
+
+// les .file : x86-64 échappe le chemin (codegen._quoted), aarch64 l'écrit tel quel
+fn dw_write_files(p: ptr<P>, w: ptr<Writer>, quoted: u64) {
     var k: u64 = DBG_FILES
     while (k != NIL) {
         write_str(w, "    .file ")
         write_u64(w, get(p, k, 3))
         write_byte(w, ' ')
         var ft: slice<u8> = text_of(p, get(p, k, 2))
-        as_quoted(w, ft)
+        if (quoted == 1) {
+            as_quoted(w, ft)
+        } else {
+            write_byte(w, '"')
+            write_str(w, ft)
+            write_byte(w, '"')
+        }
         write_byte(w, '\n')
         k = get(p, k, 7)
     }
