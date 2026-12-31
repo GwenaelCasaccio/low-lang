@@ -16,7 +16,7 @@ fn divs(a: u64, b: u64) -> i64 {
 
 @comptime
 fn shifts(a: u64, b: u64) -> i32 {
-    var x: u64 = u64(i32(a) - i32(100))
+    var x: u64 = u64(i32(i32(a) - i32(100)))
     var y: u64 = u64(i32(x) >> 3)
     var z: u64 = 1
     z <<= u8(b + 60)
@@ -46,4 +46,4 @@ const D: [i64; 8] = |i| divs(i * 7, i)
 const S: [i32; 8] = |i| shifts(i * 30, i)
 const N: [i16; 8] = |i| narrow(i * 40, i)
 const P: [i8; 8] = |i| picks(i * 50, 200 - i * 30)
-const B: [bool; 4] = |i| truth(i, i)
+const B: [u8; 4] = |i| u8(truth(i, i))

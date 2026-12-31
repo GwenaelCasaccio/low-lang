@@ -4902,13 +4902,24 @@ fn jc_fn_id(f: u64) -> u64 {
 }
 
 // le signe de la valeur courante, comme ev le donne (EV_NEG) : JC_CLS = 1 si elle est négative dès
-// que son bit 63 l'est (un iN, un littéral négatif), 0 si elle ne l'est jamais
+// que son bit 63 l'est (un iN, un littéral négatif), 0 si elle ne l'est jamais, 2 l'un ou l'autre
+// (un littéral positif sous 2^63 : son bit 63 est nul)
 global JC_CLS: u64 = 0
 global JC_TOP: u64 = 0                   // JC_CLS de la table compilée
 
 fn jc_negative(v: u64) -> u64 {
     if (JC_TOP == 1) {
         return v >> 63
+    }
+    return 0
+}
+
+fn jc_literal(v: u64, neg: u64) -> u64 {
+    if (neg == 1) {
+        return 1
+    }
+    if ((v >> 63) == 0) {
+        return 2
     }
     return 0
 }
@@ -4942,7 +4953,7 @@ fn jc_ev(p: ptr<P>, e: u64, want: u64) {
     var kd: u64 = get(p, e, 0)
     if (kd == N_IMM) {
         jt_imm(get(p, e, 2))
-        JC_CLS = get(p, e, 3)
+        JC_CLS = jc_literal(get(p, e, 2), get(p, e, 3))
         return
     }
     if (kd == N_NAME) {
@@ -4961,7 +4972,7 @@ fn jc_ev(p: ptr<P>, e: u64, want: u64) {
             return
         }
         jt_imm(get(p, g, 2))
-        JC_CLS = get(p, g, 3)
+        JC_CLS = jc_literal(get(p, g, 2), get(p, g, 3))
         return
     }
     var no_env: u64 = NIL
@@ -5082,9 +5093,6 @@ fn jc_compare(p: ptr<P>, e: u64, op: u64) {
         jc_wrap(mk)
         la = jc_sign(mk)
     }
-    if (la == 1) {                             // signée : le bit de signe retourné, des deux côtés
-        jt_flip()
-    }
     jt_push()
     jc_ev(p, get(p, e, 5), mk & 511)
     var lb: u64 = JC_CLS
@@ -5092,11 +5100,18 @@ fn jc_compare(p: ptr<P>, e: u64, op: u64) {
         jc_wrap(mk)
         lb = jc_sign(mk)
     }
-    if (la != lb) {
+    if (la == 2) {                             // un littéral positif : le signe de l'autre côté
+        la = lb
+    }
+    if (lb == 2) {
+        lb = la
+    }
+    if (la != lb) {                            // des littéraux de signes différents : l'interpréteur
         JC_BAD = 1
         return
     }
-    if (lb == 1) {
+    if (la == 1) {                             // signée : le bit de signe retourné, des deux côtés
+        jt_flip_pushed()
         jt_flip()
     }
     jt_op(op)

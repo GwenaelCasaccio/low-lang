@@ -358,6 +358,20 @@ fn jt_flip() {
     }
 }
 
+/// jt_flip_pushed() : le bit de signe de la valeur empilée retourné
+fn jt_flip_pushed() {
+    if (JT_A64 == 0) {
+        jt_line("mov rdx, 0x8000000000000000")
+        jt_line("pop rcx")
+        jt_line("xor rcx, rdx")
+        jt_line("push rcx")
+    } else {
+        jt_line("ldr x1, [sp]")
+        jt_line("eor x1, x1, #0x8000000000000000")
+        jt_line("str x1, [sp]")
+    }
+}
+
 /// jt_not() : 1 si la valeur courante est nulle, 0 sinon
 fn jt_not() {
     if (JT_A64 == 0) {
