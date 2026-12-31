@@ -2276,6 +2276,13 @@ fn statement_core(p: ptr<P>) -> u64 {
         }
         var scoped: bool = is(p, "scope")
         var loop: u64 = statement_core(p)
+        var tail: u64 = last_of(p, loop)
+        if (!reduced && get(p, tail, 0) == N_IF) {  // for (; c; pas) : if (c) { do ... }, les siens sur la boucle
+            set(p, tail, 1, ln)
+            set(p, get(p, tail, 5), 1, ln)
+            attach(p, get(p, tail, 5), list)
+            return loop
+        }
         if (scoped || get(p, loop, 0) == N_FOREACH) {  // scope, for x in : la ligne après le dernier @expect (parser.py)
             set(p, loop, 1, get(p, last_of(p, list), 1) + 1)
         } else if (reduced) {                  // une réduction garde sa ligne
@@ -2756,6 +2763,7 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         return 1
     }
     if (accept(p, "parallel")) {               // parallel(threads = 8) for ...
+        var pat: u64 = p[0].at - 1
         var popts: u64 = options(p)
         var fln: u64 = line(p)
         expect(p, "for")
@@ -2764,6 +2772,9 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
             loop = for_each(p, fln)
         } else {
             loop = for_stmt(p, fln)
+            if (get(p, loop, 0) != N_FOR) {    // for (; c; pas) : un if (#722)
+                refuse_at(p, pat, "parallel for : son init et son pas, for (i = a; i < b; i += 1)")
+            }
         }
         out[0] = node(p, N_PARALLEL, ln, 0, 0, popts, loop, 0)
         return 1
@@ -2979,9 +2990,32 @@ fn multi_assign(p: ptr<P>, ln: u64) -> u64 {
     return node(p, N_ASSIGN, ln, word_ref(p, ""), 0, tuple, value(p), 0)
 }
 
+// for (...) a-t-il un pas ? le lexème avant sa « ) » n'est pas « ; »
+fn for_stepped(p: ptr<P>) -> bool {
+    var k: u64 = p[0].at + 1
+    var depth: u64 = 1
+    while (kind_at(p, k) != T_END) {
+        if (is_at(p, k, "(")) {
+            depth += 1
+        } else if (is_at(p, k, ")")) {
+            depth -= 1
+            if (depth == 0) {
+                return !is_at(p, k - 1, ";")
+            }
+        }
+        k += 1
+    }
+    return 1
+}
+
+// for (init; c; pas) ; for (; c; pas) et for (init; c; ) (#722) : `if (c) { do ... }`, le pas au
+// latch de la boucle (parser.cfor_stmt), précédé de init s'il y en a un
 fn for_stmt(p: ptr<P>, ln: u64) -> u64 {
+    var stepped: bool = for_stepped(p)
     expect(p, "(")
-    open_block(p)
+    if (stepped) {                             // sans pas, son var est déclaré dans le bloc qui l'entoure (scopes.py)
+        open_block(p)
+    }
     var init: u64 = NIL
     var iln: u64 = line(p)
     if (accept(p, "var")) {
@@ -2991,16 +3025,25 @@ fn for_stmt(p: ptr<P>, ln: u64) -> u64 {
         expect(p, "=")
         var v: u64 = expr(p)
         init = node(p, N_VARDECL, iln, declare(p, name), k, v, 0, 0)
-    } else {
+    } else if (!is(p, ";")) {
         init = assignment(p, iln)
     }
     expect(p, ";")
     var c: u64 = bcond(p)
     expect(p, ";")
-    var step: u64 = assignment(p, line(p))
+    var step: u64 = NIL
+    if (!is(p, ")")) {
+        step = assignment(p, line(p))
+    }
     expect(p, ")")
     var body: u64 = block(p)
-    close_block(p)
+    if (stepped) {
+        close_block(p)
+    }
+    if (init == NIL || step == NIL) {
+        var loop: u64 = node(p, N_LOOP, ln, 0, 0, c, body, step)
+        return append(p, init, if_node(p, clone(p, c), loop, ln))
+    }
     return node(p, N_FOR, ln, init, 0, c, step, body)
 }
 

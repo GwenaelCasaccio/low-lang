@@ -8316,8 +8316,21 @@ Il a relevé des manques (#722), comblés depuis :
   espace : ailleurs, `word` et `word[j]` sont des noms ; `opt` n'en est un que dans
   `opt(...) {`, et une fonction peut s'appeler `opt`.
 
-Les fonctions importées partagent encore un seul espace de noms, et `sp` reste un nom de
-registre.
+- l'espace de noms des imports : `import lexer as lx` existait déjà (`lx.number`, voir
+  « Modules ») ; `bootstrap/ir.cl` le suit maintenant (`modules._prefixed` : les fonctions et les
+  globales du module, celles de ses imports comprises, copiées sous `lx.`, ses appels suivis, une
+  variable locale du même nom laissée ; `lx.free(p)` atteint l'extern `free` ; ses génériques
+  et leurs closures aussi, `c.apply__closure1` ; ses impls restent globales). Un module qui importe
+  lui-même sous un alias se préfixe encore (`m.b.helper`) ;
+- `parallel for (; c; pas)` est refusé à la syntaxe (`parallel for : son init et son pas`) : la
+  boucle sans init ni pas devient un `if` autour d'un `do ... while`, que `parallel` ne coupe pas.
+  Sans pas, la variable de `for (var j: u64 = 0; j < n; )` est déclarée dans le bloc qui entoure
+  la boucle (elle y reste visible), comme dans `parser.py` ; `parse.cl` et `ir.cl` lisent ces
+  formes comme Python.
+
+`sp` reste un nom de registre, comme `rax` ou `x0` : une fonction typée peut écrire des
+instructions, et `mov x0, sp` doit désigner le registre. Le message le dit (« 'sp' est un nom de
+registre, choisis un autre nom »).
 
 Les lexèmes sont atomiques et sans contexte :
 - `NAME` comprend les mots-clés ;
