@@ -12,14 +12,14 @@ cl_ticks:
     push r13
     mov rbx, rdi
     mov r12, rsi
-    movsd xmm0, qword ptr [rsi + 48]
-    movsd xmm1, qword ptr [rsi + 56]
-    movsd xmm2, qword ptr [rsi + 64]
-    movsd xmm3, qword ptr [rsi + 72]
-    movsd xmm4, qword ptr [rsi + 80]
-    movsd xmm5, qword ptr [rsi + 88]
-    movsd xmm6, qword ptr [rsi + 96]
-    movsd xmm7, qword ptr [rsi + 104]
+    vmovsd xmm0, qword ptr [rsi + 48]
+    vmovsd xmm1, qword ptr [rsi + 56]
+    vmovsd xmm2, qword ptr [rsi + 64]
+    vmovsd xmm3, qword ptr [rsi + 72]
+    vmovsd xmm4, qword ptr [rsi + 80]
+    vmovsd xmm5, qword ptr [rsi + 88]
+    vmovsd xmm6, qword ptr [rsi + 96]
+    vmovsd xmm7, qword ptr [rsi + 104]
     lfence
     rdtsc
     lfence
@@ -51,14 +51,14 @@ cl_apply:
     mov rbx, rdx
     mov r11, rdi
     mov r10, rsi
-    movsd xmm0, qword ptr [r10 + 48]
-    movsd xmm1, qword ptr [r10 + 56]
-    movsd xmm2, qword ptr [r10 + 64]
-    movsd xmm3, qword ptr [r10 + 72]
-    movsd xmm4, qword ptr [r10 + 80]
-    movsd xmm5, qword ptr [r10 + 88]
-    movsd xmm6, qword ptr [r10 + 96]
-    movsd xmm7, qword ptr [r10 + 104]
+    vmovsd xmm0, qword ptr [r10 + 48]
+    vmovsd xmm1, qword ptr [r10 + 56]
+    vmovsd xmm2, qword ptr [r10 + 64]
+    vmovsd xmm3, qword ptr [r10 + 72]
+    vmovsd xmm4, qword ptr [r10 + 80]
+    vmovsd xmm5, qword ptr [r10 + 88]
+    vmovsd xmm6, qword ptr [r10 + 96]
+    vmovsd xmm7, qword ptr [r10 + 104]
     mov rdi, [r10]
     mov rsi, [r10 + 8]
     mov rdx, [r10 + 16]
@@ -67,7 +67,7 @@ cl_apply:
     mov r9, [r10 + 40]
     call r11
     mov [rbx], rax
-    movsd qword ptr [rbx + 8], xmm0
+    vmovsd qword ptr [rbx + 8], xmm0
     vzeroupper
     pop rbx
     ret
@@ -87,13 +87,42 @@ cl_chain:
     lfence
     shl rdx, 32
     lea r8, [rdx + rax]
-1:
+.Lchain_loop:
     vpaddd ymm0, ymm0, ymm0
-    .rept 32
     add rsi, rcx
-    .endr
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
+    add rsi, rcx
     dec rdi
-    jnz 1b
+    jnz .Lchain_loop
     rdtscp
     lfence
     shl rdx, 32
@@ -113,15 +142,15 @@ cl_thread:
     mov r8, rcx
     mov edi, 0x50f00
     test r8, r8
-    jz 1f
+    jz .Lthread_tls
     or edi, 0x80000
-1:
+.Lthread_tls:
     xor edx, edx
     xor r10d, r10d
     mov eax, 56
     syscall
     test rax, rax
-    jnz 2f
+    jnz .Lthread_parent
     pop rdi
     pop rax
     xor ebp, ebp
@@ -129,6 +158,6 @@ cl_thread:
     mov eax, 60
     xor edi, edi
     syscall
-2:
+.Lthread_parent:
     ret
     .section .note.GNU-stack,"",@progbits

@@ -544,10 +544,12 @@ def _globals_asm(fn: IrFunction) -> str:
     for k, g in enumerate(fn.globals.values()):
         size = len(g.text.encode()) + 1 if g.text is not None else ELEM_SIZE[g.kind] * (g.count or 1)
         if fn.target == "aarch64":
+            parts = [f"    mov x10, #{size & 0xFFFF}"]  # mov, then movk: no literal pool
+            parts += [f"    movk x10, #{size >> s & 0xFFFF}, lsl #{s}" for s in (16, 32, 48) if size >> s & 0xFFFF]
             lines += [
                 f"    adrp x9, {g.name}",
                 f"    add x9, x9, :lo12:{g.name}",
-                f"    ldr x10, ={size}",
+                *parts,
                 f"    stp x9, x10, [x0, #{16 * k}]",
             ]
             continue
@@ -556,7 +558,7 @@ def _globals_asm(fn: IrFunction) -> str:
             f"    mov [rdi + {16 * k}], rax",
             f"    mov qword ptr [rdi + {16 * k + 8}], {size}",
         ]
-    lines += ["    ret", "    .ltorg"] if fn.target == "aarch64" else ["    ret"]  # ltorg: the constants of ldr =
+    lines += ["    ret"]
     return "\n".join([*lines, ""])
 
 

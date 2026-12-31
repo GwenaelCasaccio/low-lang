@@ -91,6 +91,18 @@ const XM_CQO = 55
 const XM_CDQ = 56
 const XM_BT = 57
 const XM_ANDN = 58                             // BMI1 : andn d, a, b = ~a & b
+const XM_RDTSC = 59                            // le compteur de temps (harnais de bench)
+const XM_RDTSCP = 60
+const XM_BLSI = 61                             // BMI1 : blsi d, s = s & -s (VEX F3 /3, vvvv = d)
+const XM_BLSMSK = 62                           // s ^ (s - 1) (/2)
+const XM_BLSR = 63                             // s & (s - 1) (/1)
+const XM_BZHI = 64                             // BMI2 : bzhi d, s, n (comme shlx, opcode F5)
+const XM_PDEP = 65                             // pdep d, a, masque (comme andn, F2 0F38 F5)
+const XM_PEXT = 66                             // pext (F3 0F38 F5)
+const XM_PREFETCHNTA = 67                      // 0F 18 /0
+const XM_PREFETCHT1 = 68                       // /2
+const XM_PREFETCHT2 = 69                       // /3
+const XM_LAST = 69                             // le dernier de la table des noms
 const XM_JCC = 100                             // jcc, setcc, cmovcc : la condition dans cc
 const XM_SETCC = 101
 const XM_CMOVCC = 102
@@ -182,7 +194,7 @@ fn x64_word_eq(s: slice<u8>, t: slice<u8>, at: u64, n: u64) -> u64 {
 
 // l'identifiant de s (XM_*), et la condition dans cc[0] pour jcc, setcc, cmovcc ; XM_BAD sinon
 fn x64_mnemonic(s: slice<u8>, cc: ptr<u64>) -> u64 {
-    var t: slice<u8> = "add or adc sbb and sub xor cmp mov lea test movzx movsx movsxd push pop rol ror shl shr sal sar imul mul div idiv neg not inc dec jmp call ret syscall ud2 pause mfence lfence sfence cmpxchg xadd xchg tzcnt lzcnt popcnt bsf bsr bswap shlx shrx sarx rorx prefetcht0 nop int3 cqo cdq bt andn "
+    var t: slice<u8> = "add or adc sbb and sub xor cmp mov lea test movzx movsx movsxd push pop rol ror shl shr sal sar imul mul div idiv neg not inc dec jmp call ret syscall ud2 pause mfence lfence sfence cmpxchg xadd xchg tzcnt lzcnt popcnt bsf bsr bswap shlx shrx sarx rorx prefetcht0 nop int3 cqo cdq bt andn rdtsc rdtscp blsi blsmsk blsr bzhi pdep pext prefetchnta prefetcht1 prefetcht2 "
     var id: u64 = 0
     var at: u64 = 0
     while (at < t.len) {
@@ -1063,9 +1075,9 @@ fn x64_encode(x: ptr<X64>) -> u64 {
     var size: u64 = x64_size(x)
     // nombres d'opérandes admis, un masque hexadécimal par mnémonique (bit n : n opérandes) ; gas
     // accepte d'autres formes (adc à trois opérandes d'APX, idiv eax, m) qu'on refuse plutôt que mal coder
-    var arity: slice<u8> = "4444444444444422666666e222222222111111144444444288882111148"
+    var arity: slice<u8> = "4444444444444422666666e22222222211111114444444428888211114811444888222"
     var allowed: u64 = 0
-    if (mn <= XM_ANDN) {
+    if (mn <= XM_LAST) {
         allowed = x64_hex(arity[mn])
     } else if (mn == XM_SETCC) {
         allowed = 2
@@ -1154,6 +1166,13 @@ fn x64_encode(x: ptr<X64>) -> u64 {
     } else if (mn == XM_PAUSE) {
         xb(x, 0xF3)
         xb(x, 0x90)
+    } else if (mn == XM_RDTSC) {
+        xb(x, 0x0F)
+        xb(x, 0x31)
+    } else if (mn == XM_RDTSCP) {
+        xb(x, 0x0F)
+        xb(x, 0x01)
+        xb(x, 0xF9)
     } else if (mn == XM_MFENCE || mn == XM_LFENCE || mn == XM_SFENCE) {
         xb(x, 0x0F)
         xb(x, 0xAE)
@@ -1222,6 +1241,27 @@ fn x64_encode(x: ptr<X64>) -> u64 {
         x64_vex3(x, 2, 0, x64_w(x[0].sz[0]), x[0].r[1], x[0].r[0], 2)
         xb(x, 0xF2)
         x64_modrm(x, x[0].r[0], 2)
+    } else if (mn == XM_BLSI || mn == XM_BLSMSK || mn == XM_BLSR) {
+        var digit: u64 = 64 - mn                // blsi /3, blsmsk /2, blsr /1
+        x64_vex3(x, 2, 0, x64_w(x[0].sz[0]), x[0].r[0], digit, 1)
+        xb(x, 0xF3)
+        x64_modrm(x, digit, 1)
+    } else if (mn == XM_BZHI) {
+        x64_vex3(x, 2, 0, x64_w(x[0].sz[0]), x[0].r[2], x[0].r[0], 1)
+        xb(x, 0xF5)
+        x64_modrm(x, x[0].r[0], 1)
+    } else if (mn == XM_PDEP || mn == XM_PEXT) {
+        var pp: u64 = 3                         // pdep f2, pext f3
+        if (mn == XM_PEXT) {
+            pp = 2
+        }
+        x64_vex3(x, 2, pp, x64_w(x[0].sz[0]), x[0].r[1], x[0].r[0], 2)
+        xb(x, 0xF5)
+        x64_modrm(x, x[0].r[0], 2)
+    } else if (mn == XM_PREFETCHNTA) {
+        x64_rm(x, 4, 0x0F18, 0, 0)
+    } else if (mn == XM_PREFETCHT1 || mn == XM_PREFETCHT2) {
+        x64_rm(x, 4, 0x0F18, mn - XM_PREFETCHT1 + 2, 0)
     } else if (mn == XM_SETCC) {
         x64_rm(x, 1, 0x0F90 + x[0].cc, 0, 0)
     } else if (mn == XM_CMOVCC) {

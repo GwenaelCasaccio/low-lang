@@ -1253,6 +1253,11 @@
     msr tpidr_el0, x3
     msr fpcr, x0
     msr nzcv, x1
+    dc cvau, x6
+    dc civac, x0
+    dc cvac, x30
+    dc zva, x1
+    ic ivau, x9
     prfm pldl1keep, [x1]
     prfm pldl1strm, [x1]
     prfm pldl2keep, [x1]
