@@ -1078,6 +1078,8 @@ class _ToSyntax(Transformer[Token, s.Module]):
 
     def parallel_stmt(self, meta: Meta, ch: list[Any]) -> s.Parallel:
         *options, loop = ch
+        if isinstance(loop, list):  # for (; c; pas), for (init; c; ): an if around a loop (#722)
+            raise ParseError("parallel for : son init et son pas, for (i = a; i < b; i += 1)", meta.line, meta.column)
         return s.Parallel(tuple(options), loop, meta.line)
 
     def spawn_stmt(self, meta: Meta, ch: list[Any]) -> s.Spawn:
