@@ -109,16 +109,19 @@ def test_the_parser_in_cpu_lang_gives_the_same_tree(tmp_path: Path, target: str)
         assert got.stdout.decode() == want, path.name
 
 
-# the whole corpus (#250's criterion): every example, std module and bench program
+# the whole corpus (#250's criterion): every example, std module and bench program, and the
+# bootstrap's own test files (iterator_fors.cl: an @expect before a for over zip, #899)
 CORPUS = sorted([
     *ROOT.glob("examples/*.cl"), *ROOT.glob("src/cpu_lang/lib/std/*.cl"), *ROOT.glob("bench/**/*.cl"),
+    *ROOT.glob("tests/data/bootstrap/ir/*.cl"),
 ])  # fmt: skip
 
 
 @needs_cc
 @pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
 def test_the_whole_corpus_gives_the_same_tree(tmp_path: Path, target: str) -> None:
-    """Examples, std and bench: the tree of `cpu-lang ast`, byte for byte (the @comptime tables filled)."""
+    """Examples, std, bench and the bootstrap's test files: the tree of `cpu-lang ast`, byte for byte
+    (the @comptime tables filled)."""
     runner = _build(tmp_path, target)
     assert len(CORPUS) > 100
     for path in CORPUS:
