@@ -1,8 +1,9 @@
 """The @comptime functions of `= |i| f(i)` tables compiled for the host (bootstrap/ctjit.cl, #258):
 parser.cl walks the same subset as its interpreter and writes assembly text for the machine it runs
-on, elf.cl assembles it in memory, std.jit maps and calls it. With --jit-check, the bootstrap parser
-fills each table twice, JIT first then the interpreter, and compares every element's value and the
-step budget left after it; the output does not change by a byte."""
+on, elf.cl assembles it in memory, std.jit maps and calls it. The JIT fills the tables by default, an
+element whose guard fires replayed by the interpreter (its exact error). With --jit-check, the
+bootstrap parser fills each table twice, JIT first then the interpreter, and compares every
+element's value and the step budget left after it; the output does not change by a byte."""
 
 from __future__ import annotations
 
@@ -38,6 +39,16 @@ CHECKS = {
         "DIRECT : identique, éléments : 10",
         "ODD : identique, éléments : 12",
     ],
+    "signed.cl": [
+        "A : identique, éléments : 4",
+        "B : identique, éléments : 4",
+        "E : identique, éléments : 4",
+        "K : identique, éléments : 3",
+        "N : identique, éléments : 4",
+        "W : identique, éléments : 4",
+        "L : identique, éléments : 2",
+        "X : identique, éléments : 6",
+    ],
     "refused.cl": ["T : refusée", "U : identique, éléments : 3"],
     "err_div.cl": ["T : garde à l'élément 5"],
     "err_noret.cl": ["T : garde à l'élément 3"],
@@ -57,7 +68,8 @@ def _build(tmp_path: Path, target: str) -> list[str]:
 @pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
 def test_the_jit_fills_the_tables_as_the_interpreter(tmp_path: Path, target: str) -> None:
     """tables.cl: loops with break and continue, recursion, narrow and signed results, signed
-    comparisons, && and ||, a constant of the file, a table without a call; refused.cl: a name read
+    comparisons, && and ||, a constant of the file, a table without a call; signed.cl: comparisons
+    in the type of their sides, as evaluate.py (#891); refused.cl: a name read
     where its declaration may not have run (the interpreter alone); err_*.cl: a division by zero,
     no return, more steps than the budget, a break outside a loop: the guard fires at the element
     the interpreter stops at, and its error is the one written."""
