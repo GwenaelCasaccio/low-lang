@@ -18,44 +18,36 @@ import parser
 fn loop_expects(p: ptr<P>, w: ptr<Writer>, id: u64, body: u64) {
     write_byte(w, '[')
     var first: u64 = 1
-    var k: u64 = expects_of(p, id)
-    while (k != NIL) {
+    for (var k: u64 = expects_of(p, id); k != NIL; k = get(p, k, 7)) {
         if (first == 0) {
             space(w)
         }
         first = 0
         dump(p, w, k)
-        k = get(p, k, 7)
     }
     branch_expects(p, w, body, &first)
     write_byte(w, ']')
 }
 
 fn branch_expects(p: ptr<P>, w: ptr<Writer>, body: u64, first: ptr<u64>) {
-    var st: u64 = body
-    while (st != NIL) {
+    for (var st: u64 = body; st != NIL; st = get(p, st, 7)) {
         var kd: u64 = get(p, st, 0)
         if (kd == N_IF) {
-            var k: u64 = expects_of(p, st)
-            while (k != NIL) {
+            for (var k: u64 = expects_of(p, st); k != NIL; k = get(p, k, 7)) {
                 if (first[0] == 0) {
                     space(w)
                 }
                 first[0] = 0
                 dump(p, w, k)
-                k = get(p, k, 7)
             }
             branch_expects(p, w, get(p, st, 5), first)
             branch_expects(p, w, get(p, st, 6), first)
         }
         if (kd == N_MATCH) {
-            var arm: u64 = get(p, st, 5)
-            while (arm != NIL) {
+            for (var arm: u64 = get(p, st, 5); arm != NIL; arm = get(p, arm, 7)) {
                 branch_expects(p, w, get(p, arm, 5), first)
-                arm = get(p, arm, 7)
             }
         }
-        st = get(p, st, 7)
     }
 }
 
@@ -78,8 +70,7 @@ fn tail_items(p: ptr<P>, w: ptr<Writer>, v: ptr<Vec<u64>>, head: slice<u8>) {
 // [["unroll" 4] ["tail" "none"]] : des N_PAIR (nom, N_IMM ou N_NAME)
 fn write_options(p: ptr<P>, w: ptr<Writer>, o: u64) {
     write_byte(w, '[')
-    var k: u64 = o
-    while (k != NIL) {
+    for (var k: u64 = o; k != NIL; k = get(p, k, 7)) {
         if (k != o) {
             space(w)
         }
@@ -93,7 +84,6 @@ fn write_options(p: ptr<P>, w: ptr<Writer>, o: u64) {
             text(p, w, get(p, v, 2))
         }
         write_byte(w, ']')
-        k = get(p, k, 7)
     }
     write_byte(w, ']')
 }
@@ -363,8 +353,7 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         space(w)
         dump(p, w, d)
         write_str(w, " [")
-        var o: u64 = get(p, e, 2)
-        while (o != NIL) {
+        for (var o: u64 = get(p, e, 2); o != NIL; o = get(p, o, 7)) {
             if (o != get(p, e, 2)) {
                 space(w)
             }
@@ -378,7 +367,6 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
                 text(p, w, get(p, ov, 2))
             }
             write_byte(w, ']')
-            o = get(p, o, 7)
         }
         write_str(w, "] ")
         dump(p, w, get(p, e, 3))
@@ -468,8 +456,7 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         space(w)
         text(p, w, b)
         write_str(w, " [")
-        var sa: u64 = c
-        while (sa != NIL) {
+        for (var sa: u64 = c; sa != NIL; sa = get(p, sa, 7)) {
             if (sa != c) {
                 space(w)
             }
@@ -483,7 +470,6 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
                 text(p, w, get(p, sv, 2))
             }
             write_byte(w, ']')
-            sa = get(p, sa, 7)
         }
         write_str(w, "] ")
         list(p, w, expects_of(p, id))
@@ -932,6 +918,10 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             space(w)
             text(p, w, a)
         }
+        if (get(p, id, 6) != NIL) {            // for (; c; pas) : le pas au latch (#722)
+            write_str(w, " latch=")
+            list(p, w, get(p, id, 6))
+        }
     }
     if (kd == N_DEFER) {
         open(w, "Defer ")
@@ -1056,8 +1046,7 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         }
         write_str(w, " [")
         var text: u64 = 0
-        var v: u64 = d
-        while (v != NIL) {
+        for (var v: u64 = d; v != NIL; v = get(p, v, 7)) {
             if (v != d) {
                 space(w)
             }
@@ -1069,7 +1058,6 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
                     text = get(p, v, 4)
                 }
             }
-            v = get(p, v, 7)
         }
         write_str(w, "] ")
         write_u64(w, e & 1)
@@ -1125,8 +1113,7 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             write_str(w, " params=")
             names(p, w, d)
             var numbered: u64 = 0
-            var q: u64 = d
-            while (q != NIL) {
+            for (var q: u64 = d; q != NIL; q = get(p, q, 7)) {
                 if (get(p, q, 3) != NONE) {
                     if (numbered == 0) {
                         write_str(w, " numbers=[")
@@ -1140,7 +1127,6 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
                     text(p, w, get(p, q, 3))
                     write_byte(w, ']')
                 }
-                q = get(p, q, 7)
             }
             if (numbered == 1) {
                 write_byte(w, ']')
@@ -1315,6 +1301,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         pairs(&p, &w, p.generics, 1)
         write_byte(&w, '\n')
     }
-    writer_flush(&w)
+    if (writer_flush(&w) == 0) {                 // disque plein : pas de sortie tronquée en silence (#893)
+        eprint("parse : écriture impossible\n")
+        return 4
+    }
     return 0
 }

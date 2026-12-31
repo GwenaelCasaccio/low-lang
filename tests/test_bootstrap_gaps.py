@@ -1,5 +1,5 @@
 """Gaps found by the self-hosted parser (#722): a returned slice as an argument, `for` without
-its init or step, `word` and `opt` as names."""
+its init or step, `word` and `opt` as names, `sp` still a register name."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import testing
+from cpu_lang import parser, sema, testing
 from cpu_lang.ir import Level
 from cpu_lang.target import AARCH64
 
@@ -104,3 +104,33 @@ def test_it_runs(tmp_path: Path, target: str, source: str) -> None:
     outcomes, diags, _ = testing.run(path, target=target)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+def test_a_parallel_for_needs_its_init_and_step() -> None:
+    """for (; c; pas) is an if around a do-while: parallel cannot cut it, a syntax error (not a crash)."""
+    src = (
+        "fn f(n: u64, a: ptr<u64>) {\n    var i: u64 = 0\n"
+        "    parallel(threads = 2) for (; i < n; i += 1) {\n        a[i] = 1\n    }\n}\n"
+    )
+    with pytest.raises(parser.ParseError, match="parallel for : son init et son pas"):
+        parser.parse(src)
+
+
+@both
+def test_the_variable_of_a_for_without_step_stays_visible(tmp_path: Path, target: str) -> None:
+    """for (var j: u64 = 0; j < 3; ): j is declared in the enclosing block, as parser.cfor_stmt writes it."""
+    path = tmp_path / "t.cl"
+    path.write_text(
+        "fn f() -> u64 {\n    for (var j: u64 = 0; j < 3; ) {\n        j += 1\n    }\n    return j\n}\n\n"
+        'test "j after its loop" {\n    assert(f() == 3)\n}\n'
+    )
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert outcomes and all(o.ok for o in outcomes), outcomes
+
+
+def test_sp_is_still_a_register_name() -> None:
+    """sp names a register (mov x0, sp in a typed function): refused as a variable, with its reason."""
+    src = "fn f(a: u64) -> u64 {\n    var sp: u64 = a\n    return sp\n}\n"
+    _, diags = sema.analyze(parser.parse(src))
+    assert any("'sp' est un nom de registre" in d.message for d in diags if d.level is Level.ERROR)

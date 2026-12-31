@@ -89,6 +89,10 @@ fn main() -> i32 {
         return 4
     }
     w.fd = 1
+    if (write_str(&w, "un texte plus long") != 0 || writer_flush(&w) != 0 || w.len != 4) {
+        return 6
+    }
+    w.error = 0
     more = write_str(&w, "!")
     flushed = writer_flush(&w)
     if (more == 0 || flushed == 0) {

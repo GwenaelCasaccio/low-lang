@@ -2277,6 +2277,13 @@ fn statement_core(p: ptr<P>) -> u64 {
         }
         var scoped: bool = is(p, "scope")
         var loop: u64 = statement_core(p)
+        var tail: u64 = last_of(p, loop)
+        if (!reduced && get(p, tail, 0) == N_IF) {  // for (; c; pas) : if (c) { do ... }, les siens sur la boucle
+            set(p, tail, 1, ln)
+            set(p, get(p, tail, 5), 1, ln)
+            attach(p, get(p, tail, 5), list)
+            return loop
+        }
         if (scoped || get(p, loop, 0) == N_FOREACH) {  // scope, for x in : la ligne après le dernier @expect (parser.py)
             set(p, loop, 1, get(p, last_of(p, list), 1) + 1)
         } else if (reduced) {                  // une réduction garde sa ligne
@@ -2757,6 +2764,7 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         return 1
     }
     if (accept(p, "parallel")) {               // parallel(threads = 8) for ...
+        var pat: u64 = p[0].at - 1
         var popts: u64 = options(p)
         var fln: u64 = line(p)
         expect(p, "for")
@@ -2765,6 +2773,9 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
             loop = for_each(p, fln)
         } else {
             loop = for_stmt(p, fln)
+            if (get(p, loop, 0) != N_FOR) {    // for (; c; pas) : un if (#722)
+                refuse_at(p, pat, "parallel for : son init et son pas, for (i = a; i < b; i += 1)")
+            }
         }
         out[0] = node(p, N_PARALLEL, ln, 0, 0, popts, loop, 0)
         return 1
@@ -2980,9 +2991,32 @@ fn multi_assign(p: ptr<P>, ln: u64) -> u64 {
     return node(p, N_ASSIGN, ln, word_ref(p, ""), 0, tuple, value(p), 0)
 }
 
+// for (...) a-t-il un pas ? le lexème avant sa « ) » n'est pas « ; »
+fn for_stepped(p: ptr<P>) -> bool {
+    var k: u64 = p[0].at + 1
+    var depth: u64 = 1
+    while (kind_at(p, k) != T_END) {
+        if (is_at(p, k, "(")) {
+            depth += 1
+        } else if (is_at(p, k, ")")) {
+            depth -= 1
+            if (depth == 0) {
+                return !is_at(p, k - 1, ";")
+            }
+        }
+        k += 1
+    }
+    return 1
+}
+
+// for (init; c; pas) ; for (; c; pas) et for (init; c; ) (#722) : `if (c) { do ... }`, le pas au
+// latch de la boucle (parser.cfor_stmt), précédé de init s'il y en a un
 fn for_stmt(p: ptr<P>, ln: u64) -> u64 {
+    var stepped: bool = for_stepped(p)
     expect(p, "(")
-    open_block(p)
+    if (stepped) {                             // sans pas, son var est déclaré dans le bloc qui l'entoure (scopes.py)
+        open_block(p)
+    }
     var init: u64 = NIL
     var iln: u64 = line(p)
     if (accept(p, "var")) {
@@ -2992,16 +3026,25 @@ fn for_stmt(p: ptr<P>, ln: u64) -> u64 {
         expect(p, "=")
         var v: u64 = expr(p)
         init = node(p, N_VARDECL, iln, declare(p, name), k, v, 0, 0)
-    } else {
+    } else if (!is(p, ";")) {
         init = assignment(p, iln)
     }
     expect(p, ";")
     var c: u64 = bcond(p)
     expect(p, ";")
-    var step: u64 = assignment(p, line(p))
+    var step: u64 = NIL
+    if (!is(p, ")")) {
+        step = assignment(p, line(p))
+    }
     expect(p, ")")
     var body: u64 = block(p)
-    close_block(p)
+    if (stepped) {
+        close_block(p)
+    }
+    if (init == NIL || step == NIL) {
+        var loop: u64 = node(p, N_LOOP, ln, 0, 0, c, body, step)
+        return append(p, init, if_node(p, clone(p, c), loop, ln))
+    }
     return node(p, N_FOR, ln, init, 0, c, step, body)
 }
 
@@ -4025,32 +4068,43 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
     var into_signed: bool = elem[0] == 'i'
     var from_signed: u64 = signed_of(p, get(p, f, 4))
     p[0].steps = MAX_STEPS + STEPS_PER_ELEMENT * count
-    var jit: u64 = 0                           // --jit-check : 1 tant que le JIT suit l'interpréteur
-    var jsteps: u64 = p[0].steps
-    if (JC_CHECK == 1) {
-        if (jc_compile_fill(p, f) == 0) {
-            jit = 1
-        } else {
-            jc_note(p, g, "refusée", NONE)
-        }
+    var jit: u64 = 0                           // 1 : le JIT calcule les éléments (#258)
+    if (jc_compile_fill(p, f) == 0) {
+        jit = 1
+    } else if (JC_CHECK == 1) {
+        jc_note(p, g, "refusée", NONE)
     }
     var out: u64 = NIL
+    var tail: u64 = NIL
     for (var k: u64 = 0; k < count; k += 1) {
-        var jv: u64 = 0
-        var guard: u64 = 0
-        if (jit == 1) {                        // avant l'interpréteur : il s'arrête à une erreur
-            jv = jt_run(JC_AT, k, jsteps)
-            if (JT_ST[1] != 0) {
-                jc_note(p, g, "garde à l'élément", k)
-                guard = 1
-            } else {
-                jsteps = JT_ST[0]
+        var v: u64 = 0
+        var done: u64 = 0
+        var budget: u64 = p[0].steps
+        if (jit == 1) {
+            var jv: u64 = jt_run(JC_AT, k, budget)
+            if (JT_ST[1] != 0) {               // une garde : l'interpréteur rejoue l'élément, son erreur exacte
+                if (JC_CHECK == 1) {
+                    jc_note(p, g, "garde à l'élément", k)
+                }
+            } else if (JC_CHECK == 0) {
+                v = jv
+                p[0].steps = JT_ST[0]
+                done = 1
+            } else {                           // --jit-check : l'interpréteur aussi, le même budget
+                var env0: u64 = node(p, N_PAIR, 0, get(p, f, 2), k, 0, 0, 0)
+                v = ev(p, get(p, f, 4), &env0)
+                done = 1
+                if (jv != v || JT_ST[0] != p[0].steps) {
+                    jc_note(p, g, "différence à l'élément", k)
+                    JC_DIFF = 1
+                    jit = 0
+                }
             }
         }
-        var env: u64 = node(p, N_PAIR, 0, get(p, f, 2), k, 0, 0, 0)
-        var v: u64 = ev(p, get(p, f, 4), &env)
-        if (jit == 1) {
-            if (guard == 1 || jv != v || jsteps != p[0].steps) {
+        if (done == 0) {
+            var env: u64 = node(p, N_PAIR, 0, get(p, f, 2), k, 0, 0, 0)
+            v = ev(p, get(p, f, 4), &env)
+            if (jit == 1 && JC_CHECK == 1) {   // la garde, l'interpréteur sans erreur : une différence
                 jc_note(p, g, "différence à l'élément", k)
                 JC_DIFF = 1
                 jit = 0
@@ -4074,14 +4128,18 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
         } else if ((v & mask) != v) {          // ne tient pas dans l'élément : une erreur
             fail(p)
         }
-        out = append(p, out, node(p, N_IMM, 0, v, neg, 0, 0, 0))
+        var cell: u64 = node(p, N_IMM, 0, v, neg, 0, 0, 0)
+        if (out == NIL) {                      // la queue gardée : append la chercherait à chaque élément
+            out = cell
+        } else {
+            set(p, tail, 7, cell)
+        }
+        tail = cell
     }
-    if (jit == 1) {
+    if (jit == 1 && JC_CHECK == 1) {
         jc_note(p, g, "identique, éléments :", count)
     }
-    if (JC_CHECK == 1) {
-        jt_free()
-    }
+    jt_free()
     set(p, g, 5, out)
     return 1
 }
@@ -4152,6 +4210,174 @@ fn mask_of(p: ptr<P>, t: slice<u8>) -> u64 {
     return 0
 }
 
+// Evaluator.kind d'evaluate.py, pour comparer comme lui (#891) : le type où une expression se
+// calcule. KD_NONE pour un littéral ou une constante (le type de ce qui la reçoit), KD_BOOL, sinon
+// les bits, + KD_SIGNED pour un iN. Un nom de variable : u64 (les seules que l'interpréteur prend).
+const KD_NONE = 0
+const KD_BOOL = 1
+const KD_SIGNED = 256
+const KD_UNTYPED = 1024                  // des littéraux seuls : comparés sans être ramenés au type
+const KD_BAD = 999
+
+fn kd_of(p: ptr<P>, t: u64) -> u64 {
+    if (t == NONE) {
+        return KD_BAD
+    }
+    var ts: slice<u8> = text_of(p, t)
+    if (word_is(ts, "u64")) {
+        return 64
+    }
+    if (word_is(ts, "i64")) {
+        return 64 + KD_SIGNED
+    }
+    if (word_is(ts, "u32")) {
+        return 32
+    }
+    if (word_is(ts, "i32")) {
+        return 32 + KD_SIGNED
+    }
+    if (word_is(ts, "u16")) {
+        return 16
+    }
+    if (word_is(ts, "i16")) {
+        return 16 + KD_SIGNED
+    }
+    if (word_is(ts, "u8")) {
+        return 8
+    }
+    if (word_is(ts, "i8")) {
+        return 8 + KD_SIGNED
+    }
+    if (word_is(ts, "bool")) {
+        return KD_BOOL
+    }
+    return KD_BAD
+}
+
+// _wider : le plus large ; à largeur égale, le premier
+fn kd_wider(a: u64, b: u64) -> u64 {
+    var wa: u64 = a & 255
+    var wb: u64 = b & 255
+    if (wb > wa) {
+        return b
+    }
+    return a
+}
+
+fn kd_is_cmp(o: slice<u8>) -> u64 {
+    if (word_is(o, "==") || word_is(o, "!=") || word_is(o, "<") || word_is(o, "<=") || word_is(o, ">") || word_is(o, ">=")) {
+        return 1
+    }
+    return 0
+}
+
+// le type de e ; jit : 1 pour les variables du JIT (jc_slot), 0 pour l'environnement env
+fn kd_expr(p: ptr<P>, e: u64, env: ptr<u64>, jit: u64) -> u64 {
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        if (jit == 1 && jc_slot(p, get(p, e, 2)) != NONE) {
+            return 64
+        }
+        if (jit == 0 && slot(p, env[0], get(p, e, 2)) != NIL) {
+            return 64
+        }
+        return KD_NONE
+    }
+    if (kd == N_CONVERT) {
+        return kd_of(p, get(p, e, 2))
+    }
+    if (kd == N_FNCALL) {
+        var f: u64 = comptime_fn(p, get(p, e, 2))
+        if (f == NIL) {
+            return KD_NONE
+        }
+        return kd_of(p, get(p, f, 3))
+    }
+    if (kd == N_BINOP) {
+        var o: slice<u8> = text_of(p, get(p, e, 2))
+        if (kd_is_cmp(o) == 1) {
+            return KD_BOOL
+        }
+        var a: u64 = kd_expr(p, get(p, e, 4), env, jit)
+        if (word_is(o, "<<") || word_is(o, ">>")) {
+            return a
+        }
+        var b: u64 = kd_expr(p, get(p, e, 5), env, jit)
+        if (a == KD_NONE) {
+            return b
+        }
+        if (b == KD_NONE) {
+            return a
+        }
+        return kd_wider(a, b)
+    }
+    return KD_NONE
+}
+
+// Evaluator.compare : le type où c se compare, les deux côtés ramenés à lui ; des littéraux seuls,
+// i64 dès que l'un est négatif (+ KD_UNTYPED). Le mot signed n'y change rien.
+fn kd_compare(p: ptr<P>, c: u64, env: ptr<u64>, jit: u64) -> u64 {
+    var kl: u64 = kd_expr(p, get(p, c, 4), env, jit)
+    var kr: u64 = kd_expr(p, get(p, c, 5), env, jit)
+    if (kl != KD_NONE && kr != KD_NONE) {
+        return kd_wider(kl, kr)
+    }
+    if (kl != KD_NONE) {
+        return kl
+    }
+    if (kr != KD_NONE) {
+        return kr
+    }
+    var l: u64 = get(p, c, 4)
+    var r: u64 = get(p, c, 5)
+    if (get(p, l, 0) == N_IMM && get(p, l, 3) != 0) {
+        return 64 + KD_SIGNED + KD_UNTYPED
+    }
+    if (get(p, r, 0) == N_IMM && get(p, r, 3) != 0) {
+        return 64 + KD_SIGNED + KD_UNTYPED
+    }
+    return 64 + KD_UNTYPED
+}
+
+// v ramené au type k (wrap) : ses bits, le signe étendu pour un iN
+fn kd_wrap(k: u64, v: u64) -> u64 {
+    var w: u64 = k & 255
+    if (k == KD_BOOL || w == 64 || (k & KD_UNTYPED) != 0) {
+        return v
+    }
+    var mask: u64 = (1 << w) - 1
+    var low: u64 = v & mask
+    if ((k & KD_SIGNED) != 0 && ((low >> (w - 1)) & 1) == 1) {
+        return low | (mask ^ 0xFFFFFFFFFFFFFFFF)
+    }
+    return low
+}
+
+// le wrap du JIT pour k : NONE s'il n'y a rien à faire
+fn kd_jt(k: u64) -> u64 {
+    var w: u64 = k & 255
+    if (k == KD_BOOL || w == 64 || (k & KD_UNTYPED) != 0) {
+        return NONE
+    }
+    var s: u64 = k & KD_SIGNED
+    if (w == 32) {
+        if (s != 0) {
+            return JT_I32
+        }
+        return JT_U32
+    }
+    if (w == 16) {
+        if (s != 0) {
+            return JT_I16
+        }
+        return JT_U16
+    }
+    if (s != 0) {
+        return JT_I8
+    }
+    return JT_U8
+}
+
 fn tick(p: ptr<P>) {
     if (p[0].steps == 0) {
         fail(p)
@@ -4216,11 +4442,16 @@ fn ev(p: ptr<P>, e: u64, env: ptr<u64>) -> u64 {
     if (kd == N_COND || kd == N_BINOP) {
         var a: u64 = ev(p, get(p, e, 4), env)
         var b: u64 = ev(p, get(p, e, 5), env)
-        if (kd == N_COND && get(p, e, 6) != 0) {  // signed : le bit de signe retourné
-            a = a ^ 0x8000000000000000
-            b = b ^ 0x8000000000000000
-        }
         var ot: slice<u8> = text_of(p, get(p, e, 2))
+        if (kd == N_COND || kd_is_cmp(ot) == 1) {  // comparés dans leur type ; signé : le bit de signe retourné
+            var ck: u64 = kd_compare(p, e, env, 0)
+            a = kd_wrap(ck, a)
+            b = kd_wrap(ck, b)
+            if ((ck & KD_SIGNED) != 0) {
+                a = a ^ 0x8000000000000000
+                b = b ^ 0x8000000000000000
+            }
+        }
         return arith(p, ot, a, b)
     }
     if (kd == N_FNCALL) {
@@ -4743,17 +4974,25 @@ fn jc_ev(p: ptr<P>, e: u64) {
             JC_BAD = 1
             return
         }
-        var sgn: u64 = 0
-        if (kd == N_COND && get(p, e, 6) != 0) {
-            sgn = 1
+        var ck: u64 = 64                       // comparés dans leur type, comme ev (#891)
+        var no_env: u64 = NIL
+        if (kd == N_COND || kd_is_cmp(ot) == 1) {
+            ck = kd_compare(p, e, &no_env, 1)
         }
+        var wt: u64 = kd_jt(ck)
         jc_ev(p, get(p, e, 4))
-        if (sgn == 1) {
+        if (wt != NONE) {
+            jt_wrap(wt)
+        }
+        if ((ck & KD_SIGNED) != 0) {
             jt_flip()
         }
         jt_push()
         jc_ev(p, get(p, e, 5))
-        if (sgn == 1) {
+        if (wt != NONE) {
+            jt_wrap(wt)
+        }
+        if ((ck & KD_SIGNED) != 0) {
             jt_flip()
         }
         jt_op(op)

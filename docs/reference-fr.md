@@ -7400,8 +7400,10 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   de suite : rien n'est perdu si le programme plante, mais une boucle de `print` est lente. Pour un
   gros volume, un `Writer` remplit un tampon que l'appelant fournit (local, global ou pris sur un
   tas) et ne le vide que plein. Chaque `write_*` rend un `bool` : 0 si le noyau a refusé, `w.error`
-  dit pourquoi, et ce qui attendait reste dans le tampon. `writer_flush` envoie la fin : sans lui,
-  elle est perdue. `Reader` rend les lignes une à une, des tranches du tampon valables jusqu'à la
+  dit pourquoi, et ce qui attendait reste dans le tampon. Après un refus, plus rien ne part tant que
+  `w.error` n'est pas remis à 0 (`writer_flush` et tout `write_*` qui doit vider rendent 0) : ce qui
+  est sorti reste un début exact de ce qu'on a écrit, jamais un texte troué, même pour qui ne lit
+  pas les `bool` (#893). `writer_flush` envoie la fin : sans lui, elle est perdue. `Reader` rend les lignes une à une, des tranches du tampon valables jusqu'à la
   suivante : le saut de ligne est cherché par `str_find`, vectorisée. Une ligne qui ne tient pas dans
   le tampon arrête la lecture avec `READER_TOO_LONG`, jamais coupée en silence. `file_map` place un
   fichier entier en mémoire sans le copier ; un tube ou `/proc` est lu dans un bloc qui double.
@@ -8316,8 +8318,21 @@ Il a relevé des manques (#722), comblés depuis :
   espace : ailleurs, `word` et `word[j]` sont des noms ; `opt` n'en est un que dans
   `opt(...) {`, et une fonction peut s'appeler `opt`.
 
-Les fonctions importées partagent encore un seul espace de noms, et `sp` reste un nom de
-registre.
+- l'espace de noms des imports : `import lexer as lx` existait déjà (`lx.number`, voir
+  « Modules ») ; `bootstrap/ir.cl` le suit maintenant (`modules._prefixed` : les fonctions et les
+  globales du module, celles de ses imports comprises, copiées sous `lx.`, ses appels suivis, une
+  variable locale du même nom laissée ; `lx.free(p)` atteint l'extern `free` ; ses génériques
+  et leurs closures aussi, `c.apply__closure1` ; ses impls restent globales). Un module qui importe
+  lui-même sous un alias se préfixe encore (`m.b.helper`) ;
+- `parallel for (; c; pas)` est refusé à la syntaxe (`parallel for : son init et son pas`) : la
+  boucle sans init ni pas devient un `if` autour d'un `do ... while`, que `parallel` ne coupe pas.
+  Sans pas, la variable de `for (var j: u64 = 0; j < n; )` est déclarée dans le bloc qui entoure
+  la boucle (elle y reste visible), comme dans `parser.py` ; `parse.cl` et `ir.cl` lisent ces
+  formes comme Python.
+
+`sp` reste un nom de registre, comme `rax` ou `x0` : une fonction typée peut écrire des
+instructions, et `mov x0, sp` doit désigner le registre. Le message le dit (« 'sp' est un nom de
+registre, choisis un autre nom »).
 
 Les lexèmes sont atomiques et sans contexte :
 - `NAME` comprend les mots-clés ;
@@ -8347,8 +8362,8 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 
 Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
 écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
-l'assembleur est tiré (`irdump.py`) : une fonction par ligne, puis une globale par ligne, puis
-`externs=[...]` et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
+l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 1`), une fonction par
+ligne, puis une globale par ligne, puis `externs=[...]` et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
 leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
 instruction avec ses opérandes, sa ligne, son texte source et son origine) et ses tables de
 saut. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, `@data`,
@@ -8356,6 +8371,15 @@ saut. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées d
 le même partout. `cpu-lang ir --front FICHIER` écrit à la place l'arbre que l'abaissement
 reçoit, après les passes communes (`sema.prepared`) : un `while` y est un `if` autour d'un
 `do-while`. Les passes auto-hébergées se vérifient là, l'abaissement sur l'IR.
+
+Ce texte est aussi le format d'échange des outils Python (#260) : `irload.load(texte)` en refait le
+`Program` (l'inverse d'`irdump`), quel que soit le compilateur qui l'a écrit. Chaque valeur est
+relue selon le type du champ qu'elle remplit (un flottant s'écrit entre guillemets, un dict
+`[[clé valeur] ...]`) : `irdump.dump(irload.load(t)) == t`, et les champs écrits sont égaux à ceux
+du programme de départ ; les autres (les analyses) gardent leur valeur par défaut, la cible d'une
+fonction est celle du programme. La première ligne porte la version : elle monte quand un champ
+est ajouté, retiré ou écrit autrement, et `irload` refuse une version qu'il ne connaît pas, comme
+une ligne mal formée (`IrFormatError`, avec la ligne et la colonne).
 
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
 `./ir FICHIER` écrit l'IR de `cpu-lang ir`, octet pour octet. Pour chaque fonction, comme
@@ -8700,6 +8724,9 @@ sur les deux cibles.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
+Une écriture que le noyau refuse (disque plein) arrête `ir` avec `ir : écriture impossible` et le
+code 4, pas 3 : ce n'est pas un refus d'`ir.cl`, et la sortie n'est jamais tronquée en silence
+(#893). `lex` et `parse` font de même (`lex : ...`, `parse : ...`, code 4).
 
 ### L'assembleur x86-64 (#252)
 
@@ -8754,9 +8781,13 @@ uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out DIR [--stage1
 ```
 
 - étape 1 : ir.cl bâti par Python (`cpu-lang build bootstrap/ir.cl`) ;
-- étape 2 : ir.cl compilé par l'étape 1 (`--asm`), lié comme `build` lie un programme sans libc
+- étape 2 : ir.cl compilé par l'étape 1 (`--asm`), assemblé par elfas (`bootstrap/elfas.cl`,
+  celui de `cpu-lang build`) puis lié comme `build` lie un programme sans libc
   (`cc -nostdlib -static`) ;
 - étape 3 : la même chose par l'étape 2.
+
+Aucune étape ne passe par `as` (#888) : `as` ne sert qu'une fois, à bâtir elfas₁ (l'amorce, gardée
+en cache ou donnée par `$CPU_LANG_ELFAS`).
 
 L'étape 2 et l'étape 3 doivent être identiques octet pour octet, leur texte puis leur exécutable :
 le compilateur se compile en lui-même. Le texte de l'étape 2 doit aussi être celui de `cpu-lang asm
@@ -8768,8 +8799,11 @@ indépendant, que demande la technique est le compilateur Python. Le binaire sou
 BINAIRE`, venu d'ailleurs : une graine, une version publiée ; l'étape 3 sans lui) doit être l'étape 2
 rebâtie depuis Python, octet pour octet, et compiler chaque source du compilateur
 (`bootstrap/*.cl`) dans le texte que donnent la chaîne issue de Python (l'étape 1) et `cpu-lang asm`
-lui-même. Leur égalité dit que ce binaire est ce que dit son source, rien de caché dedans. Le job de
-la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
+lui-même. Leur égalité dit que ce binaire est ce que dit son source, rien de caché dedans. `--ddc`
+assemble aussi elfas par lui-même : le texte d'elfas (celui que `cpu-lang build bootstrap/elfas.cl`
+assemble, `_start` compris), assemblé par elfas₁, donne elfas₂ ; le même texte assemblé par elfas₂
+donne elfas₃. Les deux objets et les deux exécutables doivent être identiques : une fois amorcé,
+l'assembleur se reproduit sans `as`. Le job de la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
 
 ```sh
 uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out /tmp/ddc --check ./ir-cl
@@ -8787,6 +8821,8 @@ L'oracle bit à bit (#254) compare les deux compilateurs : pour chaque fichier, 
 aarch64) et sortie (`ir`, `asm`), le texte de `cpu-lang ir|asm FICHIER --target T` contre celui de
 `ir FICHIER --target T --lib LIB [--asm]`, sorties d'erreur comprises. Un refus (code 3, `ir : ...`)
 est compté, un fichier que Python refuse est écarté ; toute autre différence fait échouer le run.
+L'IR de Python est aussi relu par `irload` : un texte qui ne redonne pas le même texte compte comme
+une divergence (`irload : ...`).
 
 ```sh
 uv run cpu-lang build bootstrap/ir.cl -o ir-cl
@@ -9004,12 +9040,23 @@ rejoue alors dans l'interpréteur, qui écrit l'erreur exacte. Une forme que l'i
 refuserait, ou un nom lu là où sa déclaration n'a peut-être pas tourné, et la table entière
 passe par l'interpréteur seul.
 
-Pour l'instant, le JIT ne sert qu'à la vérification : `parse --jit-check` et `ir --jit-check`
-remplissent chaque table deux fois, d'abord par le JIT, puis par l'interpréteur. Ils comparent la
-valeur de chaque élément et le budget qui reste après lui, et l'écrivent sur stderr
+Le JIT remplit les tables par défaut : la table compilée, chaque élément y tourne avec le budget
+qui reste, et seul l'élément dont une garde part passe par l'interpréteur (le même budget, donc la
+même erreur, au même pas). Une table refusée, ou que le JIT ne peut pas placer (`jit_alloc`, un
+texte trop long), passe entière par l'interpréteur. `parse --jit-check` et `ir --jit-check`
+remplissent en plus chaque table deux fois, d'abord par le JIT, puis par l'interpréteur. Ils
+comparent la valeur de chaque élément et le budget qui reste après lui, et l'écrivent sur stderr
 (`comptime jit : T : identique, éléments : 256`, `refusée`, `garde à l'élément 5`,
 `différence à l'élément k`). Une différence donne le code 4. La sortie ne change pas d'un octet
 (`tests/test_bootstrap_ctjit.py`, les deux cibles).
+
+Les comparaisons se font comme `evaluate.py` (#891) : dans le type de leurs côtés (`Evaluator.kind`
+: une variable `u64`, une conversion, un appel qui rend un `iN`, une opération sur eux ; un
+littéral ou une constante prennent le type de l'autre côté, le plus large des deux l'emporte, le
+premier à largeur égale). Les deux côtés y sont ramenés, puis comparés signés si ce type est un
+`iN`. `i64(a) - 50 < 0` et `s(a) < 0` (`s` rendant un `i64`) sont donc signées ; le mot `signed`
+n'y change rien, et des littéraux seuls sont signés dès que l'un est négatif. L'interpréteur
+(`kd_compare`) et le JIT (`kd_jt`, `jt_wrap`, `jt_flip`) suivent la même règle.
 
 ### Le compilateur comme banc d'essai (#259)
 

@@ -8,6 +8,9 @@ is left out. Any other output is a divergence: the exit code is 1.
 
     python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self] [--part K/N] [--seed S] [--count N]
 
+The IR text of each file is also read back (irload, #260), since the Python tools will read it: it
+must give the same text again, or the file counts as a divergence (`irload : ...`).
+
 `--inject` changes the first output of the built compiler before it is compared: the run must then
 report a divergence (what shows the oracle can fail).
 """
@@ -79,14 +82,25 @@ def fuzz_programs(out: Path, seed: int, count: int) -> list[Path]:
     return files
 
 
-def _python(job: Job) -> tuple[Job, int, str]:
+def _python(job: Job) -> tuple[Job, int, str, str]:
+    """The expected text, and why the IR does not read back ("" when it does)."""
     from typer.testing import CliRunner  # noqa: PLC0415
 
     from cpu_lang.cli import app  # noqa: PLC0415
 
     os.chdir(Path(job.path).parent)
     res = CliRunner().invoke(app, [job.mode, job.path, "--target", job.target])
-    return job, res.exit_code, res.stderr + res.stdout
+    return job, res.exit_code, res.stderr + res.stdout, _reloaded(res.stdout) if job.mode == "ir" else ""
+
+
+def _reloaded(text: str) -> str:
+    from cpu_lang import irdump, irload  # noqa: PLC0415
+
+    try:
+        back = irdump.dump(irload.load(text))
+    except (ValueError, TypeError, KeyError) as e:  # IrFormatError, or a value its type refuses
+        return f"irload : {e}"
+    return "" if back == text else "irload : le texte relu n'est pas le même"
 
 
 def _built(exe: list[str], job: Job) -> tuple[int, str]:
@@ -103,8 +117,9 @@ def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = Fal
     with cf.ProcessPoolExecutor(workers) as pool:
         wanted = list(pool.map(_python, jobs))
     results: list[Result] = []
-    todo = [(job, text) for job, code, text in wanted if code == 0]
-    results.extend(Result(job, "-") for job, code, _ in wanted if code != 0)
+    todo = [(job, text) for job, code, text, why in wanted if code == 0 and not why]
+    results.extend(Result(job, "-") for job, code, _, _ in wanted if code != 0)
+    results.extend(Result(job, "!", reason=why) for job, code, _, why in wanted if code == 0 and why)
     with cf.ThreadPoolExecutor(workers) as pool:
         outs = list(pool.map(lambda jt: _built(exe, jt[0]), todo))
     if inject and outs:

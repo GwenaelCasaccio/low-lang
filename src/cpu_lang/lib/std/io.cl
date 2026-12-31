@@ -18,8 +18,8 @@
 //
 // Writer : rien ne part tant que le tampon n'est pas plein. Un write_* qui rend 0 n'a rien ajouté
 // (sauf un texte plus long que le tampon, écrit directement, dont le début a pu partir) ; ce qui
-// attendait dans le tampon y reste. Toute taille de tampon est permise. Écrire dans un tube que
-// personne ne lit plus arrête le programme (SIGPIPE), comme en C.
+// attendait y reste, et plus rien ne part avant w.error = 0 : jamais de trou. Toute taille de
+// tampon est permise. Écrire dans un tube que personne ne lit plus arrête le programme (SIGPIPE).
 // Reader : une ligne qui ne tient pas dans le tampon avec son \n arrête la lecture, r.error vaut
 // READER_TOO_LONG.
 // Jamais de ligne coupée en silence. Un fichier entier, sans limite de longueur : std.file.
@@ -123,8 +123,11 @@ fn writer_init(w: ptr<Writer>, fd: i32, buf: slice<u8>) {
     w[0].error = 0
 }
 
-// ce qui attend part maintenant ; 0 : refusé, ce qui n'est pas parti reste dans le tampon
+// ce qui attend part maintenant ; 0 : refusé, ce qui n'est pas parti reste, w.error aussi (#893)
 fn writer_flush(w: ptr<Writer>) -> bool {
+    if (w[0].error != 0) {
+        return 0
+    }
     var buf: ptr<u8> = w[0].buf
     var len: u64 = w[0].len
     var (done: u64, error: i64) = _io_write(w[0].fd, buf, len)
