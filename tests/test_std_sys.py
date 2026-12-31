@@ -40,6 +40,10 @@ test "std.sys" {
     assert(sys_clock_gettime(CLOCK_MONOTONIC, ts) == 0)
     assert(ts[1] >= 0)
     assert(ts[1] < 1000000000)
+    var cwd: [u8; 4096]
+    assert(sys_getcwd(cwd, 4096) > 1)
+    assert(cwd[0] == 47)
+    assert(sys_getcwd(cwd, 1) == -34)
 }
 """
 

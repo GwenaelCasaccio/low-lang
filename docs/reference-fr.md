@@ -7050,7 +7050,8 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.json` | `json_parse(&d, &h, s)` (→ `Result<u64, JsonError>`) : le texte entier, une bande au format de simdjson dans `d.tape` (genre dans l'octet du haut ; `{` `[` : la place d'après la fin et le nombre d'éléments ; nombres `l` `u` `d` suivis de leur valeur) et les chaînes sans échappements dans `d.text` ; `JsonDoc` se réutilise (`json_init`, `json_reserve`, `json_free`), le texte n'a pas besoin d'octets en plus après lui ; mêmes erreurs que simdjson (#431) | 1,42 × simdjson DOM, de bout en bout (bande identique sur son corpus) | 1,48 × |
 | `std.json` | lecture selon un schéma (#433) : `json_open(&c, &d, &h, s)` puis `json_enter`, `json_find(&c, "clé")`, `json_array` / `json_next`, et `json_object(T, &c, &out)`, fait à la compilation pour la struct `T` : chaque champ (`u64`, `i64`, `f64`, `bool`, `JsonStr`, `Option<u64>` pour `null`, ou une struct) nomme une clé, dans l'ordre du document ; les autres clés sont passées en comptant les crochets (comme On-Demand), un document qui ne suit pas le schéma est refusé (`JsonError.Schema`). Exemples : `bench/json/schema.cl` | 1,15 à 1,36 × simdjson On-Demand (`twitter`, `citm_catalog`) | 1,25 à 1,37 × |
 | `std.io` | `print`, `eprint`, `print_u64`, `print_i64`, `print_f64`, `print_f32` (un appel système, tout de suite) ; `Writer` sur un tampon donné : `writer_init(&w, fd, tampon)`, `write_str`, `write_byte`, `write_u64`, `write_i64`, `write_f64`, `write_f32`, `writer_flush` (→ `bool`) ; `Reader` : `reader_init(&r, fd, tampon)`, `for (line in reader_lines(&r))`, `reader_line` : sans la libc | un appel système par tampon plein ou vide | idem |
-| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_exit_group`, `sys_membarrier` ; `AT_FDCWD`, `O_*`, `PROT_*`, `MAP_*`, `CLOCK_MONOTONIC`, `MEMBARRIER_CMD_*` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
+| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_getcwd`, `sys_exit_group`, `sys_membarrier` ; `AT_FDCWD`, `O_*`, `PROT_*` (dont `PROT_EXEC`), `MAP_*`, `CLOCK_MONOTONIC`, `MEMBARRIER_CMD_*` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
+| `std.jit` | `jit_alloc(n)` (→ `?ptr<u8>`, en lecture-écriture), `jit_seal(code, n)` (en lecture-exécution, le cache d'instructions à jour), `jit_unseal`, `jit_free`, `jit_size`, `jit_call0(code)`, `jit_call1(code, a)`, `jit_call2(code, a, b)` (→ `u64`, un appel indirect) : du code écrit à l'exécution puis appelé, jamais écrivable et exécutable à la fois (W^X, #229). aarch64 : `jit_seal` nettoie chaque ligne de 64 o (`dc cvau`), attend (`dsb ish`), invalide les lignes d'instructions (`ic ivau`), attend, puis `isb` (#230) ; ces quatre instructions s'écrivent aussi à la main | `jit_seal` : un `mprotect` ; l'appel : `call r` | idem |
 | `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `heap_init_in(&h, mem, octets)`, `heap_init_guard(&h, plafond)` (un tas de garde sous `cpu-lang test`, #85), `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 19 instructions, sans pile ni appel ; un bloc pris puis rendu : 10 cycles (13 sur Gracemont, 11,6 sur N2), contre glibc 2,2× plus rapide ; le reste : un saut terminal vers le chemin lent | idem |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
@@ -8712,6 +8713,19 @@ ils servent, et les données (`.rodata`, `.data`, `.bss`, `.tbss`, le pool des `
 l'IR, la std, les exemples, les sources du bootstrap et les programmes de `cpu-lang fuzz` donnent
 l'assembleur de Python ; ce qui n'est pas encore écrit est refusé (`ir : asm : ...`, code 3).
 
+`ir FICHIER --asm --debug` écrit ce que `cpu-lang build` assemble (`codegen.generate(debug=...)`, le
+`-g` de gdb et de perf) : la table des `.file` (le fichier, puis le chemin réel de chaque module
+importé), un `.loc` par ligne (`prologue_end` à la première ligne du corps), les `.cfi_*` qui suivent
+`push`, `pop`, `rsp` et `rbp` (l'état du corps rétabli après chaque `ret` ou `jmp`), l'étiquette de
+fin de chaque fonction ; puis `.debug_abbrev`, `.debug_info` (chaque fonction, ses paramètres et ses
+variables, leurs types : entiers, flottants, bool, pointeurs, tableaux, structs, unions (à tag ou niche de pointeur), la
+`slice__T` d'un champ slice, vecteurs) et `.debug_loc` (où chacune a sa valeur : sa durée de vie, un
+registre ou une case du cadre depuis le CFA, un registre non gardé rendu à un appel). Le `comp_dir`
+est le répertoire courant (`sys_getcwd` de std.sys), comme chez Python. Une variante slice est refusée
+(`ir : asm --debug : ...`). Sur aarch64, `aarch64.generate(debug=...)` n'écrit que les `.file` (après
+les `.arch_extension`, le chemin sans échappement) et un `.loc` à chaque changement de ligne (le corps
+d'une boucle repart sans ligne) : `ir FICHIER --target aarch64 --asm --debug` écrit le même texte.
+
 ### L'assembleur aarch64 (#253)
 
 L'assembleur aarch64 (#253) : `ir FICHIER --target aarch64 --asm` écrit le texte de
@@ -8727,6 +8741,43 @@ Les notes en tête de fonction : chaque générateur fusionné dans une boucle, 
 et en haut de `__spawn_f` la pile que demande `f` (`stacks.check`, en comptant le `b` d'un `return
 tail g(x)`, et le bloc des `tls var` de chaque thread).
 
+### Le point fixe (#255) et la double compilation (#256)
+
+ir.cl démarre à son propre `@entry fn _start` (main, puis `sys_exit_group`) : `cpu-lang build` n'en
+ajoute pas, et le texte que donne `ir ir.cl --asm` est exactement celui qui est lié. `@entry` est
+porté dans ir.cl comme dans sema (x86-64 : argc, argv, envp chargés depuis la pile, `push 0`, chaque
+`ret` devenu `ud2` ; aarch64 : `ldr x0, [sp]`, `mov x30, xzr`, un cadre toujours, `brk #1` à la fin) ;
+ce que `parser._check_entry` refuse (un `return`, un résultat, d'autres paramètres) est refusé.
+
+```sh
+uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out DIR [--stage1 EXE] [--ddc [--check BINAIRE]]
+```
+
+- étape 1 : ir.cl bâti par Python (`cpu-lang build bootstrap/ir.cl`) ;
+- étape 2 : ir.cl compilé par l'étape 1 (`--asm`), lié comme `build` lie un programme sans libc
+  (`cc -nostdlib -static`) ;
+- étape 3 : la même chose par l'étape 2.
+
+L'étape 2 et l'étape 3 doivent être identiques octet pour octet, leur texte puis leur exécutable :
+le compilateur se compile en lui-même. Le texte de l'étape 2 doit aussi être celui de `cpu-lang asm
+bootstrap/ir.cl`. Un job de la CI le vérifie à chaque commit, sur x86-64 et sur aarch64 (natif, le
+runner Neoverse N2).
+
+`--ddc` est la double compilation de Wheeler contre « Trusting Trust » : le second compilateur,
+indépendant, que demande la technique est le compilateur Python. Le binaire sous test (`--check
+BINAIRE`, venu d'ailleurs : une graine, une version publiée ; l'étape 3 sans lui) doit être l'étape 2
+rebâtie depuis Python, octet pour octet, et compiler chaque source du compilateur
+(`bootstrap/*.cl`) dans le texte que donnent la chaîne issue de Python (l'étape 1) et `cpu-lang asm`
+lui-même. Leur égalité dit que ce binaire est ce que dit son source, rien de caché dedans. Le job de
+la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
+
+```sh
+uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out /tmp/ddc --check ./ir-cl
+```
+
+Sur x86-64, l'étape 2 et l'étape 3 ont le même sha256 ; leur texte est celui de `cpu-lang asm`. Le
+DWARF de `build` (`--debug` par défaut) n'entre pas dans la chaîne : l'étape 1 sert seulement à
+compiler, les étapes 2 et 3 sont liées sans `-g` (pas de chemin absolu, pas de comp_dir).
 L'oracle bit à bit (#254) compare les deux compilateurs : pour chaque fichier, cible (x86-64,
 aarch64) et sortie (`ir`, `asm`), le texte de `cpu-lang ir|asm FICHIER --target T` contre celui de
 `ir FICHIER --target T --lib LIB [--asm]`, sorties d'erreur comprises. Un refus (code 3, `ir : ...`)
@@ -8775,13 +8826,38 @@ gas décide :
   la section est résolu, `[rip + s]` aussi si `s` est local ;
 - un réadressage vers un symbole local passe par le symbole de sa section ; `.long A - B` entre deux
   sections devient `R_X86_64_PC32` ;
-- `.double` et `.float` : le nombre le plus proche (`std.float`). Un texte exactement au milieu de
-  deux `f32` est refusé : gas ne l'arrondit pas au pair.
+- `.double` et `.float` : le nombre le plus proche (`float_parse_bits`, `float_parse_f32_bits` de
+  `std.float`, qui rendent ses bits : `elf.cl` reste dans cpu-lang 0, sans `f64`). Un texte
+  exactement au milieu de deux `f32` est refusé : gas ne l'arrondit pas au pair.
+
+Sur aarch64 (`elfas prog.s -o prog.o --target aarch64`), l'encodeur `std.asm.a64` lit une table (nom,
+forme des opérandes, opcode de base) et fait les choix de gas : `mov x, #imm` en `movz`, puis `movn`,
+puis `orr` (un masque logique) ; `add #-n` devient `sub #n`, `bic #m` devient `and #~m` ; `lsl #12`
+dès que l'immédiat le demande ; `ldr` / `str` au déplacement aligné non signé, `ldur` / `stur` sinon ;
+`sp` prend la forme étendue (`uxtx`) ; `uxtb` et `uxth` toujours sur `w`. Une étiquette nommée comme un
+registre (`bl h3`, `adrp x0, w6`) reste une étiquette. Les réadressages : `b`, `bl`, `b.cond`, `cbz`,
+`tbz` vers un local de la section sont résolus, sinon `JUMP26`, `CALL26`, `CONDBR19`, `TSTBR14` ;
+`adrp` et `:lo12:` (`ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`, `LDST8` à `LDST128_ABS_LO12_NC` selon
+l'accès), `:tprel_hi12:` et `:tprel_lo12_nc:` (TLS, contre le symbole lui-même), `.quad s`
+(`ABS64`), `.word A - B` entre sections (`PREL32`). Les symboles de correspondance `$x` et `$d`
+suivent gas : une instruction, `.zero` et `.p2align` changent l'état de la section ; `.word`,
+`.asciz`... seulement dans une section de code ou après un premier état ; un alignement de code dont
+le bourrage n'est pas un multiple de 4 commence par des zéros (`$d`) puis des `nop` (`$x`) ; de deux
+symboles à la même adresse, le dernier reste ; celui de la fin d'une section disparaît. Chaque
+section a son symbole de section. Les vecteurs et flottants ont leur table (`a64_vector`) : un
+mnémonique partagé (`add`, `orr`, `mov`, `mvn`...) la prend quand ses opérandes sont des registres
+`v`, `b`, `h`, `s`, `d` ou `q` ; `mov` devient `orr` (v.16b), `ins`, `umov` ou `dup` selon ses
+opérandes ; `fmov #1.0` écrit l'immédiat sur 8 bits ; les listes `{v0.16b, v1.16b}` de `tbl`.
 
 Ce qui n'est pas encore écrit est refusé (`elfas : ligne N : ...`, code 3), jamais assemblé autrement.
-Écrits : les instructions entières, BMI2, les sections, données et symboles, TLS. Pas encore : les
-vecteurs (SSE, AVX), aarch64, et les informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`,
-#860) qu'écrit `cpu-lang build` par défaut.
+Écrits : les instructions entières, BMI2, les vecteurs (AVX, AVX2, FMA : une table de
+`std.asm.x64`, nom, préfixe, carte, opcode, W et forme des opérandes ; VEX sur 2 octets dès que
+possible, et comme gas un move entre registres dont la source est haute et la destination basse
+prend la forme « ranger » pour les garder), les sections, données et symboles, TLS ; sur aarch64,
+les instructions entières, LSE, les accès acquire / release, les barrières et registres système,
+NEON et les flottants. Pas encore : SSE sans VEX (le compilateur ne l'émet pas), et les
+informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`, #860) qu'écrit `cpu-lang build` par
+défaut.
 
 ## Développement
 

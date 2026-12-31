@@ -23,6 +23,7 @@ import std.float
 import std.io
 import std.sys
 import std.asm.x64
+import std.asm.a64
 
 const NONE = 0xFFFFFFFFFFFFFFFF
 
@@ -33,6 +34,7 @@ const K_ALIGN = 3                              // .p2align : A l'alignement (oct
 const K_LABEL = 4                              // A le symbole
 const K_ZERO = 5                               // .zero : A octets
 const K_SIZE = 6                               // .size s, .-s : A le symbole
+const K_MAP = 7                                // aarch64 : un symbole $x (A = 2) ou $d (A = 1)
 
 // genres de réadressages à résoudre
 const F_PC = 1                                 // [rip + s] : PC32 (local de la section : résolu)
@@ -42,6 +44,15 @@ const F_ABS32S = 4                             // [r + s] : R_X86_64_32S
 const F_TPOFF = 5                              // s@tpoff : R_X86_64_TPOFF32
 const F_DIFF = 6                               // .long A - B
 const F_ABS32 = 7                              // .long s : R_X86_64_32
+const F_J26 = 10                               // aarch64 : b s
+const F_C26 = 11                               // bl s
+const F_B19 = 12                               // b.cond, cbz, cbnz
+const F_B14 = 13                               // tbz, tbnz
+const F_PG21 = 14                              // adrp
+const F_ADDLO = 15                             // add :lo12:
+const F_LDLO = 16                              // ldr / str [x, :lo12:s] : FX_TAIL la taille (log2)
+const F_TPHI = 17                              // add :tprel_hi12:
+const F_TPLO = 18                              // add :tprel_lo12_nc:
 
 const R_64 = 1
 const R_PC32 = 2
@@ -131,6 +142,14 @@ global OB: [u8; 268435456]                     // l'objet
 global OB_N: u64 = 0
 
 global XS: [X64; 1]
+global AS: [A64; 1]
+global A64T: u64 = 0                            // 1 : la cible est aarch64
+global SC_MAP: [u64; NSEC]                      // aarch64 : 0 rien, 1 données ($d), 2 instructions ($x)
+const NM = 1048576
+global MP_SEC: [u64; NM]                        // les symboles de correspondance retenus
+global MP_OFF: [u64; NM]
+global MP_K: [u64; NM]
+global MP_N: u64 = 0
 
 fn fail(what: slice<u8>) {
     var buf: [u8; 32]
@@ -659,7 +678,7 @@ fn insn(at: u64, end: u64) {
         while (oe > q && is_space(SRC[oe - 1]) == 1) {
             oe -= 1
         }
-        if (j >= 3) {
+        if (j >= 4) {
             fail("trop d'opérandes")
         }
         operand(j, q, oe)
@@ -724,10 +743,411 @@ fn insn(at: u64, end: u64) {
     }
 }
 
+// --- aarch64 -----------------------------------------------------------------------------------
+//
+// Les symboles de correspondance ($x avant des instructions, $d avant des données) suivent les
+// règles de gas : un changement d'état les pose (une instruction, .zero, .p2align ; .byte, .word...
+// seulement dans une section de code ou après un premier état), un alignement de code dont le
+// bourrage n'est pas un multiple de 4 commence par des zéros ($d) puis des nop ($x) ; de deux
+// symboles à la même adresse, le dernier reste ; un symbole à la fin de sa section disparaît.
+
+fn map_to(state: u64) {
+    if (SC_MAP[CUR] != state) {
+        SC_MAP[CUR] = state
+        item(K_MAP, state, 0, 0)
+    }
+}
+
+// .byte, .word, .quad, .asciz, .double... : un $d dans le code, ou si la section a déjà un état
+fn map_data() {
+    if (A64T == 0 || SC_MAP[CUR] == 1) {
+        return
+    }
+    if (SC_MAP[CUR] == 0 && (SC_FLAGS[CUR] & 4) == 0) {
+        return
+    }
+    map_to(1)
+}
+
+global A_SYM: u64 = 0                           // le symbole d'une étiquette ou d'un :lo12:...
+global A_SPEC: u64 = 0                          // 0 nu, 1 :lo12:, 2 :tprel_hi12:, 3 :tprel_lo12_nc:
+
+// :lo12:s, :tprel_hi12:s, :tprel_lo12_nc:s
+fn a_spec(at: u64, end: u64) {
+    var q: u64 = at + 1
+    while (q < end && SRC[q] != ':') {
+        q += 1
+    }
+    if (q >= end) {
+        fail("opérande")
+    }
+    if (src_eq(at, q + 1 - at, ":lo12:") == 1) {
+        A_SPEC = 1
+    } else if (src_eq(at, q + 1 - at, ":tprel_hi12:") == 1) {
+        A_SPEC = 2
+    } else if (src_eq(at, q + 1 - at, ":tprel_lo12_nc:") == 1) {
+        A_SPEC = 3
+    } else {
+        fail("réadressage inconnu")
+    }
+    var e: u64 = word_end(q + 1, end)
+    if (e != end || e == q + 1) {
+        fail("opérande")
+    }
+    A_SYM = sym_of(q + 1, e - q - 1)
+}
+
+fn a_imm(at: u64, end: u64) -> u64 {
+    var v: u64 = number(at, end)
+    if (NUM_OK == 0) {
+        fail("immédiat")
+    }
+    return v
+}
+
+// un décalage « lsl #n », une extension « sxtw », « sxtw #2 » : son genre (NONE : ce n'en est pas un)
+global SH_AMT: u64 = 0
+
+fn a_shift(at: u64, end: u64) -> u64 {
+    var e: u64 = word_end(at, end)
+    var k: u64 = a64_shift(slice(&SRC[at], e - at))
+    if (k == A_NONE) {
+        return NONE
+    }
+    var q: u64 = skip(e, end)
+    SH_AMT = NONE
+    if (q < end) {
+        if (SRC[q] != '#') {
+            return NONE
+        }
+        SH_AMT = a_imm(q + 1, end)
+    }
+    return k
+}
+
+// [x, #o], [x, x, lsl #3], [x, :lo12:s], [x, #o]! (l'opérande mémoire, sans les crochets)
+fn a_mem(j: u64, at: u64, end: u64, pre: u64) {
+    var a: ptr<A64> = &AS[0]
+    a64_put(a, j, AK_MEM)
+    var parts: [u64; 8]
+    var np: u64 = 0
+    var p: u64 = skip(at, end)
+    while (p < end) {
+        var c: u64 = p
+        while (c < end && SRC[c] != ',') {
+            c += 1
+        }
+        var oe: u64 = c
+        while (oe > p && is_space(SRC[oe - 1]) == 1) {
+            oe -= 1
+        }
+        if (np >= 3) {
+            fail("opérande mémoire")
+        }
+        parts[2 * np] = p
+        parts[2 * np + 1] = oe
+        np += 1
+        p = c
+        if (p < end) {
+            p = skip(p + 1, end)
+        }
+    }
+    if (np == 0) {
+        fail("opérande mémoire")
+    }
+    var base: u64 = a64_reg(slice(&SRC[parts[0]], parts[1] - parts[0]))
+    if (base == A_NONE || a64_cls(base) != AC_X) {
+        fail("base")
+    }
+    a[0].mbase = base
+    if (pre == 1) {
+        a[0].mode = 1
+    }
+    if (np >= 2) {
+        var s: u64 = parts[2]
+        var e: u64 = parts[3]
+        if (SRC[s] == '#') {
+            a[0].ofs = a_imm(s + 1, e)
+        } else if (SRC[s] == ':') {
+            a_spec(s, e)
+            if (A_SPEC != 1) {
+                fail("opérande mémoire")
+            }
+            a[0].lo12 = 1
+        } else {
+            var ix: u64 = a64_reg(slice(&SRC[s], e - s))
+            if (ix == A_NONE || a64_cls(ix) > AC_W) {
+                fail("index")
+            }
+            a[0].mindex = ix
+        }
+    }
+    if (np == 3) {
+        var k: u64 = a_shift(parts[4], parts[5])
+        if (k == NONE || a[0].mindex == A_NONE) {
+            fail("opérande mémoire")
+        }
+        a[0].ext = k
+        a[0].exta = SH_AMT
+        if (SH_AMT == NONE) {
+            a[0].exta = A_NONE
+        }
+    }
+}
+
+fn a_operand(j: u64, at: u64, end: u64) {
+    var a: ptr<A64> = &AS[0]
+    var c: u8 = SRC[at]
+    if (c == '[') {
+        var e: u64 = end
+        var pre: u64 = 0
+        if (SRC[e - 1] == '!') {
+            pre = 1
+            e -= 1
+        }
+        if (SRC[e - 1] != ']') {
+            fail("opérande mémoire")
+        }
+        a_mem(j, at + 1, e - 1, pre)
+        return
+    }
+    if (c == '#') {
+        var p0: u64 = skip(at + 1, end)
+        var fl: u64 = 0
+        var hex: u64 = 0
+        for (var q0: u64 = p0; q0 < end; q0 += 1) {
+            if (SRC[q0] == 'x' || SRC[q0] == 'X') {
+                hex = 1
+            } else if (SRC[q0] == '.' || SRC[q0] == 'e' || SRC[q0] == 'E') {
+                fl = 1
+            }
+        }
+        if (fl == 1 && hex == 0) {
+            var (bits: u64, used: u64) = float_parse_bits(slice(&SRC[p0], end - p0))
+            if (used != end - p0) {
+                fail("immédiat flottant")
+            }
+            a64_put(a, j, AK_FIMM)
+            a[0].imm[j] = bits
+            return
+        }
+        a64_imm_op(a, j, a_imm(p0, end))
+        return
+    }
+    if (c == '{') {
+        if (SRC[end - 1] != '}') {
+            fail("liste de registres")
+        }
+        var first: u64 = NONE
+        var count: u64 = 0
+        var pl: u64 = skip(at + 1, end - 1)
+        while (pl < end - 1) {
+            var ce: u64 = pl
+            while (ce < end - 1 && SRC[ce] != ',' && SRC[ce] != '-') {
+                ce += 1
+            }
+            var re: u64 = ce
+            while (re > pl && is_space(SRC[re - 1]) == 1) {
+                re -= 1
+            }
+            var lr: u64 = a64_reg(slice(&SRC[pl], re - pl))
+            if (lr == A_NONE || a64_cls(lr) != AC_V) {
+                fail("liste de registres")
+            }
+            if (first == NONE) {
+                first = lr
+                count = 1
+            } else if (SRC[pl - 1] == '-' || (pl >= 2 && SRC[skip(pl - 1, pl) - 1] == '-')) {
+                count = a64_num(lr) - a64_num(first) + 1
+            } else {
+                count += 1
+            }
+            pl = ce
+            if (pl < end - 1) {
+                pl = skip(pl + 1, end - 1)
+            }
+        }
+        if (first == NONE) {
+            fail("liste de registres")
+        }
+        a64_put(a, j, AK_LIST)
+        a[0].r[j] = first
+        a[0].imm[j] = count
+        return
+    }
+    if ((c >= '0' && c <= '9') || c == '-') {
+        a64_imm_op(a, j, a_imm(at, end))
+        return
+    }
+    if (c == ':') {
+        a_spec(at, end)
+        a64_imm_op(a, j, 0)
+        return
+    }
+    var f0: u64 = a[0].form
+    if ((j == 0 && (f0 == 'b' || f0 == 'j')) || (j == 1 && (f0 == 'p' || f0 == 'z')) || (j == 2 && f0 == 't')) {
+        if (word_end(at, end) != end) {    // une étiquette, même nommée w6 ou h3
+            fail("opérande")
+        }
+        A_SYM = sym_of(at, end - at)
+        a64_put(a, j, AK_SYM)
+        a[0].imm[j] = 0
+        return
+    }
+    var k: u64 = a_shift(at, end)
+    if (k != NONE) {
+        a64_put(a, j, AK_SHIFT)
+        a[0].shk[j] = k
+        a[0].imm[j] = SH_AMT
+        if (SH_AMT == NONE) {
+            a[0].imm[j] = 0
+        }
+        return
+    }
+    var r: u64 = a64_reg(slice(&SRC[at], end - at))
+    if (r != A_NONE) {
+        a64_reg_op(a, j, r)
+        return
+    }
+    var f: u64 = a[0].form
+    if (f == 'C' || f == 'Z' || f == 'I' || f == '7') {
+        var cd: u64 = a64_cond(slice(&SRC[at], end - at))
+        if (cd != A_NONE) {
+            a64_put(a, j, AK_COND)
+            a[0].imm[j] = cd
+            return
+        }
+    }
+    var nm: u64 = a64_name(slice(&SRC[at], end - at))
+    if (nm != A_NONE) {
+        a64_put(a, j, AK_NAME)
+        a[0].imm[j] = nm
+        return
+    }
+    var we: u64 = word_end(at, end)
+    if (we != end) {
+        fail("opérande")
+    }
+    if (A_SYM != NONE) {
+        fail("deux symboles")
+    }
+    A_SYM = sym_of(at, end - at)
+    a64_put(a, j, AK_SYM)
+    a[0].imm[j] = 0
+}
+
+fn a_insn(at: u64, end: u64) {
+    var a: ptr<A64> = &AS[0]
+    a64_clear(a)
+    A_SYM = NONE
+    A_SPEC = 0
+    var e: u64 = word_end(at, end)
+    if (a64_mnemonic(a, slice(&SRC[at], e - at)) != 0) {
+        fail("mnémonique inconnue")
+    }
+    var q: u64 = skip(e, end)
+    var j: u64 = 0
+    while (q < end) {
+        var c: u64 = q
+        var depth: u64 = 0
+        while (c < end && (SRC[c] != ',' || depth > 0)) {
+            if (SRC[c] == '[' || SRC[c] == '{') {
+                depth += 1
+            } else if (SRC[c] == ']' || SRC[c] == '}') {
+                depth -= 1
+            }
+            c += 1
+        }
+        var oe: u64 = c
+        while (oe > q && is_space(SRC[oe - 1]) == 1) {
+            oe -= 1
+        }
+        if (j >= 5) {
+            fail("trop d'opérandes")
+        }
+        a_operand(j, q, oe)
+        j += 1
+        q = c
+        if (q < end) {
+            q = skip(q + 1, end)
+        }
+    }
+    // des registres v, b, h, s, d, q : la table des vecteurs (add v0.4s, mov v0.16b, mov x0, v1.d[1])
+    var fi: u64 = a[0].form
+    if (fi != 'L' && fi != 'P' && fi != 'V' && fi != '8') {
+        var vec: u64 = 0
+        for (var o: u64 = 0; o < j; o += 1) {
+            if ((a[0].k[o] == AK_REG && a64_cls(a[0].r[o]) >= AC_B) || a[0].k[o] == AK_LIST) {
+                vec = 1
+            }
+        }
+        if (vec == 1 && a64_vector(a, slice(&SRC[at], e - at)) != 0 && fi == 'M') {
+            fail("mov")
+        }
+    }
+    // [x], #o : l'adressage post-indexé
+    if (j >= 2 && a[0].k[j - 1] == AK_IMM && a[0].k[j - 2] == AK_MEM && a[0].mode == 0 && a[0].ofs == 0 && a[0].mindex == A_NONE) {
+        a[0].mode = 2
+        a[0].ofs = a[0].imm[j - 1]
+        a[0].k[j - 1] = AK_NONE
+        a[0].n = j - 1
+    }
+    if (a64_encode(a) != 0) {
+        fail("forme d'instruction inconnue")
+    }
+    map_to(2)
+    if (SC_ALIGN[CUR] < 4) {
+        SC_ALIGN[CUR] = 4
+    }
+    var at0: u64 = POOL_N
+    for (var b: u64 = 0; b < 4; b += 1) {
+        pool_put(u8((a[0].word >> (8 * b)) & 255))
+    }
+    var it: u64 = item(K_BYTES, at0, 4, 4)
+    SC_DATA[CUR] = 0
+    if (A_SYM == NONE) {
+        return
+    }
+    var f: u64 = a[0].form
+    var kind: u64 = 0
+    var tail: u64 = 0
+    if (A_SPEC == 0) {
+        if (f == 'b' && a[0].base == 0x14000000) {
+            kind = F_J26
+        } else if (f == 'b') {
+            kind = F_C26
+        } else if (f == 'j' || f == 'z') {
+            kind = F_B19
+        } else if (f == 't') {
+            kind = F_B14
+        } else if (f == 'p' && a[0].base == 0x90000000) {
+            kind = F_PG21
+        } else {
+            fail("opérande symbolique")
+        }
+    } else if (A_SPEC == 1 && a[0].lo12 == 1) {
+        kind = F_LDLO
+        tail = (a[0].word >> 30) & 3
+        if ((a[0].word & 0x04800000) == 0x04800000) {
+            tail = 4                           // ldr q, str q
+        }
+    } else if (A_SPEC == 1 && f == 'a') {
+        kind = F_ADDLO
+    } else if (A_SPEC == 2 && f == 'a') {
+        kind = F_TPHI
+    } else if (A_SPEC == 3 && f == 'a') {
+        kind = F_TPLO
+    } else {
+        fail("opérande symbolique")
+    }
+    fixup(it, 0, kind, A_SYM, NONE, 0, tail)
+}
+
 // --- directives --------------------------------------------------------------------------------
 
 // .byte .short .long .quad : la liste des valeurs, chacune sur n octets
 fn data(at: u64, end: u64, n: u64) {
+    map_data()
     var start: u64 = POOL_N
     var fx0: u64 = FX_N
     var p: u64 = skip(at, end)
@@ -781,6 +1201,7 @@ fn data(at: u64, end: u64, n: u64) {
 
 // .double, .float : chaque nombre, le plus proche (std.float), sur n octets
 fn fdata(at: u64, end: u64, n: u64) {
+    map_data()
     var start: u64 = POOL_N
     var p: u64 = skip(at, end)
     while (p < end) {
@@ -826,6 +1247,7 @@ fn fdata(at: u64, end: u64, n: u64) {
 
 // .asciz "..." (0 final), .ascii
 fn ascii(at: u64, end: u64, zero: u64) {
+    map_data()
     var start: u64 = POOL_N
     var p: u64 = skip(at, end)
     if (p >= end || SRC[p] != '"') {
@@ -937,10 +1359,13 @@ fn section(at: u64, end: u64) {
             q = skip(q + 1, end)
             if (q < end && SRC[q] == ',') {
                 q = skip(q + 1, end)
+                if (q < end && (SRC[q] == '%' || SRC[q] == '@')) {
+                    q += 1
+                }
                 var te: u64 = word_end(q, end)
-                if (src_eq(q, te - q, "@nobits") == 1) {
+                if (src_eq(q, te - q, "nobits") == 1) {
                     typ = 8
-                } else if (src_eq(q, te - q, "@progbits") == 1) {
+                } else if (src_eq(q, te - q, "progbits") == 1) {
                     typ = 1
                 } else {
                     fail(".section : type")
@@ -975,7 +1400,7 @@ fn directive(at: u64, end: u64) {
         CUR = 3
     } else if (src_eq(at, n, ".section") == 1) {
         section(p, end)
-    } else if (src_eq(at, n, ".intel_syntax") == 1) {
+    } else if (src_eq(at, n, ".intel_syntax") == 1 || src_eq(at, n, ".arch_extension") == 1 || src_eq(at, n, ".arch") == 1) {
         return
     } else if (src_eq(at, n, ".globl") == 1 || src_eq(at, n, ".global") == 1) {
         var s: u64 = sym_of(p, word_end(p, end) - p)
@@ -990,14 +1415,19 @@ fn directive(at: u64, end: u64) {
         if (q < end && SRC[q] == ',') {
             q = skip(q + 1, end)
         }
+        if (q < end && SRC[q] == '%') {
+            q += 1
+        } else if (q < end && SRC[q] == '@') {
+            q += 1
+        }
         var qe: u64 = word_end(q, end)
-        if (src_eq(q, qe - q, "@function") == 1) {
+        if (src_eq(q, qe - q, "function") == 1) {
             SY_TYPE[t] = 2
-        } else if (src_eq(q, qe - q, "@object") == 1) {
+        } else if (src_eq(q, qe - q, "object") == 1) {
             SY_TYPE[t] = 1
-        } else if (src_eq(q, qe - q, "@tls_object") == 1) {
+        } else if (src_eq(q, qe - q, "tls_object") == 1) {
             SY_TYPE[t] = 6
-        } else if (src_eq(q, qe - q, "@notype") == 1) {
+        } else if (src_eq(q, qe - q, "notype") == 1) {
             SY_TYPE[t] = 0
         } else {
             fail(".type")
@@ -1029,17 +1459,31 @@ fn directive(at: u64, end: u64) {
         if (a > SC_ALIGN[CUR]) {
             SC_ALIGN[CUR] = a
         }
+        if (A64T == 1 && a > 1) {
+            if ((SC_FLAGS[CUR] & 4) != 0) {
+                map_to(2)
+            } else {
+                map_to(1)
+            }
+        }
         item(K_ALIGN, a, SC_DATA[CUR], 0)       // après une donnée, gas commence par un 90
     } else if (src_eq(at, n, ".zero") == 1 || src_eq(at, n, ".skip") == 1 || src_eq(at, n, ".space") == 1) {
         var zn: u64 = number(p, word_end(p, end))
         if (NUM_OK == 0 || word_end(p, end) != end) {
             fail(".zero")
         }
+        if (A64T == 1) {
+            map_to(1)
+        }
         item(K_ZERO, zn, 0, zn)
         SC_DATA[CUR] = 1
     } else if (src_eq(at, n, ".byte") == 1) {
         data(p, end, 1)
-    } else if (src_eq(at, n, ".short") == 1 || src_eq(at, n, ".word") == 1 || src_eq(at, n, ".value") == 1) {
+    } else if (src_eq(at, n, ".word") == 1 && A64T == 1) {
+        data(p, end, 4)
+    } else if (src_eq(at, n, ".xword") == 1 || src_eq(at, n, ".dword") == 1) {
+        data(p, end, 8)
+    } else if (src_eq(at, n, ".short") == 1 || src_eq(at, n, ".word") == 1 || src_eq(at, n, ".value") == 1 || src_eq(at, n, ".hword") == 1) {
         data(p, end, 2)
     } else if (src_eq(at, n, ".long") == 1 || src_eq(at, n, ".int") == 1) {
         data(p, end, 4)
@@ -1079,7 +1523,9 @@ fn read_all() {
                 inq = 1 - inq
             } else if (SRC[e] == 92 && inq == 1) {
                 e += 1
-            } else if (SRC[e] == '#' && inq == 0 && cm == NONE) {
+            } else if (inq == 0 && cm == NONE && A64T == 0 && SRC[e] == '#') {
+                cm = e
+            } else if (inq == 0 && cm == NONE && A64T == 1 && SRC[e] == '/' && e + 1 < SRC_N && SRC[e + 1] == '/') {
                 cm = e
             }
             e += 1
@@ -1102,6 +1548,8 @@ fn read_all() {
         if (s < end) {
             if (SRC[s] == '.') {
                 directive(s, end)
+            } else if (A64T == 1) {
+                a_insn(s, end)
             } else {
                 insn(s, end)
             }
@@ -1213,20 +1661,37 @@ fn put32(at: u64, v: u64) {
     }
 }
 
+fn get32(at: u64) -> u64 {
+    var v: u64 = 0
+    for (var j: u64 = 0; j < 4; j += 1) {
+        v = v | (u64(SD[at + j]) << (8 * j))
+    }
+    return v
+}
+
+// aarch64 : le champ d'un saut vers un local de la section (bits de d >> 2 à la place shift)
+fn a_patch(at: u64, d: u64, bits: u64, shift: u64) {
+    put32(at, get32(at) | (((d >> 2) & ((1 << bits) - 1)) << shift))
+}
+
 fn reloc(sec: u64, off: u64, typ: u64, s: u64, add: u64) {
     if (RL_N >= NF) {
         fail("trop de réadressages")
     }
     var sym: u64 = s
     var a: u64 = add
-    if (SY_BIND[s] == B_LOCAL && SY_SEC[s] != 0 && typ != R_TPOFF32) {
+    var tls: u64 = 0
+    if ((A64T == 0 && typ == R_TPOFF32) || (A64T == 1 && (typ == 549 || typ == 551))) {
+        tls = 1
+    }
+    if (SY_BIND[s] == B_LOCAL && SY_SEC[s] != 0 && tls == 0) {
         sym = SECSYM | SY_SEC[s]
         a = add + SY_VAL[s]
         SC_SYMUSED[SY_SEC[s]] = 1
     } else {
         SY_USED[s] = 1
     }
-    if (typ == R_TPOFF32) {
+    if (A64T == 0 && typ == R_TPOFF32) {
         NEED_GOT = 1
     }
     RL_SEC[RL_N] = sec
@@ -1272,6 +1737,14 @@ fn emit() {
         } else if (k == K_ZERO) {
             for (var z: u64 = 0; z < IT_A[i]; z += 1) {
                 SD[at + z] = 0
+            }
+        } else if (k == K_ALIGN && A64T == 1 && (SC_FLAGS[sec] & 4) != 0) {
+            var fix: u64 = IT_SIZE[i] & 3
+            for (var z3: u64 = 0; z3 < fix; z3 += 1) {
+                SD[at + z3] = 0
+            }
+            for (var w: u64 = fix; w < IT_SIZE[i]; w += 4) {
+                put32(at + w, 0xD503201F)
             }
         } else if (k == K_ALIGN) {
             if ((SC_FLAGS[sec] & 4) != 0 && IT_B[i] == 1 && IT_SIZE[i] > 0) {
@@ -1334,6 +1807,46 @@ fn emit() {
             } else {
                 reloc(sec2, off, R_PLT32, s1, 0 - 4)
             }
+        } else if (kind == F_ABS64 && A64T == 1) {
+            reloc(sec2, off, 257, s1, add)
+        } else if (kind == F_ABS32 && A64T == 1) {
+            reloc(sec2, off, 258, s1, add)
+        } else if (kind == F_J26 || kind == F_C26) {
+            if (local_in(s1, sec2) == 1) {
+                a_patch(fat, SY_VAL[s1] - off, 26, 0)
+            } else if (kind == F_J26) {
+                reloc(sec2, off, 282, s1, 0)
+            } else {
+                reloc(sec2, off, 283, s1, 0)
+            }
+        } else if (kind == F_B19) {
+            if (local_in(s1, sec2) == 1) {
+                a_patch(fat, SY_VAL[s1] - off, 19, 5)
+            } else {
+                reloc(sec2, off, 280, s1, 0)
+            }
+        } else if (kind == F_B14) {
+            if (local_in(s1, sec2) == 1) {
+                a_patch(fat, SY_VAL[s1] - off, 14, 5)
+            } else {
+                reloc(sec2, off, 279, s1, 0)
+            }
+        } else if (kind == F_PG21) {
+            reloc(sec2, off, 275, s1, 0)
+        } else if (kind == F_ADDLO) {
+            reloc(sec2, off, 277, s1, 0)
+        } else if (kind == F_LDLO) {
+            var lt: u64 = 278                  // LDST8, 16, 32, 64, 128_ABS_LO12_NC
+            if (FX_TAIL[x] == 4) {
+                lt = 299
+            } else if (FX_TAIL[x] > 0) {
+                lt = 283 + FX_TAIL[x]
+            }
+            reloc(sec2, off, lt, s1, 0)
+        } else if (kind == F_TPHI) {
+            reloc(sec2, off, 549, s1, 0)
+        } else if (kind == F_TPLO) {
+            reloc(sec2, off, 551, s1, 0)
         } else if (kind == F_ABS64) {
             reloc(sec2, off, R_64, s1, add)
         } else if (kind == F_ABS32) {
@@ -1350,12 +1863,52 @@ fn emit() {
             }
             if (SY_SEC[s1] == SY_SEC[s2]) {
                 put32(fat, SY_VAL[s1] - SY_VAL[s2] + add)
+            } else if (SY_SEC[s2] == sec2 && A64T == 1) {
+                reloc(sec2, off, 261, s1, add + off - SY_VAL[s2])
             } else if (SY_SEC[s2] == sec2) {
                 reloc(sec2, off, R_PC32, s1, add + off - SY_VAL[s2])
             } else {
                 LINE = 0
                 fail("différence entre sections")
             }
+        }
+    }
+}
+
+// aarch64 : les symboles de correspondance, une fois les adresses connues
+fn a_map_add(sec: u64, off: u64, k: u64, last: ptr<u64>) {
+    var l: u64 = last[sec]
+    if (l != NONE && MP_OFF[l] == off) {
+        MP_K[l] = k                            // le dernier à cette adresse reste
+        return
+    }
+    if (MP_N >= NM) {
+        fail("trop de symboles de correspondance")
+    }
+    MP_SEC[MP_N] = sec
+    MP_OFF[MP_N] = off
+    MP_K[MP_N] = k
+    last[sec] = MP_N
+    MP_N += 1
+}
+
+fn a_maps() {
+    var last: [u64; NSEC]
+    for (var s: u64 = 0; s < NSEC; s += 1) {
+        last[s] = NONE
+    }
+    for (var i: u64 = 0; i < IT_N; i += 1) {
+        var sec: u64 = IT_SEC[i]
+        if (IT_K[i] == K_MAP) {
+            a_map_add(sec, IT_OFF[i], IT_A[i], &last[0])
+        } else if (IT_K[i] == K_ALIGN && (SC_FLAGS[sec] & 4) != 0 && (IT_SIZE[i] & 3) != 0) {
+            a_map_add(sec, IT_OFF[i], 1, &last[0])
+            a_map_add(sec, IT_OFF[i] + (IT_SIZE[i] & 3), 2, &last[0])
+        }
+    }
+    for (var m: u64 = 0; m < MP_N; m += 1) {
+        if (MP_OFF[m] == SC_SIZE[MP_SEC[m]]) {
+            MP_K[m] = 0                        // à la fin de sa section : retiré
         }
     }
 }
@@ -1515,10 +2068,34 @@ fn write_elf(machine: u64) {
     sym_entry(0, 0, 0, 0, 0)
     var nsym: u64 = 1
     for (var s5: u64 = 1; s5 <= SC_N; s5 += 1) {
-        if (SC_SYMUSED[s5] == 1) {
+        if (SC_SYMUSED[s5] == 1 || A64T == 1) {
             sym_entry(0, 3, SC_ELF[s5], 0, 0)
             SC_SYMUSED[s5] = nsym
             nsym += 1
+        }
+    }
+    if (MP_N > 0) {
+        var mx: u64 = STR_N
+        STR[STR_N] = '$'
+        STR[STR_N + 1] = 'x'
+        STR[STR_N + 2] = 0
+        STR[STR_N + 3] = '$'
+        STR[STR_N + 4] = 'd'
+        STR[STR_N + 5] = 0
+        STR_N += 6
+        for (var mp: u64 = 0; mp < MP_N; mp += 1) {
+            if (MP_K[mp] != 0) {
+                var mty: u64 = 0
+                if ((SC_FLAGS[MP_SEC[mp]] & 1024) != 0) {
+                    mty = 6
+                }
+                var mname: u64 = mx
+                if (MP_K[mp] == 1) {
+                    mname = mx + 3
+                }
+                sym_entry(mname, mty, SC_ELF[MP_SEC[mp]], MP_OFF[mp], 0)
+                nsym += 1
+            }
         }
     }
     for (var y: u64 = 0; y < SY_N; y += 1) {
@@ -1675,8 +2252,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             output = k + 1
             k += 1
         } else if (arg_is(argv[k], "--target") == 1 && k + 1 < na) {
-            if (arg_is(argv[k + 1], "x86_64") == 0) {
-                eprint("elfas : seule la cible x86_64 est écrite\n")
+            if (arg_is(argv[k + 1], "aarch64") == 1) {
+                A64T = 1
+            } else if (arg_is(argv[k + 1], "x86_64") == 0) {
+                eprint("elfas : cible inconnue (x86_64, aarch64)\n")
                 return 3
             }
             k += 1
@@ -1717,7 +2296,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     read_all()
     relax()
     emit()
-    write_elf(62)
+    if (A64T == 1) {
+        a_maps()
+        write_elf(183)
+    } else {
+        write_elf(62)
+    }
     var fd: i64 = sys_openat(-100, argv[output], 1 | 64 | 512, 420)
     if (fd < 0) {
         eprint("elfas : écriture impossible\n")

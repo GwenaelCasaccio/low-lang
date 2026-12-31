@@ -20,6 +20,7 @@ const O_CREAT = 64
 const O_TRUNC = 512
 const PROT_READ = 1
 const PROT_WRITE = 2
+const PROT_EXEC = 4
 const PROT_NONE = 0
 const MAP_PRIVATE = 2
 const MAP_FIXED = 16
@@ -146,6 +147,16 @@ fn sys_getpid() -> i64 for x86_64 {
 
 fn sys_getpid() -> i64 for aarch64 {
     return syscall(172)
+}
+
+// getcwd : le répertoire courant dans buf, fini par un 0 ; rend sa longueur avec le 0 (-34 : ERANGE,
+// buf trop petit)
+fn sys_getcwd(buf: ptr<u8>, n: u64) -> i64 for x86_64 {
+    return syscall(79, buf, n)
+}
+
+fn sys_getcwd(buf: ptr<u8>, n: u64) -> i64 for aarch64 {
+    return syscall(17, buf, n)
 }
 
 // exit_group : jamais : le processus s'arrête
