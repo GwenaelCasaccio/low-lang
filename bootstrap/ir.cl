@@ -38156,6 +38156,15 @@ fn ga_size(p: ptr<P>, elem: u64) -> u64 {
     return int_bits(p, elem) >> 3
 }
 
+// views._scalar : un nombre (exprs.ELEM_SIZE), pas une adresse : ni ptr, ni ptr<T>, ni fn(...) (#871)
+fn ga_scalar(p: ptr<P>, elem: u64) -> bool {
+    if (ga_size(p, elem) == 0 || ptr_elem(p, elem) != NONE) {
+        return 0
+    }
+    var et: slice<u8> = text_of(p, elem)
+    return !word_is(et, "ptr") && !(et.len > 3 && et[0] == 'f' && et[1] == 'n' && et[2] == '(')
+}
+
 // views.globals_at : X = &G, G un tableau global de nombres ; X déclarée une seule fois dans la
 // fonction, jamais écrite ni nommée ailleurs (pas un paramètre), lue seulement à des indices constants
 fn ga_foldable(p: ptr<P>, f: u64, k: u64) -> bool {
@@ -38165,7 +38174,7 @@ fn ga_foldable(p: ptr<P>, f: u64, k: u64) -> bool {
         return 0                               // pas un tableau global
     }
     var elem: u64 = ptr_elem(p, get(p, k, 3))
-    if (elem == NONE || ga_size(p, elem) == 0) {
+    if (elem == NONE || !ga_scalar(p, elem)) {
         return 0
     }
     var prm: u64 = get(p, f, 4)
