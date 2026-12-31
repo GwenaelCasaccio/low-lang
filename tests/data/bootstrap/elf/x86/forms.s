@@ -495,6 +495,23 @@ forms:
     rorx r8d, r9d, 7
     prefetcht0 [rax]
     prefetcht0 [rax + rcx*8 + 64]
+    prefetchnta [rdx]
+    prefetcht1 [r9 + 32]
+    prefetcht2 [rax + 4096]
+    # BMI1 / BMI2 written in asm statements (std.bits, tests)
+    andn rax, rcx, rdx
+    andn r10d, r11d, dword ptr [r12 + 4]
+    blsi rax, rcx
+    blsi r9d, dword ptr [rsp + 8]
+    blsmsk rdx, r15
+    blsr rax, rsi
+    blsr r13, qword ptr [rbx]
+    bzhi rax, rcx, rdx
+    bzhi r8d, dword ptr [rax], r14d
+    pdep rax, rcx, rdx
+    pdep r11, r12, qword ptr [r13 + 16]
+    pext eax, ecx, edx
+    pext r9, r10, r11
     seto al
     cmovo rax, rcx
     setno al

@@ -65,12 +65,41 @@ cl_chain:
     isb
     mrs x3, cntvct_el0
     isb
-1:
-    .rept 32
+.Lchain_loop:
     add x1, x1, x2
-    .endr
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
+    add x1, x1, x2
     subs x0, x0, #1
-    b.ne 1b
+    b.ne .Lchain_loop
     isb
     mrs x0, cntvct_el0
     isb
@@ -86,20 +115,20 @@ cl_thread:
     mov x1, x0
     mov x0, #0x0f00
     movk x0, #0x5, lsl #16
-    cbz x3, 1f
+    cbz x3, .Lthread_tls
     orr x0, x0, #0x80000
-1:
+.Lthread_tls:
     mov x2, #0
     mov x4, #0
     mov x8, #220
     svc #0
-    cbnz x0, 2f
+    cbnz x0, .Lthread_parent
     mov x29, #0
     mov x0, x10
     blr x9
     mov x0, #0
     mov x8, #93
     svc #0
-2:
+.Lthread_parent:
     ret
     .section .note.GNU-stack,"",%progbits

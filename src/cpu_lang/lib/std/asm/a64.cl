@@ -176,9 +176,10 @@ fn a64_shift(s: slice<u8>) -> u64 {
     return a64_lookup(s, "lsl 0 lsr 1 asr 2 ror 3 uxtb 8 uxth 9 uxtw 10 uxtx 11 sxtb 12 sxth 13 sxtw 14 sxtx 15 ")
 }
 
-// barrières (1 << 16), registres système (2 << 16), prfm (3 << 16)
+// barrières (1 << 16), registres système (2 << 16), prfm (3 << 16), opérations de cache (4 << 16 :
+// op1, CRn, CRm, op2 de sys, décalés de 5 : dc cvau = d50b7b20)
 fn a64_name(s: slice<u8>) -> u64 {
-    return a64_lookup(s, "sy 65551 ish 65547 ishld 65545 ishst 65546 ld 65549 st 65550 osh 65539 oshld 65537 oshst 65538 nsh 65543 nshld 65541 nshst 65542 tpidr_el0 188034 tpidrro_el0 188035 cntvct_el0 188162 cntfrq_el0 188160 fpcr 186912 fpsr 186913 nzcv 186896 midr_el1 180224 dczid_el0 186375 ctr_el0 186369 pldl1keep 196608 pldl1strm 196609 pldl2keep 196610 pldl2strm 196611 pldl3keep 196612 pldl3strm 196613 plil1keep 196616 pstl1keep 196624 pstl1strm 196625 pstl2keep 196626 pstl3keep 196628 ")
+    return a64_lookup(s, "sy 65551 ish 65547 ishld 65545 ishst 65546 ld 65549 st 65550 osh 65539 oshld 65537 oshst 65538 nsh 65543 nshld 65541 nshst 65542 tpidr_el0 188034 tpidrro_el0 188035 cntvct_el0 188162 cntfrq_el0 188160 fpcr 186912 fpsr 186913 nzcv 186896 midr_el1 180224 dczid_el0 186375 ctr_el0 186369 pldl1keep 196608 pldl1strm 196609 pldl2keep 196610 pldl2strm 196611 pldl3keep 196612 pldl3strm 196613 plil1keep 196616 pstl1keep 196624 pstl1strm 196625 pstl2keep 196626 pstl3keep 196628 cvau 285657 civac 285681 cvac 285649 zva 285601 ivau 285609 ")
 }
 
 // un registre : x0..x30, w0..w30, sp, wsp, xzr, wzr, lr, b/h/s/d/q0..31, v0..31 (.16b, .s[1]...)
@@ -312,7 +313,7 @@ fn a64_mnemonic(a: ptr<A64>, s: slice<u8>) -> u64 {
         a[0].cond = c
         return 0
     }
-    if (a64_find(a, s, "add a 0;adds a 1;sub a 2;subs a 3;cmp c 3;cmn c 1;neg n 2;negs n 3;and l 0;orr l 2;eor l 4;ands l 6;bic l 1;orn l 3;eon l 5;bics l 7;tst T 6;mvn N 3;mov M 0;movn W 0;movz W 2;movk W 3;lsl S 8;lsr S 9;asr S a;ror S b;lslv 2 8;lsrv 2 9;asrv 2 a;rorv 2 b;udiv 2 2;sdiv 2 3;rbit 1 0;rev16 1 1;rev32 1 2;rev 1 3;clz 1 4;cls 1 5;madd 4 0;msub 4 1;smaddl 4 2;smsubl 4 3;umaddl 4 a;umsubl 4 b;mul 3 0;mneg 3 1;smull 3 2;umull 3 a;smulh 3 4;umulh 3 c;csel C 0;csinc C 1;csinv C 2;csneg C 3;cset Z 1;csetm Z 2;cinc I 1;cinv I 2;cneg I 3;ubfx B 0;sbfx B 1;ubfiz B 2;sbfiz B 3;bfi B 4;bfxil B 5;sxtb X 0;sxth X 10;sxtw X 20;uxtb X 1;uxth X 11;extr E 0;b b 14000000;bl b 94000000;cbz z 34000000;cbnz z 35000000;tbz t 36000000;tbnz t 37000000;br r d61f0000;blr r d63f0000;ret r d65f0000;adrp p 90000000;adr p 10000000;ldr L 41;ldur L 49;str L 40;stur L 48;ldrb L 1;ldurb L 9;strb L 0;sturb L 8;ldrh L 11;ldurh L 19;strh L 10;sturh L 18;ldrsb L 2;ldursb L a;ldrsh L 12;ldursh L 1a;ldrsw L 22;ldursw L 2a;ldp P 1;stp P 0;ldpsw P 3;ldapr A 38bfc000;ldaprb a 38bfc000;ldaprh a 78bfc000;ldar A 8dffc00;ldarb a 8dffc00;ldarh a 48dffc00;stlr A 89ffc00;stlrb a 89ffc00;stlrh a 489ffc00;ldxr A 85f7c00;ldaxr A 85ffc00;ldxrb a 85f7c00;ldaxrb a 85ffc00;stxr Q 8007c00;stlxr Q 800fc00;stxrb q 8007c00;stlxrb q 800fc00;ldadd O 38200000;ldaddb o 38200000;ldaddh o 78200000;ldadda O 38a00000;ldaddab o 38a00000;ldaddah o 78a00000;ldaddl O 38600000;ldaddlb o 38600000;ldaddlh o 78600000;ldaddal O 38e00000;ldaddalb o 38e00000;ldaddalh o 78e00000;ldclr O 38201000;ldclrb o 38201000;ldclrh o 78201000;ldclra O 38a01000;ldclrab o 38a01000;ldclrah o 78a01000;ldclrl O 38601000;ldclrlb o 38601000;ldclrlh o 78601000;ldclral O 38e01000;ldclralb o 38e01000;ldclralh o 78e01000;ldeor O 38202000;ldeorb o 38202000;ldeorh o 78202000;ldeora O 38a02000;ldeorab o 38a02000;ldeorah o 78a02000;ldeorl O 38602000;ldeorlb o 38602000;ldeorlh o 78602000;ldeoral O 38e02000;ldeoralb o 38e02000;ldeoralh o 78e02000;ldset O 38203000;ldsetb o 38203000;ldseth o 78203000;ldseta O 38a03000;ldsetab o 38a03000;ldsetah o 78a03000;ldsetl O 38603000;ldsetlb o 38603000;ldsetlh o 78603000;ldsetal O 38e03000;ldsetalb o 38e03000;ldsetalh o 78e03000;swp O 38208000;swpb o 38208000;swph o 78208000;swpa O 38a08000;swpab o 38a08000;swpah o 78a08000;swpl O 38608000;swplb o 38608000;swplh o 78608000;swpal O 38e08000;swpalb o 38e08000;swpalh o 78e08000;cas K 8a07c00;casb k 8a07c00;cash k 48a07c00;casa K 8e07c00;casab k 8e07c00;casah k 48e07c00;casl K 8a0fc00;caslb k 8a0fc00;caslh k 48a0fc00;casal K 8e0fc00;casalb k 8e0fc00;casalh k 48e0fc00;svc Y d4000001;brk Y d4200000;hlt Y d4400000;nop y d503201f;yield y d503203f;wfe y d503205f;sev y d503209f;isb y d5033fdf;dmb D d50330bf;dsb D d503309f;mrs m d5200000;msr m d5000000;prfm F f9800000;") == 0) {
+    if (a64_find(a, s, "add a 0;adds a 1;sub a 2;subs a 3;cmp c 3;cmn c 1;neg n 2;negs n 3;and l 0;orr l 2;eor l 4;ands l 6;bic l 1;orn l 3;eon l 5;bics l 7;tst T 6;mvn N 3;mov M 0;movn W 0;movz W 2;movk W 3;lsl S 8;lsr S 9;asr S a;ror S b;lslv 2 8;lsrv 2 9;asrv 2 a;rorv 2 b;udiv 2 2;sdiv 2 3;rbit 1 0;rev16 1 1;rev32 1 2;rev 1 3;clz 1 4;cls 1 5;madd 4 0;msub 4 1;smaddl 4 2;smsubl 4 3;umaddl 4 a;umsubl 4 b;mul 3 0;mneg 3 1;smull 3 2;umull 3 a;smulh 3 4;umulh 3 c;csel C 0;csinc C 1;csinv C 2;csneg C 3;cset Z 1;csetm Z 2;cinc I 1;cinv I 2;cneg I 3;ubfx B 0;sbfx B 1;ubfiz B 2;sbfiz B 3;bfi B 4;bfxil B 5;sxtb X 0;sxth X 10;sxtw X 20;uxtb X 1;uxth X 11;extr E 0;b b 14000000;bl b 94000000;cbz z 34000000;cbnz z 35000000;tbz t 36000000;tbnz t 37000000;br r d61f0000;blr r d63f0000;ret r d65f0000;adrp p 90000000;adr p 10000000;ldr L 41;ldur L 49;str L 40;stur L 48;ldrb L 1;ldurb L 9;strb L 0;sturb L 8;ldrh L 11;ldurh L 19;strh L 10;sturh L 18;ldrsb L 2;ldursb L a;ldrsh L 12;ldursh L 1a;ldrsw L 22;ldursw L 2a;ldp P 1;stp P 0;ldpsw P 3;ldapr A 38bfc000;ldaprb a 38bfc000;ldaprh a 78bfc000;ldar A 8dffc00;ldarb a 8dffc00;ldarh a 48dffc00;stlr A 89ffc00;stlrb a 89ffc00;stlrh a 489ffc00;ldxr A 85f7c00;ldaxr A 85ffc00;ldxrb a 85f7c00;ldaxrb a 85ffc00;stxr Q 8007c00;stlxr Q 800fc00;stxrb q 8007c00;stlxrb q 800fc00;ldadd O 38200000;ldaddb o 38200000;ldaddh o 78200000;ldadda O 38a00000;ldaddab o 38a00000;ldaddah o 78a00000;ldaddl O 38600000;ldaddlb o 38600000;ldaddlh o 78600000;ldaddal O 38e00000;ldaddalb o 38e00000;ldaddalh o 78e00000;ldclr O 38201000;ldclrb o 38201000;ldclrh o 78201000;ldclra O 38a01000;ldclrab o 38a01000;ldclrah o 78a01000;ldclrl O 38601000;ldclrlb o 38601000;ldclrlh o 78601000;ldclral O 38e01000;ldclralb o 38e01000;ldclralh o 78e01000;ldeor O 38202000;ldeorb o 38202000;ldeorh o 78202000;ldeora O 38a02000;ldeorab o 38a02000;ldeorah o 78a02000;ldeorl O 38602000;ldeorlb o 38602000;ldeorlh o 78602000;ldeoral O 38e02000;ldeoralb o 38e02000;ldeoralh o 78e02000;ldset O 38203000;ldsetb o 38203000;ldseth o 78203000;ldseta O 38a03000;ldsetab o 38a03000;ldsetah o 78a03000;ldsetl O 38603000;ldsetlb o 38603000;ldsetlh o 78603000;ldsetal O 38e03000;ldsetalb o 38e03000;ldsetalh o 78e03000;swp O 38208000;swpb o 38208000;swph o 78208000;swpa O 38a08000;swpab o 38a08000;swpah o 78a08000;swpl O 38608000;swplb o 38608000;swplh o 78608000;swpal O 38e08000;swpalb o 38e08000;swpalh o 78e08000;cas K 8a07c00;casb k 8a07c00;cash k 48a07c00;casa K 8e07c00;casab k 8e07c00;casah k 48e07c00;casl K 8a0fc00;caslb k 8a0fc00;caslh k 48a0fc00;casal K 8e0fc00;casalb k 8e0fc00;casalh k 48e0fc00;svc Y d4000001;brk Y d4200000;hlt Y d4400000;nop y d503201f;yield y d503203f;wfe y d503205f;sev y d503209f;isb y d5033fdf;dmb D d50330bf;dsb D d503309f;mrs m d5200000;msr m d5000000;dc R d5000000;ic R d5000001;prfm F f9800000;") == 0) {
         return 0
     }
     return a64_vector(a, s)
@@ -794,11 +795,26 @@ fn a64_encode(a: ptr<A64>) -> u64 {
         }
         a[0].word = b | ((a[0].imm[0] & 15) << 8)
     } else if (f == 'm') {
+        if ((a[0].k[0] == AK_NAME && (a[0].imm[0] >> 16) != 2) || (a[0].k[1] == AK_NAME && (a[0].imm[1] >> 16) != 2)) {
+            return 1                           // msr / mrs : un registre système, pas une barrière ni un cvau
+        }
         if (a[0].k[0] == AK_NAME) {
             a[0].word = b | ((a[0].imm[0] & 0xFFFF) << 5) | n
         } else {
             a[0].word = b | ((a[0].imm[1] & 0xFFFF) << 5) | d
         }
+    } else if (f == 'R') {                    // dc cvau, x : sys #3, c7, c11, #1, x
+        if (a[0].n != 2 || a[0].k[0] != AK_NAME || (a[0].imm[0] >> 16) != 4 || a[0].k[1] != AK_REG || a64_sf(a[0].r[1]) != 1) {
+            return 1
+        }
+        var ivau: u64 = 0
+        if ((a[0].imm[0] & 0xFFFF) == 0x5BA9) {
+            ivau = 1
+        }
+        if (ivau != (b & 1)) {
+            return 1                           // ic ivau seulement, dc les autres (le bit 0 de la base : ic)
+        }
+        a[0].word = (b - (b & 1)) | ((a[0].imm[0] & 0xFFFF) << 5) | a64_num(a[0].r[1])
     } else if (f == 'F') {
         if (a[0].k[1] != AK_MEM || a[0].mindex != A_NONE || a[0].mode != 0 || a[0].lo12 != 0) {
             return 1                           // prfm [x, x] : pas encore

@@ -418,6 +418,14 @@ struct C {
     nasavedf: u64
     afp: [u64; 16]          // les temporaires flottants libres (v16...), le premier pris d'abord
     nafp: u64
+    cpbody: u64             // les copies (exprs._copies) calculées pour ce corps, NONE : à refaire (#879)
+    cpnv: u64               // ... avec ces variables
+    cplast: [u64; 384]       // par variable : la source de sa dernière copie, NONE sinon
+    cpall: [u64; 2304]       // ... toutes ses sources (VW mots par variable)
+    wrbody: u64             // les écritures (writes_of) comptées pour ce corps, NONE : à refaire (#879)
+    wrnv: u64
+    wrn: [u64; 384]          // par variable : combien d'instructions l'écrivent
+    wrfirst: [u64; 384]      // ... la position de la première
     aslots: u64             // les cases du cadre
     acount: u64             // le compteur des étiquettes (_Fn.count)
     aframe: u64             // la taille du cadre (0 : aucun)
@@ -692,8 +700,13 @@ fn check_in_register(c: ptr<C>) {
 
 fn vindex(c: ptr<C>, name: u64) -> u64 {
     var p: ptr<P> = c[0].p
+    var nl: u64 = name & 0xFFFFFF              // la longueur du texte (text_of) : comparée d'abord (#879)
     for (var k: u64 = 0; k < c[0].nv; k += 1) {
-        if (same_text(p, c[0].vname[k], name)) {
+        var vn: u64 = c[0].vname[k]
+        if (vn == name) {
+            return k
+        }
+        if ((vn & 0xFFFFFF) == nl && same_text(p, vn, name)) {
             return k
         }
     }
@@ -23140,7 +23153,7 @@ fn ptr_copy(p: ptr<P>, e: u64) -> bool {
     return get(p, e, 0) == N_CONVERT && kt_starts(p, get(p, e, 2), "ptr<") && get(p, get(p, e, 4), 0) == N_NAME
 }
 
-fn copy_of(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
+fn copy_walk(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
     var p: ptr<P> = c[0].p
     var k: u64 = head
     while (k != NIL) {
@@ -23176,17 +23189,17 @@ fn copy_of(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
             vs_put(all, sv)
         }
         if (kd == N_LOOP) {
-            copy_of(c, get(p, k, 5), a, last, all)
-            copy_of(c, get(p, k, 6), a, last, all)
+            copy_walk(c, get(p, k, 5), a, last, all)
+            copy_walk(c, get(p, k, 6), a, last, all)
         }
         if (kd == N_IF) {
-            copy_of(c, get(p, k, 5), a, last, all)
-            copy_of(c, get(p, k, 6), a, last, all)
+            copy_walk(c, get(p, k, 5), a, last, all)
+            copy_walk(c, get(p, k, 6), a, last, all)
         }
         if (kd == N_MATCH) {
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
-                copy_of(c, get(p, am, 5), a, last, all)
+                copy_walk(c, get(p, am, 5), a, last, all)
                 am = get(p, am, 7)
             }
         }
@@ -23194,54 +23207,162 @@ fn copy_of(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
     }
 }
 
-// les positions où v est écrite : déclarations et affectations (exprs._write_positions)
-fn writes_of(c: ptr<C>, head: u64, v: u64, n: ptr<u64>, first: ptr<u64>) {
+fn copies_walk(c: ptr<C>, head: u64) {
     var p: ptr<P> = c[0].p
     var k: u64 = head
     while (k != NIL) {
         var kd: u64 = get(p, k, 0)
-        var w: u64 = NONE
-        if (kd == N_VARDECL) {
-            w = vindex(c, get(p, k, 2))
+        var src: u64 = NIL
+        var dst: u64 = NONE
+        if (kd == N_VARDECL && get(p, k, 4) != NIL && get(p, get(p, k, 4), 0) == N_NAME) {
+            dst = vindex(c, get(p, k, 2))
+            src = get(p, k, 4)
         }
-        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME)) {
-            w = vindex(c, get(p, get(p, k, 4), 2))
+        if (kd == N_VARDECL && get(p, k, 4) != NIL && ptr_copy(p, get(p, k, 4))) {
+            dst = vindex(c, get(p, k, 2))      // var a = ptr<T>(b) : une copie aussi (exprs._copies)
+            src = get(p, get(p, k, 4), 4)
         }
-        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_VALUES) && reads_has(c, get(p, k, 4), v)) {
-            w = v                              // q, r = f(x) : chacune écrite
-        }
-        if (kd == N_INSTR) {                   // une autre instruction : chaque nom qu'elle tient (_all_names)
-            var io: u64 = get(p, k, 4)
-            while (io != NIL) {
-                if (instr_has(c, io, v)) {
-                    w = v
-                }
-                io = get(p, io, 7)
+        var plain: u64 = 0
+        if (kd == N_ASSIGN) {
+            var aop: slice<u8> = text_of(p, get(p, k, 2))
+            if (aop.len == 0) {
+                plain = 1
             }
         }
-        if (w == v) {
-            if (n[0] == 0) {
-                first[0] = vget(&c[0].pos, k)
-            }
-            n[0] += 1
+        if (plain == 1 && get(p, get(p, k, 4), 0) == N_NAME && get(p, get(p, k, 5), 0) == N_NAME) {
+            dst = vindex(c, get(p, get(p, k, 4), 2))
+            src = get(p, k, 5)
+        }
+        if (plain == 1 && get(p, get(p, k, 4), 0) == N_NAME && ptr_copy(p, get(p, k, 5))) {
+            dst = vindex(c, get(p, get(p, k, 4), 2))
+            src = get(p, get(p, k, 5), 4)
+        }
+        if (dst < MAXV && src != NIL) {
+            var sv: u64 = vindex(c, get(p, src, 2))
+            c[0].cplast[dst] = sv
+            vs_put(&c[0].cpall[dst * VW], sv)
         }
         if (kd == N_LOOP) {
-            writes_of(c, get(p, k, 5), v, n, first)
-            writes_of(c, get(p, k, 6), v, n, first)
+            copies_walk(c, get(p, k, 5))
+            copies_walk(c, get(p, k, 6))
         }
         if (kd == N_IF) {
-            writes_of(c, get(p, k, 5), v, n, first)
-            writes_of(c, get(p, k, 6), v, n, first)
+            copies_walk(c, get(p, k, 5))
+            copies_walk(c, get(p, k, 6))
         }
         if (kd == N_MATCH) {
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
-                writes_of(c, get(p, am, 5), v, n, first)
+                copies_walk(c, get(p, am, 5))
                 am = get(p, am, 7)
             }
         }
         k = get(p, k, 7)
     }
+}
+
+// les copies de toutes les variables, en un seul parcours du corps (exprs._copies, un dict) :
+// copy_of reparcourait le corps pour chaque paire de variables (#879)
+fn copies_ready(c: ptr<C>, head: u64) {
+    if (c[0].cpbody == head && c[0].cpnv == c[0].nv) {
+        return
+    }
+    for (var v: u64 = 0; v < MAXV; v += 1) {
+        c[0].cplast[v] = NONE
+        vs_zero(&c[0].cpall[v * VW])
+    }
+    copies_walk(c, head)
+    c[0].cpbody = head
+    c[0].cpnv = c[0].nv
+}
+
+fn copy_of(c: ptr<C>, head: u64, a: u64, last: ptr<u64>, all: ptr<u64>) {
+    if (a >= MAXV) {
+        copy_walk(c, head, a, last, all)
+        return
+    }
+    copies_ready(c, head)
+    if (c[0].cplast[a] != NONE) {
+        last[0] = c[0].cplast[a]
+    }
+    vs_or(all, &c[0].cpall[a * VW])
+}
+
+// les positions où v est écrite : déclarations et affectations (exprs._write_positions)
+fn writes_walk(c: ptr<C>, head: u64) {
+    var p: ptr<P> = c[0].p
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        var ws: [u64; 6]                       // les variables que l'instruction écrit
+        vs_zero(&ws[0])
+        if (kd == N_VARDECL) {
+            vs_put(&ws[0], vindex(c, get(p, k, 2)))
+        }
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_NAME)) {
+            vs_put(&ws[0], vindex(c, get(p, get(p, k, 4), 2)))
+        }
+        if (kd == N_ASSIGN && is_kind(p, get(p, k, 4), N_VALUES)) {
+            reads(c, get(p, k, 4), &ws[0])     // q, r = f(x) : chacune écrite
+        }
+        if (kd == N_INSTR) {                   // une autre instruction : chaque nom qu'elle tient (_all_names)
+            var io: u64 = get(p, k, 4)
+            while (io != NIL) {
+                instr_reads(c, io, &ws[0])
+                io = get(p, io, 7)
+            }
+        }
+        for (var wi: u64 = 0; wi < VW; wi += 1) {
+            if (ws[wi] == 0) {
+                continue
+            }
+            for (var bi: u64 = 0; bi < 64; bi += 1) {
+                if (((ws[wi] >> bi) & 1) == 1) {
+                    var v: u64 = wi * 64 + bi
+                    if (c[0].wrn[v] == 0) {
+                        c[0].wrfirst[v] = vget(&c[0].pos, k)
+                    }
+                    c[0].wrn[v] += 1
+                }
+            }
+        }
+        if (kd == N_LOOP) {
+            writes_walk(c, get(p, k, 5))
+            writes_walk(c, get(p, k, 6))
+        }
+        if (kd == N_IF) {
+            writes_walk(c, get(p, k, 5))
+            writes_walk(c, get(p, k, 6))
+        }
+        if (kd == N_MATCH) {
+            var am: u64 = get(p, k, 5)
+            while (am != NIL) {
+                writes_walk(c, get(p, am, 5))
+                am = get(p, am, 7)
+            }
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// les écritures de toutes les variables, en un seul parcours (#879) ; puis par variable
+fn writes_of(c: ptr<C>, head: u64, v: u64, n: ptr<u64>, first: ptr<u64>) {
+    if (c[0].wrbody != head || c[0].wrnv != c[0].nv) {
+        for (var w: u64 = 0; w < MAXV; w += 1) {
+            c[0].wrn[w] = 0
+            c[0].wrfirst[w] = 0
+        }
+        writes_walk(c, head)
+        c[0].wrbody = head
+        c[0].wrnv = c[0].nv
+    }
+    if (v >= MAXV || c[0].wrn[v] == 0) {
+        return
+    }
+    if (n[0] == 0) {
+        first[0] = c[0].wrfirst[v]
+    }
+    n[0] += c[0].wrn[v]
 }
 
 fn hull(c: ptr<C>, v: u64, lo: ptr<u64>, hi: ptr<u64>) -> bool {
@@ -24519,6 +24640,8 @@ fn pg_usage(c: ptr<C>, head: u64, st: u64, here: u64) {
 }
 
 fn allocate(c: ptr<C>, free_params: u64) {
+    c[0].cpbody = NONE                       // les copies : recalculées à chaque allocation (#879)
+    c[0].wrbody = NONE
     var holders: [u64; 6]                      // les variables qui ont un registre
     vs_zero(&holders[0])
     var nparams: u64 = 0
@@ -31895,6 +32018,8 @@ fn f_jump(c: ptr<C>, e: u64, jn: slice<u8>, target: u64, when: u64, text: u64) -
 // allocate, la classe vecteur : les paramètres flottants dans xmm0-7 (System V), les autres
 // variables colorées sur xmm0-15 ; un de gardé libre s'il en manque ; pas de flottant en mémoire
 fn f_allocate(c: ptr<C>, free_params: u64) {
+    c[0].cpbody = NONE                       // les copies : recalculées à chaque allocation (#879)
+    c[0].wrbody = NONE
     if (c[0].floats == 0) {
         return
     }
@@ -38083,6 +38208,9 @@ fn wg_uses(p: ptr<P>, e: u64, x: u64, chain: u64, w: ptr<WG>) {
         if (kd == N_MATCH) {
             wg_uses(p, get(p, k, 5), x, 1, w)
         }
+        if (kd == N_LOOP) {
+            wg_uses(p, get(p, k, 6), x, 1, w)  // le latch : les conditions recalculées (#881)
+        }
         if (chain == 0) {
             return
         }
@@ -38156,6 +38284,15 @@ fn ga_size(p: ptr<P>, elem: u64) -> u64 {
     return int_bits(p, elem) >> 3
 }
 
+// views._scalar : un nombre (exprs.ELEM_SIZE), pas une adresse : ni ptr, ni ptr<T>, ni fn(...) (#871)
+fn ga_scalar(p: ptr<P>, elem: u64) -> bool {
+    if (ga_size(p, elem) == 0 || ptr_elem(p, elem) != NONE) {
+        return 0
+    }
+    var et: slice<u8> = text_of(p, elem)
+    return !word_is(et, "ptr") && !(et.len > 3 && et[0] == 'f' && et[1] == 'n' && et[2] == '(')
+}
+
 // views.globals_at : X = &G, G un tableau global de nombres ; X déclarée une seule fois dans la
 // fonction, jamais écrite ni nommée ailleurs (pas un paramètre), lue seulement à des indices constants
 fn ga_foldable(p: ptr<P>, f: u64, k: u64) -> bool {
@@ -38165,7 +38302,7 @@ fn ga_foldable(p: ptr<P>, f: u64, k: u64) -> bool {
         return 0                               // pas un tableau global
     }
     var elem: u64 = ptr_elem(p, get(p, k, 3))
-    if (elem == NONE || ga_size(p, elem) == 0) {
+    if (elem == NONE || !ga_scalar(p, elem)) {
         return 0
     }
     var prm: u64 = get(p, f, 4)
@@ -38287,6 +38424,9 @@ fn ga_place(p: ptr<P>, e: u64, x: u64, g: u64, chain: u64) {
         if (kd == N_MATCH) {
             ga_place(p, get(p, k, 5), x, g, 1)
         }
+        if (kd == N_LOOP) {
+            ga_place(p, get(p, k, 6), x, g, 1)   // le latch (#881)
+        }
         if (chain == 0) {
             return
         }
@@ -38313,6 +38453,9 @@ fn ga_decls(p: ptr<P>, e: u64, x: u64, chain: u64) -> u64 {
             } else if (((rr >> (fd + 8)) & 1) != 0) {
                 n += ga_decls(p, get(p, k, fd), x, 1)
             }
+        }
+        if (kd == N_LOOP) {
+            n += ga_decls(p, get(p, k, 6), x, 1)   // le latch (#881)
         }
         if (chain == 0) {
             return n
@@ -38365,6 +38508,9 @@ fn ga_moved(p: ptr<P>, e: u64, x: u64, root: u64, field: u64, size: u64, chain: 
         }
         if (kd == N_MATCH) {
             ga_moved(p, get(p, k, 5), x, root, field, size, 1)
+        }
+        if (kd == N_LOOP) {
+            ga_moved(p, get(p, k, 6), x, root, field, size, 1)   // le latch (#881)
         }
         if (chain == 0) {
             return
@@ -44270,6 +44416,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].f = f
     c[0].nv = 0
     c[0].nla = 0
+    c[0].cpbody = NONE
+    c[0].wrbody = NONE
     c[0].caddr = constant_addresses(p, get(p, f, 5))
     c[0].fname = get(p, f, 2)
     c[0].dyn = sa_total(p, get(p, f, 5), get(p, f, 5))
@@ -55207,6 +55355,8 @@ fn a_color(c: ptr<C>, names: slice<u64>) -> u64 {
 }
 
 fn a_assign(c: ptr<C>, spare: u64) {
+    c[0].cpbody = NONE                       // les copies : recalculées à chaque allocation (#879)
+    c[0].wrbody = NONE
     var p: ptr<P> = c[0].p
     var body: u64 = get(p, c[0].f, 5)
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
@@ -55867,6 +56017,9 @@ fn asm_elem(p: ptr<P>, kind: u64) -> u64 {
     var st: u64 = struct_named(p, kind)        // exprs.register_structs : ELEM_SIZE[S] = sa taille
     if (st != NONE) {
         return struct_size(p, st)
+    }
+    if (k.len > 3 && k[0] == 'f' && k[1] == 'n' && k[2] == '(') {
+        return 8                               // exprs.type_of : une table de fonctions, 8 octets chacune (#871)
     }
     unsupported("--asm : une globale d'un type hors d'exprs.ELEM_SIZE (une erreur pour Python)")
     return 0
@@ -57845,8 +57998,8 @@ fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
         mention_list(p, l, get(p, vget(&l[0].fns, j), 5))
     }
     for (var j: u64 = l[0].g0[c]; j < l[0].g1[c]; j += 1) {
-        var size: u64 = get(p, vget(&l[0].gls, j), 4)
-        if (size != NONE && is_kind(p, size, N_NAME)) {
+        var size: u64 = expects_of(p, vget(&l[0].gls, j))   // [T; N] nommée (global_count) ; le champ 4 est le nombre (#886)
+        if (size != NIL && is_kind(p, size, N_NAME)) {
             vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, size, 2))
         }
     }
@@ -64127,8 +64280,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         DBG_A64 = 1
     }
     if (DBG == 1) {
-        if (nlow > 2048) {
-            unsupported("asm --debug : plus de 2048 fonctions")
+        if (nlow > FMAX) {
+            unsupported("asm --debug : plus de FMAX fonctions")
         }
     }
     for (var j: u64 = 0; j < nlow; j += 1) {
@@ -64829,6 +64982,9 @@ fn as_elem(p: ptr<P>, kind: u64) -> u64 {
     if (word_is(k, "u64") || word_is(k, "i64") || word_is(k, "f64")) {
         return 8
     }
+    if (k.len > 3 && k[0] == 'f' && k[1] == 'n' && k[2] == '(') {
+        return 8                               // exprs.type_of : une table de fonctions, 8 octets chacune (#871)
+    }
     var st: u64 = struct_named(p, kind)
     if (st == NONE) {
         unsupported("asm : une globale d'un type hors d'ELEM_SIZE (une erreur pour Python)")
@@ -65181,7 +65337,7 @@ global DBG_CWD: u64 = 0                        // Path.cwd() : le comp_dir de l'
 global DBG_FILES: u64 = 0                      // NIL : N_PAIR a chemin, b numéro (.file), dans l'ordre
 global DBG_NF: u64 = 0
 global DBG_FNS: u64 = 0                        // NIL : N_PAIR par fonction écrite (dw_record)
-global DBG_DV: [u64; 2048]                     // par fonction : ses déclarations écrites (avant views.fold)
+global DBG_DV: [u64; 4096]                     // par fonction (FMAX) : ses déclarations écrites (avant views.fold)
 global DBG_GONE: u64 = 0                       // boolflags.reuse : les setcc retirés (N_PAIR a pos, b registre)
 global DBG_TYPES: u64 = 0                      // _Types.labels : N_PAIR a type, b numéro ; NIL
 global DBG_NT: u64 = 0

@@ -18,8 +18,10 @@ from cpu_lang.target import X86_64
 
 EXIT_7 = """    .intel_syntax noprefix
     .text
+    .file 1 "/exit7.cl"
     .globl _start
 _start:
+    .loc 1 1 0
     mov edi, 7
     mov eax, 231
     syscall
@@ -57,7 +59,9 @@ def test_a_different_executable_is_found_even_with_the_same_text(tmp_path: Path)
 @pytest.mark.skipif(shutil.which("cc") is None or not X86_64.native, reason="cc x86-64 absent")
 def test_a_stage_is_linked_as_build_links_it(tmp_path: Path) -> None:
     """Assembled into ir.o, then cc -nostdlib -static, started at _start: the same bytes from
-    another file name in another folder (a reproducible link, the object's name is fixed)."""
+    another file name in another folder (a reproducible link, the object's name is fixed). With .loc
+    and no DWARF of its own, gas writes its working directory into .debug_info: as runs from the
+    same one, whatever the stage's folder (aarch64 under --debug)."""
     asm = tmp_path / "exit7.s"
     asm.write_text(EXIT_7)
     other = tmp_path / "other.s"  # another name, another folder: the same bytes
