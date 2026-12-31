@@ -107,7 +107,7 @@ def _same(gas: Path, ours: Path) -> None:
 def elfas(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """bootstrap/elf.cl built once."""
     exe = tmp_path_factory.mktemp("elf") / "elfas"
-    res = CliRunner().invoke(app, ["build", str(ROOT / "bootstrap" / "elf.cl"), "-o", str(exe)])
+    res = CliRunner().invoke(app, ["build", str(ROOT / "bootstrap" / "elfas.cl"), "-o", str(exe)])
     assert res.exit_code == 0, res.output
     return exe
 
