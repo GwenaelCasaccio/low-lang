@@ -3536,6 +3536,9 @@ fn attributes(p: ptr<P>) -> u64 {
             expect(p, ")")
             marks = append(p, marks, node(p, N_MODE, 0, what, mode, 0, 0, 0))
         } else if (accept(p, "data")) {
+            values = NIL                       // parser.py : le dernier @data remplace les précédents
+            laws = NIL
+            scaled = NIL
             expect(p, "(")
             while (1 == 1) {
                 var name: u64 = dotted(p)
