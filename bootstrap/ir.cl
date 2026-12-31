@@ -57845,8 +57845,8 @@ fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
         mention_list(p, l, get(p, vget(&l[0].fns, j), 5))
     }
     for (var j: u64 = l[0].g0[c]; j < l[0].g1[c]; j += 1) {
-        var size: u64 = get(p, vget(&l[0].gls, j), 4)
-        if (size != NONE && is_kind(p, size, N_NAME)) {
+        var size: u64 = expects_of(p, vget(&l[0].gls, j))   // [T; N] nommée (global_count) ; le champ 4 est le nombre (#886)
+        if (size != NIL && is_kind(p, size, N_NAME)) {
             vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, size, 2))
         }
     }
