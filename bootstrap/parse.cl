@@ -962,7 +962,11 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             list(p, w, ex)
         }
         if (b != NIL) {
-            write_str(w, " source=")
+            if (ex == NIL) {                   // expects à leur défaut : les champs suivants nommés
+                write_str(w, " source=")
+            } else {
+                space(w)
+            }
             dump(p, w, b)
         }
     }
