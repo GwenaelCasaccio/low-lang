@@ -607,7 +607,8 @@ test "write lines through a buffer, read them back" {
 ```
 
 - Every `write_*` returns a bool: false means the kernel refused, and `w.error` says why (-28:
-  disk full). There is no hidden sticky error.
+  disk full). After a refusal, nothing more leaves until you set `w.error` back to 0: what went
+  out is an exact prefix of what you wrote, never text with a hole in it.
 - Nothing leaves until the buffer is full or you call `writer_flush`. Without it, the end of the
   output is lost.
 - `reader_lines` is a generator. Each line comes without its `\n` and is valid until the next
