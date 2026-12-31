@@ -256,10 +256,12 @@ def test_the_comptime_jit_writes_for_the_host_not_the_target(x86_ir: list[str], 
         [*x86_ir, str(path), "--target", target, "--jit-check"], capture_output=True, check=False, timeout=60
     )
     assert got.returncode == 0, got.stderr
-    notes = got.stderr.decode().splitlines()
-    assert len(set(notes)) == 9, notes  # the file is parsed again when its imports are gathered
-    assert all(n.startswith("comptime jit : ") and ": identique, éléments : " in n for n in notes), notes
-    assert got.stdout.decode() == _want(path, "--target", target)
+    lines = got.stderr.decode().splitlines(keepends=True)
+    notes = [line for line in lines if line.startswith("comptime jit : ")]
+    assert len(notes) == 9, notes
+    assert all(": identique, éléments : " in n for n in notes), notes
+    rest = "".join(line for line in lines if line not in notes)
+    assert rest + got.stdout.decode() == _want(path, "--target", target)
 
 
 OPS = ["+", "-", "*", "&", "|", "^", "<<", ">>"]

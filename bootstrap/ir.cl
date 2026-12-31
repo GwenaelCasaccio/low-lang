@@ -64093,6 +64093,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             DBG = 1                            // codegen.generate(debug=) : ce que cpu-lang build assemble
         } else if (arg_is(argv[k], "--canon")) {
             CN_DUMP = 1                        // mise au point : pgo._canon de chaque fonction sur stderr
+        } else if (arg_is(argv[k], "--jit-check")) {
+            // lu par jc_args, avant le parse (#258)
         } else {
             debug = 1
         }
