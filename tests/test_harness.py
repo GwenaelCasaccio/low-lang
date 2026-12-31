@@ -86,7 +86,7 @@ test "encore" {
 
 @both
 def test_each_way_a_test_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
-    """With as, ld and the emulator alone in the PATH: no C compiler."""
+    """With as (it builds elfas, once), ld and the emulator alone in the PATH: no C compiler."""
     machine = TARGETS[target]
     tools = tmp_path / "bin"
     tools.mkdir()
@@ -146,7 +146,7 @@ def test_a_missing_tool_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     with pytest.raises(testing.TestError, match=r"cc introuvable : le programme appelle la libc \(malloc\)"):
         testing.run(path)
     path.write_text(ALONE)
-    with pytest.raises(testing.TestError, match="as introuvable"):
+    with pytest.raises(testing.TestError, match="ld introuvable : il lie les tests"):
         testing.run(path)
 
 

@@ -1,7 +1,7 @@
 """`cpu-lang profile`: where the real program spends its cycles, loop by loop of the source.
 
 The program is built with its line table (`.loc`) and a label after each loop (`codegen`,
-`loop_ends`), assembled with its local labels kept (`-Wa,-L`) and linked at a fixed address
+`loop_ends`), assembled by elfas with its local labels kept (`-L`) and linked at a fixed address
 (`-no-pie`): an address sampled by perf is then the address in the executable. `perf record`
 samples the user-space cycles and instructions on one core of each type, each sample weighted by
 its period (the kernel throttles a fast rate: counting samples would undercount); each sample
@@ -249,7 +249,7 @@ class _Range:
 
 
 def _symbols(exe: Path) -> dict[str, tuple[int, int]]:
-    """Symbol -> (address, size): nm -S, the local labels included (-Wa,-L)."""
+    """Symbol -> (address, size): nm -S, the local labels included (elfas -L)."""
     res = subprocess.run(["nm", "-S", str(exe)], capture_output=True, text=True, check=True)
     out: dict[str, tuple[int, int]] = {}
     for line in res.stdout.splitlines():

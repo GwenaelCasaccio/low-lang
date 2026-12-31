@@ -48,7 +48,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import fields, inline, optflat, optproof
+from cpu_lang import elfas, fields, inline, optflat, optproof
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, callees, walk
 from cpu_lang.ir import Diagnostic, Level
@@ -308,18 +308,19 @@ def _code_bytes(module: s.Module, target: Target, names: set[str]) -> dict[str, 
     from cpu_lang import codegen  # noqa: PLC0415  (it runs this pass)
 
     program = compiled(module, target, names, None)
-    tool = target.assemble[0]
-    if shutil.which(tool) is None:
-        raise OptError(f"bytes : {tool} est introuvable, la taille du code ne se mesure pas")
+    nm = target.linker.removesuffix("ld") + "nm"
+    if shutil.which(nm) is None:
+        raise OptError(f"bytes : {nm} est introuvable, la taille du code ne se mesure pas")
     with tempfile.TemporaryDirectory() as folder:
         source, made = Path(folder, "f.s"), Path(folder, "f.o")
         source.write_text(codegen.generate(program, "f"))
-        done = subprocess.run([*target.assemble, "-o", made, source], capture_output=True, text=True, check=False)
+        try:
+            done = elfas.assemble(target, source, made)
+        except elfas.ElfasError as e:
+            raise OptError(f"bytes : {e}") from e
         if done.returncode:
-            raise OptError(f"bytes : {tool} refuse les fonctions à recopier")
-        listed = subprocess.run(
-            [tool.removesuffix("as") + "nm", "-S", made], capture_output=True, text=True, check=True
-        )
+            raise OptError("bytes : elfas refuse les fonctions à recopier")
+        listed = subprocess.run([nm, "-S", made], capture_output=True, text=True, check=True)
     rows = [line.split() for line in listed.stdout.splitlines()]
     return {r[3]: int(r[1], 16) for r in rows if len(r) == 4 and r[3] in names}
 

@@ -81,4 +81,16 @@ _tls:
     .zero 8
 _ltls:
     .zero 8
+    # Named sections without flags take as's flags from their prefix: a jump table in
+    # .data.rel.ro must be allocated, or it is not loaded.
+    .section .data.rel.ro
+    .p2align 3
+    .quad code
+    .quad code + 8
+    .section .rodata.cst8
+    .quad 7
+    .section .bss.extra
+    .zero 24
+    .section .text.cold
+    nop
     .section .note.GNU-stack,"",@progbits

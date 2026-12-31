@@ -279,7 +279,13 @@ def run(
         return [], diags, ""
     libc = bool(module.externs)  # the program calls it: linked by cc
     if (tool := harness.missing(machine, libc=libc)) is not None:
-        why = f"le programme appelle la libc ({module.externs[0].name})" if libc else "il assemble et lie les tests"
+        why = (
+            f"le programme appelle la libc ({module.externs[0].name})"
+            if libc
+            else "il lie les tests"
+            if tool.endswith("ld")
+            else "il bâtit elfas, l'assembleur, une fois"
+        )
         raise TestError(f"{tool} introuvable : {why}")
     if vg and machine.emulator:
         raise TestError(
@@ -295,8 +301,12 @@ def run(
     asm = codegen.generate(program, path.name, debug=str(path.resolve()), check_align=True, races=bool(races))
     if vg:  # valgrind drops the call frame information of a function that has them: no stack
         asm = re.sub(r"^ *\.cfi_undefined .*\n", "", asm, flags=re.MULTILINE)
-    # a name of the harness for each function it calls: theirs may be a name of its own module
-    asm += "".join(f"    .globl cl_fn_{k}\n    .set cl_fn_{k}, {r.function}\n" for k, r in enumerate(runs))
+    # a name of the harness for each function it calls (theirs may be a name of its own module):
+    # a jump to it, which elfas assembles (it has no .set)
+    jump = "b" if machine.name == "aarch64" else "jmp"
+    if runs:
+        asm += "    .text\n"
+    asm += "".join(f"    .globl cl_fn_{k}\ncl_fn_{k}:\n    {jump} {r.function}\n" for k, r in enumerate(runs))
     try:
         calls = harness.assembled(
             _calls(n, runs) + harness.glue(machine.name, libc=libc), machine.name, harness.FOLDER, "calls.cl"

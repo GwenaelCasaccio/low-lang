@@ -2638,7 +2638,7 @@ Gracemont (CPU 10) : 1697 M cycles mesurés, IPC 4.01, ...
   cycles environ.
 - **Un cœur de chaque type** de la machine (P-core, E-core), ou celui de `-u`.
 - **Le programme est assemblé** avec sa table de lignes (`.loc`) et une étiquette après chaque
-  boucle (`.Lf_loop0_end`), ses étiquettes locales gardées (`-Wa,-L`), lié à adresse fixe
+  boucle (`.Lf_loop0_end`), ses étiquettes locales gardées (`elfas -L`), lié à adresse fixe
   (`-no-pie`) : une adresse échantillonnée par perf est celle de l'exécutable. Chaque
   échantillon va à la boucle la plus intérieure qui le contient. Ses lignes viennent
   d'addr2line. Le code n'est pas modifié : seuls des symboles s'ajoutent.
@@ -6571,7 +6571,7 @@ sinon un fichier objet (`--obj` le force). La libc n'est liée que si le program
   vers main)`). `examples/cat.cl` copie un fichier par `std.sys` (`sys_openat`, `sys_read`,
   `sys_write`, un tampon de `sys_mmap`), sur x86-64 comme sur aarch64 (sous qemu, sans
   sysroot). Le harnais de `cpu-lang test` est écrit en cpu-lang (`lib/harness/tests.cl`,
-  #294) : `as` et `ld` suffisent, `cc` ne sert que si le programme testé appelle la libc. Celui de
+  #294) : `ld` suffit (elfas assemble), `cc` ne sert que si le programme testé appelle la libc. Celui de
   `bench`, de `profile` et des comparaisons d'`advise` aussi (`lib/harness/bench.cl`, plus une
   centaine de lignes d'assembleur par cible pour l'horloge et les registres d'arguments) : seul
   `bench --against` demande un compilateur C, celui de la référence.
@@ -7687,7 +7687,7 @@ visible dans l'assembleur et le rapport (`examples/functions.cl`) :
 
 Les instructions passent par le front-end avant le renommage :
 
-- **Disposition du code** : chaque fonction est assemblée par GNU `as`, qui donne la taille
+- **Disposition du code** : chaque fonction est assemblée par elfas (les octets de GNU `as`), qui donne la taille
   exacte de chaque instruction (colonne « o »). Par exemple, `cmp rdx, 128` fait 7 octets,
   parce que 128 ne tient pas dans un immédiat signé de 8 bits. Le rapport indique aussi la taille
   de la boucle, les lignes de 64 octets qu'elle occupe et son alignement.
@@ -8897,6 +8897,42 @@ trois opérandes d'APX, `idiv eax, m`), `jmp dword ptr` (lointain), `movsx r, r3
 immédiat de 32 bits s'étend sur son signe avant le choix de l'octet (`and si, 0xFFFFFFFF` : `83 /4 ff`),
 mais `-65535` garde son immédiat de 16 bits ; `lock` vient après `66`.
 
+#### elfas assemble ce que bâtit cpu-lang
+
+`cpu-lang build`, `test`, `bench`, `profile` (le harnais, `harness.link`), la disposition du code du
+simulateur (`sim/layout.py`) et la taille du code d'`@opt` (`bytes`) assemblent avec elfas
+(`cpu_lang.elfas`). Seul l'éditeur de liens du système reste : `ld`, ou `cc` pour la libc. `profile`
+garde les étiquettes `.L` avec `elfas -L`, comme `as -L`. Pour cela, elfas prend aussi `rdtsc`,
+`rdtscp`, sur aarch64 `dc cvau` / `civac` / `cvac` / `zva` et `ic ivau` (ceux de `jit_seal`), et `.att_syntax prefix` (des lignes de données seulement, l'adresse d'une fonction pour
+`bench`). Les textes du harnais n'emploient plus ce qu'il ne prend pas : `vmovsd` plutôt que `movsd`
+(le code compilé demande déjà AVX), des étiquettes nommées plutôt que `1:` / `1b`, la boucle de
+`cl_chain` écrite plutôt que `.rept`, `mov` + `movk` plutôt que `ldr x, =n`, un saut `cl_fn_k` plutôt
+que `.set`. Une section nommée sans drapeaux prend ceux d'`as`, d'après le préfixe de son nom :
+`.data.rel.ro` (les tables de sauts partagées) et `.data.*` sont allouées et écrivables, `.rodata.*`
+allouée, `.text.*` exécutable, `.bss.*` sans octets. Assembler avec elfas est plus rapide qu'avec
+`as` : 0,01 s contre 0,02 s pour `vm.s` (55 Ko), 0,08 s contre 0,11 à 0,21 s pour un texte de 1,9 Mo.
+
+elfas est bâti une fois par le compilateur Python (environ 2 min), puis gardé dans le cache :
+`$CPU_LANG_CACHE`, sinon `$XDG_CACHE_HOME/cpu-lang`, sinon `~/.cache/cpu-lang`. Le binaire s'appelle
+`elfas-MACHINE-CLÉ`. La clé est le hash de ses sources : `bootstrap/elfas.cl`, `bootstrap/elf.cl` et
+les modules de la std qu'ils atteignent par leurs `import` (`std.asm.x64`, `std.asm.a64`, `std.float`,
+`std.io` et les siens...). Un octet changé dans l'un d'eux donne une autre clé, donc un autre binaire :
+un cache périmé ne masque jamais un changement. `tests/test_elfas.py` vérifie que ces sources sont
+exactement les fichiers que le compilateur lit pour bâtir elfas.
+
+Le compilateur n'entre pas dans la clé : `tests/test_bootstrap_elf.py` et le point fixe rebâtissent
+elfas avec le compilateur du commit. Les vieux binaires restent dans le dossier ; on peut l'effacer.
+Le bâtir est la seule fois où `as` assemble : pour ce build, `CPU_LANG_AS=gas` fait passer
+`elfas.assemble` par `as`. `$CPU_LANG_ELFAS` nomme un binaire déjà bâti. `python -m cpu_lang.elfas key`
+donne la clé, et `python -m cpu_lang.elfas build x86_64|aarch64 FICHIER` bâtit elfas pour une cible.
+
+En CI, le job `elfas` lit la clé et cherche les deux binaires (x86_64, aarch64) dans `actions/cache`.
+S'ils manquent, il les bâtit en parallèle (environ 3 min), puis il les passe en artefact. Les autres
+jobs en dépendent et posent `CPU_LANG_ELFAS` sur celui de leur machine.
+
+Le point fixe et la double compilation (`cpu_lang.bootstrap_fixpoint`) assemblent encore leurs
+étapes avec `as` (#888).
+
 #### L'assembleur en mémoire, pour le JIT (#258)
 
 `bootstrap/elf.cl` est aussi une bibliothèque : `import elf` (le fichier à côté du programme) assemble
@@ -9004,7 +9040,7 @@ src/cpu_lang/
                  code.py                          # la boucle et les fonctions qu'elle appelle
                  interp.py  cache.py  memory.py   # exécution, caches, bande passante
                  predictor.py                     # prédicteurs de branchement
-                 frontend.py  layout.py           # front-end (DSB/MITE), disposition via `as`
+                 frontend.py  layout.py           # front-end (DSB/MITE), disposition via elfas
                  icache.py                        # empreinte du code, L1i, uop cache, BTB
   mca.py                                   # comparaison avec llvm-mca
   bench.py       benchrun.py               # mesure sur le CPU réel (lib/harness/bench.cl)
