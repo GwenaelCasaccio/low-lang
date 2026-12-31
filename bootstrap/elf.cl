@@ -2330,9 +2330,10 @@ fn gi_described(k: u64) -> u64 {
 // .debug_str : le nom (le .file 1, répertoire compris), le répertoire courant, le producteur, puis
 // le nom de chaque fonction ; rend où commence le premier nom de fonction
 fn gi_strings(st: u64) -> u64 {
-    if (FL_DIR[1] != 0) {
-        for (var k: u64 = 0; k < DR_LEN[FL_DIR[1]]; k += 1) {
-            pool_put(SRC[DR_AT[FL_DIR[1]] + k])
+    var d1: u64 = FL_DIR[1]
+    if (d1 != 0) {
+        for (var k: u64 = 0; k < DR_LEN[d1]; k += 1) {
+            pool_put(SRC[DR_AT[d1] + k])
         }
         pool_put('/')
     }
