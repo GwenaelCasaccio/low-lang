@@ -9026,7 +9026,7 @@ machine où tourne le compilateur, pas pour la cible : x86-64 ou aarch64 selon `
 `std.jit`, que l'on compile avec `--target aarch64` ou non. `parser.cl` parcourt l'arbre (`jc_*`)
 avec le même sous-ensemble que son interpréteur (`ev`, `step`, `run`) : des `u64`, `var`, les
 affectations (`+=`...), `if`, `while`, `for`, `break`, `continue`, `return`, les opérateurs
-d'`arith`, les conversions entières, `!`, `&&` et `||` paresseux, les constantes du fichier et
+entiers (`+ - * / % & | ^ << >>`, `min`, `max`, les comparaisons), les conversions entières, `!`, `&&` et `||` paresseux, les constantes du fichier et
 les appels de fonctions `@comptime` à paramètres `u64`. Le texte (une machine à accumulateur :
 `rax` / `x0`, les opérandes empilés, une case de cadre par variable) est assemblé en mémoire par
 `elfas_assemble`, placé dans une zone `jit_alloc`, réadressé (`elfas_patch`), scellé
@@ -9057,6 +9057,26 @@ premier à largeur égale). Les deux côtés y sont ramenés, puis comparés sig
 `iN`. `i64(a) - 50 < 0` et `s(a) < 0` (`s` rendant un `i64`) sont donc signées ; le mot `signed`
 n'y change rien, et des littéraux seuls sont signés dès que l'un est négatif. L'interpréteur
 (`kd_compare`) et le JIT (`kd_jt`, `jt_wrap`, `jt_flip`) suivent la même règle.
+
+L'arithmétique aussi (`Evaluator.expr`, `Evaluator.apply`) : une opération se calcule dans son type,
+ou dans celui de ce qui la reçoit s'il est plus large, et son résultat y est ramené. Une valeur est
+un entier de Python : ses 64 bits et son signe (`EV_NEG` dans l'interpréteur ; dans le JIT, connu à
+la compilation : négative dès que son bit 63 l'est pour un `iN` ou un littéral négatif). Donc :
+
+- `/` et `%` divisent les valeurs absolues, puis donnent le signe : vers zéro, le reste du signe du
+  dividende (`v = v / NEG` avec `const NEG = -3`) ; un quotient qui ne tient pas dans `i32`/`i64`
+  est une erreur (`jt_divide`, une garde) ;
+- `>>` d'un `iN` négatif est arithmétique (`JT_SAR`), `min` et `max` comparent dans leur type ;
+- `i8(i8(a) * i8(3))` déborde dans `i8`, `bool(2)` vaut 1 ;
+- un élément qui ne tient pas dans le type de la table (`wrap(elem, v) != v`) est une erreur.
+
+`python -m cpu_lang.fuzzcomptime SEED` écrit un programme `@comptime` au hasard dans ce
+sous-ensemble (des constantes négatives, des fonctions de chaque type entier, des tables qu'une
+fonction lit). L'oracle du bootstrap le compare à Python (`bootstrap_oracle --set comptime`, un job
+de la CI) : `ir.cl --jit-check` remplit chaque table par le JIT et par l'interpréteur, qui doivent
+s'accorder, puis donne l'IR de Python octet pour octet ; un programme que Python refuse (un élément
+qui ne tient pas, une division par zéro) doit l'être aussi. `tests/test_bootstrap_ctjit.py` en
+passe 60 par `parse.cl`, sur les deux cibles.
 
 ### Le compilateur comme banc d'essai (#259)
 

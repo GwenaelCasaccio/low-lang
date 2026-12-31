@@ -51,6 +51,7 @@ const JT_GT = 15
 const JT_GE = 16
 const JT_MIN = 17
 const JT_MAX = 18
+const JT_SAR = 19                        // >> d'un iN : arithmétique
 
 // les types de jt_wrap : la valeur ramenée à ses bits, le signe étendu pour un iN
 const JT_U64 = 0
@@ -446,14 +447,16 @@ fn jt_op(op: u64) {
             if (op == JT_MOD) {
                 jt_line("mov rax, rdx")
             }
-        } else if (op == JT_SHL || op == JT_SHR) {
+        } else if (op == JT_SHL || op == JT_SHR || op == JT_SAR) {
             jt_line("mov rdx, rcx")
             jt_line("mov rcx, rax")
             jt_line("mov rax, rdx")
             if (op == JT_SHL) {
                 jt_line("shl rax, cl")
-            } else {
+            } else if (op == JT_SHR) {
                 jt_line("shr rax, cl")
+            } else {
+                jt_line("sar rax, cl")
             }
         } else if (op == JT_MIN) {
             jt_line("cmp rcx, rax")
@@ -494,6 +497,8 @@ fn jt_op(op: u64) {
         jt_line("lsl x0, x1, x0")
     } else if (op == JT_SHR) {
         jt_line("lsr x0, x1, x0")
+    } else if (op == JT_SAR) {
+        jt_line("asr x0, x1, x0")
     } else if (op == JT_MIN) {
         jt_line("cmp x1, x0")
         jt_line("csel x0, x1, x0, lo")
@@ -505,6 +510,90 @@ fn jt_op(op: u64) {
         jt_s("    cset x0, ")
         jt_s(jt_cc(op))
         jt_byte('\n')
+    }
+}
+
+/// jt_divide(rem, ca, cb, chk) : la valeur courante = (dépilée a) / (valeur courante b), ou son reste
+/// si rem, comme evaluate.py : |a| / |b| puis le signe, vers zéro ; a - q * b pour le reste. ca, cb :
+/// 1 si a, b sont négatifs quand leur bit 63 l'est. chk : 32 ou 64, le quotient doit tenir dans
+/// i32, i64 (sinon la garde) ; b nul : la garde
+fn jt_divide(rem: u64, ca: u64, cb: u64, chk: u64) {
+    if (JT_A64 == 0) {
+        jt_line("pop rcx")
+        jt_line("test rax, rax")
+        jt_line("jz .Ljt_fail")
+        jt_line("mov r8, rax")
+        jt_line("xor r9d, r9d")
+        jt_line("mov r10, rcx")
+        if (ca == 1) {
+            jt_line("mov r9, rcx")
+            jt_line("sar r9, 63")
+            jt_line("xor r10, r9")
+            jt_line("sub r10, r9")
+        }
+        jt_line("mov r11, r8")
+        if (cb == 1) {
+            jt_line("mov rdx, r8")
+            jt_line("sar rdx, 63")
+            jt_line("xor r11, rdx")
+            jt_line("sub r11, rdx")
+            jt_line("xor r9, rdx")
+        }
+        jt_line("mov rax, r10")
+        jt_line("xor edx, edx")
+        jt_line("div r11")
+        if (chk != 0) {                        // |q| <= 2^(chk-1) - 1, ou 2^(chk-1) s'il est négatif
+            jt_line("mov edx, 1")
+            jt_s("    shl rdx, ")
+            jt_dec(chk - 1)
+            jt_byte('\n')
+            jt_line("sub rdx, 1")
+            jt_line("sub rdx, r9")
+            jt_line("cmp rax, rdx")
+            jt_line("ja .Ljt_fail")
+        }
+        jt_line("xor rax, r9")
+        jt_line("sub rax, r9")
+        if (rem == 1) {
+            jt_line("imul rax, r8")
+            jt_line("sub rcx, rax")
+            jt_line("mov rax, rcx")
+        }
+        return
+    }
+    jt_line("ldr x1, [sp], #16")
+    jt_line("cbz x0, .Ljt_fail")
+    jt_line("mov x9, #0")
+    jt_line("mov x2, x1")
+    if (ca == 1) {
+        jt_line("asr x9, x1, #63")
+        jt_line("eor x2, x2, x9")
+        jt_line("sub x2, x2, x9")
+    }
+    jt_line("mov x3, x0")
+    if (cb == 1) {
+        jt_line("asr x10, x0, #63")
+        jt_line("eor x3, x3, x10")
+        jt_line("sub x3, x3, x10")
+        jt_line("eor x9, x9, x10")
+    }
+    jt_line("udiv x4, x2, x3")
+    if (chk != 0) {
+        jt_line("mov x5, #1")
+        jt_s("    lsl x5, x5, #")
+        jt_dec(chk - 1)
+        jt_byte('\n')
+        jt_line("sub x5, x5, #1")
+        jt_line("sub x5, x5, x9")
+        jt_line("cmp x4, x5")
+        jt_line("b.hi .Ljt_fail")
+    }
+    jt_line("eor x4, x4, x9")
+    jt_line("sub x4, x4, x9")
+    if (rem == 1) {
+        jt_line("msub x0, x4, x0, x1")
+    } else {
+        jt_line("mov x0, x4")
     }
 }
 
