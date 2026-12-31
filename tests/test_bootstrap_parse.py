@@ -120,7 +120,8 @@ CORPUS = sorted([
 @needs_cc
 @pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
 def test_the_whole_corpus_gives_the_same_tree(tmp_path: Path, target: str) -> None:
-    """Examples, std, bench and the bootstrap's test files: the tree of `cpu-lang ast`, byte for byte (the @comptime tables filled)."""
+    """Examples, std, bench and the bootstrap's test files: the tree of `cpu-lang ast`, byte for byte
+    (the @comptime tables filled)."""
     runner = _build(tmp_path, target)
     assert len(CORPUS) > 100
     for path in CORPUS:
