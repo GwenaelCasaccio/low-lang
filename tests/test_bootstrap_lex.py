@@ -111,3 +111,7 @@ def test_the_lexer_in_cpu_lang_refuses_what_lexemes_refuses(tmp_path: Path) -> N
         lexemes.lexemes(bad.read_text())
     got = subprocess.run([str(exe), str(bad)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 1 and b"invalide" in got.stderr
+    if Path("/dev/full").exists():  # a full disk: code 4 and stderr, not a truncated output (#893)
+        with Path("/dev/full").open("wb") as full:
+            got = subprocess.run([str(exe), str(bad)], stdout=full, stderr=subprocess.PIPE, check=False)
+        assert got.returncode == 4 and b"criture impossible" in got.stderr

@@ -72,7 +72,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
         write_byte(&w, '\n')
     }
-    writer_flush(&w)
+    if (writer_flush(&w) == 0) {                 // disque plein : pas de sortie tronquée en silence (#893)
+        eprint("lex : écriture impossible\n")
+        return 4
+    }
     if (bad != 0) {
         eprint("lex : lexème invalide\n")
         return 1

@@ -7400,8 +7400,10 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   de suite : rien n'est perdu si le programme plante, mais une boucle de `print` est lente. Pour un
   gros volume, un `Writer` remplit un tampon que l'appelant fournit (local, global ou pris sur un
   tas) et ne le vide que plein. Chaque `write_*` rend un `bool` : 0 si le noyau a refusé, `w.error`
-  dit pourquoi, et ce qui attendait reste dans le tampon. `writer_flush` envoie la fin : sans lui,
-  elle est perdue. `Reader` rend les lignes une à une, des tranches du tampon valables jusqu'à la
+  dit pourquoi, et ce qui attendait reste dans le tampon. Après un refus, plus rien ne part tant que
+  `w.error` n'est pas remis à 0 (`writer_flush` et tout `write_*` qui doit vider rendent 0) : ce qui
+  est sorti reste un début exact de ce qu'on a écrit, jamais un texte troué, même pour qui ne lit
+  pas les `bool` (#893). `writer_flush` envoie la fin : sans lui, elle est perdue. `Reader` rend les lignes une à une, des tranches du tampon valables jusqu'à la
   suivante : le saut de ligne est cherché par `str_find`, vectorisée. Une ligne qui ne tient pas dans
   le tampon arrête la lecture avec `READER_TOO_LONG`, jamais coupée en silence. `file_map` place un
   fichier entier en mémoire sans le copier ; un tube ou `/proc` est lu dans un bloc qui double.
@@ -8316,8 +8318,21 @@ Il a relevé des manques (#722), comblés depuis :
   espace : ailleurs, `word` et `word[j]` sont des noms ; `opt` n'en est un que dans
   `opt(...) {`, et une fonction peut s'appeler `opt`.
 
-Les fonctions importées partagent encore un seul espace de noms, et `sp` reste un nom de
-registre.
+- l'espace de noms des imports : `import lexer as lx` existait déjà (`lx.number`, voir
+  « Modules ») ; `bootstrap/ir.cl` le suit maintenant (`modules._prefixed` : les fonctions et les
+  globales du module, celles de ses imports comprises, copiées sous `lx.`, ses appels suivis, une
+  variable locale du même nom laissée ; `lx.free(p)` atteint l'extern `free` ; ses génériques
+  et leurs closures aussi, `c.apply__closure1` ; ses impls restent globales). Un module qui importe
+  lui-même sous un alias se préfixe encore (`m.b.helper`) ;
+- `parallel for (; c; pas)` est refusé à la syntaxe (`parallel for : son init et son pas`) : la
+  boucle sans init ni pas devient un `if` autour d'un `do ... while`, que `parallel` ne coupe pas.
+  Sans pas, la variable de `for (var j: u64 = 0; j < n; )` est déclarée dans le bloc qui entoure
+  la boucle (elle y reste visible), comme dans `parser.py` ; `parse.cl` et `ir.cl` lisent ces
+  formes comme Python.
+
+`sp` reste un nom de registre, comme `rax` ou `x0` : une fonction typée peut écrire des
+instructions, et `mov x0, sp` doit désigner le registre. Le message le dit (« 'sp' est un nom de
+registre, choisis un autre nom »).
 
 Les lexèmes sont atomiques et sans contexte :
 - `NAME` comprend les mots-clés ;
@@ -8709,6 +8724,9 @@ sur les deux cibles.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
+Une écriture que le noyau refuse (disque plein) arrête `ir` avec `ir : écriture impossible` et le
+code 4, pas 3 : ce n'est pas un refus d'`ir.cl`, et la sortie n'est jamais tronquée en silence
+(#893). `lex` et `parse` font de même (`lex : ...`, `parse : ...`, code 4).
 
 ### L'assembleur x86-64 (#252)
 
@@ -8763,9 +8781,13 @@ uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out DIR [--stage1
 ```
 
 - étape 1 : ir.cl bâti par Python (`cpu-lang build bootstrap/ir.cl`) ;
-- étape 2 : ir.cl compilé par l'étape 1 (`--asm`), lié comme `build` lie un programme sans libc
+- étape 2 : ir.cl compilé par l'étape 1 (`--asm`), assemblé par elfas (`bootstrap/elfas.cl`,
+  celui de `cpu-lang build`) puis lié comme `build` lie un programme sans libc
   (`cc -nostdlib -static`) ;
 - étape 3 : la même chose par l'étape 2.
+
+Aucune étape ne passe par `as` (#888) : `as` ne sert qu'une fois, à bâtir elfas₁ (l'amorce, gardée
+en cache ou donnée par `$CPU_LANG_ELFAS`).
 
 L'étape 2 et l'étape 3 doivent être identiques octet pour octet, leur texte puis leur exécutable :
 le compilateur se compile en lui-même. Le texte de l'étape 2 doit aussi être celui de `cpu-lang asm
@@ -8777,8 +8799,11 @@ indépendant, que demande la technique est le compilateur Python. Le binaire sou
 BINAIRE`, venu d'ailleurs : une graine, une version publiée ; l'étape 3 sans lui) doit être l'étape 2
 rebâtie depuis Python, octet pour octet, et compiler chaque source du compilateur
 (`bootstrap/*.cl`) dans le texte que donnent la chaîne issue de Python (l'étape 1) et `cpu-lang asm`
-lui-même. Leur égalité dit que ce binaire est ce que dit son source, rien de caché dedans. Le job de
-la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
+lui-même. Leur égalité dit que ce binaire est ce que dit son source, rien de caché dedans. `--ddc`
+assemble aussi elfas par lui-même : le texte d'elfas (celui que `cpu-lang build bootstrap/elfas.cl`
+assemble, `_start` compris), assemblé par elfas₁, donne elfas₂ ; le même texte assemblé par elfas₂
+donne elfas₃. Les deux objets et les deux exécutables doivent être identiques : une fois amorcé,
+l'assembleur se reproduit sans `as`. Le job de la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
 
 ```sh
 uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out /tmp/ddc --check ./ir-cl

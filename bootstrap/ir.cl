@@ -566,6 +566,15 @@ fn unsupported(what: slice<u8>) {
     sys_exit_group(3)
 }
 
+// la sortie, vidée à la fin : un refus du noyau (disque plein) n'est pas un refus d'ir.cl (rc=3),
+// la sortie serait tronquée (#893)
+fn ir_flush_or_exit(w: ptr<Writer>) {
+    if (writer_flush(w) == 0) {
+        eprint("ir : écriture impossible\n")
+        sys_exit_group(4)
+    }
+}
+
 // sema.check_in_register, aarch64._check_in_register : chaque nom d'un in_register (avant fn ou avant
 // une de ses boucles) a un registre pour toute la fonction ; sinon l'erreur de Python, refusée
 fn ir_names(c: ptr<C>, list: u64) {
@@ -58531,6 +58540,23 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
         kids[j] = load_module(p, l, imps[j], base)
     }
     l[0].ns -= 1
+    var named: [u64; 64]                       // import m as a : la copie de m sous a., avant les plages de ce module
+    for (var j: u64 = 0; j < nimp; j += 1) {
+        named[j] = kids[j]
+        var na: u64 = get(p, imps[j], 3)
+        var seen_as: u64 = NONE
+        for (var i: u64 = 0; i < j; i += 1) {
+            var oa: u64 = get(p, imps[i], 3)
+            if (kids[i] == kids[j] && na != NONE && oa != NONE && same_text(p, oa, na)) {
+                seen_as = named[i]
+            }
+        }
+        if (na != NONE && seen_as != NONE) {
+            named[j] = seen_as
+        } else if (na != NONE) {
+            named[j] = nsp_module(p, l, kids[j], na, get(p, imps[j], 2))
+        }
+    }
     if (l[0].nm == 64) {
         unsupported("plus de 64 modules")
     }
@@ -58560,15 +58586,21 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
         }
     }
     for (var j: u64 = 0; j < nimp; j += 1) {
-        var twice: u64 = 0                     // le même module deux fois : une seule
+        var twice: u64 = 0                     // le même module deux fois (sous le même alias) : une seule
+        var im_alias: u64 = get(p, imps[j], 3)
         for (var i: u64 = 0; i < j; i += 1) {
-            if (kids[i] == kids[j]) {
+            var im_other: u64 = get(p, imps[i], 3)
+            if (kids[i] == kids[j] && (im_other == im_alias || (im_other != NONE && im_alias != NONE && same_text(p, im_other, im_alias)))) {
                 twice = 1
             }
         }
         if (twice == 0) {
-            merge_into(p, l, k, kids[j], get(p, imps[j], 2), get(p, imps[j], 1))
-            merge_impls(p, l, k, kids[j], get(p, imps[j], 2))
+            var kid: u64 = named[j]
+            if (im_alias != NONE) {            // import m as a : les externs atteints par a. sont leur symbole C
+                nsp_externs(p, l, k, im_alias)
+            }
+            merge_into(p, l, k, kid, get(p, imps[j], 2), get(p, imps[j], 1))
+            merge_impls(p, l, k, kid, get(p, imps[j], 2))
         }
     }
     l[0].i1[k] = l[0].ims.len
@@ -63740,13 +63772,229 @@ fn bytes_same(a: slice<u8>, b: slice<u8>) -> bool {
     return 1
 }
 
+// --- import m as a (modules._prefixed, #722) ----------------------------------------------------
+
+// a.nom
+fn nsp_prefixed(p: ptr<P>, alias: u64, name: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_ref(p, alias)
+    put_byte(p, '.')
+    put_ref(p, name)
+    return since(p, m)
+}
+
+// le nouveau nom de r (olds[i] -> news[i]), ou NONE
+fn nsp_new(p: ptr<P>, olds: ptr<Vec<u64>>, news: ptr<Vec<u64>>, r: u64) -> u64 {
+    if (r == NONE || r == NIL || r == 0) {
+        return NONE
+    }
+    for (var i: u64 = 0; i < olds[0].len; i += 1) {
+        if (same_text(p, vget(olds, i), r)) {
+            return vget(news, i)
+        }
+    }
+    return NONE
+}
+
+// comptime.local_names : les variables déclarées sous e (pas var t = &t, le pointeur d'une globale)
+fn nsp_locals(p: ptr<P>, e: u64, chain: u64, out: ptr<Vec<u64>>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var init: u64 = get(p, k, 4)
+            if (init == NIL || get(p, init, 0) != N_ADDROF || !same_text(p, get(p, init, 2), get(p, k, 2))) {
+                vec_push_or_exit(u64, out, &p[0].heap, get(p, k, 2))
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            unsupported("import ... as : une instruction que le renommage ne connaît pas encore")
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                nsp_locals(p, get(p, k, fd), 0, out)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                nsp_locals(p, get(p, k, fd), 1, out)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// modules._renamed : Name, FnCall, Index (sa base), MemTerm, AddrOf qui désignent olds[i] deviennent
+// news[i] ; une variable locale du même nom cache la globale (pas un appel ni une adresse)
+fn nsp_rename(p: ptr<P>, e: u64, chain: u64, olds: ptr<Vec<u64>>, news: ptr<Vec<u64>>, locals: ptr<Vec<u64>>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME || kd == N_FNCALL || kd == N_INDEX || kd == N_MTERM || kd == N_ADDROF) {
+            var nu: u64 = nsp_new(p, olds, news, get(p, k, 2))
+            if (nu != NONE && (kd == N_FNCALL || kd == N_ADDROF || !has_text(p, locals, get(p, k, 2)))) {
+                set(p, k, 2, nu)
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            unsupported("import ... as : une instruction que le renommage ne connaît pas encore")
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                nsp_rename(p, get(p, k, fd), 0, olds, news, locals)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                nsp_rename(p, get(p, k, fd), 1, olds, news, locals)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// une copie neuve de e ; refusée si un nœud n'est pas encore copié
+fn nsp_copy(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) -> u64 {
+    var bad: u64 = l[0].gbad
+    l[0].gbad = 0
+    var out: u64 = gen_copy(p, l, e, chain)
+    if (l[0].gbad == 1) {
+        unsupported("import ... as : une instruction que la copie ne connaît pas encore")
+    }
+    l[0].gbad = bad
+    return out
+}
+
+// modules._prefixed : le module c (ses fonctions et globales, celles de ses imports comprises) copié
+// sous alias, ses appels et ses noms suivis : un module de plus, sur le même fichier, que merge_into
+// fusionne comme un autre. Les structs, enums, externs et impls restent globaux.
+fn nsp_module(p: ptr<P>, l: ptr<L>, c: u64, alias: u64, name: u64) -> u64 {
+    var olds: Vec<u64>
+    var news: Vec<u64>
+    vec_init(u64, &olds)
+    vec_init(u64, &news)
+    for (var j: u64 = l[0].f0[c]; j < l[0].f1[c]; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        vec_push_or_exit(u64, &olds, &p[0].heap, get(p, f, 2))
+        vec_push_or_exit(u64, &news, &p[0].heap, nsp_prefixed(p, alias, get(p, f, 2)))
+    }
+    for (var j: u64 = l[0].g0[c]; j < l[0].g1[c]; j += 1) {
+        var g: u64 = vget(&l[0].gls, j)
+        if (!type_tag(p, l, c, get(p, g, 2))) {   // Option.None : avec son type, global
+            vec_push_or_exit(u64, &olds, &p[0].heap, get(p, g, 2))
+            vec_push_or_exit(u64, &news, &p[0].heap, nsp_prefixed(p, alias, get(p, g, 2)))
+        }
+    }
+    if (l[0].nm == 64) {
+        unsupported("plus de 64 modules")
+    }
+    var k: u64 = l[0].nm
+    l[0].nm += 1
+    l[0].path[k] = l[0].path[c]
+    var none: Vec<u64>
+    vec_init(u64, &none)
+    l[0].t0[k] = l[0].tst.len
+    for (var j: u64 = l[0].t0[c]; j < l[0].t1[c]; j += 1) {
+        var t: u64 = vget(&l[0].tst, j)
+        var tc: u64 = node(p, get(p, t, 0), get(p, t, 1), get(p, t, 2), get(p, t, 3), get(p, t, 4), nsp_copy(p, l, get(p, t, 5), 1), get(p, t, 6))
+        nsp_rename(p, get(p, tc, 5), 1, &olds, &news, &none)
+        vec_push_or_exit(u64, &l[0].tst, &p[0].heap, tc)
+    }
+    l[0].t1[k] = l[0].tst.len
+    l[0].f0[k] = l[0].fns.len
+    for (var j: u64 = l[0].f0[c]; j < l[0].f1[c]; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        var params: u64 = NIL
+        var prm: u64 = get(p, f, 4)
+        while (prm != NIL) {
+            params = append(p, params, node(p, get(p, prm, 0), get(p, prm, 1), get(p, prm, 2), get(p, prm, 3), get(p, prm, 4), get(p, prm, 5), get(p, prm, 6)))
+            prm = get(p, prm, 7)
+        }
+        var fa: u64 = get(p, f, 6)
+        if (fa != NIL && fa != 0) {
+            fa = node(p, get(p, fa, 0), get(p, fa, 1), get(p, fa, 2), get(p, fa, 3), get(p, fa, 4), get(p, fa, 5), get(p, fa, 6))
+        }
+        var nf: u64 = node(p, N_FUNCTION, get(p, f, 1), vget(&news, j - l[0].f0[c]), get(p, f, 3), params, nsp_copy(p, l, get(p, f, 5), 1), fa)
+        copy_expects(p, f, nf)
+        var locals: Vec<u64>
+        vec_init(u64, &locals)
+        prm = params
+        while (prm != NIL) {
+            vec_push_or_exit(u64, &locals, &p[0].heap, get(p, prm, 2))
+            prm = get(p, prm, 7)
+        }
+        nsp_locals(p, get(p, nf, 5), 1, &locals)
+        nsp_rename(p, get(p, nf, 5), 1, &olds, &news, &locals)
+        var origin: u64 = vget(&l[0].fmod, j)
+        if (origin == NONE) {
+            origin = alias                     // module = f.module or alias
+        }
+        vec_push_or_exit(u64, &l[0].fns, &p[0].heap, nf)
+        vec_push_or_exit(u64, &l[0].fmod, &p[0].heap, origin)
+    }
+    l[0].f1[k] = l[0].fns.len
+    l[0].i0[k] = l[0].ims.len                  // ses impls : telles quelles (Type__f), comme modules._merge
+    for (var j: u64 = l[0].i0[c]; j < l[0].i1[c]; j += 1) {
+        vec_push_or_exit(u64, &l[0].ims, &p[0].heap, vget(&l[0].ims, j))
+        vec_push_or_exit(u64, &l[0].imod, &p[0].heap, vget(&l[0].imod, j))
+    }
+    l[0].i1[k] = l[0].ims.len
+    l[0].g0[k] = l[0].gls.len
+    for (var j: u64 = l[0].g0[c]; j < l[0].g1[c]; j += 1) {
+        var g: u64 = vget(&l[0].gls, j)
+        var gn: u64 = nsp_new(p, &olds, &news, get(p, g, 2))
+        if (gn != NONE) {
+            var ng: u64 = node(p, get(p, g, 0), get(p, g, 1), gn, get(p, g, 3), get(p, g, 4), get(p, g, 5), get(p, g, 6))
+            copy_expects(p, g, ng)
+            g = ng
+        }
+        var gm: u64 = vget(&l[0].gmod, j)
+        if (gm == NONE) {
+            gm = name                          // modules._merge : g.module or name
+        }
+        vec_push_or_exit(u64, &l[0].gls, &p[0].heap, g)
+        vec_push_or_exit(u64, &l[0].gmod, &p[0].heap, gm)
+    }
+    l[0].g1[k] = l[0].gls.len
+    l[0].s0[k] = l[0].sts.len
+    for (var j: u64 = l[0].s0[c]; j < l[0].s1[c]; j += 1) {
+        vec_push_or_exit(u64, &l[0].sts, &p[0].heap, vget(&l[0].sts, j))
+    }
+    l[0].s1[k] = l[0].sts.len
+    return k
+}
+
+// mem.free(p) : un extern atteint par l'alias est son symbole C, dans les fonctions du module k
+// et ses tests (c_names de modules.resolve)
+fn nsp_externs(p: ptr<P>, l: ptr<L>, k: u64, alias: u64) {
+    var olds: Vec<u64>
+    var news: Vec<u64>
+    var none: Vec<u64>
+    vec_init(u64, &olds)
+    vec_init(u64, &news)
+    vec_init(u64, &none)
+    for (var i: u64 = 0; i < l[0].exs.len; i += 1) {
+        var e: u64 = vget(&l[0].exs, i)
+        vec_push_or_exit(u64, &olds, &p[0].heap, nsp_prefixed(p, alias, get(p, e, 2)))
+        vec_push_or_exit(u64, &news, &p[0].heap, get(p, e, 2))
+    }
+    if (olds.len == 0) {
+        return
+    }
+    for (var j: u64 = l[0].f0[k]; j < l[0].fns.len; j += 1) {
+        nsp_rename(p, get(p, vget(&l[0].fns, j), 5), 1, &olds, &news, &none)
+    }
+    for (var j: u64 = l[0].t0[k]; j < l[0].t1[k]; j += 1) {
+        nsp_rename(p, get(p, vget(&l[0].tst, j), 5), 1, &olds, &news, &none)
+    }
+}
+
 // modules.resolve, pour un import : le fichier trouvé (son dossier, puis la bibliothèque), lu une fois
 fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
     var name: u64 = get(p, imp, 2)
     var ln: u64 = get(p, imp, 1)
-    if (get(p, imp, 3) != NONE) {
-        unsupported("un import avec as")
-    }
     var path: u64 = module_file(p, base, name)
     var buf: [u8; 4096]
     c_path(p, path, &buf[0])
@@ -64333,7 +64581,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                 dw_sections(&p, &w)
             }
             write_str(&w, "\n    .section .note.GNU-stack,\"\",@progbits\n")
-            writer_flush(&w)
+            ir_flush_or_exit(&w)
             return 0
         }
         var aw: Writer                         // les fonctions, gardées : les .arch_extension viennent avant
@@ -64346,7 +64594,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             lower_function(&p, m, j, &aw, 1, debug)
         }
         asm_finish(&p, m, &w, &aw, gs, slice(name, len))
-        writer_flush(&w)
+        ir_flush_or_exit(&w)
         return 0
     }
     write_str(&w, "cpu-lang-ir 1\n")           // irdump.HEADER : la version du format (#260)
@@ -64372,7 +64620,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     } else {
         write_str(&w, "target=\"x86_64\"\n")
     }
-    writer_flush(&w)
+    ir_flush_or_exit(&w)
     return 0
 }
 

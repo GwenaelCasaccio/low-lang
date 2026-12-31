@@ -171,6 +171,11 @@ def test_an_error_as_the_python_parser_writes_it(tmp_path: Path) -> None:
         assert "erreur:" in want, what
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
         assert (got.returncode, got.stdout.decode()) == (1, want), what
+    if Path("/dev/full").exists():  # a full disk: code 4 and stderr, not a truncated tree (#893)
+        with Path("/dev/full").open("wb") as full:
+            source = str(ROOT / "bootstrap" / "lex.cl")
+            got = subprocess.run([*runner, source], stdout=full, stderr=subprocess.PIPE, check=False, timeout=60)
+        assert got.returncode == 4 and b"criture impossible" in got.stderr
 
 
 @needs_cc
