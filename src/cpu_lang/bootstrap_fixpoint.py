@@ -32,6 +32,16 @@ from cpu_lang.target import TARGETS, Target
 ROOT = Path(__file__).resolve().parent.parent.parent
 SOURCE = ROOT / "bootstrap" / "ir.cl"
 SOURCES = sorted((ROOT / "bootstrap").glob("*.cl"))  # the compiler's sources: diverse double-compiling
+DEBUG = frozenset({"x86_64", "aarch64"})  # `ir --asm --debug` writes what `cpu-lang build` assembles (#863, #868)
+# what `cpu-lang build` assembles (debug by default): codegen.generate with the resolved path
+BUILD_TEXT = """
+import sys
+from pathlib import Path
+from cpu_lang import cli, codegen
+source = Path(sys.argv[1])
+program, _ = cli._load(source, None, sys.argv[2], False)
+sys.stdout.write(codegen.generate(program, source.name, debug=str(source.resolve())))
+"""
 LIB = ROOT / "src" / "cpu_lang" / "lib"
 
 
@@ -51,13 +61,14 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _run(cmd: list[str], *, timeout: int, stdout: Path | None = None, cwd: Path | None = None) -> None:
+def _run(cmd: list[str], *, timeout: int, stdout: Path | None = None, cwd: Path | None = ROOT) -> None:
+    """From the root of the repository by default: the comp_dir of the debug info is the same."""
     if stdout is None:
         res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout, cwd=cwd)
         err = res.stderr + res.stdout
     else:
         with stdout.open("wb") as out:
-            res2 = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, check=False, timeout=timeout)
+            res2 = subprocess.run(cmd, stdout=out, stderr=subprocess.PIPE, check=False, timeout=timeout, cwd=cwd)
         res = subprocess.CompletedProcess(res2.args, res2.returncode, "", res2.stderr.decode(errors="replace"))
         err = res.stderr
     if res.returncode != 0:
@@ -74,16 +85,22 @@ def stage1(target: Target, out: Path, *, timeout: int = 1800) -> Stage:
 
 
 def python_asm(target: Target, out: Path, source: Path = SOURCE, *, timeout: int = 1800) -> Path:
-    """A source's assembly by the Python compiler (`cpu-lang asm`): the independent compiler."""
+    """A source's assembly by the Python compiler, the independent one: what `cpu-lang build`
+    assembles (with its debug info) where ir.cl writes it, else `cpu-lang asm`."""
     asm = out / ("python.s" if source == SOURCE else f"{source.stem}.python.s")
-    cli = "from cpu_lang.cli import app; app()"
-    _run([sys.executable, "-c", cli, "asm", str(source), "--target", target.name], timeout=timeout, stdout=asm)
+    if target.name in DEBUG:
+        cmd = [sys.executable, "-c", BUILD_TEXT, str(source), target.name]
+    else:
+        cmd = [sys.executable, "-c", "from cpu_lang.cli import app; app()", "asm", str(source), "--target", target.name]
+    _run(cmd, timeout=timeout, stdout=asm)
     return asm
 
 
 def asm_by(compiler: Path, target: Target, source: Path, asm: Path, *, timeout: int = 1800) -> Path:
-    """A source's assembly by a binary of ir.cl (`--asm`)."""
+    """A source's assembly by a binary of ir.cl (`--asm`, `--debug` where it writes the debug info)."""
     cmd = [*target.emulator, str(compiler), str(source), "--lib", str(LIB), "--target", target.name, "--asm"]
+    if target.name in DEBUG:
+        cmd.append("--debug")
     _run(cmd, timeout=timeout, stdout=asm)
     return asm
 
@@ -91,13 +108,15 @@ def asm_by(compiler: Path, target: Target, source: Path, asm: Path, *, timeout: 
 def link(target: Target, asm: Path, exe: Path) -> None:
     """As `cpu-lang build` links a program without the libc (cc -nostdlib -static), but assembled
     first into an object of a fixed name: ld writes the name of each object into the symbol table
-    (a FILE symbol), and cc's own is a random temporary (ccXXXXXX.o, #155)."""
+    (a FILE symbol), and cc's own is a random temporary (ccXXXXXX.o, #155). as runs from the root of
+    the checkout, as the stages do: given .loc but no DWARF of its own (aarch64), gas writes the
+    .debug_info itself, with its working directory as DW_AT_comp_dir."""
     tool = shutil.which(target.compiler)
     if tool is None:
         raise FixpointError(f"{target.compiler} introuvable")
     work = exe.parent / f"{exe.name}.o.d"
     work.mkdir(parents=True, exist_ok=True)
-    _run([*target.assemble, "-o", "ir.o", str(asm.resolve())], timeout=300, cwd=work)
+    _run([*target.assemble, "-o", str((work / "ir.o").resolve()), str(asm.resolve())], timeout=300)
     _run([tool, "-nostdlib", "-static", "-o", str(exe.resolve()), "ir.o"], timeout=300, cwd=work)
 
 
@@ -157,8 +176,9 @@ def fixpoint(
     lines.append(compare(target, s2, s3, out))
     assert s2.asm is not None
     if not same(python_asm(target, out), s2.asm):
-        raise FixpointError(f"{target.name} : stage2.s n'est pas l'assembleur de cpu-lang asm ({out})")
-    lines.append(f"{target.name} : stage2.s = cpu-lang asm bootstrap/ir.cl (le compilateur Python)")
+        raise FixpointError(f"{target.name} : stage2.s n'est pas le texte du compilateur Python ({out})")
+    how = "cpu-lang build (avec le DWARF)" if target.name in DEBUG else "cpu-lang asm"
+    lines.append(f"{target.name} : stage2.s = le texte de {how} bootstrap/ir.cl (le compilateur Python)")
     if check_ddc:
         lines += ddc(target, out, s1, s2, tested if tested is not None else s3.exe)
     return lines
