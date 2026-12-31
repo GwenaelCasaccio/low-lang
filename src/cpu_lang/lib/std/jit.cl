@@ -6,6 +6,7 @@
 //   assert(jit_seal(code, 64) == 0)               // lecture-exécution : plus écrivable
 //   var r: u64 = jit_call2(code, 2, 3)            // un appel indirect, System V / AAPCS64
 //   jit_free(code, 64)
+//   jit_arch()                                    // 0 : x86-64, 1 : aarch64 (les octets à écrire)
 //
 // W^X : une page n'est jamais écrivable et exécutable à la fois. jit_alloc la projette en
 // lecture-écriture (mmap) ; jit_seal la passe en lecture-exécution (mprotect, un appel système
@@ -49,6 +50,15 @@ fn jit_unseal(code: ptr<u8>, n: u64) -> i64 {
 /// jit_free(code, n) : la zone rendue au noyau ; 0, sinon -errno
 fn jit_free(code: ptr<u8>, n: u64) -> i64 {
     return sys_munmap(code, jit_size(n))
+}
+
+/// jit_arch() : l'architecture où tourne le programme (celle du code à écrire), 0 x86-64, 1 aarch64
+fn jit_arch() -> u64 for x86_64 {
+    return 0
+}
+
+fn jit_arch() -> u64 for aarch64 {
+    return 1
 }
 
 // x86-64 : les caches restent cohérents (le code qu'on vient d'écrire est vu par le fetch)

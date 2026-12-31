@@ -416,7 +416,7 @@ fn word_end(at: u64, end: u64) -> u64 {
 global NUM_OK: u64 = 0
 
 // un entier (décimal, 0x) dans SRC[at..end] entier ; NUM_OK = 0 si ce n'en est pas un
-fn number(at: u64, end: u64) -> u64 {
+fn el_number(at: u64, end: u64) -> u64 {
     NUM_OK = 0
     var p: u64 = at
     var neg: u64 = 0
@@ -502,7 +502,7 @@ fn el_expr(at: u64, end: u64) {
         if (e == p) {
             el_fail("expression")
         }
-        var v: u64 = number(p, e)
+        var v: u64 = el_number(p, e)
         if (NUM_OK == 1) {
             if (sign == 1) {
                 EX_ADD = EX_ADD - v
@@ -595,7 +595,7 @@ fn el_mem(at: u64, end: u64) {
         if (e < end && SRC[e] == '*') {
             var r: u64 = reg_at(p, e - p)
             var se: u64 = word_end(e + 1, end)
-            var sc: u64 = number(e + 1, se)
+            var sc: u64 = el_number(e + 1, se)
             if (r == XR_NONE || NUM_OK == 0 || sign == 1 || XS[0].index != XR_NONE) {
                 el_fail("opérande mémoire")
             }
@@ -604,7 +604,7 @@ fn el_mem(at: u64, end: u64) {
             p = skip(se, end)
         } else {
             var r2: u64 = reg_at(p, e - p)
-            var v: u64 = number(p, e)
+            var v: u64 = el_number(p, e)
             if (r2 != XR_NONE) {
                 if (sign == 1) {
                     el_fail("opérande mémoire")
@@ -684,7 +684,7 @@ fn el_operand(j: u64, at: u64, end: u64) {
         x64_reg_op(&XS[0], j, r)
         return
     }
-    var v: u64 = number(p, end)
+    var v: u64 = el_number(p, end)
     if (NUM_OK == 1) {
         x64_imm_op(&XS[0], j, v)
         return
@@ -861,7 +861,7 @@ fn a_spec(at: u64, end: u64) {
 }
 
 fn el_a_imm(at: u64, end: u64) -> u64 {
-    var v: u64 = number(at, end)
+    var v: u64 = el_number(at, end)
     if (NUM_OK == 0) {
         el_fail("immédiat")
     }
@@ -1464,7 +1464,7 @@ fn loc_flush() {
 // .file n "dir/nom" : le répertoire et le nom séparés au dernier « / », comme gas (DWARF 3)
 fn dir_file(at: u64, end: u64) {
     var e: u64 = word_end(at, end)
-    var n: u64 = number(at, e)
+    var n: u64 = el_number(at, e)
     if (NUM_OK == 0 || n == 0 || n >= NFL) {
         el_fail(".file : un numéro de fichier")
     }
@@ -1530,7 +1530,7 @@ fn dir_loc(at: u64, end: u64) {
     var p: u64 = at
     while (p < end && k < 3 && SRC[p] >= '0' && SRC[p] <= '9') {
         var e: u64 = word_end(p, end)
-        var v: u64 = number(p, e)
+        var v: u64 = el_number(p, e)
         if (NUM_OK == 0) {
             el_fail(".loc")
         }
@@ -1579,7 +1579,7 @@ fn cfi_reg(at: u64, end: u64) -> u64 {
     if (skip(e, end) != end) {
         el_fail(".cfi : registre")
     }
-    var v: u64 = number(p, e)
+    var v: u64 = el_number(p, e)
     if (NUM_OK == 1) {
         return v
     }
@@ -1591,7 +1591,7 @@ fn cfi_reg(at: u64, end: u64) -> u64 {
         } else if (src_eq(p, e - p, "lr") == 1) {
             return 30
         }
-        var n: u64 = number(p + 1, e)
+        var n: u64 = el_number(p + 1, e)
         if (NUM_OK == 1 && SRC[p] == 'x' && n <= 30) {
             return n
         }
@@ -1623,7 +1623,7 @@ fn cfi_reg(at: u64, end: u64) -> u64 {
         w = we + 1
     }
     if (e - p >= 4 && src_eq(p, 3, "xmm") == 1) {
-        var x: u64 = number(p + 3, e)
+        var x: u64 = el_number(p + 3, e)
         if (NUM_OK == 1 && x < 16) {
             return 17 + x
         }
@@ -1657,7 +1657,7 @@ fn dir_cfi(at: u64, n: u64, p: u64, end: u64) {
         CF_IN = 0
         op = CF_END
     } else if (src_eq(at, n, ".cfi_def_cfa_offset") == 1 || src_eq(at, n, ".cfi_adjust_cfa_offset") == 1) {
-        val = number(p, end)
+        val = el_number(p, end)
         if (NUM_OK == 0) {
             el_fail(".cfi : décalage")
         }
@@ -1671,7 +1671,7 @@ fn dir_cfi(at: u64, n: u64, p: u64, end: u64) {
             el_fail(".cfi : registre, décalage")
         }
         reg = cfi_reg(p, comma)
-        val = number(skip(comma + 1, end), end)
+        val = el_number(skip(comma + 1, end), end)
         if (NUM_OK == 0) {
             el_fail(".cfi : décalage")
         }
@@ -1719,7 +1719,7 @@ fn leb(at: u64, end: u64, sgn: u64) {
         while (ve > p && el_is_space(SRC[ve - 1]) == 1) {
             ve -= 1
         }
-        var v: u64 = number(p, ve)
+        var v: u64 = el_number(p, ve)
         if (NUM_OK == 0) {
             el_fail(".uleb128 : une constante")
         }
@@ -1840,7 +1840,7 @@ fn directive(at: u64, end: u64) {
             el_fail(".size")
         }
     } else if (src_eq(at, n, ".p2align") == 1 || src_eq(at, n, ".balign") == 1 || src_eq(at, n, ".align") == 1) {
-        var v: u64 = number(p, word_end(p, end))
+        var v: u64 = el_number(p, word_end(p, end))
         if (NUM_OK == 0 || word_end(p, end) != end) {
             el_fail(".p2align")
         }
@@ -1860,7 +1860,7 @@ fn directive(at: u64, end: u64) {
         }
         item(K_ALIGN, a, SC_DATA[CUR], 0)       // après une donnée, gas commence par un 90
     } else if (src_eq(at, n, ".zero") == 1 || src_eq(at, n, ".skip") == 1 || src_eq(at, n, ".space") == 1) {
-        var zn: u64 = number(p, word_end(p, end))
+        var zn: u64 = el_number(p, word_end(p, end))
         if (NUM_OK == 0 || word_end(p, end) != end) {
             el_fail(".zero")
         }

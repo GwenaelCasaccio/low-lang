@@ -7051,7 +7051,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.json` | lecture selon un schéma (#433) : `json_open(&c, &d, &h, s)` puis `json_enter`, `json_find(&c, "clé")`, `json_array` / `json_next`, et `json_object(T, &c, &out)`, fait à la compilation pour la struct `T` : chaque champ (`u64`, `i64`, `f64`, `bool`, `JsonStr`, `Option<u64>` pour `null`, ou une struct) nomme une clé, dans l'ordre du document ; les autres clés sont passées en comptant les crochets (comme On-Demand), un document qui ne suit pas le schéma est refusé (`JsonError.Schema`). Exemples : `bench/json/schema.cl` | 1,15 à 1,36 × simdjson On-Demand (`twitter`, `citm_catalog`) | 1,25 à 1,37 × |
 | `std.io` | `print`, `eprint`, `print_u64`, `print_i64`, `print_f64`, `print_f32` (un appel système, tout de suite) ; `Writer` sur un tampon donné : `writer_init(&w, fd, tampon)`, `write_str`, `write_byte`, `write_u64`, `write_i64`, `write_f64`, `write_f32`, `writer_flush` (→ `bool`) ; `Reader` : `reader_init(&r, fd, tampon)`, `for (line in reader_lines(&r))`, `reader_line` : sans la libc | un appel système par tampon plein ou vide | idem |
 | `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_getcwd`, `sys_exit_group`, `sys_membarrier` ; `AT_FDCWD`, `O_*`, `PROT_*` (dont `PROT_EXEC`), `MAP_*`, `CLOCK_MONOTONIC`, `MEMBARRIER_CMD_*` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
-| `std.jit` | `jit_alloc(n)` (→ `?ptr<u8>`, en lecture-écriture), `jit_seal(code, n)` (en lecture-exécution, le cache d'instructions à jour), `jit_unseal`, `jit_free`, `jit_size`, `jit_call0(code)`, `jit_call1(code, a)`, `jit_call2(code, a, b)` (→ `u64`, un appel indirect) : du code écrit à l'exécution puis appelé, jamais écrivable et exécutable à la fois (W^X, #229). aarch64 : `jit_seal` nettoie chaque ligne de 64 o (`dc cvau`), attend (`dsb ish`), invalide les lignes d'instructions (`ic ivau`), attend, puis `isb` (#230) ; ces quatre instructions s'écrivent aussi à la main | `jit_seal` : un `mprotect` ; l'appel : `call r` | idem |
+| `std.jit` | `jit_arch()` (0 x86-64, 1 aarch64 : la machine où tourne le programme), `jit_alloc(n)` (→ `?ptr<u8>`, en lecture-écriture), `jit_seal(code, n)` (en lecture-exécution, le cache d'instructions à jour), `jit_unseal`, `jit_free`, `jit_size`, `jit_call0(code)`, `jit_call1(code, a)`, `jit_call2(code, a, b)` (→ `u64`, un appel indirect) : du code écrit à l'exécution puis appelé, jamais écrivable et exécutable à la fois (W^X, #229). aarch64 : `jit_seal` nettoie chaque ligne de 64 o (`dc cvau`), attend (`dsb ish`), invalide les lignes d'instructions (`ic ivau`), attend, puis `isb` (#230) ; ces quatre instructions s'écrivent aussi à la main | `jit_seal` : un `mprotect` ; l'appel : `call r` | idem |
 | `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `heap_init_in(&h, mem, octets)`, `heap_init_guard(&h, plafond)` (un tas de garde sous `cpu-lang test`, #85), `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 19 instructions, sans pile ni appel ; un bloc pris puis rendu : 10 cycles (13 sur Gracemont, 11,6 sur N2), contre glibc 2,2× plus rapide ; le reste : un saut terminal vers le chemin lent | idem |
 
 - Le nombre d'accumulateurs de chaque réduction vient d'`explore` : 4 pour `sum_f32` (latence 2
@@ -8935,12 +8935,40 @@ sont ceux de l'objet : les octets sont ceux de `as`.
 
 Un seul espace de noms : `ir.cl` et `parser.cl` doivent pouvoir importer la bibliothèque. Ses noms
 commencent par `elfas_`, et ceux d'`elf.cl` qui croisaient ceux du compilateur portent `el_` / `EL_`
-(`el_fail`, `el_expr`, `EL_NONE`...). Dans `std.asm.a64`, `a64_reg` et `a64_lanes` deviennent
+(`el_fail`, `el_expr`, `el_number`, `EL_NONE`...). Dans `std.asm.a64`, `a64_reg` et `a64_lanes` deviennent
 `a64_regno` et `a64_vlanes`. `tests/test_bootstrap_elf_mem.py` vérifie qu'aucun nom ne se croise.
 Il vérifie aussi que la bibliothèque contient les octets et les réadressages de `as`, et qu'un code
 assemblé en mémoire, placé, réadressé puis appelé rend le bon résultat sur les deux cibles. Les
 tableaux globaux d'`elf.cl` ont des tailles nommées (`[u8; NSRC]`) : ir.cl plante sur un module
 importé dont un tableau global a une taille littérale (#886).
+
+### Les fonctions `@comptime` compilées pour l'hôte (#258)
+
+`bootstrap/ctjit.cl` (importé par `parser.cl`) écrit le code des tables `= |i| f(i)` pour la
+machine où tourne le compilateur, pas pour la cible : x86-64 ou aarch64 selon `jit_arch()` de
+`std.jit`, que l'on compile avec `--target aarch64` ou non. `parser.cl` parcourt l'arbre (`jc_*`)
+avec le même sous-ensemble que son interpréteur (`ev`, `step`, `run`) : des `u64`, `var`, les
+affectations (`+=`...), `if`, `while`, `for`, `break`, `continue`, `return`, les opérateurs
+d'`arith`, les conversions entières, `!`, `&&` et `||` paresseux, les constantes du fichier et
+les appels de fonctions `@comptime` à paramètres `u64`. Le texte (une machine à accumulateur :
+`rax` / `x0`, les opérandes empilés, une case de cadre par variable) est assemblé en mémoire par
+`elfas_assemble`, placé dans une zone `jit_alloc`, réadressé (`elfas_patch`), scellé
+(`jit_seal`) puis appelé.
+
+Les gardes reprennent les erreurs de l'interpréteur : le budget de pas (le même compte, un pas
+par expression et par instruction, retiré d'un registre, `r15` / `x28`, à chaque tronçon sans
+branchement), la division par zéro, une fin de fonction sans `return`, un `break` hors d'une
+boucle, et 2 Mio de pile au plus. Une garde qui part rend la main tout de suite. L'élément se
+rejoue alors dans l'interpréteur, qui écrit l'erreur exacte. Une forme que l'interpréteur
+refuserait, ou un nom lu là où sa déclaration n'a peut-être pas tourné, et la table entière
+passe par l'interpréteur seul.
+
+Pour l'instant, le JIT ne sert qu'à la vérification : `parse --jit-check` et `ir --jit-check`
+remplissent chaque table deux fois, d'abord par le JIT, puis par l'interpréteur. Ils comparent la
+valeur de chaque élément et le budget qui reste après lui, et l'écrivent sur stderr
+(`comptime jit : T : identique, éléments : 256`, `refusée`, `garde à l'élément 5`,
+`différence à l'élément k`). Une différence donne le code 4. La sortie ne change pas d'un octet
+(`tests/test_bootstrap_ctjit.py`, les deux cibles).
 
 ## Développement
 

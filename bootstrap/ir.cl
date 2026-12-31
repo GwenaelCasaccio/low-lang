@@ -63753,8 +63753,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     prof_map(slice(name, len))                 // pgo.apply : X.profile à côté du fichier
     var p: P
+    jc_args(argc, argv)                        // --jit-check : le JIT comparé à l'interpréteur (#258)
     if (parse_source(&p, slice(name, len), slice(src, u64(n))) != 0) {
         return 2
+    }
+    if (JC_DIFF == 1) {
+        return 4
     }
     var ld: L
     ld.lib = NONE

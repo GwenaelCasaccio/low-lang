@@ -126,9 +126,17 @@ def _names(path: Path) -> set[str]:
 
 
 def test_the_library_can_be_imported_by_the_compiler() -> None:
-    """No name of elf.cl and its encoders is also one of ir.cl or parser.cl (one namespace)."""
-    library = [ROOT / "bootstrap" / "elf.cl", STD / "asm" / "x64.cl", STD / "asm" / "a64.cl", STD / "float.cl"]
-    compiler = [ROOT / "bootstrap" / "ir.cl", ROOT / "bootstrap" / "parser.cl"]
+    """No name of elf.cl, its encoders and ctjit.cl (which parser.cl imports, #258) is also one of
+    ir.cl, parser.cl or lexer.cl (one namespace)."""
+    library = [
+        ROOT / "bootstrap" / "elf.cl",
+        ROOT / "bootstrap" / "ctjit.cl",
+        STD / "asm" / "x64.cl",
+        STD / "asm" / "a64.cl",
+        STD / "float.cl",
+        STD / "jit.cl",
+    ]
+    compiler = [ROOT / "bootstrap" / n for n in ("ir.cl", "parser.cl", "lexer.cl", "parse.cl")]
     ours = {n for path in library for n in _names(path)}
     theirs = {n for path in compiler for n in _names(path)}
     shared = ours & theirs
