@@ -309,7 +309,7 @@ def _usable(target: Target) -> bool:
 @pytest.fixture(scope="module")
 def elfas(tmp_path_factory: pytest.TempPathFactory) -> Path:
     exe = tmp_path_factory.mktemp("elf") / "elfas"
-    res = CliRunner().invoke(app, ["build", str(ROOT / "bootstrap" / "elf.cl"), "-o", str(exe)])
+    res = CliRunner().invoke(app, ["build", str(ROOT / "bootstrap" / "elfas.cl"), "-o", str(exe)])
     assert res.exit_code == 0, res.output
     return exe
 

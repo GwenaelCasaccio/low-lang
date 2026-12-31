@@ -8797,7 +8797,8 @@ ir.cl sur lui-même), après avoir vérifié qu'une divergence injectée est vue
 
 ### L'objet ELF sans `as` (#257)
 
-`bootstrap/elf.cl` est l'assembleur de cpu-lang, écrit en cpu-lang : `elfas prog.s -o prog.o` lit le
+`bootstrap/elf.cl` est l'assembleur de cpu-lang, écrit en cpu-lang, et `bootstrap/elfas.cl` le
+programme qui l'emploie (`cpu-lang build bootstrap/elfas.cl -o elfas`) : `elfas prog.s -o prog.o` lit le
 texte de `cpu-lang asm` (ou de `ir --asm`) et écrit l'objet ELF que donnerait `as prog.s -o prog.o` :
 mêmes octets dans chaque section, mêmes réadressages, mêmes symboles. L'éditeur de liens du système
 (`ld`, ou `cc`) fait toujours l'exécutable. Les instructions x86-64 passent par l'encodeur
@@ -8855,9 +8856,31 @@ Ce qui n'est pas encore écrit est refusé (`elfas : ligne N : ...`, code 3), ja
 possible, et comme gas un move entre registres dont la source est haute et la destination basse
 prend la forme « ranger » pour les garder), les sections, données et symboles, TLS ; sur aarch64,
 les instructions entières, LSE, les accès acquire / release, les barrières et registres système,
-NEON et les flottants. Pas encore : SSE sans VEX (le compilateur ne l'émet pas), et les
-informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`, #860) qu'écrit `cpu-lang build` par
-défaut.
+NEON et les flottants, et les informations de débogage qu'écrit `cpu-lang build` par défaut (#860).
+Pas encore : SSE sans VEX (le compilateur ne l'émet pas).
+
+Le débogage (#860) se fait comme gas :
+
+- `.file n "dir/nom"` et `.loc fichier ligne [colonne] [prologue_end]` deviennent `.debug_line`
+  (DWARF 3, base -5, portée 14). Une `.loc` vaut pour l'instruction qui la suit. Deux `.loc` de
+  suite : la première vaut à l'adresse courante. La colonne reste celle de la dernière `.loc` qui en
+  donne une. Une séquence par section, dans l'ordre de leur première ligne, réadressée par
+  `DW_LNE_set_address`. Sur aarch64, les avances d'adresse comptent des instructions de 4 octets.
+- `.cfi_startproc` à `.cfi_endproc` deviennent `.eh_frame` (« zR », pcrel sdata4). Les opérations
+  écrites avant la première instruction de la procédure vont dans un CIE, partagé par les FDE qui
+  commencent pareil. Chaque FDE est aligné sur 4 octets, le dernier sur 8. Un décalage du CFA qui
+  passe sous zéro donne `DW_CFA_def_cfa_offset_sf`. Sur aarch64, le premier CIE est suivi d'un `$d`.
+- Le texte qui n'a pas de `.debug_info` (celui d'aarch64 : `aarch64.py` n'écrit que les lignes)
+  reçoit l'unité que gas y ajoute : `.debug_info` (l'unité, puis un `DW_TAG_subprogram` par
+  fonction de taille non nulle, dans l'ordre où gas crée ses symboles), `.debug_abbrev`,
+  `.debug_aranges`, `.debug_str`. Le répertoire de l'unité est le répertoire courant
+  (`sys_getcwd` de `std.sys`). Seule différence avec gas : le producteur est « cpu-lang elfas », pas « GNU AS 2.46 ».
+  `elfas --producer "GNU AS 2.46"` écrit celui de gas. Il ne sert qu'à comparer les objets octet pour
+  octet (les tests prennent la version de `as --version`).
+- Sur aarch64, un réadressage vers une fonction locale garde son symbole, comme gas : il ne passe pas
+  par le symbole de sa section.
+
+`push imm` et `andn` (BMI1) sont aussi écrits.
 
 `tests/test_asm_fuzz.py` le vérifie instruction par instruction : il tire des lignes de chaque
 mnémonique des tables de `std.asm.x64` et `std.asm.a64` (sur aarch64, il cherche d'abord quelles
@@ -8868,6 +8891,56 @@ trois opérandes d'APX, `idiv eax, m`), `jmp dword ptr` (lointain), `movsx r, r3
 `mov x, x, lsl #n`, `prfum`, `scvtf v, v, #fbits`, `fcmeq v, v, #0`, `adr x, #imm`. Comme gas, un
 immédiat de 32 bits s'étend sur son signe avant le choix de l'octet (`and si, 0xFFFFFFFF` : `83 /4 ff`),
 mais `-65535` garde son immédiat de 16 bits ; `lock` vient après `66`.
+
+#### L'assembleur en mémoire, pour le JIT (#258)
+
+`bootstrap/elf.cl` est aussi une bibliothèque : `import elf` (le fichier à côté du programme) assemble
+un texte sans écrire d'objet. On obtient les octets de chaque section et la liste des réadressages,
+ceux qu'aurait le `.o`. Un JIT place le code dans une zone de `std.jit`, applique lui-même les
+réadressages, puis scelle la zone :
+
+```
+import elf
+import std.jit
+
+if (elfas_assemble(texte, 0) != 0) { ... }       // 0 : x86-64, 1 : aarch64 ; 3 : texte trop grand
+var t: u64 = elfas_section(".text")               // 0 si absente
+var code: ptr<u8> = elfas_bytes(t)                // elfas_size(t) octets, à copier dans la zone
+for (var r: u64 = 0; r < elfas_relocs(); r += 1) {
+    var k: u64 = elfas_rel_symbol(r)              // EL_NONE : la section elfas_rel_target(r)
+    var v: u64 = ...                              // l'adresse visée + elfas_rel_addend(r)
+    var p: u64 = ...                              // l'adresse de elfas_rel_offset(r) dans elfas_rel_section(r)
+    elfas_patch(ptr_vers_p, elfas_rel_type(r), p, v)   // 0 ; 1 trop loin ; 2 type non pris
+}
+```
+
+| Fonction | Rend |
+|---|---|
+| `elfas_assemble(texte, a64)` | 0 ; repart de zéro à chaque appel (les résultats précédents sont perdus) |
+| `elfas_sections()`, `elfas_section(nom)`, `elfas_section_name(s)` | les sections, de 1 à n ; 0 si absente |
+| `elfas_size(s)`, `elfas_align(s)`, `elfas_flags(s)`, `elfas_nobits(s)` | taille, alignement, drapeaux ELF (2 allouée, 1 écrivable, 4 exécutable), 1 pour `.bss` |
+| `elfas_bytes(s)` | ses octets, valables jusqu'au prochain `elfas_assemble` |
+| `elfas_relocs()`, `elfas_rel_section(r)`, `elfas_rel_offset(r)` | les réadressages (de 0 à n - 1), où écrire |
+| `elfas_rel_type(r)`, `elfas_rel_addend(r)` | le type ELF (`R_X86_64_*`, `R_AARCH64_*`) et l'addend |
+| `elfas_rel_symbol(r)`, `elfas_rel_target(r)` | le symbole visé, ou `EL_NONE` et la section visée (un local passe par sa section, comme dans le `.o`) |
+| `elfas_symbol(nom)`, `elfas_symbol_name(k)` | un symbole (`EL_NONE` s'il n'apparaît pas), son nom |
+| `elfas_symbol_section(k)`, `elfas_symbol_value(k)`, `elfas_symbol_global(k)` | sa section (0 : à résoudre par l'appelant), son décalage, 1 s'il est global |
+| `elfas_patch(at, type, p, v)` | écrit le réadressage en `at` (adresse `p`, valeur visée `v`) ; 0, 1 hors de portée, 2 non pris |
+
+`elfas_patch` prend sur x86-64 `R_X86_64_64`, `PC32`, `PLT32`, `32`, `32S` ; sur aarch64 `ABS64`,
+`PREL32`, `JUMP26`, `CALL26`, `CONDBR19`, `TSTBR14`, `ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC` et
+`LDST8` à `LDST128_ABS_LO12_NC`. Les réadressages TLS rendent 2. Une ligne refusée arrête le
+processus (code 3, `elfas : ligne N : ...`), comme dans le programme. Les sauts et les choix d'encodage
+sont ceux de l'objet : les octets sont ceux de `as`.
+
+Un seul espace de noms : `ir.cl` et `parser.cl` doivent pouvoir importer la bibliothèque. Ses noms
+commencent par `elfas_`, et ceux d'`elf.cl` qui croisaient ceux du compilateur portent `el_` / `EL_`
+(`el_fail`, `el_expr`, `EL_NONE`...). Dans `std.asm.a64`, `a64_reg` et `a64_lanes` deviennent
+`a64_regno` et `a64_vlanes`. `tests/test_bootstrap_elf_mem.py` vérifie qu'aucun nom ne se croise.
+Il vérifie aussi que la bibliothèque contient les octets et les réadressages de `as`, et qu'un code
+assemblé en mémoire, placé, réadressé puis appelé rend le bon résultat sur les deux cibles. Les
+tableaux globaux d'`elf.cl` ont des tailles nommées (`[u8; NSRC]`) : ir.cl plante sur un module
+importé dont un tableau global a une taille littérale (#886).
 
 ### Le compilateur comme banc d'essai (#259)
 
