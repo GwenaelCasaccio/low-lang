@@ -1266,8 +1266,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         len += 1
     }
     var p: P
+    jc_args(argc, argv)                        // --jit-check : le JIT comparé à l'interpréteur (#258)
     if (parse_source(&p, slice(name, len), slice(src, u64(n))) != 0) {
         return 2
+    }
+    if (JC_DIFF == 1) {
+        return 4
     }
     var out: [u8; 65536]
     var w: Writer
