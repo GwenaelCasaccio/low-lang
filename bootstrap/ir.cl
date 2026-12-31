@@ -28753,6 +28753,12 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
             }
             var other_l: u64 = ul              // lower_cond_sides sur la condition récrite : rcx à la place de la constante
             var other_r: u64 = ur
+            if (!is_kind(p, written_l, N_NAME) && !is_kind(p, written_l, N_IMM)) {
+                other_l = written_l            // _trivial(other) sur le côté écrit : u64(p0) n'est pas un nom (#870)
+            }
+            if (!is_kind(p, written_r, N_NAME) && !is_kind(p, written_r, N_IMM)) {
+                other_r = written_r
+            }
             if (tl != NONE || tr != NONE) {
                 var shown_l: u64 = written_l
                 var shown_r: u64 = written_r
