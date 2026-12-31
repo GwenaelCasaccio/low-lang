@@ -9047,12 +9047,23 @@ rejoue alors dans l'interpréteur, qui écrit l'erreur exacte. Une forme que l'i
 refuserait, ou un nom lu là où sa déclaration n'a peut-être pas tourné, et la table entière
 passe par l'interpréteur seul.
 
-Pour l'instant, le JIT ne sert qu'à la vérification : `parse --jit-check` et `ir --jit-check`
-remplissent chaque table deux fois, d'abord par le JIT, puis par l'interpréteur. Ils comparent la
-valeur de chaque élément et le budget qui reste après lui, et l'écrivent sur stderr
+Le JIT remplit les tables par défaut : la table compilée, chaque élément y tourne avec le budget
+qui reste, et seul l'élément dont une garde part passe par l'interpréteur (le même budget, donc la
+même erreur, au même pas). Une table refusée, ou que le JIT ne peut pas placer (`jit_alloc`, un
+texte trop long), passe entière par l'interpréteur. `parse --jit-check` et `ir --jit-check`
+remplissent en plus chaque table deux fois, d'abord par le JIT, puis par l'interpréteur. Ils
+comparent la valeur de chaque élément et le budget qui reste après lui, et l'écrivent sur stderr
 (`comptime jit : T : identique, éléments : 256`, `refusée`, `garde à l'élément 5`,
 `différence à l'élément k`). Une différence donne le code 4. La sortie ne change pas d'un octet
 (`tests/test_bootstrap_ctjit.py`, les deux cibles).
+
+Les comparaisons se font comme `evaluate.py` (#891) : dans le type de leurs côtés (`Evaluator.kind`
+: une variable `u64`, une conversion, un appel qui rend un `iN`, une opération sur eux ; un
+littéral ou une constante prennent le type de l'autre côté, le plus large des deux l'emporte, le
+premier à largeur égale). Les deux côtés y sont ramenés, puis comparés signés si ce type est un
+`iN`. `i64(a) - 50 < 0` et `s(a) < 0` (`s` rendant un `i64`) sont donc signées ; le mot `signed`
+n'y change rien, et des littéraux seuls sont signés dès que l'un est négatif. L'interpréteur
+(`kd_compare`) et le JIT (`kd_jt`, `jt_wrap`, `jt_flip`) suivent la même règle.
 
 ### Le compilateur comme banc d'essai (#259)
 
