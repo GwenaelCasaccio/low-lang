@@ -8902,7 +8902,9 @@ garde les étiquettes `.L` avec `elfas -L`, comme `as -L`. Pour cela, elfas pren
 `bench`). Les textes du harnais n'emploient plus ce qu'il ne prend pas : `vmovsd` plutôt que `movsd`
 (le code compilé demande déjà AVX), des étiquettes nommées plutôt que `1:` / `1b`, la boucle de
 `cl_chain` écrite plutôt que `.rept`, `mov` + `movk` plutôt que `ldr x, =n`, un saut `cl_fn_k` plutôt
-que `.set`. Assembler avec elfas est plus rapide qu'avec
+que `.set`. Une section nommée sans drapeaux prend ceux d'`as`, d'après le préfixe de son nom :
+`.data.rel.ro` (les tables de sauts partagées) et `.data.*` sont allouées et écrivables, `.rodata.*`
+allouée, `.text.*` exécutable, `.bss.*` sans octets. Assembler avec elfas est plus rapide qu'avec
 `as` : 0,01 s contre 0,02 s pour `vm.s` (55 Ko), 0,08 s contre 0,11 à 0,21 s pour un texte de 1,9 Mo.
 
 elfas est bâti une fois par le compilateur Python (environ 2 min), puis gardé dans le cache :

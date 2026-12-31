@@ -238,6 +238,18 @@ fn src_eq(at: u64, n: u64, s: slice<u8>) -> u64 {
     return 1
 }
 
+// sec_prefix(at, n, s) : 1 si le nom SRC[at..at + n] est s, ou s suivi d'un point (.data.rel.ro
+// pour .data)
+fn sec_prefix(at: u64, n: u64, s: slice<u8>) -> u64 {
+    if (n < s.len || src_eq(at, s.len, s) == 0) {
+        return 0
+    }
+    if (n == s.len || SRC[at + s.len] == '.') {
+        return 1
+    }
+    return 0
+}
+
 fn nb_put(s: slice<u8>) -> u64 {
     var at: u64 = NB_N
     for (var j: u64 = 0; j < s.len; j += 1) {
@@ -1393,12 +1405,21 @@ fn section(at: u64, end: u64) {
         var flags: u64 = 0
         var typ: u64 = 1
         var q: u64 = skip(e, end)
-        if (src_eq(p, e - p, ".rodata") == 1) {
+        // sans drapeaux écrits, ceux d'as, d'après le préfixe du nom : .data.rel.ro (les tables
+        // de sauts) est allouée et écrivable, sinon elle ne serait pas chargée
+        if (sec_prefix(p, e - p, ".rodata") == 1) {
             flags = 2
-        } else if (src_eq(p, e - p, ".tbss") == 1) {
+        } else if (sec_prefix(p, e - p, ".text") == 1) {
+            flags = 2 | 4
+        } else if (sec_prefix(p, e - p, ".data") == 1) {
+            flags = 2 | 1
+        } else if (sec_prefix(p, e - p, ".bss") == 1) {
+            flags = 2 | 1
+            typ = 8
+        } else if (sec_prefix(p, e - p, ".tbss") == 1) {
             flags = 2 | 1 | 1024
             typ = 8
-        } else if (src_eq(p, e - p, ".tdata") == 1) {
+        } else if (sec_prefix(p, e - p, ".tdata") == 1) {
             flags = 2 | 1 | 1024
         }
         if (q < end && SRC[q] == ',') {
