@@ -20,6 +20,7 @@ import std.file
 import std.io
 import std.sys
 import lexer
+import ctjit
 
 const NW = 8
 const NIL = 0
@@ -4067,10 +4068,37 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
     var into_signed: bool = elem[0] == 'i'
     var from_signed: u64 = signed_of(p, get(p, f, 4))
     p[0].steps = MAX_STEPS + STEPS_PER_ELEMENT * count
+    var jit: u64 = 0                           // --jit-check : 1 tant que le JIT suit l'interpréteur
+    var jsteps: u64 = p[0].steps
+    if (JC_CHECK == 1) {
+        if (jc_compile_fill(p, f) == 0) {
+            jit = 1
+        } else {
+            jc_note(p, g, "refusée", NONE)
+        }
+    }
     var out: u64 = NIL
     for (var k: u64 = 0; k < count; k += 1) {
+        var jv: u64 = 0
+        var guard: u64 = 0
+        if (jit == 1) {                        // avant l'interpréteur : il s'arrête à une erreur
+            jv = jt_run(JC_AT, k, jsteps)
+            if (JT_ST[1] != 0) {
+                jc_note(p, g, "garde à l'élément", k)
+                guard = 1
+            } else {
+                jsteps = JT_ST[0]
+            }
+        }
         var env: u64 = node(p, N_PAIR, 0, get(p, f, 2), k, 0, 0, 0)
         var v: u64 = ev(p, get(p, f, 4), &env)
+        if (jit == 1) {
+            if (guard == 1 || jv != v || jsteps != p[0].steps) {
+                jc_note(p, g, "différence à l'élément", k)
+                JC_DIFF = 1
+                jit = 0
+            }
+        }
         var neg: u64 = 0
         if (from_signed == 1) {
             neg = v >> 63
@@ -4090,6 +4118,12 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
             fail(p)
         }
         out = append(p, out, node(p, N_IMM, 0, v, neg, 0, 0, 0))
+    }
+    if (jit == 1) {
+        jc_note(p, g, "identique, éléments :", count)
+    }
+    if (JC_CHECK == 1) {
+        jt_free()
     }
     set(p, g, 5, out)
     return 1
@@ -4473,6 +4507,617 @@ fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
     }
     fail(p)
     return 0
+}
+
+// --- les fonctions @comptime compilées pour l'hôte (#258, bootstrap/ctjit.cl) ----------------------
+//
+// Le même sous-ensemble que l'interpréteur (ev, step, run) et le même compte de pas : chaque
+// expression et chaque instruction en coûtent un. Une forme qu'il refuserait, ou qu'il ne sait
+// faire qu'à moitié (un nom déclaré plus loin, peut-être lu avant), et le JIT n'est pas fait
+// (JC_BAD) : l'interpréteur seul s'en charge. Les variables : une case par nom (l'environnement
+// de l'interpréteur ne retire jamais une variable : la dernière déclarée est la bonne).
+// --jit-check : chaque table = |i| f(i) calculée aussi par le JIT, la valeur de chaque élément
+// et le budget qui reste comparés à ceux de l'interpréteur, sur stderr.
+
+const JC_NVARS = 512
+const JC_NFNS = 256
+const JC_NLOOPS = 64
+
+global JC_CHECK: u64 = 0                 // --jit-check
+global JC_DIFF: u64 = 0                  // une différence trouvée
+global JC_BAD: u64 = 0
+global JC_FN: [u64; JC_NFNS]             // les fonctions à faire : 0 la table, puis les @comptime
+global JC_NF: u64 = 0
+global JC_NAME: [u64; JC_NVARS]          // les variables de la fonction en cours
+global JC_NV: u64 = 0
+global JC_DEF: [u64; JC_NVARS]           // 1 : déclarée sur tous les chemins jusqu'ici
+global JC_DST: [u64; JC_NVARS]           // les déclarations faites, à défaire en sortant d'un bloc
+global JC_DN: u64 = 0
+global JC_BRK: [u64; JC_NLOOPS]          // les boucles ouvertes : leur fin, leur suite
+global JC_CNT: [u64; JC_NLOOPS]
+global JC_NL: u64 = 0
+global JC_RET: u64 = 0                   // le type rendu par la fonction en cours (JT_U64 ... JT_I8)
+global JC_AT: u64 = 0                    // l'adresse de la table compilée
+
+// l'opération d'un texte d'arith : 0 si arith la refuse
+fn jc_opcode(o: slice<u8>) -> u64 {
+    if (o.len == 2 && o[1] == '=') {
+        if (o[0] == '=') {
+            return JT_EQ
+        }
+        if (o[0] == '!') {
+            return JT_NE
+        }
+        if (o[0] == '<') {
+            return JT_LE
+        }
+        return JT_GE
+    }
+    if (word_is(o, "<")) {
+        return JT_LT
+    }
+    if (word_is(o, ">")) {
+        return JT_GT
+    }
+    if (word_is(o, "<<")) {
+        return JT_SHL
+    }
+    if (word_is(o, ">>")) {
+        return JT_SHR
+    }
+    if (word_is(o, "min")) {
+        return JT_MIN
+    }
+    if (word_is(o, "max")) {
+        return JT_MAX
+    }
+    if (o.len != 1) {
+        return 0
+    }
+    if (o[0] == '+') {
+        return JT_ADD
+    }
+    if (o[0] == '-') {
+        return JT_SUB
+    }
+    if (o[0] == '*') {
+        return JT_MUL
+    }
+    if (o[0] == '&') {
+        return JT_AND
+    }
+    if (o[0] == '|') {
+        return JT_OR
+    }
+    if (o[0] == '^') {
+        return JT_XOR
+    }
+    if (o[0] == '/') {
+        return JT_DIV
+    }
+    if (o[0] == '%') {
+        return JT_MOD
+    }
+    return 0
+}
+
+// le type de wrap_to : NONE s'il le refuse
+fn jc_kind(p: ptr<P>, t: u64) -> u64 {
+    if (t == NONE) {
+        return NONE
+    }
+    var ts: slice<u8> = text_of(p, t)
+    if (word_is(ts, "u64") || word_is(ts, "i64")) {
+        return JT_U64
+    }
+    if (word_is(ts, "u32")) {
+        return JT_U32
+    }
+    if (word_is(ts, "u16")) {
+        return JT_U16
+    }
+    if (word_is(ts, "u8")) {
+        return JT_U8
+    }
+    if (word_is(ts, "bool")) {
+        return JT_BOOL
+    }
+    if (word_is(ts, "i32")) {
+        return JT_I32
+    }
+    if (word_is(ts, "i16")) {
+        return JT_I16
+    }
+    if (word_is(ts, "i8")) {
+        return JT_I8
+    }
+    return NONE
+}
+
+fn jc_slot(p: ptr<P>, name: u64) -> u64 {
+    for (var k: u64 = 0; k < JC_NV; k += 1) {
+        if (same_text(p, JC_NAME[k], name)) {
+            return k
+        }
+    }
+    return NONE
+}
+
+fn jc_add(p: ptr<P>, name: u64) {
+    if (jc_slot(p, name) != NONE) {
+        return
+    }
+    if (JC_NV == JC_NVARS) {
+        JC_BAD = 1
+        return
+    }
+    JC_NAME[JC_NV] = name
+    JC_DEF[JC_NV] = 0
+    JC_NV += 1
+}
+
+// les noms déclarés dans s et ses blocs
+fn jc_collect(p: ptr<P>, s: u64) {
+    var at: u64 = s
+    while (at != NIL) {
+        var kd: u64 = get(p, at, 0)
+        if (kd == N_VARDECL) {
+            jc_add(p, get(p, at, 2))
+        } else if (kd == N_IF) {
+            jc_collect(p, get(p, at, 5))
+            jc_collect(p, get(p, at, 6))
+        } else if (kd == N_WHILE) {
+            jc_collect(p, get(p, at, 5))
+        } else if (kd == N_FOR) {
+            jc_collect(p, get(p, at, 2))
+            jc_collect(p, get(p, at, 5))
+            jc_collect(p, get(p, at, 6))
+        }
+        at = get(p, at, 7)
+    }
+}
+
+fn jc_define(k: u64) {
+    if (JC_DEF[k] == 0) {
+        JC_DEF[k] = 1
+        JC_DST[JC_DN] = k
+        JC_DN += 1
+    }
+}
+
+// la sortie d'un bloc : ses déclarations ne sont plus sûres
+fn jc_unscope(m: u64) {
+    while (JC_DN > m) {
+        JC_DN -= 1
+        JC_DEF[JC_DST[JC_DN]] = 0
+    }
+}
+
+fn jc_fn_id(f: u64) -> u64 {
+    for (var k: u64 = 1; k < JC_NF; k += 1) {
+        if (JC_FN[k] == f) {
+            return k
+        }
+    }
+    if (JC_NF == JC_NFNS) {
+        JC_BAD = 1
+        return 0
+    }
+    JC_FN[JC_NF] = f
+    JC_NF += 1
+    return JC_NF - 1
+}
+
+// e, la valeur dans l'accumulateur (ev)
+fn jc_ev(p: ptr<P>, e: u64) {
+    if (JC_BAD == 1) {
+        return
+    }
+    jt_tick(1)
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        jt_imm(get(p, e, 2))
+        return
+    }
+    if (kd == N_NAME) {
+        var k: u64 = jc_slot(p, get(p, e, 2))
+        if (k != NONE) {
+            if (JC_DEF[k] == 0) {
+                JC_BAD = 1
+                return
+            }
+            jt_load(k)
+            return
+        }
+        var g: u64 = known(p, get(p, e, 2))
+        if (g == NIL) {
+            JC_BAD = 1
+            return
+        }
+        jt_imm(get(p, g, 2))
+        return
+    }
+    if (kd == N_CONVERT) {
+        var ct: u64 = jc_kind(p, get(p, e, 2))
+        if (ct == NONE) {
+            JC_BAD = 1
+            return
+        }
+        jc_ev(p, get(p, e, 4))
+        jt_wrap(ct)
+        return
+    }
+    if (kd == N_NOT) {
+        jc_ev(p, get(p, e, 4))
+        jt_not()
+        return
+    }
+    if (kd == N_BOOLOP) {                      // && et || : paresseux
+        var bo: slice<u8> = text_of(p, get(p, e, 2))
+        jc_ev(p, get(p, e, 4))
+        if (bo[0] != '&' && bo[0] != '|') {
+            jc_ev(p, get(p, e, 5))
+            jt_truth()
+            return
+        }
+        var cut: u64 = jt_label_new()
+        var done: u64 = jt_label_new()
+        if (bo[0] == '&') {
+            jt_jump_if(cut, 0)
+        } else {
+            jt_jump_if(cut, 1)
+        }
+        jc_ev(p, get(p, e, 5))
+        jt_truth()
+        jt_jump(done)
+        jt_label(cut)
+        if (bo[0] == '&') {
+            jt_imm(0)
+        } else {
+            jt_imm(1)
+        }
+        jt_label(done)
+        return
+    }
+    if (kd == N_COND || kd == N_BINOP) {
+        var ot: slice<u8> = text_of(p, get(p, e, 2))
+        var op: u64 = jc_opcode(ot)
+        if (op == 0) {
+            JC_BAD = 1
+            return
+        }
+        var sgn: u64 = 0
+        if (kd == N_COND && get(p, e, 6) != 0) {
+            sgn = 1
+        }
+        jc_ev(p, get(p, e, 4))
+        if (sgn == 1) {
+            jt_flip()
+        }
+        jt_push()
+        jc_ev(p, get(p, e, 5))
+        if (sgn == 1) {
+            jt_flip()
+        }
+        jt_op(op)
+        return
+    }
+    if (kd == N_FNCALL) {
+        var f: u64 = comptime_fn(p, get(p, e, 2))
+        if (f == NIL || jc_kind(p, get(p, f, 3)) == NONE) {
+            JC_BAD = 1
+            return
+        }
+        var prm: u64 = get(p, f, 4)
+        var arg: u64 = get(p, e, 4)
+        var n: u64 = 0
+        while (prm != NIL && arg != NIL) {
+            var pk: slice<u8> = text_of(p, get(p, prm, 3))
+            if (!word_is(pk, "u64")) {
+                JC_BAD = 1
+                return
+            }
+            jc_ev(p, arg)
+            jt_push()
+            n += 1
+            prm = get(p, prm, 7)
+            arg = get(p, arg, 7)
+        }
+        if (prm != NIL || arg != NIL) {
+            JC_BAD = 1
+            return
+        }
+        jt_call(jc_fn_id(f), n)
+        return
+    }
+    JC_BAD = 1
+}
+
+fn jc_stmts(p: ptr<P>, s: u64) {
+    var at: u64 = s
+    while (at != NIL && JC_BAD == 0) {
+        jc_step(p, at)
+        at = get(p, at, 7)
+    }
+}
+
+// l'instruction d'une boucle for (init, pas) : une déclaration ou une affectation seulement
+fn jc_simple(p: ptr<P>, s: u64) -> u64 {
+    var kd: u64 = get(p, s, 0)
+    if (kd == N_VARDECL || kd == N_ASSIGN || kd == N_MODE || kd == N_OPTMODE) {
+        return 1
+    }
+    return 0
+}
+
+fn jc_loop(brk: u64, cnt: u64) {
+    if (JC_NL == JC_NLOOPS) {
+        JC_BAD = 1
+        return
+    }
+    JC_BRK[JC_NL] = brk
+    JC_CNT[JC_NL] = cnt
+    JC_NL += 1
+}
+
+// une instruction (step)
+fn jc_step(p: ptr<P>, s: u64) {
+    if (JC_BAD == 1) {
+        return
+    }
+    jt_tick(1)
+    var kd: u64 = get(p, s, 0)
+    if (kd == N_MODE || kd == N_OPTMODE) {
+        return
+    }
+    if (kd == N_VARDECL) {
+        var vk: slice<u8> = text_of(p, get(p, s, 3))
+        if (!word_is(vk, "u64") || get(p, s, 4) == NIL) {
+            JC_BAD = 1
+            return
+        }
+        jc_ev(p, get(p, s, 4))
+        var k: u64 = jc_slot(p, get(p, s, 2))
+        if (k == NONE) {
+            JC_BAD = 1
+            return
+        }
+        jt_store(k)
+        jc_define(k)
+        return
+    }
+    if (kd == N_ASSIGN) {
+        var target: u64 = get(p, s, 4)
+        if (get(p, target, 0) != N_NAME) {
+            JC_BAD = 1
+            return
+        }
+        var ka: u64 = jc_slot(p, get(p, target, 2))
+        if (ka == NONE) {
+            JC_BAD = 1
+            return
+        }
+        if (JC_DEF[ka] == 0) {
+            JC_BAD = 1
+            return
+        }
+        var ot: slice<u8> = text_of(p, get(p, s, 2))
+        if (ot.len > 0) {
+            var op: u64 = jc_opcode(ot)
+            if (op == 0) {
+                JC_BAD = 1
+                return
+            }
+            jt_load(ka)
+            jt_push()
+            jc_ev(p, get(p, s, 5))
+            jt_op(op)
+        } else {
+            jc_ev(p, get(p, s, 5))
+        }
+        jt_store(ka)
+        return
+    }
+    if (kd == N_RETURN) {
+        if (get(p, s, 4) == NIL) {
+            JC_BAD = 1
+            return
+        }
+        jc_ev(p, get(p, s, 4))
+        jt_wrap(JC_RET)
+        jt_return()
+        return
+    }
+    if (kd == N_BREAK || kd == N_CONTINUE) {
+        if (JC_NL == 0) {                      // hors d'une boucle : run échoue
+            jt_fail()
+        } else if (kd == N_BREAK) {
+            jt_jump(JC_BRK[JC_NL - 1])
+        } else {
+            jt_jump(JC_CNT[JC_NL - 1])
+        }
+        return
+    }
+    if (kd == N_IF) {
+        var other: u64 = jt_label_new()
+        var after: u64 = jt_label_new()
+        jc_ev(p, get(p, s, 4))
+        jt_jump_if(other, 0)
+        var m: u64 = JC_DN
+        jc_stmts(p, get(p, s, 5))
+        jc_unscope(m)
+        jt_jump(after)
+        jt_label(other)
+        jc_stmts(p, get(p, s, 6))
+        jc_unscope(m)
+        jt_label(after)
+        return
+    }
+    if (kd == N_WHILE) {
+        var head: u64 = jt_label_new()
+        var out: u64 = jt_label_new()
+        if (get(p, s, 4) == NIL) {
+            JC_BAD = 1
+            return
+        }
+        jt_label(head)
+        jc_ev(p, get(p, s, 4))
+        jt_jump_if(out, 0)
+        jc_loop(out, head)
+        var mw: u64 = JC_DN
+        jc_stmts(p, get(p, s, 5))
+        jc_unscope(mw)
+        JC_NL -= 1
+        jt_jump(head)
+        jt_label(out)
+        return
+    }
+    if (kd == N_FOR) {                         // for (init; c; pas) { }
+        var init: u64 = get(p, s, 2)
+        var next_s: u64 = get(p, s, 5)
+        if (get(p, s, 4) == NIL) {
+            JC_BAD = 1
+            return
+        }
+        if (init != NIL) {
+            if (jc_simple(p, init) == 0) {
+                JC_BAD = 1
+                return
+            }
+            jc_step(p, init)
+        }
+        var top: u64 = jt_label_new()
+        var cont: u64 = jt_label_new()
+        var leave: u64 = jt_label_new()
+        jt_label(top)
+        jc_ev(p, get(p, s, 4))
+        jt_jump_if(leave, 0)
+        jc_loop(leave, cont)
+        var mf: u64 = JC_DN
+        jc_stmts(p, get(p, s, 6))
+        jc_unscope(mf)
+        JC_NL -= 1
+        jt_label(cont)
+        if (next_s != NIL) {
+            if (jc_simple(p, next_s) == 0) {
+                JC_BAD = 1
+                return
+            }
+            jc_step(p, next_s)
+            jc_unscope(mf)
+        }
+        jt_jump(top)
+        jt_label(leave)
+        return
+    }
+    JC_BAD = 1
+}
+
+// la fonction @comptime JC_FN[id] (run)
+fn jc_function(p: ptr<P>, id: u64) {
+    var f: u64 = JC_FN[id]
+    jc_unscope(0)
+    JC_NV = 0
+    JC_NL = 0
+    var n: u64 = 0
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (jc_slot(p, get(p, prm, 2)) != NONE) {   // deux paramètres du même nom
+            JC_BAD = 1
+            return
+        }
+        jc_add(p, get(p, prm, 2))
+        n += 1
+        prm = get(p, prm, 7)
+    }
+    jc_collect(p, get(p, f, 5))
+    JC_RET = jc_kind(p, get(p, f, 3))
+    if (JC_RET == NONE || JC_BAD == 1) {
+        JC_BAD = 1
+        return
+    }
+    jt_function(id, n, JC_NV)
+    for (var k: u64 = 0; k < n; k += 1) {
+        jc_define(k)
+    }
+    jc_stmts(p, get(p, f, 5))
+    jt_fail()                                  // la fin sans return : run échoue
+}
+
+/// jc_compile_fill(p, f) : le corps de la table f (= |i| e) et les @comptime qu'il appelle,
+/// compilés pour l'hôte et placés ; 0, ou 1 si le JIT ne sait pas (l'interpréteur seul alors)
+fn jc_compile_fill(p: ptr<P>, f: u64) -> u64 {
+    JC_BAD = 0
+    JC_NF = 1
+    JC_FN[0] = f
+    jt_begin(jit_arch())
+    jc_unscope(0)
+    JC_NV = 0
+    JC_NL = 0
+    jc_add(p, get(p, f, 2))
+    jt_function(0, 1, 1)
+    jc_define(0)
+    jc_ev(p, get(p, f, 4))
+    jt_return()
+    for (var id: u64 = 1; id < JC_NF; id += 1) {
+        if (JC_BAD == 0) {
+            jc_function(p, id)
+        }
+    }
+    if (JC_BAD == 1) {
+        return 1
+    }
+    if (jt_place() != 0) {
+        return 1
+    }
+    JC_AT = jt_address(0)
+    if (JC_AT == 0) {
+        return 1
+    }
+    return 0
+}
+
+/// jc_args(argc, argv) : --jit-check parmi les arguments, JC_CHECK = 1
+fn jc_args(argc: i32, argv: ptr<ptr<u8>>) {
+    var want: slice<u8> = "--jit-check"
+    for (var k: u64 = 1; k < u64(argc); k += 1) {
+        var a: ptr<u8> = argv[k]
+        var same: u64 = 1
+        for (var j: u64 = 0; j < want.len; j += 1) {
+            if (a[j] != want[j]) {
+                same = 0
+                break
+            }
+        }
+        if (same == 1 && a[want.len] == 0) {
+            JC_CHECK = 1
+        }
+    }
+}
+
+// une ligne de --jit-check : « comptime jit : NOM : quoi [k] »
+fn jc_note(p: ptr<P>, g: u64, what: slice<u8>, k: u64) {
+    eprint("comptime jit : ")
+    var gname: slice<u8> = text_of(p, get(p, g, 2))
+    eprint(gname)
+    eprint(" : ")
+    eprint(what)
+    if (k != NONE) {
+        var d: [u8; 24]
+        var n: u64 = 24
+        var x: u64 = k
+        n -= 1
+        d[n] = u8('0' + x % 10)
+        x = x / 10
+        while (x > 0) {
+            n -= 1
+            d[n] = u8('0' + x % 10)
+            x = x / 10
+        }
+        eprint(" ")
+        eprint(d[n..24])
+    }
+    eprint("\n")
 }
 
 // -2.5 : le repr de Python, avec son signe (le lexème du flottant, puis son repr précédé de -)

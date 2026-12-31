@@ -245,6 +245,25 @@ def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
         assert got.stderr.decode() + got.stdout.decode() == _want(path, "--target", "aarch64"), path.name
 
 
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_the_comptime_jit_writes_for_the_host_not_the_target(x86_ir: list[str], target: str) -> None:
+    """--jit-check (#258): the tables' @comptime functions run as x86-64 code, the machine ir.cl runs
+    on, whatever --target says; every element and the step budget agree with the interpreter, and
+    the IR is Python's, byte for byte."""
+    path = ROOT / "tests" / "data" / "bootstrap" / "ctjit" / "tables.cl"
+    got = subprocess.run(
+        [*x86_ir, str(path), "--target", target, "--jit-check"], capture_output=True, check=False, timeout=60
+    )
+    assert got.returncode == 0, got.stderr
+    lines = got.stderr.decode().splitlines(keepends=True)
+    notes = [line for line in lines if line.startswith("comptime jit : ")]
+    assert len(notes) == 9, notes
+    assert all(": identique, éléments : " in n for n in notes), notes
+    rest = "".join(line for line in lines if line not in notes)
+    assert rest + got.stdout.decode() == _want(path, "--target", target)
+
+
 OPS = ["+", "-", "*", "&", "|", "^", "<<", ">>"]
 CMP = ["<", "<=", ">", ">=", "==", "!="]
 
