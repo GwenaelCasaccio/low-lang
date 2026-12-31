@@ -566,6 +566,15 @@ fn unsupported(what: slice<u8>) {
     sys_exit_group(3)
 }
 
+// la sortie, vidée à la fin : un refus du noyau (disque plein) n'est pas un refus d'ir.cl (rc=3),
+// la sortie serait tronquée (#893)
+fn ir_flush_or_exit(w: ptr<Writer>) {
+    if (writer_flush(w) == 0) {
+        eprint("ir : écriture impossible\n")
+        sys_exit_group(4)
+    }
+}
+
 // sema.check_in_register, aarch64._check_in_register : chaque nom d'un in_register (avant fn ou avant
 // une de ses boucles) a un registre pour toute la fonction ; sinon l'erreur de Python, refusée
 fn ir_names(c: ptr<C>, list: u64) {
@@ -64322,7 +64331,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                 dw_sections(&p, &w)
             }
             write_str(&w, "\n    .section .note.GNU-stack,\"\",@progbits\n")
-            writer_flush(&w)
+            ir_flush_or_exit(&w)
             return 0
         }
         var aw: Writer                         // les fonctions, gardées : les .arch_extension viennent avant
@@ -64335,7 +64344,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             lower_function(&p, m, j, &aw, 1, debug)
         }
         asm_finish(&p, m, &w, &aw, gs, slice(name, len))
-        writer_flush(&w)
+        ir_flush_or_exit(&w)
         return 0
     }
     for (var j: u64 = 0; j < nlow; j += 1) {
@@ -64360,7 +64369,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     } else {
         write_str(&w, "target=\"x86_64\"\n")
     }
-    writer_flush(&w)
+    ir_flush_or_exit(&w)
     return 0
 }
 

@@ -357,6 +357,20 @@ def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> N
     assert got.stdout == b""
 
 
+@needs_cc
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="/dev/full absent")
+@pytest.mark.parametrize("extra", [[], ["--asm"], ["--asm", "--target", "aarch64"]], ids=["ir", "asm", "a64"])
+def test_a_refused_write_is_an_error(x86_ir: list[str], extra: list[str]) -> None:
+    """A full disk (/dev/full: ENOSPC on every write) is told on stderr with code 4, never a
+    truncated output with code 0 (#893); not 3, which the oracle reads as a refusal of ir.cl."""
+    source = ROOT / "bootstrap" / "lex.cl"
+    args = [str(source), "--lib", str(ROOT / "src" / "cpu_lang" / "lib"), *extra]
+    with Path("/dev/full").open("wb") as full:
+        got = subprocess.run([*x86_ir, *args], stdout=full, stderr=subprocess.PIPE, check=False, timeout=120)
+    assert got.returncode == 4
+    assert got.stderr.endswith(b"ir : \xc3\xa9criture impossible\n")
+
+
 STD_FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "std").glob("*.cl"))
 
 

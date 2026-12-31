@@ -7400,8 +7400,10 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   de suite : rien n'est perdu si le programme plante, mais une boucle de `print` est lente. Pour un
   gros volume, un `Writer` remplit un tampon que l'appelant fournit (local, global ou pris sur un
   tas) et ne le vide que plein. Chaque `write_*` rend un `bool` : 0 si le noyau a refusé, `w.error`
-  dit pourquoi, et ce qui attendait reste dans le tampon. `writer_flush` envoie la fin : sans lui,
-  elle est perdue. `Reader` rend les lignes une à une, des tranches du tampon valables jusqu'à la
+  dit pourquoi, et ce qui attendait reste dans le tampon. Après un refus, plus rien ne part tant que
+  `w.error` n'est pas remis à 0 (`writer_flush` et tout `write_*` qui doit vider rendent 0) : ce qui
+  est sorti reste un début exact de ce qu'on a écrit, jamais un texte troué, même pour qui ne lit
+  pas les `bool` (#893). `writer_flush` envoie la fin : sans lui, elle est perdue. `Reader` rend les lignes une à une, des tranches du tampon valables jusqu'à la
   suivante : le saut de ligne est cherché par `str_find`, vectorisée. Une ligne qui ne tient pas dans
   le tampon arrête la lecture avec `READER_TOO_LONG`, jamais coupée en silence. `file_map` place un
   fichier entier en mémoire sans le copier ; un tube ou `/proc` est lu dans un bloc qui double.
@@ -8700,6 +8702,9 @@ sur les deux cibles.
 
 Premier jalon : tous les entiers et les pointeurs `p[i]`, sur x86-64 et aarch64. Le reste est
 refusé (`ir : ...`, code 3), jamais abaissé autrement.
+Une écriture que le noyau refuse (disque plein) arrête `ir` avec `ir : écriture impossible` et le
+code 4, pas 3 : ce n'est pas un refus d'`ir.cl`, et la sortie n'est jamais tronquée en silence
+(#893). `lex` et `parse` font de même (`lex : ...`, `parse : ...`, code 4).
 
 ### L'assembleur x86-64 (#252)
 
