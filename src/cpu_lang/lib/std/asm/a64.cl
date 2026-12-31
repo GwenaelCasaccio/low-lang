@@ -4,8 +4,8 @@
 //   var a: A64
 //   a64_clear(&a)
 //   a64_mnemonic(&a, "add")                        // 0 : connue
-//   a64_reg_op(&a, 0, a64_reg("x0"))
-//   a64_reg_op(&a, 1, a64_reg("x1"))
+//   a64_reg_op(&a, 0, a64_regno("x0"))
+//   a64_reg_op(&a, 1, a64_regno("x1"))
 //   a64_imm_op(&a, 2, 16)
 //   var err: u64 = a64_encode(&a)                  // a.word : 0x91004020
 //
@@ -18,7 +18,7 @@
 
 // genres d'opérandes
 const AK_NONE = 0
-const AK_REG = 1                               // x, w, b, h, s, d, q, v (a64_reg)
+const AK_REG = 1                               // x, w, b, h, s, d, q, v (a64_regno)
 const AK_IMM = 2
 const AK_MEM = 3                               // a.mbase, a.mindex, a.ext, a.exta, a.ofs, a.mode
 const AK_SHIFT = 4                             // lsl #n... : a.shk[j] le genre, a.imm[j] la quantité
@@ -182,7 +182,7 @@ fn a64_name(s: slice<u8>) -> u64 {
 }
 
 // un registre : x0..x30, w0..w30, sp, wsp, xzr, wzr, lr, b/h/s/d/q0..31, v0..31 (.16b, .s[1]...)
-fn a64_reg(s: slice<u8>) -> u64 {
+fn a64_regno(s: slice<u8>) -> u64 {
     if (s.len < 2) {
         return A_NONE
     }
@@ -819,7 +819,7 @@ fn a64_esz(r: u64) -> u64 {
     return (r >> 24) & 7
 }
 
-fn a64_lanes(r: u64) -> u64 {
+fn a64_vlanes(r: u64) -> u64 {
     return (r >> 16) & 255
 }
 
@@ -829,7 +829,7 @@ fn a64_ix(r: u64) -> u64 {
 
 // Q : 1 si l'arrangement fait 128 bits
 fn a64_q(r: u64) -> u64 {
-    if ((a64_lanes(r) << a64_esz(r)) == 16) {
+    if ((a64_vlanes(r) << a64_esz(r)) == 16) {
         return 1
     }
     return 0
