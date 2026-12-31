@@ -37301,8 +37301,21 @@ fn dump_expect(p: ptr<P>, w: ptr<Writer>, e: u64) {
 // --- la meta d'une fonction (irdump.META_FIELDS, version 2, #260) : après son code, toujours
 // nommée, chaque champ omis à son défaut : ses contrats, puis les entrées du simulateur
 
-// les @expect de la fonction dont la métrique est m (ou m2), dans l'ordre écrit : vs_c=[(Expect ...)]
-fn meta_expects(p: ptr<P>, w: ptr<Writer>, f: u64, m: slice<u8>, m2: slice<u8>, name: slice<u8>) {
+// les @expect de la fonction pour le champ which (0 : vs_c, 1 : scaling, 2 : memory, leaks ou
+// use_after_free), dans l'ordre écrit : vs_c=[(Expect ...)] ; au plus 8 paramètres (une tranche : 2)
+fn meta_expects(p: ptr<P>, w: ptr<Writer>, f: u64, which: u64) {
+    var m: slice<u8> = "vs_c"
+    var m2: slice<u8> = "vs_c"
+    var name: slice<u8> = "vs_c"
+    if (which == 1) {
+        m = "scaling"
+        m2 = "scaling"
+        name = "scaling"
+    } else if (which == 2) {
+        m = "leaks"
+        m2 = "use_after_free"
+        name = "memory"
+    }
     var attrs: u64 = get(p, f, 6)
     if (attrs == NIL || attrs == 0) {
         return
@@ -37479,9 +37492,9 @@ fn fn_meta(p: ptr<P>, w: ptr<Writer>, f: u64, fname: u64, a64: u64) {
     if (attrs != NIL && attrs != 0) {
         more = get(p, attrs, 6)
     }
-    meta_expects(p, w, f, "vs_c", "vs_c", "vs_c")
+    meta_expects(p, w, f, 0)
     if (a64 == 0) {
-        meta_expects(p, w, f, "scaling", "scaling", "scaling")
+        meta_expects(p, w, f, 1)
         if (more != NIL && more != 0 && get(p, more, 5) != NIL) {
             var sc: u64 = get(p, more, 5)      // scaled=["t" [1 2 4]]
             write_str(w, " scaled=[")
@@ -37512,7 +37525,7 @@ fn fn_meta(p: ptr<P>, w: ptr<Writer>, f: u64, fname: u64, a64: u64) {
             write_byte(w, ']')
         }
     }
-    meta_expects(p, w, f, "leaks", "use_after_free", "memory")
+    meta_expects(p, w, f, 2)
     if (more != NIL && more != 0 && get(p, more, 3) != NONE) {
         write_str(w, " same_as=")
         quoted_ref(p, w, get(p, more, 3))
