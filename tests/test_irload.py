@@ -3,6 +3,7 @@ program from this text (Python's or the self-hosted compiler's) instead of from 
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 from pathlib import Path
@@ -24,7 +25,7 @@ from cpu_lang.ir import (
     Program,
     RegOp,
 )
-from cpu_lang.syntax import BranchProfile, Expect, Global
+from cpu_lang.syntax import Applied, BranchProfile, Distribution, Expect, Global
 
 ROOT = Path(__file__).parent.parent
 TARGETS = ("x86_64", "aarch64")
@@ -44,6 +45,8 @@ def same(a: Program, b: Program) -> None:
     assert a.globals == b.globals
     assert [g.module for g in a.globals] == [g.module for g in b.globals]
     assert (a.externs, a.target) == (b.externs, b.target)
+    timeless = [[dataclasses.replace(x, seconds=0.0) for x in p.applied] for p in (a, b)]
+    assert timeless[0] == timeless[1]  # the time a pass took is left out
 
 
 def test_the_values_read_back() -> None:
@@ -68,10 +71,22 @@ def test_the_values_read_back() -> None:
     ]
     f = IrFunction("f", body, 2, params={"p": "rdi", "n": "rsi"}, ret="u64", cold=[(".Lc", ".Ld")], module="std.mem")
     f.target = "aarch64"
+    # the meta fields (version 2): contracts, the simulator's inputs
+    f.vs_c = (Expect("vs_c", "<=", 1.05, 1, uarch="golden_cove"),)
+    f.scaled = ("t", (1, 2, 4))
+    f.scopes = ((9, Expect("transfers_per_msg", "<=", 0.25, 3, per="n")),)
+    f.same_as = "ref"
+    f.data = {"n": 64, "mem_ptr.compare": 0}
+    f.contents = {"p": Distribution("uniform", (0, 255))}
+    f.elems, f.pointees, f.entry_regs = {"p": 4}, {"p": "f32"}, {"p": "x0"}
+    f.aligns = {"p": ("x0", 32, 2)}
     g = Global("G", "f64", 2, (1.5, 2), const=False, line=1, module="m")
-    program = Program([f], [g], ["puts"], "aarch64")
+    applied = (Applied("f", 3, "flatten(it)", True, "it : 2 champ(s)", (), cost=(1.5, 2.0), seconds=0.25),)
+    program = Program([f], [g], ["puts"], "aarch64", applied)
     text = irdump.dump(program)
-    assert text.startswith("cpu-lang-ir 1\n")
+    assert text.startswith("cpu-lang-ir 2\n")
+    assert ' vs_c=[(Expect "vs_c" "<=" "1.05" 1 uarch="golden_cove")] scaled=["t" [1 2 4]]' in text
+    assert "seconds" not in text
     back = irload.load(text)
     same(back, program)
     assert irdump.dump(back) == text
@@ -79,10 +94,28 @@ def test_the_values_read_back() -> None:
 
 def test_the_version_is_checked() -> None:
     text = irdump.dump(Program([IrFunction("f", [], 1)]))
-    with pytest.raises(irload.IrFormatError, match="ligne 1 : « cpu-lang-ir 1 » attendu"):
+    with pytest.raises(irload.IrFormatError, match="ligne 1 : « cpu-lang-ir N » attendu"):
         irload.load(text.removeprefix(irdump.HEADER))
-    with pytest.raises(irload.IrFormatError, match="version 2 inconnue"):
-        irload.load(text.replace("cpu-lang-ir 1", "cpu-lang-ir 2"))
+    with pytest.raises(irload.IrFormatError, match="version 3 inconnue"):
+        irload.load(text.replace("cpu-lang-ir 2", "cpu-lang-ir 3"))
+
+
+def test_version_1_is_read_without_its_meta() -> None:
+    """A text of version 1 (#903) still reads; a field of version 2 in it is refused."""
+    f = IrFunction("f", [IrInstr("ret", (), 2, "ret")], 1)
+    text = irdump.dump(Program([f])).replace("cpu-lang-ir 2", "cpu-lang-ir 1")
+    assert irload.load(text).functions[0].body == f.body
+    f.same_as = "ref"
+    with pytest.raises(irload.IrFormatError, match="version 1 : des champs de la version 2"):
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 2", "cpu-lang-ir 1"))
+
+
+def test_the_meta_fields_are_named() -> None:
+    """Even after fields all written, a meta field has its name (ir.cl writes them so)."""
+    f = IrFunction("f", [], 1, params={"a": "rdi"}, stack_args={"b": 8}, ret="u64", loop_align=32)
+    f.stack_arrays, f.module, f.instance, f.tables, f.cold = 8, "m", "f(T = u8)", [], [("a", "b")]
+    f.vs_c = (Expect("vs_c", "<=", 1.1, 1),)
+    assert ' vs_c=[(Expect "vs_c"' in irdump.dump(Program([f]))
 
 
 @pytest.mark.parametrize(
