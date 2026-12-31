@@ -1,13 +1,14 @@
 """The IR text read back (#260): the inverse of irdump, for the Python tools to take the program
 from the text a compiler wrote (Python's or the self-hosted one) instead of from parser + sema.
 
-The text starts with `cpu-lang-ir N`, the version of the format; a version this module does not
-know is refused. Then irdump's lines: `(IrFunction ...)` a function, `(Global ...)` a global,
-`externs=[...]`, `target="..."`. A value is rebuilt from the type of the field it fills (a
+The text starts with `cpu-lang-ir N`, the version of the format: 1 (the code) or 2 (the code and
+its meta fields, irdump.META_FIELDS, and `applied=`); a later version is refused. Then irdump's
+lines: `(IrFunction ...)` a function, `(Global ...)` a global, `externs=[...]`, `applied=[...]`,
+`target="..."`. A value is rebuilt from the type of the field it fills (a
 `[...]` is a list, a tuple or a dict `[[key value] ...]`, a float is written between quotes, a
 bool `1` or `0`), so that `irdump.dump(load(text)) == text` and the fields irdump writes compare
-equal. The fields it leaves out (live ranges, @data, the simulator's snapshot) keep their
-defaults: analyses, not code; a function's `target` is the program's.
+equal. The fields it leaves out (live ranges, the simulator's snapshot) keep their defaults:
+analyses, recomputed by the tools; a function's `target` is the program's.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from cpu_lang import ir, syntax
-from cpu_lang.irdump import FUNCTION_FIELDS, HEADER, VERSION
+from cpu_lang.irdump import FUNCTION_FIELDS, META_FIELDS, VERSION
 
 
 class IrFormatError(ValueError):
@@ -270,9 +271,10 @@ def load(text: str) -> ir.Program:
     if lines and lines[-1] == "":
         lines.pop()
     if not lines or not lines[0].startswith("cpu-lang-ir "):
-        raise IrFormatError(f"ligne 1 : « {HEADER.strip()} » attendu en tête")
-    if lines[0] != HEADER.rstrip("\n"):
-        raise IrFormatError(f"ligne 1 : version {lines[0].split()[-1]} inconnue (ce cpu-lang lit la {VERSION})")
+        raise IrFormatError("ligne 1 : « cpu-lang-ir N » attendu en tête")
+    version = lines[0].removeprefix("cpu-lang-ir ")
+    if version not in [str(v) for v in range(1, VERSION + 1)]:
+        raise IrFormatError(f"ligne 1 : version {version} inconnue (ce cpu-lang lit de 1 à {VERSION})")
     program = ir.Program([])
     hints = _hints(ir.Program)
     for k, line in enumerate(lines[1:], start=2):
@@ -287,10 +289,17 @@ def load(text: str) -> ir.Program:
                 raise r.fail(f"une fonction ou une globale attendue, lu {type(item).__name__}")
             continue
         name, eq, rest = line.partition("=")
-        if not eq or name not in ("externs", "target"):
+        if not eq or name not in ("externs", "applied", "target"):
             raise IrFormatError(f"ligne {k} : ligne inconnue {line[:40]!r}")
         r = _Reader(rest, k)
         setattr(program, name, _value(r, r.whole(), hints[name]))
+    if version == "1" and (program.applied or any(_has_meta(f) for f in program.functions)):
+        raise IrFormatError("version 1 : des champs de la version 2 (meta, applied=)")
     for f in program.functions:
         f.target = program.target
     return program
+
+
+def _has_meta(f: ir.IrFunction) -> bool:
+    defaults = ir.IrFunction(name="", body=[], line=0)
+    return any(getattr(f, name) != getattr(defaults, name) for name in META_FIELDS)

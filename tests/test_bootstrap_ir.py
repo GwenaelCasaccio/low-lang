@@ -229,7 +229,9 @@ def test_the_aarch64_ir_in_cpu_lang_is_python_s(x86_ir: list[str]) -> None:
     frame. aarch64/rot.cl: rotations, bit fields, constants, while (1 == 1) with no test first;
     many_vars.cl: 150 variables (sets of six words, up to 384), a local array element compared in
     place written like Python ([rsp + 0 + 8], [rsp + 32 + n - 1]), &o.inner of a local struct, a
-    variable named like the function a loop calls (fnptrs: a direct call, not a read);
+    variable named like the function a loop calls (fnptrs: a direct call, not a read); meta.cl: the
+    meta fields (#260): @data (the last one replaces the others, a key written twice), contents, a
+    slice's keys renamed, vs_c, elems and pointees of struct and pointer pointees;
     aarch64/vectors.cl: u8x16 and i32x4 loaded and stored (ldr q / str q, homes from v31 down), a
     frame past 4 KiB (sub sp in two), &s[i] kept as a value (no alias: it has an index);
     types.cl and signed.cl: narrow and signed integers, kept extended to 64 bits (sxtb, uxth, mov w

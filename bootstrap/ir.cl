@@ -8372,6 +8372,12 @@ fn comptime_all(p: ptr<P>, l: ptr<L>) {
 
 // comptime.expand : la copie de f (une fonction, ou l'instance d'une générique g pour un schedule
 // importé) dont les constantes comptime de tête prennent les valeurs du schedule sc, nommée sc
+fn sched_expect_copy(p: ptr<P>, e: u64) -> u64 {
+    var c: u64 = node(p, get(p, e, 0), get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
+    set(p, c, 7, NIL)
+    return c
+}
+
 fn sched_copy(p: ptr<P>, l: ptr<L>, f: u64, sc: u64, g: u64) -> u64 {
     var e: u64 = loop_expects(p, sc)
     while (e != NIL) {
@@ -8414,12 +8420,34 @@ fn sched_copy(p: ptr<P>, l: ptr<L>, f: u64, sc: u64, g: u64) -> u64 {
             var nmore: u64 = node(p, get(p, more, 0), get(p, more, 1), get(p, more, 2), NONE, get(p, more, 4), get(p, more, 5), get(p, more, 6))
             set(p, nattrs, 6, nmore)
         }
-        var fx: u64 = loop_expects(p, attrs)
-        if (fx != NIL) {
-            var pair: u64 = node(p, N_PAIR, 0, nattrs, fx, 0, 0, 0)
-            set(p, pair, 7, p[0].expects)
-            p[0].expects = pair
+    }
+    // comptime.expand : ses @expect, sans ses vs_c quand le schedule en a, puis ceux du schedule (ratio)
+    var ratio: u64 = NIL
+    for (var se: u64 = loop_expects(p, sc); se != NIL; se = get(p, se, 7)) {
+        var smt: slice<u8> = text_of(p, get(p, se, 2))
+        if (word_is(smt, "vs_c")) {
+            ratio = append(p, ratio, sched_expect_copy(p, se))
         }
+    }
+    var fx: u64 = NIL
+    if (attrs != NIL && attrs != 0) {
+        for (var fe: u64 = loop_expects(p, attrs); fe != NIL; fe = get(p, fe, 7)) {
+            var fmt: slice<u8> = text_of(p, get(p, fe, 2))
+            if (ratio == NIL || !word_is(fmt, "vs_c")) {
+                fx = append(p, fx, sched_expect_copy(p, fe))
+            }
+        }
+    }
+    if (ratio != NIL) {
+        fx = append(p, fx, ratio)
+        if (attrs == NIL || attrs == 0) {
+            nattrs = node(p, N_FATTR, 0, NIL, NIL, NIL, 0, node(p, N_FATTR2, 0, NONE, NONE, NONE, NIL, NIL))
+        }
+    }
+    if (fx != NIL) {
+        var pair: u64 = node(p, N_PAIR, 0, nattrs, fx, 0, 0, 0)
+        set(p, pair, 7, p[0].expects)
+        p[0].expects = pair
     }
     l[0].gbad = 0
     var body: u64 = gen_copy(p, l, get(p, f, 5), 1)
@@ -10626,8 +10654,76 @@ fn sl_constants(s: ptr<SL>, p: ptr<P>, l: ptr<L>, e: u64, chain: u64) {
     }
 }
 
+// slices._data : une clé de @data dont la base est une slice en paramètre, nommée comme ses parties
+// (mem.len -> mem_len, mem -> mem_ptr, mem.offset -> mem_ptr.offset) ; une autre, telle quelle
+fn sl_data_key(p: ptr<P>, params: u64, key: u64) -> u64 {
+    var t: slice<u8> = text_of(p, key)
+    if (t.len > 64) {
+        unsupported("@data : une clé trop longue")
+    }
+    var buf: [u8; 64]                          // copié d'abord : put_* agrandit le texte d'où vient t
+    var n: u64 = t.len
+    var dot: u64 = n
+    for (var j: u64 = 0; j < n; j += 1) {
+        buf[j] = t[j]
+        if (buf[j] == '.' && dot == n) {
+            dot = j
+        }
+    }
+    var slice_param: u64 = 0
+    for (var q: u64 = params; q != NIL; q = get(p, q, 7)) {
+        var qn: slice<u8> = text_of(p, get(p, q, 2))
+        if (sl_elem(p, get(p, q, 3)) != NONE && word_is(qn, buf[0..dot])) {
+            slice_param = 1
+        }
+    }
+    if (slice_param == 0) {
+        return key
+    }
+    var m: u64 = mark(p)
+    put_str(p, buf[0..dot])
+    if (word_is(buf[dot..n], ".len")) {
+        put_str(p, "_len")
+    } else {
+        put_str(p, "_ptr")
+        put_str(p, buf[dot..n])
+    }
+    return since(p, m)
+}
+
+fn sl_dotted(t: slice<u8>) -> bool {
+    for (var j: u64 = 0; j < t.len; j += 1) {
+        if (t[j] == '.') {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn sl_data_keys(p: ptr<P>, f: u64) {
+    var attrs: u64 = get(p, f, 6)
+    if (attrs == NIL || attrs == 0) {
+        return
+    }
+    var params: u64 = get(p, f, 4)
+    for (var k: u64 = get(p, attrs, 2); k != NIL; k = get(p, k, 7)) {
+        set(p, k, 2, sl_data_key(p, params, get(p, k, 2)))
+    }
+    for (var k: u64 = get(p, attrs, 3); k != NIL; k = get(p, k, 7)) {
+        set(p, k, 2, sl_data_key(p, params, get(p, k, 2)))
+        var d: u64 = get(p, k, 3)
+        if (get(p, d, 3) != NONE) {            // @data(code = mem) : mem_ptr ; mem.x : tel quel
+            var sym: slice<u8> = text_of(p, get(p, d, 3))
+            if (!sl_dotted(sym)) {
+                set(p, d, 3, sl_data_key(p, params, get(p, d, 3)))
+            }
+        }
+    }
+}
+
 // _params, _ret : la signature, chaque slice en ses deux parties
 fn sl_signature(p: ptr<P>, f: u64) {
+    sl_data_keys(p, f)
     var out: u64 = NIL
     var q: u64 = get(p, f, 4)
     var changed: u64 = 0
@@ -12978,6 +13074,10 @@ fn th_integer(p: ptr<P>, k: u64) -> bool {
     return word_is(t, "u8") || word_is(t, "u16") || word_is(t, "u32") || word_is(t, "u64") || word_is(t, "i8") || word_is(t, "i16") || word_is(t, "i32") || word_is(t, "i64")
 }
 
+global TH_PINS: u64 = 0                        // NIL : (fonction lancée, pin 0 / 1 pcore / 2 ecore) de chaque spawn
+global TH_SCOPES: u64 = 0                      // NIL : (fin du scope, @expect) de la fonction en cours
+global TH_FNSCOPES: u64 = 0                    // NIL : (fonction, ses TH_SCOPES)
+
 // threads._Rewriter.spawn : le bloc qui fait et lance le thread ; ce que Python refuse, refusé ici
 fn th_spawn(p: ptr<P>, l: ptr<L>, spn: u64, head: u64) -> u64 {
     var ln: u64 = get(p, spn, 1)
@@ -13020,6 +13120,13 @@ fn th_spawn(p: ptr<P>, l: ptr<L>, spn: u64, head: u64) -> u64 {
         unsupported("spawn : stack absent ou pas un nombre écrit")
     }
     var call: u64 = get(p, spn, 4)
+    var pin_kind: u64 = 0                      // stacks._pinned : f.core ; 0 sans pin
+    if (pin != NONE) {
+        pin_kind = pin
+    }
+    var site: u64 = node(p, N_PAIR, 0, get(p, call, 2), pin_kind, 0, 0, 0)
+    set(p, site, 7, TH_PINS)
+    TH_PINS = site
     var f: u64 = l_fn(p, l, get(p, call, 2), &at)
     if (f == NONE || get(p, f, 3) != NONE) {
         unsupported("spawn d'autre chose qu'une fonction du programme sans résultat")
@@ -13244,6 +13351,9 @@ fn th_scope(p: ptr<P>, l: ptr<L>, sc: u64) -> u64 {
         unsupported("un scope dans un scope")
     }
     var ln: u64 = get(p, sc, 1)
+    for (var e: u64 = loop_expects(p, sc); e != NIL; e = get(p, e, 7)) {   // threads : (sc.end, e)
+        TH_SCOPES = append(p, TH_SCOPES, node(p, N_PAIR, 0, get(p, sc, 5), e, 0, 0, 0))
+    }
     var head: u64 = th_name(p, "scope", ln, ".threads")
     if (th_has(p, body, N_SPAWN)) {
         th_lends(p, body, body)
@@ -14394,7 +14504,13 @@ fn threads_all(p: ptr<P>, l: ptr<L>) {
             if (th_has(p, get(p, fj, 5), N_SPAWN) && vget(&l[0].fmod, j) != NONE) {
                 unsupported("un spawn dans un module importé (son avertissement nomme son fichier)")
             }
+            TH_SCOPES = NIL
             set(p, fj, 5, th_block(p, l, get(p, fj, 5)))
+            if (TH_SCOPES != NIL) {            // f.scopes : ses contrats, pour la meta
+                var held: u64 = node(p, N_PAIR, 0, fj, TH_SCOPES, 0, 0, 0)
+                set(p, held, 7, TH_FNSCOPES)
+                TH_FNSCOPES = held
+            }
         }
     }
     for (var j: u64 = 0; j < ts.len; j += 1) {        // les tests après les fonctions : leurs __spawn_f à la suite
@@ -37182,6 +37298,259 @@ fn dump_expect(p: ptr<P>, w: ptr<Writer>, e: u64) {
     write_byte(w, ')')
 }
 
+// --- la meta d'une fonction (irdump.META_FIELDS, version 2, #260) : après son code, toujours
+// nommée, chaque champ omis à son défaut : ses contrats, puis les entrées du simulateur
+
+// les @expect de la fonction pour le champ which (0 : vs_c, 1 : scaling, 2 : memory, leaks ou
+// use_after_free), dans l'ordre écrit : vs_c=[(Expect ...)] ; au plus 8 paramètres (une tranche : 2)
+fn meta_expects(p: ptr<P>, w: ptr<Writer>, f: u64, which: u64) {
+    var m: slice<u8> = "vs_c"
+    var m2: slice<u8> = "vs_c"
+    var name: slice<u8> = "vs_c"
+    if (which == 1) {
+        m = "scaling"
+        m2 = "scaling"
+        name = "scaling"
+    } else if (which == 2) {
+        m = "leaks"
+        m2 = "use_after_free"
+        name = "memory"
+    }
+    var attrs: u64 = get(p, f, 6)
+    if (attrs == NIL || attrs == 0) {
+        return
+    }
+    var n: u64 = 0
+    for (var e: u64 = loop_expects(p, attrs); e != NIL; e = get(p, e, 7)) {
+        if (get(p, e, 0) != N_EXPECT || get(p, e, 2) == NONE) {
+            continue
+        }
+        var mt: slice<u8> = text_of(p, get(p, e, 2))
+        if (!word_is(mt, m) && !word_is(mt, m2)) {
+            continue
+        }
+        if (n == 0) {
+            write_byte(w, ' ')
+            write_str(w, name)
+            write_str(w, "=[")
+        } else {
+            write_byte(w, ' ')
+        }
+        n += 1
+        dump_expect(p, w, e)
+    }
+    if (n > 0) {
+        write_byte(w, ']')
+    }
+}
+
+// dict(f.data) : une clé écrite deux fois garde sa première place et prend sa dernière valeur
+fn meta_first(p: ptr<P>, list: u64, k: u64) -> bool {
+    for (var j: u64 = list; j != k; j = get(p, j, 7)) {
+        if (same_text(p, get(p, j, 2), get(p, k, 2))) {
+            return 0
+        }
+    }
+    return 1
+}
+
+fn meta_last(p: ptr<P>, k: u64) -> u64 {
+    var last: u64 = k
+    for (var j: u64 = get(p, k, 7); j != NIL; j = get(p, j, 7)) {
+        if (same_text(p, get(p, j, 2), get(p, k, 2))) {
+            last = j
+        }
+    }
+    return last
+}
+
+// (Distribution "uniform" [0 255]), (Distribution "global" [] "PROG")
+fn meta_law(p: ptr<P>, w: ptr<Writer>, d: u64) {
+    write_str(w, "(Distribution ")
+    quoted_ref(p, w, get(p, d, 2))
+    write_str(w, " [")
+    for (var a: u64 = get(p, d, 4); a != NIL; a = get(p, a, 7)) {
+        if (a != get(p, d, 4)) {
+            write_byte(w, ' ')
+        }
+        signed_out(w, get(p, a, 2))
+    }
+    write_byte(w, ']')
+    if (get(p, d, 3) != NONE) {
+        write_byte(w, ' ')
+        quoted_ref(p, w, get(p, d, 3))
+    }
+    write_byte(w, ')')
+}
+
+// data=[["n" 64]], contents=[["a" (Distribution ...)]]
+fn meta_data(p: ptr<P>, w: ptr<Writer>, list: u64, laws: u64, name: slice<u8>) {
+    var n: u64 = 0
+    for (var k: u64 = list; k != NIL; k = get(p, k, 7)) {
+        if (!meta_first(p, list, k)) {
+            continue
+        }
+        if (n == 0) {
+            write_byte(w, ' ')
+            write_str(w, name)
+            write_str(w, "=[")
+        } else {
+            write_byte(w, ' ')
+        }
+        n += 1
+        write_byte(w, '[')
+        quoted_ref(p, w, get(p, k, 2))
+        write_byte(w, ' ')
+        var last: u64 = meta_last(p, k)
+        if (laws == 1) {
+            meta_law(p, w, get(p, last, 3))
+        } else {
+            write_u64(w, get(p, last, 3))
+        }
+        write_byte(w, ']')
+    }
+    if (n > 0) {
+        write_byte(w, ']')
+    }
+}
+
+// exprs.type_of(ptr<T>).pointee, ELEM_SIZE.get(T, 8) : les octets d'un élément ; 0 : pas un pointeur
+// typé (un type que Python ne connaît pas : sans pointee)
+fn meta_elem_size(p: ptr<P>, kind: u64) -> u64 {
+    var t: u64 = ptr_elem(p, kind)
+    if (t == NONE) {
+        return 0
+    }
+    var tt: slice<u8> = text_of(p, t)
+    if (word_is(tt, "u8") || word_is(tt, "i8") || word_is(tt, "bool")) {
+        return 1
+    }
+    if (word_is(tt, "u16") || word_is(tt, "i16")) {
+        return 2
+    }
+    if (word_is(tt, "u32") || word_is(tt, "i32") || word_is(tt, "f32")) {
+        return 4
+    }
+    if (word_is(tt, "u64") || word_is(tt, "i64") || word_is(tt, "f64")) {
+        return 8
+    }
+    if (kt_starts(p, t, "fn(")) {              // une table de fonctions : 8 octets chacune
+        return 8
+    }
+    if (kt_starts(p, t, "ptr<")) {             // ptr<ptr<u8>> : des adresses
+        if (meta_elem_size(p, t) == 0) {
+            return 0
+        }
+        return 8
+    }
+    var st: u64 = struct_named(p, t)
+    if (st != NONE) {
+        return struct_size(p, st)
+    }
+    if (kt_starts(p, t, "[")) {
+        unsupported("meta : un pointeur sur un tableau (pas encore)")
+    }
+    return 0
+}
+
+// elems=[["p" 4]] puis pointees=[["p" "f32"]] : les paramètres pointeurs, dans l'ordre
+fn meta_pointers(p: ptr<P>, w: ptr<Writer>, f: u64, sizes: u64) {
+    var n: u64 = 0
+    for (var q: u64 = get(p, f, 4); q != NIL; q = get(p, q, 7)) {
+        var size: u64 = meta_elem_size(p, get(p, q, 3))
+        if (size == 0) {
+            continue
+        }
+        if (n == 0 && sizes == 1) {
+            write_str(w, " elems=[")
+        } else if (n == 0) {
+            write_str(w, " pointees=[")
+        } else {
+            write_byte(w, ' ')
+        }
+        n += 1
+        write_byte(w, '[')
+        quoted_ref(p, w, get(p, q, 2))
+        write_byte(w, ' ')
+        if (sizes == 1) {
+            write_u64(w, size)
+        } else {
+            quoted_ref(p, w, ptr_elem(p, get(p, q, 3)))
+        }
+        write_byte(w, ']')
+    }
+    if (n > 0) {
+        write_byte(w, ']')
+    }
+}
+
+// vs_c scaling scaled scopes memory same_as core data contents elems pointees ; entry_regs et aligns
+// après, écrits par chaque cible. scaling, scaled : x86-64 seulement (sema._scaling, pas aarch64.py)
+fn fn_meta(p: ptr<P>, w: ptr<Writer>, f: u64, fname: u64, a64: u64) {
+    var attrs: u64 = get(p, f, 6)
+    var more: u64 = NIL
+    if (attrs != NIL && attrs != 0) {
+        more = get(p, attrs, 6)
+    }
+    meta_expects(p, w, f, 0)
+    if (a64 == 0) {
+        meta_expects(p, w, f, 1)
+        if (more != NIL && more != 0 && get(p, more, 5) != NIL) {
+            var sc: u64 = get(p, more, 5)      // scaled=["t" [1 2 4]]
+            write_str(w, " scaled=[")
+            quoted_ref(p, w, get(p, sc, 2))
+            write_str(w, " [")
+            for (var a: u64 = get(p, sc, 3); a != NIL; a = get(p, a, 7)) {
+                if (a != get(p, sc, 3)) {
+                    write_byte(w, ' ')
+                }
+                write_u64(w, get(p, a, 2))
+            }
+            write_str(w, "]]")
+        }
+    }
+    for (var h: u64 = TH_FNSCOPES; h != NIL; h = get(p, h, 7)) {
+        if (get(p, h, 2) == f) {               // scopes=[[58 (Expect ...)]]
+            write_str(w, " scopes=[")
+            for (var k: u64 = get(p, h, 3); k != NIL; k = get(p, k, 7)) {
+                if (k != get(p, h, 3)) {
+                    write_byte(w, ' ')
+                }
+                write_byte(w, '[')
+                write_u64(w, get(p, k, 2))
+                write_byte(w, ' ')
+                dump_expect(p, w, get(p, k, 3))
+                write_byte(w, ']')
+            }
+            write_byte(w, ']')
+        }
+    }
+    meta_expects(p, w, f, 2)
+    if (more != NIL && more != 0 && get(p, more, 3) != NONE) {
+        write_str(w, " same_as=")
+        quoted_ref(p, w, get(p, more, 3))
+    }
+    var pins: u64 = 0                          // stacks._pinned : chaque spawn de f sur une même sorte de cœur
+    var kinds: u64 = 0
+    for (var t: u64 = TH_PINS; t != NIL && a64 == 0; t = get(p, t, 7)) {
+        if (same_text(p, get(p, t, 2), fname)) {
+            kinds = kinds | (1 << get(p, t, 3))
+            pins += 1
+        }
+    }
+    if (pins > 0 && kinds == 2) {
+        write_str(w, " core=\"golden_cove\"")
+    } else if (pins > 0 && kinds == 4) {
+        write_str(w, " core=\"gracemont\"")
+    }
+    if (attrs != NIL && attrs != 0) {
+        meta_data(p, w, get(p, attrs, 2), 0, "data")
+        meta_data(p, w, get(p, attrs, 3), 1, "contents")
+    }
+    meta_pointers(p, w, f, 1)
+    meta_pointers(p, w, f, 0)
+}
+
 fn quoted_ref(p: ptr<P>, w: ptr<Writer>, r: u64) {
     write_byte(w, '"')
     var s: slice<u8> = text_of(p, r)
@@ -44977,6 +45346,28 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     }
     fn_module(p, w, m[0].fmod[me])
     fn_instance(p, w, m[0].x[0].finst[me])
+    fn_meta(p, w, f, c[0].fname, 0)
+    var ne: u64 = 0                            // entry_regs=[["a" "rdi"]] : alloc.entry_moves, dans leur ordre
+    for (var i: u64 = 0; i < c[0].nmoves; i += 1) {
+        var v: u64 = c[0].moves[i]
+        if (c[0].vflt[v] >= 128) {
+            unsupported("meta : un paramètre vecteur copié à l'entrée (pas encore)")
+        }
+        if (ne == 0) {
+            write_str(w, " entry_regs=[")
+        } else {
+            write_byte(w, ' ')
+        }
+        ne += 1
+        write_byte(w, '[')
+        quoted_ref(p, w, c[0].vname[v])
+        write_byte(w, ' ')
+        quoted_str(w, reg64(c[0].abi[v]))
+        write_byte(w, ']')
+    }
+    if (ne > 0) {
+        write_byte(w, ']')
+    }
     write_str(w, ")\n")
 }
 
@@ -55801,6 +56192,31 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     }
     fn_module(p, w, c[0].m[0].fmod[c[0].me])
     fn_instance(p, w, c[0].m[0].x[0].finst[c[0].me])
+    fn_meta(p, w, f, c[0].fname, 1)
+    var ne: u64 = 0                            // entry_regs : un paramètre placé hors de son registre d'arrivée
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 0 || c[0].vreg[v] == NONE || c[0].aarr[v] == NONE || c[0].vreg[v] == c[0].aarr[v]) {
+            continue
+        }
+        if (ne == 0) {
+            write_str(w, " entry_regs=[")
+        } else {
+            write_byte(w, ' ')
+        }
+        ne += 1
+        write_byte(w, '[')
+        quoted_ref(p, w, c[0].vname[v])
+        write_byte(w, ' ')
+        var ab: u64 = 64
+        if (c[0].aarr[v] >= AQ) {
+            ab = 1
+        }
+        quoted_str(w, a64_reg(c[0].aarr[v], ab))
+        write_byte(w, ']')
+    }
+    if (ne > 0) {
+        write_byte(w, ']')
+    }
     write_str(w, ")\n")
 }
 
@@ -63914,7 +64330,13 @@ fn nsp_module(p: ptr<P>, l: ptr<L>, c: u64, alias: u64, name: u64) -> u64 {
         }
         var fa: u64 = get(p, f, 6)
         if (fa != NIL && fa != 0) {
+            var fx: u64 = loop_expects(p, fa)  // ses @expect (vs_c : la meta) suivent la copie
             fa = node(p, get(p, fa, 0), get(p, fa, 1), get(p, fa, 2), get(p, fa, 3), get(p, fa, 4), get(p, fa, 5), get(p, fa, 6))
+            if (fx != NIL) {
+                var pair: u64 = node(p, N_PAIR, 0, fa, fx, 0, 0, 0)
+                set(p, pair, 7, p[0].expects)
+                p[0].expects = pair
+            }
         }
         var nf: u64 = node(p, N_FUNCTION, get(p, f, 1), vget(&news, j - l[0].f0[c]), get(p, f, 3), params, nsp_copy(p, l, get(p, f, 5), 1), fa)
         copy_expects(p, f, nf)
@@ -64597,7 +65019,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         ir_flush_or_exit(&w)
         return 0
     }
-    write_str(&w, "cpu-lang-ir 1\n")           // irdump.HEADER : la version du format (#260)
+    write_str(&w, "cpu-lang-ir 2\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }

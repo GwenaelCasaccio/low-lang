@@ -23,7 +23,7 @@ def test_a_function_a_line_its_defaults_skipped() -> None:
     ]
     text = irdump.dump(Program([IrFunction("f", body, 2, params={"x": "rax"}, ret="u64")]))
     assert text == (
-        "cpu-lang-ir 1\n"
+        "cpu-lang-ir 2\n"
         '(IrFunction "f" 2 [["x" "rax"]] ret="u64" body=[(IrLabel ".La") (IrLoop ".Ll" [(IrInstr "add" '
         '[(RegOp "rax") (ImmOp 1)] 3 "add x, 1")] [] 3) (IrInstr "ret" [] 4 "ret")])\n'
         'target="x86_64"\n'
