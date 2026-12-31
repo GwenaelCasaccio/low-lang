@@ -1,7 +1,8 @@
 // bootstrap/elfas.cl : le programme elfas, l'assembleur de cpu-lang écrit en cpu-lang (#257).
 //
 //   cpu-lang build bootstrap/elfas.cl -o elfas
-//   ./elfas prog.s -o prog.o [--target aarch64]   // l'objet ELF que donnerait `as prog.s -o prog.o`
+//   ./elfas prog.s -o prog.o [--target aarch64] [--producer TEXTE]
+//                                                // l'objet ELF que donnerait `as prog.s -o prog.o`
 //
 // L'assembleur lui-même est la bibliothèque bootstrap/elf.cl (elfas_begin, elfas_run) ; ce
 // fichier lit le texte, écrit l'objet.
@@ -30,6 +31,14 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     for (var k: u64 = 1; k < na; k += 1) {
         if (arg_is(argv[k], "-o") == 1 && k + 1 < na) {
             output = k + 1
+            k += 1
+        } else if (arg_is(argv[k], "--producer") == 1 && k + 1 < na) {
+            var pa: ptr<u8> = argv[k + 1]
+            PROD_N = 0
+            while (pa[PROD_N] != 0 && PROD_N < NPROD - 1) {
+                PROD[PROD_N] = pa[PROD_N]
+                PROD_N += 1
+            }
             k += 1
         } else if (arg_is(argv[k], "--target") == 1 && k + 1 < na) {
             if (arg_is(argv[k + 1], "aarch64") == 1) {

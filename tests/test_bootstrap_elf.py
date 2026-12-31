@@ -8,6 +8,7 @@ assemble yet is refused (exit code 3), never assembled differently."""
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import struct
@@ -17,8 +18,12 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang.cli import app
+from cpu_lang import codegen
+from cpu_lang.cli import _load, app
 from cpu_lang.target import AARCH64, X86_64, Target
+
+from .test_debug import SRC as DEBUG_SRC
+from .test_debug import _gdb
 
 ROOT = Path(__file__).parent.parent
 DATA = ROOT / "tests" / "data" / "bootstrap"
@@ -112,12 +117,23 @@ def elfas(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return exe
 
 
+def _producer(target: str) -> str:
+    """gas's DW_AT_producer (\"GNU AS 2.46\"): elfas writes its own unless --producer, given to compare."""
+    out = subprocess.run(
+        [*TARGETS[target].assemble, "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "LC_ALL": "C"},
+    ).stdout
+    return "GNU AS " + out.splitlines()[0].split()[-1]
+
+
 def _both(elfas: Path, target: str, source: Path, tmp: Path) -> tuple[Path, Path]:
     gas, ours = tmp / f"{source.stem}.as.o", tmp / f"{source.stem}.el.o"
     subprocess.run([*TARGETS[target].assemble, str(source), "-o", str(gas)], check=True, capture_output=True)
-    got = subprocess.run(
-        [str(elfas), str(source), "-o", str(ours), "--target", target], capture_output=True, check=False, timeout=60
-    )
+    command = [str(elfas), str(source), "-o", str(ours), "--target", target, "--producer", _producer(target)]
+    got = subprocess.run(command, capture_output=True, check=False, timeout=60)
     assert got.returncode == 0, got.stderr.decode()
     return gas, ours
 
@@ -144,6 +160,40 @@ def test_compiled_programs_are_gas_s(elfas: Path, target: str, program: Path, tm
     source = tmp_path / f"{program.stem}.s"
     source.write_text(res.stdout)
     _same(*_both(elfas, target, source, tmp_path))
+
+
+DEBUGGED = [(target, ROOT / "examples" / f"{name}.cl") for target in TARGETS for name in ("atomics", "vm", "rc")]
+
+
+@pytest.mark.parametrize(("target", "program"), DEBUGGED, ids=lambda v: v.stem if isinstance(v, Path) else v)
+def test_debug_builds_are_gas_s(elfas: Path, target: str, program: Path, tmp_path: Path) -> None:
+    """The text of `cpu-lang build` (debug by default, #860): .file / .loc become .debug_line, .cfi_*
+    .eh_frame (x86-64); without .debug_info in the text (aarch64), the unit gas writes."""
+    _needs(target)
+    loaded, _ = _load(program, None, target, entry=True)
+    source = tmp_path / f"{program.stem}.s"
+    source.write_text(codegen.generate(loaded, program.name, debug=str(program.resolve())))
+    _same(*_both(elfas, target, source, tmp_path))
+
+
+def test_gdb_breaks_on_a_line_of_an_elfas_object(elfas: Path, tmp_path: Path) -> None:
+    """An object of elfas, linked by cc: gdb stops on a source line, prints the variables (.debug_info,
+    .debug_loc) and unwinds to the caller (.eh_frame)."""
+    _needs("x86_64")
+    if shutil.which("gdb") is None or shutil.which("cc") is None:
+        pytest.skip("gdb ou cc absent")
+    source = tmp_path / "dbg.cl"
+    source.write_text(DEBUG_SRC)
+    loaded, _ = _load(source, None, "x86_64")
+    (tmp_path / "dbg.s").write_text(codegen.generate(loaded, "dbg.cl", debug=str(source)))
+    obj = tmp_path / "dbg.o"
+    subprocess.run([str(elfas), str(tmp_path / "dbg.s"), "-o", str(obj)], check=True, capture_output=True)
+    exe = tmp_path / "dbg"
+    subprocess.run(["cc", "-o", str(exe), str(obj)], check=True)
+    out = _gdb(exe, "break dbg.cl:5", "run", "bt", "up", "print buf[3] * 10 + buf[0]")
+    assert "dbg.cl:5" in out
+    assert "in main ()" in out
+    assert "$1 = 97" in out
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -175,7 +225,7 @@ def test_the_object_links_and_runs(elfas: Path, target: str, tmp_path: Path) -> 
     ("target", "text"),
     [
         ("x86_64", "    .intel_syntax noprefix\n    .text\n    cvtsi2sd xmm0, rax\n"),
-        ("x86_64", "    .text\n    .cfi_startproc\n"),
+        ("x86_64", "    .text\n    .cfi_startproc\n    .cfi_remember_state\n"),
         ("x86_64", "    .section .rodata\n    .float 16777217.0\n"),  # a tie between two f32: no round to even
         ("aarch64", "    .text\n    ptrue p0.b\n"),  # SVE
         ("aarch64", "    .text\n    add x0, x1, #4097\n"),  # no immediate form

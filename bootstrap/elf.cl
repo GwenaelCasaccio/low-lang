@@ -36,6 +36,8 @@ const K_LABEL = 4                              // A le symbole
 const K_ZERO = 5                               // .zero : A octets
 const K_SIZE = 6                               // .size s, .-s : A le symbole
 const K_MAP = 7                                // aarch64 : un symbole $x (A = 2) ou $d (A = 1)
+const K_LOC = 8                                // .loc, à l'instruction qui la suit : A l'indice dans LC_*
+const K_CFI = 9                                // .cfi_* : A l'indice dans CF_*
 
 // genres de réadressages à résoudre
 const F_PC = 1                                 // [rip + s] : PC32 (local de la section : résolu)
@@ -54,6 +56,9 @@ const F_ADDLO = 15                             // add :lo12:
 const F_LDLO = 16                              // ldr / str [x, :lo12:s] : FX_TAIL la taille (log2)
 const F_TPHI = 17                              // add :tprel_hi12:
 const F_TPLO = 18                              // add :tprel_lo12_nc:
+const F_SEC64 = 19                             // .debug_line : l'adresse sur 8 octets d'un point d'une section
+const F_SECPC = 20                             // .eh_frame : PC32 vers un point d'une section
+const F_SEC32 = 21                             // .debug_info : un décalage dans une section, sur 4 octets
 
 const R_64 = 1
 const R_PC32 = 2
@@ -81,6 +86,8 @@ const NOB = 268435456
 const NSH = 128
 const NSHSTR = 4096
 const NSTR = 67108864
+const NCWD = 4096
+const NPROD = 256
 
 global SRC: [u8; NSRC]                   // le texte lu
 global SRC_N: u64 = 0
@@ -160,6 +167,39 @@ global MP_SEC: [u64; NM]                        // les symboles de correspondanc
 global MP_OFF: [u64; NM]
 global MP_K: [u64; NM]
 global MP_N: u64 = 0
+
+// débogage (#860) : les lignes (.file, .loc → .debug_line) et le déroulement (.cfi_* → .eh_frame)
+const NL = 1048576
+const NFL = 4096
+global LC_FILE: [u64; NL]
+global LC_LINE: [u64; NL]
+global LC_COL: [u64; NL]
+global LC_FLAGS: [u64; NL]                     // 1 : prologue_end
+global LC_N: u64 = 0
+global LC_CURCOL: u64 = 0
+global LC_PEND: u64 = 0xFFFFFFFFFFFFFFFF      // la dernière .loc, pas encore attachée à une instruction
+global FL_AT: [u64; NFL]                       // .file n "dir/nom" : le nom dans SRC, son répertoire
+global FL_LEN: [u64; NFL]
+global FL_DIR: [u64; NFL]
+global FL_N: u64 = 0
+global DR_AT: [u64; NFL]                       // les répertoires, dans l'ordre des .file
+global DR_LEN: [u64; NFL]
+global DR_N: u64 = 0
+global CF_OP: [u64; NL]                        // CF_START, CF_END, ou l'opération DWARF
+global CF_REG: [u64; NL]
+global CF_VAL: [u64; NL]
+global CF_SEC: [u64; NL]
+global CF_POS: [u64; NL]
+global CF_N: u64 = 0
+global CF_IN: u64 = 0                          // 1 : entre .cfi_startproc et .cfi_endproc
+global CF_CFA: u64 = 0                         // le décalage courant du CFA (.cfi_adjust_cfa_offset)
+const CF_START = 0x100
+const CF_END = 0x101
+const NCI = 2048
+global CI_FIRST: [u64; NCI]                    // les CIE écrits : leurs opérations, leur place
+global CI_N: [u64; NCI]
+global CI_AT: [u64; NCI]
+global CI_K: u64 = 0
 
 fn el_fail(what: slice<u8>) {
     var buf: [u8; 32]
@@ -275,6 +315,18 @@ fn sec_new(name: slice<u8>, typ: u64, flags: u64) -> u64 {
     SC_RELA[s] = 0
     SC_DATA[s] = 0
     return s
+}
+
+fn sec_is(s: u64, name: slice<u8>) -> u64 {
+    if (SC_NLEN[s] != name.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < name.len; j += 1) {
+        if (EL_NB[SC_NAME[s] + j] != name[j]) {
+            return 0
+        }
+    }
+    return 1
 }
 
 fn sec_find(at: u64, n: u64) -> u64 {
@@ -654,6 +706,7 @@ fn pool_put(b: u8) {
 }
 
 fn insn(at: u64, end: u64) {
+    loc_flush()
     x64_clear(&XS[0])
     OP_SYM = EL_NONE
     M_SYM = EL_NONE
@@ -1047,6 +1100,7 @@ fn a_operand(j: u64, at: u64, end: u64) {
 }
 
 fn a_insn(at: u64, end: u64) {
+    loc_flush()
     var a: ptr<A64> = &AS[0]
     a64_clear(a)
     EL_A_SYM = EL_NONE
@@ -1181,7 +1235,7 @@ fn data(at: u64, end: u64, n: u64) {
             var kind: u64 = F_ABS64
             if (EX_S2 != EL_NONE) {
                 kind = F_DIFF
-                if (n != 4) {
+                if (n != 4 && n != 8) {
                     el_fail("différence de symboles")
                 }
             } else if (n == 4) {
@@ -1189,7 +1243,7 @@ fn data(at: u64, end: u64, n: u64) {
             } else if (n != 8) {
                 el_fail("donnée symbolique")
             }
-            fixup(IT_N, off, kind, EX_S1, EX_S2, EX_ADD, 0)
+            fixup(IT_N, off, kind, EX_S1, EX_S2, EX_ADD, n)
         } else if (EX_S2 != EL_NONE) {
             el_fail("donnée")
         }
@@ -1397,6 +1451,334 @@ fn section(at: u64, end: u64) {
     CUR = s
 }
 
+// --- débogage : .file, .loc, .cfi_* (#860) ---------------------------------------------------------
+
+// une .loc vaut pour l'instruction qui la suit ; deux .loc de suite : la première vaut ici (comme gas)
+fn loc_flush() {
+    if (LC_PEND != EL_NONE) {
+        item(K_LOC, LC_PEND, 0, 0)
+        LC_PEND = EL_NONE
+    }
+}
+
+// .file n "dir/nom" : le répertoire et le nom séparés au dernier « / », comme gas (DWARF 3)
+fn dir_file(at: u64, end: u64) {
+    var e: u64 = word_end(at, end)
+    var n: u64 = number(at, e)
+    if (NUM_OK == 0 || n == 0 || n >= NFL) {
+        el_fail(".file : un numéro de fichier")
+    }
+    var q: u64 = skip(e, end)
+    if (q >= end || end - q < 2 || SRC[q] != '"' || SRC[end - 1] != '"') {
+        el_fail(".file")
+    }
+    var a: u64 = q + 1
+    var z: u64 = end - 1
+    var slash: u64 = EL_NONE
+    for (var j: u64 = a; j < z; j += 1) {
+        if (SRC[j] == 92 || SRC[j] == '"') {
+            el_fail(".file : échappement")
+        }
+        if (SRC[j] == '/') {
+            slash = j
+        }
+    }
+    var dir: u64 = 0
+    var name: u64 = a
+    if (slash != EL_NONE) {
+        if (slash == a) {
+            el_fail(".file : à la racine")
+        }
+        name = slash + 1
+        for (var d: u64 = 1; d <= DR_N; d += 1) {
+            if (DR_LEN[d] == slash - a) {
+                var same: u64 = 1
+                for (var k: u64 = 0; k < slash - a; k += 1) {
+                    if (SRC[DR_AT[d] + k] != SRC[a + k]) {
+                        same = 0
+                    }
+                }
+                if (same == 1) {
+                    dir = d
+                }
+            }
+        }
+        if (dir == 0) {
+            if (DR_N + 1 >= NFL) {
+                el_fail(".file : trop de répertoires")
+            }
+            DR_N += 1
+            DR_AT[DR_N] = a
+            DR_LEN[DR_N] = slash - a
+            dir = DR_N
+        }
+    }
+    FL_AT[n] = name
+    FL_LEN[n] = z - name
+    FL_DIR[n] = dir
+    if (n > FL_N) {
+        FL_N = n
+    }
+}
+
+// .loc fichier ligne [colonne] [prologue_end]
+fn dir_loc(at: u64, end: u64) {
+    var fnum: u64 = 0
+    var lnum: u64 = 0
+    var cnum: u64 = 0
+    var k: u64 = 0
+    var p: u64 = at
+    while (p < end && k < 3 && SRC[p] >= '0' && SRC[p] <= '9') {
+        var e: u64 = word_end(p, end)
+        var v: u64 = number(p, e)
+        if (NUM_OK == 0) {
+            el_fail(".loc")
+        }
+        if (k == 0) {
+            fnum = v
+        } else if (k == 1) {
+            lnum = v
+        } else {
+            cnum = v
+        }
+        k += 1
+        p = skip(e, end)
+    }
+    var flags: u64 = 0
+    while (p < end) {
+        var e2: u64 = word_end(p, end)
+        if (src_eq(p, e2 - p, "prologue_end") == 1) {
+            flags = flags | 1
+        } else {
+            el_fail(".loc : option")
+        }
+        p = skip(e2, end)
+    }
+    if (k < 2 || fnum == 0 || fnum > FL_N || FL_LEN[fnum] == 0) {
+        el_fail(".loc : fichier")
+    }
+    if (LC_N >= NL) {
+        el_fail("trop de .loc")
+    }
+    loc_flush()
+    LC_FILE[LC_N] = fnum
+    LC_LINE[LC_N] = lnum
+    if (k == 3) {
+        LC_CURCOL = cnum                       // la colonne reste celle de la dernière .loc qui en donne une
+    }
+    LC_COL[LC_N] = LC_CURCOL
+    LC_FLAGS[LC_N] = flags
+    LC_PEND = LC_N
+    LC_N += 1
+}
+
+// un registre de .cfi_* : son numéro DWARF
+fn cfi_reg(at: u64, end: u64) -> u64 {
+    var p: u64 = skip(at, end)
+    var e: u64 = word_end(p, end)
+    if (skip(e, end) != end) {
+        el_fail(".cfi : registre")
+    }
+    var v: u64 = number(p, e)
+    if (NUM_OK == 1) {
+        return v
+    }
+    if (A64T == 1) {
+        if (src_eq(p, e - p, "sp") == 1) {
+            return 31
+        } else if (src_eq(p, e - p, "fp") == 1) {
+            return 29
+        } else if (src_eq(p, e - p, "lr") == 1) {
+            return 30
+        }
+        var n: u64 = number(p + 1, e)
+        if (NUM_OK == 1 && SRC[p] == 'x' && n <= 30) {
+            return n
+        }
+        if (NUM_OK == 1 && (SRC[p] == 'v' || SRC[p] == 'd' || SRC[p] == 'q') && n <= 31) {
+            return 64 + n
+        }
+        el_fail(".cfi : registre")
+    }
+    var t: slice<u8> = "rax rdx rcx rbx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip "
+    var id: u64 = 0
+    var w: u64 = 0
+    while (w < t.len) {
+        var we: u64 = w
+        while (t[we] != ' ') {
+            we += 1
+        }
+        if (we - w == e - p) {
+            var same: u64 = 1
+            for (var j: u64 = 0; j < e - p; j += 1) {
+                if (t[w + j] != SRC[p + j]) {
+                    same = 0
+                }
+            }
+            if (same == 1) {
+                return id
+            }
+        }
+        id += 1
+        w = we + 1
+    }
+    if (e - p >= 4 && src_eq(p, 3, "xmm") == 1) {
+        var x: u64 = number(p + 3, e)
+        if (NUM_OK == 1 && x < 16) {
+            return 17 + x
+        }
+    }
+    el_fail(".cfi : registre")
+    return 0
+}
+
+// .cfi_* : une opération à sa place ; .cfi_adjust_cfa_offset devient le décalage qu'il donne
+fn dir_cfi(at: u64, n: u64, p: u64, end: u64) {
+    var op: u64 = EL_NONE
+    var reg: u64 = 0
+    var val: u64 = 0
+    var comma: u64 = p
+    while (comma < end && SRC[comma] != ',') {
+        comma += 1
+    }
+    if (src_eq(at, n, ".cfi_startproc") == 1 && p == end) {
+        if (CF_IN == 1) {
+            el_fail(".cfi_startproc dans une procédure")
+        }
+        CF_IN = 1
+        CF_CFA = 8
+        if (A64T == 1) {
+            CF_CFA = 0
+        }
+        op = CF_START
+    } else if (CF_IN == 0) {
+        el_fail(".cfi hors de .cfi_startproc")
+    } else if (src_eq(at, n, ".cfi_endproc") == 1 && p == end) {
+        CF_IN = 0
+        op = CF_END
+    } else if (src_eq(at, n, ".cfi_def_cfa_offset") == 1 || src_eq(at, n, ".cfi_adjust_cfa_offset") == 1) {
+        val = number(p, end)
+        if (NUM_OK == 0) {
+            el_fail(".cfi : décalage")
+        }
+        if (src_eq(at, n, ".cfi_adjust_cfa_offset") == 1) {
+            val = CF_CFA + val
+        }
+        CF_CFA = val
+        op = 0x0E
+    } else if (src_eq(at, n, ".cfi_offset") == 1 || src_eq(at, n, ".cfi_def_cfa") == 1) {
+        if (comma >= end) {
+            el_fail(".cfi : registre, décalage")
+        }
+        reg = cfi_reg(p, comma)
+        val = number(skip(comma + 1, end), end)
+        if (NUM_OK == 0) {
+            el_fail(".cfi : décalage")
+        }
+        op = 0x80
+        if (src_eq(at, n, ".cfi_def_cfa") == 1) {
+            CF_CFA = val
+            op = 0x0C
+        }
+    } else if (src_eq(at, n, ".cfi_restore") == 1) {
+        reg = cfi_reg(p, end)
+        op = 0xC0
+    } else if (src_eq(at, n, ".cfi_def_cfa_register") == 1) {
+        reg = cfi_reg(p, end)
+        op = 0x0D
+    } else if (src_eq(at, n, ".cfi_undefined") == 1) {
+        reg = cfi_reg(p, end)
+        op = 0x07
+    } else {
+        el_fail("directive .cfi inconnue")
+    }
+    if (op == 0x0C && (val >> 63) != 0) {
+        el_fail(".cfi_def_cfa : décalage négatif")
+    }
+    if (CF_N + 2 >= NL) {
+        el_fail("trop de .cfi")
+    }
+    CF_OP[CF_N] = op
+    CF_REG[CF_N] = reg
+    CF_VAL[CF_N] = val
+    item(K_CFI, CF_N, 0, 0)
+    CF_N += 1
+}
+
+// .uleb128, .sleb128 : des constantes
+fn leb(at: u64, end: u64, sgn: u64) {
+    map_data()
+    var start: u64 = POOL_N
+    var p: u64 = skip(at, end)
+    while (p < end) {
+        var c: u64 = p
+        while (c < end && SRC[c] != ',') {
+            c += 1
+        }
+        var ve: u64 = c
+        while (ve > p && el_is_space(SRC[ve - 1]) == 1) {
+            ve -= 1
+        }
+        var v: u64 = number(p, ve)
+        if (NUM_OK == 0) {
+            el_fail(".uleb128 : une constante")
+        }
+        if (sgn == 1) {
+            pool_sleb(v)
+        } else {
+            pool_uleb(v)
+        }
+        p = c
+        if (p < end) {
+            p = skip(p + 1, end)
+        }
+    }
+    item(K_BYTES, start, POOL_N - start, POOL_N - start)
+    SC_DATA[CUR] = 1
+}
+
+fn pool_n(v: u64, n: u64) {
+    for (var j: u64 = 0; j < n; j += 1) {
+        pool_put(u8((v >> (8 * j)) & 255))
+    }
+}
+
+fn pool_at(at: u64, v: u64, n: u64) {
+    for (var j: u64 = 0; j < n; j += 1) {
+        POOL[at + j] = u8((v >> (8 * j)) & 255)
+    }
+}
+
+fn pool_uleb(v: u64) {
+    var x: u64 = v
+    while (1) {
+        var b: u64 = x & 127
+        x = x >> 7
+        if (x == 0) {
+            pool_put(u8(b))
+            return
+        }
+        pool_put(u8(b | 128))
+    }
+}
+
+fn pool_sleb(v: u64) {
+    var x: u64 = v
+    while (1) {
+        var b: u64 = x & 127
+        var neg: u64 = x >> 63
+        x = x >> 7
+        if (neg == 1) {
+            x = x | 0xFE00000000000000
+        }
+        if ((x == 0 && (b & 64) == 0) || (x == EL_NONE && (b & 64) != 0)) {
+            pool_put(u8(b))
+            return
+        }
+        pool_put(u8(b | 128))
+    }
+}
+
 // .p2align n, .globl s, .type s, @function, .size s, expr, .zero n ...
 fn directive(at: u64, end: u64) {
     var e: u64 = word_end(at, end)
@@ -1487,6 +1869,16 @@ fn directive(at: u64, end: u64) {
         }
         item(K_ZERO, zn, 0, zn)
         SC_DATA[CUR] = 1
+    } else if (src_eq(at, n, ".file") == 1) {
+        dir_file(p, end)
+    } else if (src_eq(at, n, ".loc") == 1) {
+        dir_loc(p, end)
+    } else if (n > 5 && src_eq(at, 5, ".cfi_") == 1) {
+        dir_cfi(at, n, p, end)
+    } else if (src_eq(at, n, ".uleb128") == 1) {
+        leb(p, end, 0)
+    } else if (src_eq(at, n, ".sleb128") == 1) {
+        leb(p, end, 1)
     } else if (src_eq(at, n, ".byte") == 1) {
         data(p, end, 1)
     } else if (src_eq(at, n, ".word") == 1 && A64T == 1) {
@@ -1690,11 +2082,14 @@ fn reloc(sec: u64, off: u64, typ: u64, s: u64, add: u64) {
     }
     var sym: u64 = s
     var a: u64 = add
-    var tls: u64 = 0
+    var keep: u64 = 0                          // 1 : le symbole lui-même, pas celui de sa section
     if ((A64T == 0 && typ == R_TPOFF32) || (A64T == 1 && (typ == 549 || typ == 551))) {
-        tls = 1
+        keep = 1
     }
-    if (SY_BIND[s] == B_LOCAL && SY_SEC[s] != 0 && tls == 0) {
+    if (A64T == 1 && SY_TYPE[s] == 2) {
+        keep = 1                               // aarch64 : une fonction garde son symbole, comme gas
+    }
+    if (SY_BIND[s] == B_LOCAL && SY_SEC[s] != 0 && keep == 0) {
         sym = SECSYM | SY_SEC[s]
         a = add + SY_VAL[s]
         SC_SYMUSED[SY_SEC[s]] = 1
@@ -1712,11 +2107,617 @@ fn reloc(sec: u64, off: u64, typ: u64, s: u64, add: u64) {
     RL_N += 1
 }
 
+// un réadressage vers le symbole de la section target
+fn reloc_sec(sec: u64, off: u64, typ: u64, target: u64, add: u64) {
+    if (RL_N >= NF) {
+        el_fail("trop de réadressages")
+    }
+    SC_SYMUSED[target] = 1
+    RL_SEC[RL_N] = sec
+    RL_OFF[RL_N] = off
+    RL_TYPE[RL_N] = typ
+    RL_SYM[RL_N] = SECSYM | target
+    RL_ADD[RL_N] = add
+    RL_N += 1
+}
+
 fn local_in(s: u64, sec: u64) -> u64 {
     if (SY_SEC[s] == sec && SY_BIND[s] == B_LOCAL) {
         return 1
     }
     return 0
+}
+
+// --- débogage : .debug_line et .eh_frame, une fois les adresses connues (#860) -------------------
+
+// une ligne de la table : l'avance de ligne dl et d'adresse da (en instructions), comme
+// emit_inc_line_addr de gas (base -5, portée 14, premier code spécial 13)
+fn line_inc(dln: u64, dad: u64) {
+    var line_delta: u64 = dln
+    var da: u64 = dad
+    var tmp: u64 = dln + 5
+    var copy: u64 = 0
+    if (tmp >= 14) {
+        pool_put(3)                            // DW_LNS_advance_line
+        pool_sleb(dln)
+        line_delta = 0
+        tmp = 5
+        copy = 1
+    }
+    if (line_delta == 0 && da == 0) {
+        pool_put(1)                            // DW_LNS_copy
+        return
+    }
+    tmp += 13
+    if (da < 256 + 17) {
+        if (tmp + da * 14 <= 255) {
+            pool_put(u8(tmp + da * 14))
+            return
+        }
+        if (tmp + (da - 17) * 14 <= 255) {
+            pool_put(8)                        // DW_LNS_const_add_pc
+            pool_put(u8(tmp + (da - 17) * 14))
+            return
+        }
+    }
+    pool_put(2)                                // DW_LNS_advance_pc
+    pool_uleb(da)
+    if (copy == 1) {
+        pool_put(1)
+    } else {
+        pool_put(u8(tmp))
+    }
+}
+
+fn el_line_end(da: u64) {
+    if (da == 17) {
+        pool_put(8)
+    } else if (da != 0) {
+        pool_put(2)
+        pool_uleb(da)
+    }
+    pool_put(0)                                // DW_LNE_end_sequence
+    pool_put(1)
+    pool_put(1)
+}
+
+global LS_DONE: [u64; NSEC]
+
+// la séquence d'une section, de sa première ligne (l'élément first) à sa fin
+fn line_seq(first: u64, start: u64) {
+    var sec: u64 = IT_SEC[first]
+    var mil: u64 = 1
+    if (A64T == 1) {
+        mil = 4
+    }
+    LQ_LINE = 1
+    LQ_FILE = 1
+    LQ_COL = 0
+    LQ_LAST = EL_NONE
+    for (var r: u64 = first; r < IT_N; r += 1) {
+        if (IT_K[r] == K_LOC && IT_SEC[r] == sec) {
+            line_row(r, start, mil)
+        }
+    }
+    var tail: u64 = SC_SIZE[sec] - LQ_LAST
+    el_line_end(tail / mil)
+}
+
+global LQ_LINE: u64 = 0
+global LQ_FILE: u64 = 0
+global LQ_COL: u64 = 0
+global LQ_LAST: u64 = 0
+
+fn line_row(r: u64, start: u64, mil: u64) {
+    var l: u64 = IT_A[r]
+    if (LC_FILE[l] != LQ_FILE) {
+        pool_put(4)                            // DW_LNS_set_file
+        pool_uleb(LC_FILE[l])
+        LQ_FILE = LC_FILE[l]
+    }
+    if (LC_COL[l] != LQ_COL) {
+        pool_put(5)                            // DW_LNS_set_column
+        pool_uleb(LC_COL[l])
+        LQ_COL = LC_COL[l]
+    }
+    if ((LC_FLAGS[l] & 1) != 0) {
+        pool_put(10)                           // DW_LNS_set_prologue_end
+    }
+    var dln: u64 = LC_LINE[l] - LQ_LINE
+    if (LQ_LAST == EL_NONE) {
+        pool_put(0)                            // DW_LNE_set_address
+        pool_put(9)
+        pool_put(2)
+        fixup(IT_N, POOL_N - start, F_SEC64, IT_SEC[r], 0, IT_OFF[r], 0)
+        pool_n(0, 8)
+        line_inc(dln, 0)
+    } else {
+        var gap: u64 = IT_OFF[r] - LQ_LAST
+        if (gap % mil != 0) {
+            el_fail(".loc : une instruction mal alignée")
+        }
+        line_inc(dln, gap / mil)
+    }
+    LQ_LINE = LC_LINE[l]
+    LQ_LAST = IT_OFF[r]
+}
+
+fn gen_lines() {
+    if (LC_N == 0) {
+        return
+    }
+    LINE = 0
+    var mil: u64 = 1
+    if (A64T == 1) {
+        mil = 4
+    }
+    var dls: u64 = 0
+    for (var s: u64 = 1; s <= SC_N; s += 1) {
+        if (sec_is(s, ".debug_line") == 1) {
+            dls = s                             // déjà ouverte (l'étiquette .Ldbg_line de dwarf.py)
+        }
+    }
+    if (dls == 0) {
+        dls = sec_new(".debug_line", 1, 0)
+    }
+    CUR = dls
+    var start: u64 = POOL_N
+    pool_n(0, 4)
+    pool_n(3, 2)                               // DWARF 3, comme gas sans -gdwarf-5
+    pool_n(0, 4)
+    pool_put(u8(mil))
+    pool_put(1)
+    pool_put(0xFB)
+    pool_put(14)
+    pool_put(13)
+    var lens: slice<u8> = "011110001001"
+    for (var j: u64 = 0; j < lens.len; j += 1) {
+        pool_put(lens[j] - 48)
+    }
+    for (var d: u64 = 1; d <= DR_N; d += 1) {
+        for (var k: u64 = 0; k < DR_LEN[d]; k += 1) {
+            pool_put(SRC[DR_AT[d] + k])
+        }
+        pool_put(0)
+    }
+    pool_put(0)
+    for (var f: u64 = 1; f <= FL_N; f += 1) {
+        if (FL_LEN[f] == 0) {
+            el_fail(".file : un numéro manque")
+        }
+        for (var k2: u64 = 0; k2 < FL_LEN[f]; k2 += 1) {
+            pool_put(SRC[FL_AT[f] + k2])
+        }
+        pool_put(0)
+        pool_uleb(FL_DIR[f])
+        pool_put(0)
+        pool_put(0)
+    }
+    pool_put(0)
+    pool_at(start + 6, POOL_N - (start + 10), 4)
+    // une séquence par section, dans l'ordre de leur première ligne
+    for (var z: u64 = 0; z < NSEC; z += 1) {
+        LS_DONE[z] = 0
+    }
+    for (var i: u64 = 0; i < IT_N; i += 1) {
+        if (IT_K[i] == K_LOC && LS_DONE[IT_SEC[i]] == 0) {
+            LS_DONE[IT_SEC[i]] = 1
+            line_seq(i, start)
+        }
+    }
+    pool_at(start, POOL_N - start - 4, 4)
+    item(K_BYTES, start, POOL_N - start, POOL_N - start)
+}
+
+// sans .debug_info dans le source (aarch64 : aarch64.py n'écrit que les lignes), gas en fait une
+// unité (DWARF 3) : .debug_info (l'unité, puis un DW_TAG_subprogram par fonction de taille non
+// nulle, dans l'ordre où gas crée ses symboles), .debug_abbrev, .debug_aranges, .debug_str. Le
+// producteur est « cpu-lang elfas », ou celui de --producer (« GNU AS 2.46 » : les octets de gas)
+global CWD: [u8; NCWD]
+global PROD: [u8; NPROD]                         // --producer ; vide : le nôtre
+global PROD_N: u64 = 0
+global GI_FN: u64 = 0                          // le nombre de fonctions décrites
+
+fn sec_off32(off: u64, target: u64, add: u64) {
+    fixup(IT_N, off, F_SEC32, target, 0, add, 0)
+}
+
+fn uleb_len(v: u64) -> u64 {
+    var n: u64 = 1
+    var x: u64 = v >> 7
+    while (x != 0) {
+        n += 1
+        x = x >> 7
+    }
+    return n
+}
+
+fn gi_described(k: u64) -> u64 {
+    if (SY_TYPE[k] == 2 && SY_SEC[k] != 0 && SY_SIZE[k] != 0) {
+        return 1
+    }
+    return 0
+}
+
+// .debug_str : le nom (le .file 1, répertoire compris), le répertoire courant, le producteur, puis
+// le nom de chaque fonction ; rend où commence le premier nom de fonction
+fn gi_strings(st: u64) -> u64 {
+    var d1: u64 = FL_DIR[1]
+    if (d1 != 0) {
+        for (var k: u64 = 0; k < DR_LEN[d1]; k += 1) {
+            pool_put(SRC[DR_AT[d1] + k])
+        }
+        pool_put('/')
+    }
+    for (var k2: u64 = 0; k2 < FL_LEN[1]; k2 += 1) {
+        pool_put(SRC[FL_AT[1] + k2])
+    }
+    pool_put(0)
+    var c: u64 = 0
+    while (CWD[c] != 0) {
+        pool_put(CWD[c])
+        c += 1
+    }
+    pool_put(0)
+    if (PROD_N == 0) {
+        var prod: slice<u8> = "cpu-lang elfas"
+        for (var k3: u64 = 0; k3 < prod.len; k3 += 1) {
+            pool_put(prod[k3])
+        }
+    } else {
+        for (var q: u64 = 0; q < PROD_N; q += 1) {
+            pool_put(PROD[q])
+        }
+    }
+    pool_put(0)
+    var names: u64 = POOL_N - st
+    for (var f: u64 = 0; f < SY_N; f += 1) {
+        if (gi_described(f) == 1) {
+            for (var j: u64 = 0; j < SY_LEN[f]; j += 1) {
+                pool_put(sym_byte(f, j))
+            }
+            pool_put(0)
+            GI_FN += 1
+        }
+    }
+    return names
+}
+
+// les DW_TAG_subprogram ; DW_AT_type (ref_udata) désigne l'entrée « sans type » qui les suit
+fn gi_subprograms(it: u64, strs: u64, names: u64) {
+    var u: u64 = 1
+    var off: u64 = 46 + GI_FN * (22 + u)
+    while (uleb_len(off) != u) {
+        u = uleb_len(off)
+        off = 46 + GI_FN * (22 + u)
+    }
+    var at: u64 = names
+    for (var f: u64 = 0; f < SY_N; f += 1) {
+        if (gi_described(f) == 1) {
+            pool_put(2)
+            sec_off32(POOL_N - it, strs, at)
+            pool_n(0, 4)                       // DW_AT_name
+            if (SY_BIND[f] == B_GLOBAL) {
+                pool_put(1)                    // DW_AT_external
+            } else {
+                pool_put(0)
+            }
+            pool_uleb(off)                     // DW_AT_type
+            fixup(IT_N, POOL_N - it, F_ABS64, f, EL_NONE, 0, 0)
+            pool_n(0, 8)                       // DW_AT_low_pc
+            fixup(IT_N, POOL_N - it, F_ABS64, f, EL_NONE, SY_SIZE[f], 0)
+            pool_n(0, 8)                       // DW_AT_high_pc
+            at += SY_LEN[f] + 1
+        }
+    }
+    pool_put(3)                                // DW_TAG_unspecified_type
+    pool_put(0)
+}
+
+fn gen_info() {
+    if (LC_N == 0) {
+        return
+    }
+    var code: u64 = 0
+    var dls: u64 = 0
+    for (var s: u64 = 1; s <= SC_N; s += 1) {
+        if (sec_is(s, ".debug_info") == 1) {
+            return
+        }
+        if (sec_is(s, ".debug_line") == 1) {
+            dls = s
+        }
+        if (LS_DONE[s] == 1) {
+            if (code != 0) {
+                el_fail(".loc dans plusieurs sections : DW_AT_ranges pas encore")
+            }
+            code = s
+        }
+    }
+    var cwd: i64 = sys_getcwd(&CWD[0], 4096)
+    if (cwd <= 0) {
+        el_fail("getcwd")
+    }
+    var info: u64 = sec_new(".debug_info", 1, 0)
+    var abbrev: u64 = sec_new(".debug_abbrev", 1, 0)
+    var aranges: u64 = sec_new(".debug_aranges", 1, 0)
+    SC_ALIGN[aranges] = 16
+    var strs: u64 = sec_new(".debug_str", 1, 0x30)
+    CUR = strs
+    var st: u64 = POOL_N
+    var names: u64 = gi_strings(st)
+    var at_dir: u64 = 0
+    while (POOL[st + at_dir] != 0) {
+        at_dir += 1
+    }
+    at_dir += 1
+    var at_prod: u64 = at_dir
+    while (POOL[st + at_prod] != 0) {
+        at_prod += 1
+    }
+    at_prod += 1
+    item(K_BYTES, st, POOL_N - st, POOL_N - st)
+    // .debug_info
+    CUR = info
+    var it: u64 = POOL_N
+    pool_n(0, 4)
+    pool_n(3, 2)
+    sec_off32(POOL_N - it, abbrev, 0)
+    pool_n(0, 4)
+    pool_put(8)
+    pool_put(1)                                // l'abréviation 1 : DW_TAG_compile_unit
+    sec_off32(POOL_N - it, dls, 0)
+    pool_n(0, 4)                               // DW_AT_stmt_list
+    fixup(IT_N, POOL_N - it, F_SEC64, code, 0, 0, 0)
+    pool_n(0, 8)                               // DW_AT_low_pc
+    fixup(IT_N, POOL_N - it, F_SEC64, code, 0, SC_SIZE[code], 0)
+    pool_n(0, 8)                               // DW_AT_high_pc
+    sec_off32(POOL_N - it, strs, 0)
+    pool_n(0, 4)                               // DW_AT_name
+    sec_off32(POOL_N - it, strs, at_dir)
+    pool_n(0, 4)                               // DW_AT_comp_dir
+    sec_off32(POOL_N - it, strs, at_prod)
+    pool_n(0, 4)                               // DW_AT_producer
+    pool_n(0x8001, 2)                          // DW_LANG_Mips_Assembler
+    if (GI_FN > 0) {
+        gi_subprograms(it, strs, names)
+    }
+    pool_at(it, POOL_N - it - 4, 4)
+    item(K_BYTES, it, POOL_N - it, POOL_N - it)
+    // .debug_abbrev
+    CUR = abbrev
+    var ab: u64 = POOL_N
+    var abv: slice<u8> = "011100100611011201030e1b0e250e1305000000"
+    if (GI_FN > 0) {
+        abv = "011101100611011201030e1b0e250e13050000022e00030e3f0c4915110112010000033b00000000"
+    }
+    var h: u64 = 0
+    while (h + 1 < abv.len) {
+        pool_put(u8(hexv(abv[h]) * 16 + hexv(abv[h + 1])))
+        h += 2
+    }
+    item(K_BYTES, ab, POOL_N - ab, POOL_N - ab)
+    // .debug_aranges : une plage, alignée sur 16 octets
+    CUR = aranges
+    var ar: u64 = POOL_N
+    pool_n(44, 4)
+    pool_n(2, 2)
+    sec_off32(POOL_N - ar, info, 0)
+    pool_n(0, 4)
+    pool_put(8)
+    pool_put(0)
+    pool_n(0, 4)
+    fixup(IT_N, POOL_N - ar, F_SEC64, code, 0, 0, 0)
+    pool_n(0, 8)
+    pool_n(SC_SIZE[code], 8)
+    pool_n(0, 16)
+    item(K_BYTES, ar, POOL_N - ar, POOL_N - ar)
+}
+
+// une opération de déroulement, comme output_cfi_insn de gas (facteur des données -8)
+fn cfi_op(k: u64) {
+    var op: u64 = CF_OP[k]
+    var reg: u64 = CF_REG[k]
+    var val: u64 = CF_VAL[k]
+    if (op == 0x0E && (val >> 63) != 0) {
+        var mag0: u64 = 0 - val                // négatif (une sortie avant la fin) : divisé par -8
+        pool_put(0x13)                         // DW_CFA_def_cfa_offset_sf
+        pool_sleb(mag0 / 8)
+    } else if (op == 0x0E) {
+        pool_put(0x0E)                         // DW_CFA_def_cfa_offset
+        pool_uleb(val)
+    } else if (op == 0x0C) {
+        pool_put(0x0C)                         // DW_CFA_def_cfa
+        pool_uleb(reg)
+        pool_uleb(val)
+    } else if (op == 0x0D || op == 0x07) {
+        pool_put(u8(op))                       // DW_CFA_def_cfa_register, DW_CFA_undefined
+        pool_uleb(reg)
+    } else if (op == 0xC0) {
+        if (reg < 64) {
+            pool_put(u8(0xC0 | reg))           // DW_CFA_restore
+        } else {
+            pool_put(0x06)                     // DW_CFA_restore_extended
+            pool_uleb(reg)
+        }
+    } else {
+        var q: u64 = 0                         // le décalage divisé par -8 (vers zéro, comme C)
+        var neg: u64 = 0
+        if ((val >> 63) != 0) {
+            var mag: u64 = 0 - val
+            q = mag / 8
+        } else {
+            q = 0 - (val / 8)
+            if (val / 8 != 0) {
+                neg = 1
+            }
+        }
+        if (neg == 1) {
+            pool_put(0x11)                     // DW_CFA_offset_extended_sf
+            pool_uleb(reg)
+            pool_sleb(q)
+        } else if (reg >= 64) {
+            pool_put(0x05)                     // DW_CFA_offset_extended
+            pool_uleb(reg)
+            pool_uleb(q)
+        } else {
+            pool_put(u8(0x80 | reg))           // DW_CFA_offset
+            pool_uleb(q)
+        }
+    }
+}
+
+fn cfi_advance(d: u64) {
+    if (d <= 0x3F) {
+        pool_put(u8(0x40 | d))                 // DW_CFA_advance_loc
+    } else if (d <= 0xFF) {
+        pool_put(0x02)
+        pool_put(u8(d))
+    } else if (d <= 0xFFFF) {
+        pool_put(0x03)
+        pool_n(d, 2)
+    } else {
+        pool_put(0x04)
+        pool_n(d, 4)
+    }
+}
+
+fn cfi_same(a: u64, b: u64) -> u64 {
+    if (CF_OP[a] == CF_OP[b] && CF_REG[a] == CF_REG[b] && CF_VAL[a] == CF_VAL[b]) {
+        return 1
+    }
+    return 0
+}
+
+// .eh_frame : un CIE (« zR », pcrel sdata4) partagé par les FDE dont les opérations du début (avant
+// la première avance) sont les mêmes : gas les met dans le CIE ; chaque FDE est aligné sur 4 octets,
+// le dernier sur 8
+fn gen_cfi() {
+    if (CF_N == 0) {
+        return
+    }
+    LINE = 0
+    if (CF_IN == 1) {
+        el_fail(".cfi_startproc sans .cfi_endproc")
+    }
+    for (var i: u64 = 0; i < IT_N; i += 1) {
+        if (IT_K[i] == K_CFI) {
+            CF_SEC[IT_A[i]] = IT_SEC[i]
+            CF_POS[IT_A[i]] = IT_OFF[i]
+        }
+    }
+    var eh: u64 = sec_new(".eh_frame", 1, 2)
+    SC_ALIGN[eh] = 8
+    CUR = eh
+    var start: u64 = POOL_N
+    var ist: u64 = POOL_N                      // le début de l'élément en cours
+    var a: u64 = 0
+    while (a < CF_N) {
+        var b: u64 = a + 1
+        while (CF_OP[b] != CF_END) {
+            b += 1
+        }
+        if (CF_SEC[b] != CF_SEC[a]) {
+            el_fail(".cfi : une procédure sur deux sections")
+        }
+        var lead: u64 = a + 1
+        while (lead < b && CF_POS[lead] == CF_POS[a]) {
+            lead += 1
+        }
+        var cie: u64 = EL_NONE
+        for (var c: u64 = 0; c < CI_K; c += 1) {
+            if (cie == EL_NONE && CI_N[c] == lead - a - 1) {
+                var same: u64 = 1
+                for (var j: u64 = 0; j < CI_N[c]; j += 1) {
+                    if (cfi_same(CI_FIRST[c] + j, a + 1 + j) == 0) {
+                        same = 0
+                    }
+                }
+                if (same == 1) {
+                    cie = c
+                }
+            }
+        }
+        if (cie == EL_NONE) {
+            if (CI_K >= NCI) {
+                el_fail("trop de CIE")
+            }
+            cie = CI_K
+            CI_K += 1
+            CI_FIRST[cie] = a + 1
+            CI_N[cie] = lead - a - 1
+            CI_AT[cie] = POOL_N - start
+            pool_n(0, 4)
+            pool_n(0, 4)                       // l'identifiant d'un CIE
+            pool_put(1)
+            pool_put('z')
+            pool_put('R')
+            pool_put(0)
+            if (A64T == 1) {
+                pool_uleb(4)
+                pool_put(0x78)                 // -8
+                pool_put(30)                   // x30 : l'adresse de retour
+                pool_put(1)
+                pool_put(0x1B)
+                pool_put(0x0C)                 // DW_CFA_def_cfa sp, 0
+                pool_put(31)
+                pool_put(0)
+            } else {
+                pool_uleb(1)
+                pool_put(0x78)
+                pool_put(16)                   // rip
+                pool_put(1)
+                pool_put(0x1B)
+                pool_put(0x0C)                 // DW_CFA_def_cfa rsp, 8
+                pool_put(7)
+                pool_put(8)
+                pool_put(0x90)                 // DW_CFA_offset rip, cfa - 8
+                pool_put(1)
+            }
+            for (var k: u64 = a + 1; k < lead; k += 1) {
+                cfi_op(k)
+            }
+            while (((POOL_N - start) & 3) != 0) {
+                pool_put(0)
+            }
+            pool_at(start + CI_AT[cie], POOL_N - (start + CI_AT[cie]) - 4, 4)
+            if (A64T == 1 && cie == 0) {
+                item(K_BYTES, ist, POOL_N - ist, POOL_N - ist)
+                item(K_MAP, 1, 0, 0)            // l'alignement du premier CIE : $d, comme gas
+                ist = POOL_N
+            }
+        }
+        var fs: u64 = POOL_N
+        pool_n(0, 4)
+        pool_n(fs + 4 - (start + CI_AT[cie]), 4)
+        fixup(IT_N, POOL_N - ist, F_SECPC, CF_SEC[a], 0, CF_POS[a], 0)
+        pool_n(0, 4)
+        pool_n(CF_POS[b] - CF_POS[a], 4)
+        pool_put(0)
+        var last: u64 = CF_POS[a]
+        var unit: u64 = 1
+        if (A64T == 1) {
+            unit = 4
+        }
+        for (var k2: u64 = lead; k2 < b; k2 += 1) {
+            if (CF_POS[k2] != last) {
+                var gap: u64 = CF_POS[k2] - last
+                cfi_advance(gap / unit)
+                last = CF_POS[k2]
+            }
+            cfi_op(k2)
+        }
+        var fal: u64 = 4
+        if (b + 1 == CF_N) {
+            fal = 8
+        }
+        while (((POOL_N - start) & (fal - 1)) != 0) {
+            pool_put(0)
+        }
+        pool_at(fs, POOL_N - fs - 4, 4)
+        a = b + 1
+    }
+    item(K_BYTES, ist, POOL_N - ist, POOL_N - ist)
 }
 
 fn el_emit() {
@@ -1857,6 +2858,24 @@ fn el_emit() {
             reloc(sec2, off, 549, s1, 0)
         } else if (kind == F_TPLO) {
             reloc(sec2, off, 551, s1, 0)
+        } else if (kind == F_SEC64) {
+            var t64: u64 = R_64
+            if (A64T == 1) {
+                t64 = 257
+            }
+            reloc_sec(sec2, off, t64, s1, add)
+        } else if (kind == F_SEC32) {
+            var t32: u64 = R_32
+            if (A64T == 1) {
+                t32 = 258
+            }
+            reloc_sec(sec2, off, t32, s1, add)
+        } else if (kind == F_SECPC) {
+            var tpc: u64 = R_PC32
+            if (A64T == 1) {
+                tpc = 261
+            }
+            reloc_sec(sec2, off, tpc, s1, add)
         } else if (kind == F_ABS64) {
             reloc(sec2, off, R_64, s1, add)
         } else if (kind == F_ABS32) {
@@ -1872,7 +2891,14 @@ fn el_emit() {
                 el_fail("différence avec un symbole non défini")
             }
             if (SY_SEC[s1] == SY_SEC[s2]) {
-                put32(fat, SY_VAL[s1] - SY_VAL[s2] + add)
+                var dv: u64 = SY_VAL[s1] - SY_VAL[s2] + add
+                put32(fat, dv)
+                if (FX_TAIL[x] == 8) {
+                    put32(fat + 4, dv >> 32)
+                }
+            } else if (FX_TAIL[x] == 8) {
+                LINE = 0
+                el_fail("différence de 8 octets entre sections")
             } else if (SY_SEC[s2] == sec2 && A64T == 1) {
                 reloc(sec2, off, 261, s1, add + off - SY_VAL[s2])
             } else if (SY_SEC[s2] == sec2) {
@@ -2029,7 +3055,11 @@ fn write_elf(machine: u64) {
         for (var j: u64 = 0; j < SC_NLEN[s2]; j += 1) {
             nm[j] = EL_NB[SC_NAME[s2] + j]
         }
-        var k: u64 = shdr(shstr(nm[0..SC_NLEN[s2]]), SC_TYPE[s2], SC_FLAGS[s2], SC_ALIGN[s2], 0)
+        var ent: u64 = 0
+        if ((SC_FLAGS[s2] & 0x10) != 0) {
+            ent = 1                            // .debug_str : des chaînes à fusionner, d'un octet
+        }
+        var k: u64 = shdr(shstr(nm[0..SC_NLEN[s2]]), SC_TYPE[s2], SC_FLAGS[s2], SC_ALIGN[s2], ent)
         SC_ELF[s2] = k
         if (has_rela[s2] == 1) {
             var rn: [u8; 264]
@@ -2241,7 +3271,6 @@ fn write_elf(machine: u64) {
     ob_at(62, shstrtab, 2)
 }
 
-
 // --- bibliothèque en mémoire (#258) ------------------------------------------------------------
 //
 // Le texte assemblé sans fichier : les octets de chaque section et la liste des réadressages,
@@ -2259,7 +3288,8 @@ fn write_elf(machine: u64) {
 // Une ligne refusée arrête le processus (code 3, « elfas : ligne N : ... »), comme le programme.
 // Chaque appel d'elfas_assemble repart de zéro : les résultats du précédent sont perdus.
 
-// l'état vidé, la cible (0 x86-64, 1 aarch64) choisie, les sections .text, .data, .bss créées
+// l'état vidé, la cible (0 x86-64, 1 aarch64) choisie, les sections .text, .data, .bss créées ;
+// le producteur (--producer) reste
 fn elfas_begin(a64: u64) {
     for (var k: u64 = SY_N; k > 0; k -= 1) {     // la table de hachage : les derniers d'abord,
         var h: u64 = 14695981039346656037         // un sondage ne traverse que des plus anciens
@@ -2290,6 +3320,21 @@ fn elfas_begin(a64: u64) {
     SH_N = 0
     SHSTR_N = 0
     STR_N = 0
+    for (var f: u64 = 0; f <= FL_N; f += 1) {    // les .file du texte précédent
+        FL_AT[f] = 0
+        FL_LEN[f] = 0
+        FL_DIR[f] = 0
+    }
+    LC_N = 0
+    LC_CURCOL = 0
+    LC_PEND = EL_NONE
+    FL_N = 0
+    DR_N = 0
+    CF_N = 0
+    CF_IN = 0
+    CF_CFA = 0
+    CI_K = 0
+    GI_FN = 0
     A64T = a64
     sec_new(".text", 1, 2 | 4)
     sec_new(".data", 1, 2 | 1)
@@ -2297,10 +3342,15 @@ fn elfas_begin(a64: u64) {
     CUR = 1
 }
 
-// le texte de SRC[0..SRC_N] lu, les sauts choisis, les octets et les réadressages écrits
+// le texte de SRC[0..SRC_N] lu, les sauts choisis, les sections de débogage (.loc, .cfi_*)
+// faites, les octets et les réadressages écrits
 fn elfas_run() {
     read_all()
     relax()
+    gen_lines()
+    gen_info()
+    gen_cfi()
+    layout()
     el_emit()
 }
 
