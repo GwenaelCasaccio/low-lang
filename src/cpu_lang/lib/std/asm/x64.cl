@@ -930,8 +930,9 @@ fn x64_vex(x: ptr<X64>, map: u64, pp: u64, w: u64, l: u64, vvvv: u64, reg: u64, 
 }
 
 // une instruction VEX complète : préfixe, opcode, ModRM (reg, r/m j)
-fn x64_vop(x: ptr<X64>, map: u64, pp: u64, w: u64, l: u64, vvvv: u64, reg: u64, j: u64, op: u64) {
-    x64_vex(x, map, pp, w, l, vvvv, reg, j)
+// wl : bit 0 = VEX.W, bit 1 = VEX.L (8 paramètres au plus, règle de bootstrap)
+fn x64_vop(x: ptr<X64>, map: u64, pp: u64, wl: u64, vvvv: u64, reg: u64, j: u64, op: u64) {
+    x64_vex(x, map, pp, wl & 1, wl >> 1, vvvv, reg, j)
     xb(x, op)
     x64_modrm(x, reg, j)
 }
@@ -970,51 +971,51 @@ fn x64_venc(x: ptr<X64>) -> u64 {
         return 1                               // vcvtpd2ps : la largeur vient de la source (ymm ← zmm : EVEX)
     }
     if (form == 'v') {
-        x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+        x64_vop(x, map, pp, w | (l << 1), r1, r0, 2, op)
     } else if (form == 'm' || form == 'u') {
-        x64_vop(x, map, pp, w, l, 0, r0, 1, op)
+        x64_vop(x, map, pp, w | (l << 1), 0, r0, 1, op)
     } else if (form == 'i') {
-        x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+        x64_vop(x, map, pp, w | (l << 1), r1, r0, 2, op)
         x64_imm(x, x[0].imm[3], 1)
     } else if (form == 'b') {
-        x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+        x64_vop(x, map, pp, w | (l << 1), r1, r0, 2, op)
         x64_imm(x, (x[0].r[3] & 15) << 4, 1)
     } else if (form == 'I') {
-        x64_vop(x, map, pp, w, l, 0, r0, 1, op)
+        x64_vop(x, map, pp, w | (l << 1), 0, r0, 1, op)
         x64_imm(x, x[0].imm[2], 1)
     } else if (form == 'x') {
-        x64_vop(x, map, pp, w, 1, 0, r1, 0, op)
+        x64_vop(x, map, pp, w | 2, 0, r1, 0, op)
         x64_imm(x, x[0].imm[2], 1)
     } else if (form == 'h') {
-        x64_vop(x, map, pp, w, l, r0, op2, 1, op)
+        x64_vop(x, map, pp, w | (l << 1), r0, op2, 1, op)
         x64_imm(x, x[0].imm[2], 1)
     } else if (form == 'M') {
         if (x[0].k[0] == XK_MEM) {
-            x64_vop(x, map, pp, w, l, 0, r1, 0, op2)
+            x64_vop(x, map, pp, w | (l << 1), 0, r1, 0, op2)
         } else if (x[0].k[1] == XK_REG && x64_hi(x, 1) == 1 && x64_hi(x, 0) == 0) {
-            x64_vop(x, map, pp, w, l, 0, r1, 0, op2)
+            x64_vop(x, map, pp, w | (l << 1), 0, r1, 0, op2)
         } else {
-            x64_vop(x, map, pp, w, l, 0, r0, 1, op)
+            x64_vop(x, map, pp, w | (l << 1), 0, r0, 1, op)
         }
     } else if (form == 'S') {
         if (x[0].k[0] == XK_MEM) {
-            x64_vop(x, map, pp, w, 0, 0, r1, 0, op2)
+            x64_vop(x, map, pp, w, 0, r1, 0, op2)
         } else if (x[0].k[1] == XK_MEM) {
-            x64_vop(x, map, pp, w, 0, 0, r0, 1, op)
+            x64_vop(x, map, pp, w, 0, r0, 1, op)
         } else if (x64_hi(x, 2) == 1 && x64_hi(x, 0) == 0) {
-            x64_vop(x, map, pp, w, 0, r1, x[0].r[2], 0, op2)
+            x64_vop(x, map, pp, w, r1, x[0].r[2], 0, op2)
         } else {
-            x64_vop(x, map, pp, w, 0, r1, r0, 2, op)
+            x64_vop(x, map, pp, w, r1, r0, 2, op)
         }
     } else if (form == 'c') {
-        x64_vop(x, map, pp, x64_w(x[0].sz[2]), 0, r1, r0, 2, op)
+        x64_vop(x, map, pp, x64_w(x[0].sz[2]), r1, r0, 2, op)
     } else if (form == 't') {
-        x64_vop(x, map, pp, x64_w(x[0].sz[0]), 0, 0, r0, 1, op)
+        x64_vop(x, map, pp, x64_w(x[0].sz[0]), 0, r0, 1, op)
     } else if (form == 'k') {
         if (x[0].k[0] == XK_MEM) {
-            x64_vop(x, map, pp, w, l, r1, x[0].r[2], 0, op2)
+            x64_vop(x, map, pp, w | (l << 1), r1, x[0].r[2], 0, op2)
         } else {
-            x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+            x64_vop(x, map, pp, w | (l << 1), r1, r0, 2, op)
         }
     } else if (form == 'd' || form == 'q') {
         var vec0: u64 = 0
@@ -1027,18 +1028,18 @@ fn x64_venc(x: ptr<X64>) -> u64 {
         }
         if (form == 'q' && vec0 == 1 && vec1 == 1) {
             if (x64_hi(x, 1) == 1 && x64_hi(x, 0) == 0) {
-                x64_vop(x, 1, 1, 0, 0, 0, r1, 0, 0xD6)
+                x64_vop(x, 1, 1, 0, 0, r1, 0, 0xD6)
             } else {
-                x64_vop(x, 1, 2, 0, 0, 0, r0, 1, 0x7E)
+                x64_vop(x, 1, 2, 0, 0, r0, 1, 0x7E)
             }
         } else if (form == 'q' && vec0 == 1 && x[0].k[1] == XK_MEM) {
-            x64_vop(x, 1, 2, 0, 0, 0, r0, 1, 0x7E)
+            x64_vop(x, 1, 2, 0, 0, r0, 1, 0x7E)
         } else if (form == 'q' && x[0].k[0] == XK_MEM) {
-            x64_vop(x, 1, 1, 0, 0, 0, r1, 0, 0xD6)
+            x64_vop(x, 1, 1, 0, 0, r1, 0, 0xD6)
         } else if (vec0 == 1) {
-            x64_vop(x, 1, 1, w, 0, 0, r0, 1, op)
+            x64_vop(x, 1, 1, w, 0, r0, 1, op)
         } else if (vec1 == 1) {
-            x64_vop(x, 1, 1, w, 0, 0, r1, 0, op2)
+            x64_vop(x, 1, 1, w, 0, r1, 0, op2)
         } else {
             return 1
         }

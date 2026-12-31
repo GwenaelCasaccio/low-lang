@@ -9,6 +9,7 @@ assemble yet is refused (exit code 3), never assembled differently."""
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -238,3 +239,16 @@ def test_what_it_cannot_assemble_is_refused(elfas: Path, target: str, tmp_path: 
     got = subprocess.run([str(elfas), str(source), "-o", out, "--target", target], capture_output=True, check=False)
     assert got.returncode == 3
     assert got.stderr.decode().startswith("elfas : ligne ")
+
+
+def test_no_function_of_the_assembler_takes_more_than_8_parameters() -> None:
+    """ir.cl compiles elf.cl and its encoders, and passes at most 8 integer parameters (no stack
+    parameters on aarch64, #874): a function of more fails the aarch64 fixpoint."""
+    sources = [ROOT / "bootstrap" / "elf.cl", *sorted((ROOT / "src" / "cpu_lang" / "lib" / "std" / "asm").glob("*.cl"))]
+    wide = [
+        f"{path.name}: {m.group(1)}"
+        for path in sources
+        for m in re.finditer(r"\bfn\s+(\w+)\s*\(([^)]*)\)", path.read_text())
+        if len([p for p in m.group(2).split(",") if p.strip()]) > 8
+    ]
+    assert wide == []
