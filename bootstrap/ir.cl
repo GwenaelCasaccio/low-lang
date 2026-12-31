@@ -54073,6 +54073,10 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
         a_raw_lane(c, st)
         return
     }
+    if (word_is(mn, "dc") || word_is(mn, "ic") || word_is(mn, "dsb") || word_is(mn, "isb")) {
+        a_raw_cache(c, st)
+        return
+    }
     if (!(word_is(mn, "rbit") || word_is(mn, "clz") || word_is(mn, "rev") || fm)) {
         unsupported("aarch64 : une instruction écrite autre que rbit, clz, rev, fmov (pas encore)")
     }
@@ -54135,6 +54139,58 @@ fn a_raw_spilled(c: ptr<C>, st: u64) {
         a_emit2(c, "str", a_reg(c, t0), a_mem(c, A_FP, a_slot(c, c[0].slot[v0]), 0))
         a_release(c, t0 | A_T)
     }
+    if (t1 != NONE) {
+        a_release(c, t1 | A_T)
+    }
+}
+
+// aarch64.raw (std.jit) : dc cvau, a / ic ivau, a (une ligne de cache, a une variable entière, chargée
+// dans un temporaire si elle est dans le cadre) ; dsb ish ; isb
+fn a_raw_cache(c: ptr<C>, st: u64) {
+    var p: ptr<P> = c[0].p
+    var mn: slice<u8> = text_of(p, get(p, st, 2))
+    var o0: u64 = get(p, st, 4)
+    if (word_is(mn, "isb")) {
+        if (o0 != NIL) {
+            unsupported("aarch64 : isb, sans opérande (une erreur pour aarch64.raw)")
+        }
+        a_emit(c, "isb", NIL)
+        return
+    }
+    if (o0 == NIL || !is_kind(p, o0, N_NAME) || vindex(c, get(p, o0, 2)) != NONE) {
+        unsupported("aarch64 : dc, ic, dsb : un mot d'abord, pas une variable (une erreur pour aarch64.raw)")
+    }
+    var kt: slice<u8> = text_of(p, get(p, o0, 2))
+    if (word_is(mn, "dsb")) {
+        if (!word_is(kt, "ish") || get(p, o0, 7) != NIL) {
+            unsupported("aarch64 : dsb ish (une erreur pour aarch64.raw)")
+        }
+        a_emit(c, "dsb", a_lab(c, get(p, o0, 2)))
+        return
+    }
+    var ok: u64 = 0
+    if (word_is(mn, "dc") && word_is(kt, "cvau")) {
+        ok = 1
+    }
+    if (word_is(mn, "ic") && word_is(kt, "ivau")) {
+        ok = 1
+    }
+    var o1: u64 = get(p, o0, 7)
+    if (ok == 0 || o1 == NIL || get(p, o1, 7) != NIL || !is_kind(p, o1, N_NAME)) {
+        unsupported("aarch64 : dc cvau, a / ic ivau, a, a une variable (une erreur pour aarch64.raw)")
+    }
+    var v1: u64 = vindex(c, get(p, o1, 2))
+    if (v1 == NONE || c[0].vglob[v1] != NONE || c[0].vaddr[v1] == 1 || c[0].vflt[v1] != 0) {
+        unsupported("aarch64 : dc, ic sur autre chose qu'une variable entière (une erreur pour aarch64.raw)")
+    }
+    var r1: u64 = c[0].vreg[v1]
+    var t1: u64 = NONE
+    if (r1 == NONE) {
+        t1 = a_temp(c)
+        r1 = t1
+        a_value(c, o1, c[0].vkind[v1], t1)
+    }
+    a_emit2(c, mn, a_lab(c, get(p, o0, 2)), a_reg(c, r1))
     if (t1 != NONE) {
         a_release(c, t1 | A_T)
     }
