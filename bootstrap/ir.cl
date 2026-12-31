@@ -55877,6 +55877,9 @@ fn asm_elem(p: ptr<P>, kind: u64) -> u64 {
     if (st != NONE) {
         return struct_size(p, st)
     }
+    if (k.len > 3 && k[0] == 'f' && k[1] == 'n' && k[2] == '(') {
+        return 8                               // exprs.type_of : une table de fonctions, 8 octets chacune (#871)
+    }
     unsupported("--asm : une globale d'un type hors d'exprs.ELEM_SIZE (une erreur pour Python)")
     return 0
 }
@@ -64831,6 +64834,9 @@ fn as_elem(p: ptr<P>, kind: u64) -> u64 {
     }
     if (word_is(k, "u64") || word_is(k, "i64") || word_is(k, "f64")) {
         return 8
+    }
+    if (k.len > 3 && k[0] == 'f' && k[1] == 'n' && k[2] == '(') {
+        return 8                               // exprs.type_of : une table de fonctions, 8 octets chacune (#871)
     }
     var st: u64 = struct_named(p, kind)
     if (st == NONE) {
