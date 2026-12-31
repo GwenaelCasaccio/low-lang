@@ -38208,6 +38208,9 @@ fn wg_uses(p: ptr<P>, e: u64, x: u64, chain: u64, w: ptr<WG>) {
         if (kd == N_MATCH) {
             wg_uses(p, get(p, k, 5), x, 1, w)
         }
+        if (kd == N_LOOP) {
+            wg_uses(p, get(p, k, 6), x, 1, w)  // le latch : les conditions recalculées (#881)
+        }
         if (chain == 0) {
             return
         }
@@ -38412,6 +38415,9 @@ fn ga_place(p: ptr<P>, e: u64, x: u64, g: u64, chain: u64) {
         if (kd == N_MATCH) {
             ga_place(p, get(p, k, 5), x, g, 1)
         }
+        if (kd == N_LOOP) {
+            ga_place(p, get(p, k, 6), x, g, 1)   // le latch (#881)
+        }
         if (chain == 0) {
             return
         }
@@ -38438,6 +38444,9 @@ fn ga_decls(p: ptr<P>, e: u64, x: u64, chain: u64) -> u64 {
             } else if (((rr >> (fd + 8)) & 1) != 0) {
                 n += ga_decls(p, get(p, k, fd), x, 1)
             }
+        }
+        if (kd == N_LOOP) {
+            n += ga_decls(p, get(p, k, 6), x, 1)   // le latch (#881)
         }
         if (chain == 0) {
             return n
@@ -38490,6 +38499,9 @@ fn ga_moved(p: ptr<P>, e: u64, x: u64, root: u64, field: u64, size: u64, chain: 
         }
         if (kd == N_MATCH) {
             ga_moved(p, get(p, k, 5), x, root, field, size, 1)
+        }
+        if (kd == N_LOOP) {
+            ga_moved(p, get(p, k, 6), x, root, field, size, 1)   // le latch (#881)
         }
         if (chain == 0) {
             return
