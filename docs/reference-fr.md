@@ -8855,9 +8855,41 @@ Ce qui n'est pas encore écrit est refusé (`elfas : ligne N : ...`, code 3), ja
 possible, et comme gas un move entre registres dont la source est haute et la destination basse
 prend la forme « ranger » pour les garder), les sections, données et symboles, TLS ; sur aarch64,
 les instructions entières, LSE, les accès acquire / release, les barrières et registres système,
-NEON et les flottants. Pas encore : SSE sans VEX (le compilateur ne l'émet pas), et les
-informations de débogage (`.cfi_*`, `.loc`, sections `.debug_*`, #860) qu'écrit `cpu-lang build` par
-défaut.
+NEON et les flottants, et les informations de débogage qu'écrit `cpu-lang build` par défaut (#860).
+Pas encore : SSE sans VEX (le compilateur ne l'émet pas).
+
+Le débogage (#860) se fait comme gas :
+
+- `.file n "dir/nom"` et `.loc fichier ligne [colonne] [prologue_end]` deviennent `.debug_line`
+  (DWARF 3, base -5, portée 14). Une `.loc` vaut pour l'instruction qui la suit. Deux `.loc` de
+  suite : la première vaut à l'adresse courante. La colonne reste celle de la dernière `.loc` qui en
+  donne une. Une séquence par section, dans l'ordre de leur première ligne, réadressée par
+  `DW_LNE_set_address`. Sur aarch64, les avances d'adresse comptent des instructions de 4 octets.
+- `.cfi_startproc` à `.cfi_endproc` deviennent `.eh_frame` (« zR », pcrel sdata4). Les opérations
+  écrites avant la première instruction de la procédure vont dans un CIE, partagé par les FDE qui
+  commencent pareil. Chaque FDE est aligné sur 4 octets, le dernier sur 8. Un décalage du CFA qui
+  passe sous zéro donne `DW_CFA_def_cfa_offset_sf`. Sur aarch64, le premier CIE est suivi d'un `$d`.
+- Le texte qui n'a pas de `.debug_info` (celui d'aarch64 : `aarch64.py` n'écrit que les lignes)
+  reçoit l'unité que gas y ajoute : `.debug_info` (l'unité, puis un `DW_TAG_subprogram` par
+  fonction de taille non nulle, dans l'ordre où gas crée ses symboles), `.debug_abbrev`,
+  `.debug_aranges`, `.debug_str`. Le répertoire de l'unité est le répertoire courant
+  (`sys_getcwd` de `std.sys`). Seule différence avec gas : le producteur est « cpu-lang elfas », pas « GNU AS 2.46 ».
+  `elfas --producer "GNU AS 2.46"` écrit celui de gas. Il ne sert qu'à comparer les objets octet pour
+  octet (les tests prennent la version de `as --version`).
+- Sur aarch64, un réadressage vers une fonction locale garde son symbole, comme gas : il ne passe pas
+  par le symbole de sa section.
+
+`push imm` et `andn` (BMI1) sont aussi écrits.
+
+`tests/test_asm_fuzz.py` le vérifie instruction par instruction : il tire des lignes de chaque
+mnémonique des tables de `std.asm.x64` et `std.asm.a64` (sur aarch64, il cherche d'abord quelles
+formes d'opérandes gas prend pour chacun), garde celles que gas assemble, puis compare les octets de
+`.text` et les réadressages des deux objets ; une différence est réduite à sa ligne seule. Les formes
+que gas prend et qu'on ne code pas encore sont refusées : un nombre d'opérandes inattendu (`adc` à
+trois opérandes d'APX, `idiv eax, m`), `jmp dword ptr` (lointain), `movsx r, r32`, `push r16`,
+`mov x, x, lsl #n`, `prfum`, `scvtf v, v, #fbits`, `fcmeq v, v, #0`, `adr x, #imm`. Comme gas, un
+immédiat de 32 bits s'étend sur son signe avant le choix de l'octet (`and si, 0xFFFFFFFF` : `83 /4 ff`),
+mais `-65535` garde son immédiat de 16 bits ; `lock` vient après `66`.
 
 `tests/test_asm_fuzz.py` le vérifie instruction par instruction : il tire des lignes de chaque
 mnémonique des tables de `std.asm.x64` et `std.asm.a64` (sur aarch64, il cherche d'abord quelles
