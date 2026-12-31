@@ -1,8 +1,9 @@
 """The IR text read back (#260): the inverse of irdump, for the Python tools to take the program
 from the text a compiler wrote (Python's or the self-hosted one) instead of from parser + sema.
 
-The text starts with `cpu-lang-ir N`, the version of the format: 1 (the code) or 2 (the code and
-its meta fields, irdump.META_FIELDS, and `applied=`); a later version is refused. Then irdump's
+The text starts with `cpu-lang-ir N`, the version of the format: 1 (the code), 2 (the code and
+its meta fields, irdump.META_FIELDS, and `applied=`) or 3 (and where each function comes from,
+irdump.SOURCE_FIELDS); a later version is refused. Then irdump's
 lines: `(IrFunction ...)` a function, `(Global ...)` a global, `externs=[...]`, `applied=[...]`,
 `target="..."`. A value is rebuilt from the type of the field it fills (a
 `[...]` is a list, a tuple or a dict `[[key value] ...]`, a float is written between quotes, a
@@ -16,13 +17,16 @@ from __future__ import annotations
 import dataclasses
 import enum
 import functools
+import os
 import types
 import typing
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from cpu_lang import ir, syntax
-from cpu_lang.irdump import FUNCTION_FIELDS, META_FIELDS, VERSION
+from cpu_lang.irdump import FUNCTION_FIELDS, META_FIELDS, SOURCE_FIELDS, VERSION
+from cpu_lang.modules import LIB
 
 
 class IrFormatError(ValueError):
@@ -265,8 +269,10 @@ def _is_enum(a: Any) -> bool:
     return isinstance(a, type) and issubclass(a, enum.Enum)
 
 
-def load(text: str) -> ir.Program:
-    """The program a text of irdump (or of bootstrap/ir.cl) describes."""
+def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Program:
+    """The program a text of irdump (or of bootstrap/ir.cl) describes. With `base`, the compiled
+    file's folder, each `source` becomes the path of its file again, found as an import is: under
+    `base`, else under `lib` (cpu-lang's library by default); without, it stays as written."""
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
@@ -293,13 +299,18 @@ def load(text: str) -> ir.Program:
             raise IrFormatError(f"ligne {k} : ligne inconnue {line[:40]!r}")
         r = _Reader(rest, k)
         setattr(program, name, _value(r, r.whole(), hints[name]))
-    if version == "1" and (program.applied or any(_has_meta(f) for f in program.functions)):
+    if version == "1" and (program.applied or any(_has(f, META_FIELDS) for f in program.functions)):
         raise IrFormatError("version 1 : des champs de la version 2 (meta, applied=)")
+    if version in ("1", "2") and any(_has(f, SOURCE_FIELDS) for f in program.functions):
+        raise IrFormatError(f"version {version} : des champs de la version 3 (source, variables, names)")
     for f in program.functions:
         f.target = program.target
+        if base is not None and f.source is not None:
+            inside = os.path.normpath(base / f.source)
+            f.source = inside if Path(inside).is_file() else os.path.normpath((lib or LIB).resolve() / f.source)
     return program
 
 
-def _has_meta(f: ir.IrFunction) -> bool:
+def _has(f: ir.IrFunction, fields: tuple[str, ...]) -> bool:
     defaults = ir.IrFunction(name="", body=[], line=0)
-    return any(getattr(f, name) != getattr(defaults, name) for name in META_FIELDS)
+    return any(getattr(f, name) != getattr(defaults, name) for name in fields)

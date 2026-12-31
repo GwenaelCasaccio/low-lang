@@ -8362,7 +8362,7 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 
 Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
 écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
-l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 2`), une fonction par
+l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 3`), une fonction par
 ligne, puis une globale par ligne, puis `externs=[...]`, `applied=[...]` (les passes de `@opt`,
 sans leur durée) et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
 leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
@@ -8371,9 +8371,15 @@ saut. Viennent ensuite ses champs meta (version 2), toujours nommés et omis à 
 contrats (`vs_c`, `scaling` et `scaled` sur x86-64, `scopes`, `memory`, `same_as`, `core`), puis
 ce que le simulateur en reçoit (`data` et `contents` de `@data`, `elems` et `pointees` de ses
 paramètres pointeurs, `entry_regs` : le registre d'arrivée d'un paramètre placé ailleurs,
-`aligns`). Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
+`aligns`). Puis, en version 3, d'où elle vient : `source`, le fichier d'une fonction importée
+(omis pour le fichier compilé), `variables`, ses paramètres puis ses déclarations (nom, type,
+ligne, paramètre ou non : ce que le débogueur montre ; sur aarch64 les paramètres seuls), et
+`names`, le registre de chacune qui en a un (x86-64). Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
 du simulateur) n'en font pas partie : les outils les recalculent. Aucun chemin de la machine n'y figure : le texte est
-le même partout. `cpu-lang ir --front FICHIER` écrit à la place l'arbre que l'abaissement
+le même partout. `source` est donc relatif : `std/sys.cl` pour un module de la bibliothèque
+(depuis son dossier), `mods/couleurs.cl` pour un module de l'utilisateur (depuis le dossier du
+fichier compilé), `../ailleurs/m.cl` pour un module hors de ce dossier (un lien symbolique : le
+chemin est résolu, comme Python lit l'import). `cpu-lang ir --front FICHIER` écrit à la place l'arbre que l'abaissement
 reçoit, après les passes communes (`sema.prepared`) : un `while` y est un `if` autour d'un
 `do-while`. Les passes auto-hébergées se vérifient là, l'abaissement sur l'IR.
 
@@ -8383,9 +8389,12 @@ relue selon le type du champ qu'elle remplit (un flottant s'écrit entre guillem
 `[[clé valeur] ...]`) : `irdump.dump(irload.load(t)) == t`, et les champs écrits sont égaux à ceux
 du programme de départ ; les autres (les analyses) gardent leur valeur par défaut, la cible d'une
 fonction est celle du programme. La première ligne porte la version : elle monte quand un champ
-est ajouté, retiré ou écrit autrement. `irload` lit les versions 1 (le code seul) et 2 (le code et
-sa meta) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
-ligne et la colonne). `bootstrap/ir.cl` écrit la meta lui aussi ; un champ qu'il ne sait pas
+est ajouté, retiré ou écrit autrement. `irload` lit les versions 1 (le code seul), 2 (le code et
+sa meta) et 3 (et `source`, `variables`, `names`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
+ligne et la colonne). `irload.load(texte, dossier)` rend à `source` son chemin, cherché comme
+l'import : dans le dossier du fichier compilé d'abord, puis dans la bibliothèque (`lib=`, celle de
+cpu-lang par défaut) ; DWARF (`.file`) et les rapports le relisent ainsi. Sans dossier, `source`
+reste tel qu'écrit. `bootstrap/ir.cl` écrit la meta lui aussi ; un champ qu'il ne sait pas
 encore écrire le fait refuser (code 3), jamais écrire un autre texte.
 
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :

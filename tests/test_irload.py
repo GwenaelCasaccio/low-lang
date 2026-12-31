@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import cli, irdump, irload
+from cpu_lang import cli, codegen, irdump, irload
 from cpu_lang.ir import (
     BranchInfo,
     ImmOp,
@@ -84,7 +84,7 @@ def test_the_values_read_back() -> None:
     applied = (Applied("f", 3, "flatten(it)", True, "it : 2 champ(s)", (), cost=(1.5, 2.0), seconds=0.25),)
     program = Program([f], [g], ["puts"], "aarch64", applied)
     text = irdump.dump(program)
-    assert text.startswith("cpu-lang-ir 2\n")
+    assert text.startswith("cpu-lang-ir 3\n")
     assert ' vs_c=[(Expect "vs_c" "<=" "1.05" 1 uarch="golden_cove")] scaled=["t" [1 2 4]]' in text
     assert "seconds" not in text
     back = irload.load(text)
@@ -96,18 +96,22 @@ def test_the_version_is_checked() -> None:
     text = irdump.dump(Program([IrFunction("f", [], 1)]))
     with pytest.raises(irload.IrFormatError, match="ligne 1 : « cpu-lang-ir N » attendu"):
         irload.load(text.removeprefix(irdump.HEADER))
-    with pytest.raises(irload.IrFormatError, match="version 3 inconnue"):
-        irload.load(text.replace("cpu-lang-ir 2", "cpu-lang-ir 3"))
+    with pytest.raises(irload.IrFormatError, match="version 4 inconnue"):
+        irload.load(text.replace("cpu-lang-ir 3", "cpu-lang-ir 4"))
 
 
-def test_version_1_is_read_without_its_meta() -> None:
-    """A text of version 1 (#903) still reads; a field of version 2 in it is refused."""
+def test_older_versions_are_read_without_the_later_fields() -> None:
+    """A text of version 1 (#903) or 2 (#906) still reads; a field of a later version in it is refused."""
     f = IrFunction("f", [IrInstr("ret", (), 2, "ret")], 1)
-    text = irdump.dump(Program([f])).replace("cpu-lang-ir 2", "cpu-lang-ir 1")
-    assert irload.load(text).functions[0].body == f.body
+    for old in ("1", "2"):
+        text = irdump.dump(Program([f])).replace("cpu-lang-ir 3", f"cpu-lang-ir {old}")
+        assert irload.load(text).functions[0].body == f.body
     f.same_as = "ref"
     with pytest.raises(irload.IrFormatError, match="version 1 : des champs de la version 2"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 2", "cpu-lang-ir 1"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 3", "cpu-lang-ir 1"))
+    f.same_as, f.names = None, {"x": "rax"}
+    with pytest.raises(irload.IrFormatError, match="version 2 : des champs de la version 3"):
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 3", "cpu-lang-ir 2"))
 
 
 def test_the_meta_fields_are_named() -> None:
@@ -125,7 +129,7 @@ def test_the_meta_fields_are_named() -> None:
         ('(IrFunction "f" 1 body=[] "x")', "un champ sans nom après un champ nommé"),
         ('(IrFunction "f" 1 body=[] body=[])', "champ body donné deux fois"),
         ('(IrFunction "f" 1 [] [] params=[] body=[])', "champ params inconnu ou donné deux fois"),
-        ('(IrFunction "f" 1 body=[] names=[])', "champ names inconnu"),
+        ('(IrFunction "f" 1 body=[] trusted="x")', "champ trusted inconnu"),
         ('(IrFunction "f" "1" body=[])', "'1' pour un <class 'int'>"),
         ('(IrFunction "f" 1 body=[] cold=[1])', "pour un tuple"),
         ('(IrFunction "f" 1 body=[]', "« ) » attendu en fin de ligne"),
@@ -151,7 +155,44 @@ def test_the_corpus_reads_back(source: Path, target: str) -> None:
         program, _ = cli._load(source, None, target)
     finally:
         os.chdir(cwd)
-    text = irdump.dump(program)
-    back = irload.load(text)
+    base = source.parent.resolve()
+    text = irdump.dump(program, base)
+    assert str(ROOT) not in text  # no path of the machine
+    back = irload.load(text, base)
     same(back, program)
-    assert irdump.dump(back) == text
+    assert irdump.dump(back, base) == text
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_source_is_relative_and_read_back(tmp_path: Path, target: str) -> None:
+    """`source`: `std/...` from the library, a module from the compiled file's folder (mods/m.cl),
+    one reached through a link outside it (../out/o.cl, the path resolved as Python does); read
+    back with the folder, each is its file again: what dwarf's file table and the report look up."""
+    main, out = tmp_path / "main", tmp_path / "out"
+    (main / "mods").mkdir(parents=True)
+    out.mkdir()
+    (main / "mods" / "m.cl").write_text("fn inside(p: ptr<u64>) -> u64 {\n    return p[0] + 1\n}\n")
+    (out / "o.cl").write_text("fn outside(x: u64) -> u64 {\n    return x * 3\n}\n")
+    (main / "o.cl").symlink_to(out / "o.cl")
+    (main / "f.cl").write_text(
+        "import mods.m\nimport o\nimport std.sys\n\n"
+        "fn f(p: ptr<u64>) -> u64 {\n    sys_exit_group(0)\n    return inside(p) + outside(p[1])\n}\n"
+    )
+    program, _ = cli._load(main / "f.cl", None, target)
+    text = irdump.dump(program, main)
+    sources = dict(re.findall(r'^\(IrFunction "(\w+)".* source="([^"]+)"', text, re.MULTILINE))
+    assert sources["inside"] == "mods/m.cl"
+    assert sources["outside"] == "../out/o.cl"
+    assert sources["sys_exit_group"] == "std/sys.cl"
+    assert '(IrFunction "f" ' in text and not re.search(r'^\(IrFunction "f" .* source=', text, re.MULTILINE)
+    back = irload.load(text, main)
+    for f, g in zip(program.functions, back.functions, strict=True):
+        assert (f.source and os.path.realpath(f.source)) == (g.source and os.path.realpath(g.source)), f.name
+    assert irdump.dump(back, main) == text
+    inside = irload.load(text).function("inside")
+    assert inside is not None and inside.source == "mods/m.cl"  # without the folder: as written
+    if target == "x86_64":  # DWARF's file table (codegen: `.file`), from the text read back
+        debug = str(main / "f.cl")
+        files = [x for x in codegen.generate(program, "f.cl", debug=debug).splitlines() if ".file" in x]
+        assert files == [x for x in codegen.generate(back, "f.cl", debug=debug).splitlines() if ".file" in x]
+        assert any("out/o.cl" in x for x in files)
