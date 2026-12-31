@@ -339,16 +339,13 @@ fn x64_fits8(v: u64, size: u64) -> u64 {
     if (size == 1) {
         return 1
     }
-    if (size == 2) {
-        t = v & 0xFFFF
-        if (t >= 0x8000) {
-            t = t | 0xFFFFFFFFFFFF0000
-        }
-    } else if (size == 4) {
-        t = v & 0xFFFFFFFF
-        if (t >= 0x80000000) {
-            t = t | 0xFFFFFFFF00000000
-        }
+    // comme gas : une valeur de 32 bits s'étend sur son signe (0xFFFFFFFF vaut -1), puis, sur 16 bits,
+    // une valeur de 16 bits (0xFFF0 vaut -16) ; -65535 garde son imm16
+    if ((size == 2 || size == 4) && v <= 0xFFFFFFFF && v >= 0x80000000) {
+        t = v | 0xFFFFFFFF00000000
+    }
+    if (size == 2 && t <= 0xFFFF && t >= 0x8000) {
+        t = t | 0xFFFFFFFFFFFF0000
     }
     if (t <= 127 || t >= 0xFFFFFFFFFFFFFF80) {
         return 1
@@ -363,16 +360,16 @@ fn x64_fits32(v: u64) -> u64 {
     return 0
 }
 
-// lock, segment, 66 (16 bits), puis le préfixe obligatoire (f3, f2) s'il y en a un
+// segment, 66 (16 bits), lock, puis le préfixe obligatoire (f3, f2) s'il y en a un
 fn x64_prefixes(x: ptr<X64>, size: u64, mandatory: u64) {
-    if (x[0].lock == 1) {
-        xb(x, 0xF0)
-    }
-    if (x[0].seg != 0) {
+    if (x[0].seg != 0) {                         // l'ordre de gas : segment, 66, lock
         xb(x, x[0].seg)
     }
     if (size == 2) {
         xb(x, 0x66)
+    }
+    if (x[0].lock == 1) {
+        xb(x, 0xF0)
     }
     if (mandatory != 0) {
         xb(x, mandatory)
@@ -722,7 +719,7 @@ fn x64_shift(x: ptr<X64>, k: u64) -> u64 {
         x64_rm(x, size, 0xD2 + b, k, 0)
         return 0
     }
-    if (x[0].imm[1] == 1) {
+    if (x[0].n == 1 || x[0].imm[1] == 1) {          // shl r : d1 /4, comme shl r, 1
         x64_rm(x, size, 0xD0 + b, k, 0)
         return 0
     }
@@ -801,7 +798,7 @@ fn x64_xchg(x: ptr<X64>) -> u64 {
 }
 
 fn x64_pushpop(x: ptr<X64>, op: u64) -> u64 {
-    if (x[0].k[0] != XK_REG) {
+    if (x[0].k[0] != XK_REG || x[0].sz[0] != 8) {
         return 1
     }
     var r: u64 = x[0].r[0]
@@ -922,8 +919,9 @@ fn x64_vex(x: ptr<X64>, map: u64, pp: u64, w: u64, l: u64, vvvv: u64, reg: u64, 
 }
 
 // une instruction VEX complète : préfixe, opcode, ModRM (reg, r/m j)
-fn x64_vop(x: ptr<X64>, map: u64, pp: u64, w: u64, l: u64, vvvv: u64, reg: u64, j: u64, op: u64) {
-    x64_vex(x, map, pp, w, l, vvvv, reg, j)
+// wl : bit 0 = VEX.W, bit 1 = VEX.L (8 paramètres au plus, règle de bootstrap)
+fn x64_vop(x: ptr<X64>, map: u64, pp: u64, wl: u64, vvvv: u64, reg: u64, j: u64, op: u64) {
+    x64_vex(x, map, pp, wl & 1, wl >> 1, vvvv, reg, j)
     xb(x, op)
     x64_modrm(x, reg, j)
 }
@@ -958,52 +956,55 @@ fn x64_venc(x: ptr<X64>) -> u64 {
     var l: u64 = x64_is_y(x)
     var r0: u64 = x[0].r[0]
     var r1: u64 = x[0].r[1]
+    if (op == 0x5A && pp == 1 && (x[0].sz[0] == 32 || (x[0].k[1] == XK_MEM && x[0].sz[1] == 0))) {
+        return 1                               // vcvtpd2ps : la largeur vient de la source (ymm ← zmm : EVEX)
+    }
     if (form == 'v') {
-        x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+        x64_vop(x, map, pp, w | (l << 1), r1, r0, 2, op)
     } else if (form == 'm' || form == 'u') {
-        x64_vop(x, map, pp, w, l, 0, r0, 1, op)
+        x64_vop(x, map, pp, w | (l << 1), 0, r0, 1, op)
     } else if (form == 'i') {
-        x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+        x64_vop(x, map, pp, w | (l << 1), r1, r0, 2, op)
         x64_imm(x, x[0].imm[3], 1)
     } else if (form == 'b') {
-        x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+        x64_vop(x, map, pp, w | (l << 1), r1, r0, 2, op)
         x64_imm(x, (x[0].r[3] & 15) << 4, 1)
     } else if (form == 'I') {
-        x64_vop(x, map, pp, w, l, 0, r0, 1, op)
+        x64_vop(x, map, pp, w | (l << 1), 0, r0, 1, op)
         x64_imm(x, x[0].imm[2], 1)
     } else if (form == 'x') {
-        x64_vop(x, map, pp, w, 1, 0, r1, 0, op)
+        x64_vop(x, map, pp, w | 2, 0, r1, 0, op)
         x64_imm(x, x[0].imm[2], 1)
     } else if (form == 'h') {
-        x64_vop(x, map, pp, w, l, r0, op2, 1, op)
+        x64_vop(x, map, pp, w | (l << 1), r0, op2, 1, op)
         x64_imm(x, x[0].imm[2], 1)
     } else if (form == 'M') {
         if (x[0].k[0] == XK_MEM) {
-            x64_vop(x, map, pp, w, l, 0, r1, 0, op2)
+            x64_vop(x, map, pp, w | (l << 1), 0, r1, 0, op2)
         } else if (x[0].k[1] == XK_REG && x64_hi(x, 1) == 1 && x64_hi(x, 0) == 0) {
-            x64_vop(x, map, pp, w, l, 0, r1, 0, op2)
+            x64_vop(x, map, pp, w | (l << 1), 0, r1, 0, op2)
         } else {
-            x64_vop(x, map, pp, w, l, 0, r0, 1, op)
+            x64_vop(x, map, pp, w | (l << 1), 0, r0, 1, op)
         }
     } else if (form == 'S') {
         if (x[0].k[0] == XK_MEM) {
-            x64_vop(x, map, pp, w, 0, 0, r1, 0, op2)
+            x64_vop(x, map, pp, w, 0, r1, 0, op2)
         } else if (x[0].k[1] == XK_MEM) {
-            x64_vop(x, map, pp, w, 0, 0, r0, 1, op)
+            x64_vop(x, map, pp, w, 0, r0, 1, op)
         } else if (x64_hi(x, 2) == 1 && x64_hi(x, 0) == 0) {
-            x64_vop(x, map, pp, w, 0, r1, x[0].r[2], 0, op2)
+            x64_vop(x, map, pp, w, r1, x[0].r[2], 0, op2)
         } else {
-            x64_vop(x, map, pp, w, 0, r1, r0, 2, op)
+            x64_vop(x, map, pp, w, r1, r0, 2, op)
         }
     } else if (form == 'c') {
-        x64_vop(x, map, pp, x64_w(x[0].sz[2]), 0, r1, r0, 2, op)
+        x64_vop(x, map, pp, x64_w(x[0].sz[2]), r1, r0, 2, op)
     } else if (form == 't') {
-        x64_vop(x, map, pp, x64_w(x[0].sz[0]), 0, 0, r0, 1, op)
+        x64_vop(x, map, pp, x64_w(x[0].sz[0]), 0, r0, 1, op)
     } else if (form == 'k') {
         if (x[0].k[0] == XK_MEM) {
-            x64_vop(x, map, pp, w, l, r1, x[0].r[2], 0, op2)
+            x64_vop(x, map, pp, w | (l << 1), r1, x[0].r[2], 0, op2)
         } else {
-            x64_vop(x, map, pp, w, l, r1, r0, 2, op)
+            x64_vop(x, map, pp, w | (l << 1), r1, r0, 2, op)
         }
     } else if (form == 'd' || form == 'q') {
         var vec0: u64 = 0
@@ -1016,18 +1017,18 @@ fn x64_venc(x: ptr<X64>) -> u64 {
         }
         if (form == 'q' && vec0 == 1 && vec1 == 1) {
             if (x64_hi(x, 1) == 1 && x64_hi(x, 0) == 0) {
-                x64_vop(x, 1, 1, 0, 0, 0, r1, 0, 0xD6)
+                x64_vop(x, 1, 1, 0, 0, r1, 0, 0xD6)
             } else {
-                x64_vop(x, 1, 2, 0, 0, 0, r0, 1, 0x7E)
+                x64_vop(x, 1, 2, 0, 0, r0, 1, 0x7E)
             }
         } else if (form == 'q' && vec0 == 1 && x[0].k[1] == XK_MEM) {
-            x64_vop(x, 1, 2, 0, 0, 0, r0, 1, 0x7E)
+            x64_vop(x, 1, 2, 0, 0, r0, 1, 0x7E)
         } else if (form == 'q' && x[0].k[0] == XK_MEM) {
-            x64_vop(x, 1, 1, 0, 0, 0, r1, 0, 0xD6)
+            x64_vop(x, 1, 1, 0, 0, r1, 0, 0xD6)
         } else if (vec0 == 1) {
-            x64_vop(x, 1, 1, w, 0, 0, r0, 1, op)
+            x64_vop(x, 1, 1, w, 0, r0, 1, op)
         } else if (vec1 == 1) {
-            x64_vop(x, 1, 1, w, 0, 0, r1, 0, op2)
+            x64_vop(x, 1, 1, w, 0, r1, 0, op2)
         } else {
             return 1
         }
@@ -1049,6 +1050,20 @@ fn x64_encode(x: ptr<X64>) -> u64 {
     x[0].immat = 16
     var err: u64 = 0
     var size: u64 = x64_size(x)
+    // nombres d'opérandes admis, un masque hexadécimal par mnémonique (bit n : n opérandes) ; gas
+    // accepte d'autres formes (adc à trois opérandes d'APX, idiv eax, m) qu'on refuse plutôt que mal coder
+    var arity: slice<u8> = "4444444444444422666666e22222222211111114444444428888211114"
+    var allowed: u64 = 0
+    if (mn <= XM_BT) {
+        allowed = x64_hex(arity[mn])
+    } else if (mn == XM_SETCC) {
+        allowed = 2
+    } else if (mn == XM_CMOVCC) {
+        allowed = 4
+    }
+    if (allowed != 0 && ((allowed >> x[0].n) & 1) == 0) {
+        return 1
+    }
     if (mn <= XM_CMP) {
         err = x64_alu(x, mn)
     } else if (mn >= XM_VEX && mn != XM_BAD) {
@@ -1061,6 +1076,9 @@ fn x64_encode(x: ptr<X64>) -> u64 {
         err = x64_test(x)
     } else if (mn == XM_MOVZX || mn == XM_MOVSX) {
         var src: u64 = x[0].sz[1]
+        if (src != 1 && src != 2) {
+            return 1                           // movsx r64, r32 : c'est movsxd
+        }
         var op: u64 = 0x0FB6
         if (mn == XM_MOVSX) {
             op = 0x0FBE
@@ -1070,6 +1088,9 @@ fn x64_encode(x: ptr<X64>) -> u64 {
         }
         x64_rm(x, x[0].sz[0], op, x[0].r[0], 1)
     } else if (mn == XM_MOVSXD) {
+        if (x[0].sz[0] != 8) {
+            return 1
+        }
         x64_rm(x, 8, 0x63, x[0].r[0], 1)
     } else if (mn == XM_PUSH) {
         err = x64_pushpop(x, 0x50)
@@ -1103,8 +1124,8 @@ fn x64_encode(x: ptr<X64>) -> u64 {
     } else if (mn == XM_DEC) {
         err = x64_unary(x, 0xFE, 1)
     } else if (mn == XM_JMP || mn == XM_CALL) {
-        if (x[0].k[0] == XK_IMM || x[0].k[0] == XK_NONE) {
-            return 1
+        if (x[0].k[0] == XK_IMM || x[0].k[0] == XK_NONE || (x[0].sz[0] != 0 && x[0].sz[0] != 8)) {
+            return 1                           // jmp dword ptr [m] : un saut lointain pour gas
         }
         var dig: u64 = 4
         if (mn == XM_CALL) {

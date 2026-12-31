@@ -9,8 +9,13 @@ import pytest
 
 from cpu_lang import parser, testing
 from cpu_lang.ir import Level
+from cpu_lang.target import AARCH64
 
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+needs_qemu = pytest.mark.skipif(
+    shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
+    reason="aarch64-linux-gnu-gcc ou qemu-aarch64 absent",
+)
 
 SRC = r"""
 enum Op: u8 {
@@ -75,3 +80,34 @@ def test_runs(tmp_path: Path) -> None:
     outcomes, diags, _ = testing.run(path)
     assert not [d for d in diags if d.level is Level.ERROR], diags
     assert [o.ok for o in outcomes] == [True], outcomes
+
+
+GLOBAL_FROM_CONST = """\
+const NONE = 0xFFFFFFFFFFFFFFFF
+const K = 7
+global G: u64 = NONE
+global H: i64 = K
+
+test "une globale initialisee par une const" {
+    assert(G == NONE)
+    assert(H == 7)
+    G = 3
+    assert(G == 3)
+}
+"""
+
+
+def test_a_global_from_a_const_holds_its_value() -> None:
+    """#865: `global G: u64 = NONE` was taken for a string ("NONE", u8 bytes): G read as its address."""
+    module = parser.parse(GLOBAL_FROM_CONST)
+    g = next(g for g in module.globals if g.name == "G")
+    assert (g.kind, g.count, g.values) == ("u64", None, (0xFFFFFFFFFFFFFFFF,))
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
+def test_a_global_from_a_const_runs(tmp_path: Path, target: str) -> None:
+    path = tmp_path / "g.cl"
+    path.write_text(GLOBAL_FROM_CONST)
+    results = testing.run(path, target=target)[0]
+    assert results and all(r.ok for r in results), results
