@@ -25786,6 +25786,17 @@ fn put_expr(p: ptr<P>, e: u64) {
         put_ref(p, get(p, e, 2))
         return
     }
+    if (kd == N_CHAINED) {                     // str(s.Chained) : inner[index].field
+        put_expr(p, get(p, e, 4))
+        put_byte(p, '[')
+        put_expr(p, get(p, e, 5))
+        put_byte(p, ']')
+        if (get(p, e, 2) != NONE && get(p, e, 2) != 0) {
+            put_byte(p, '.')
+            put_ref(p, get(p, e, 2))
+        }
+        return
+    }
     if (kd == N_RANGE) {                       // str(s.Range) : a[lo..hi], a[..], a[lo..]
         put_ref(p, get(p, e, 2))
         put_byte(p, '[')
@@ -39778,8 +39789,8 @@ fn sf_elem_size(p: ptr<P>, w: slice<u8>) -> u64 {
         }
     }
     var st: u64 = struct_named(p, word_ref(p, w))
-    if (st != NONE) {
-        return struct_size(p, st)
+    if (st != NONE && SF_EVERY == 0) {         // f.raw (--front) : unsafes._size lit exprs.ELEM_SIZE, vide (#930)
+        return struct_size(p, st)              // des structs du module avant sema.front (un processus neuf)
     }
     return 0
 }
@@ -39912,7 +39923,7 @@ fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         }
         var kd: u64 = get(p, k, 0)
         var ix: u64 = get(p, k, 4)
-        if (kd == N_REF && is_kind(p, ix, N_INDEX) && !sf_inside(p, f, at) && sf_raw_old(p, l, f, ix) && !sf_root(p, l, f, get(p, ix, 2)) && !imm_is(p, get(p, ix, 4), 0) && !is_view(p, ix) && sf_pointer_name(p, l, f, get(p, ix, 2))) {
+        if (kd == N_REF && is_kind(p, ix, N_INDEX) && (SF_EVERY == 1 || !sf_inside(p, f, at)) && sf_raw_old(p, l, f, ix) && !sf_root(p, l, f, get(p, ix, 2)) && !imm_is(p, get(p, ix, 4), 0) && !is_view(p, ix) && sf_pointer_name(p, l, f, get(p, ix, 2))) {
             if (sf_note(p, k, at)) {
                 return 1                       // &p[i] : une opération, puis i seulement
             }
@@ -39920,7 +39931,7 @@ fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
                 return 1
             }
         } else {
-            if (!sf_inside(p, f, at) && sf_raw_node(p, l, f, k) && sf_note(p, k, at)) {
+            if ((SF_EVERY == 1 || !sf_inside(p, f, at)) && sf_raw_node(p, l, f, k) && sf_note(p, k, at)) {
                 return 1
             }
             var rr: u64 = child_roles(kd)
@@ -40097,6 +40108,8 @@ global SC_FRESH: u64 = 0                       // structcalls.rewrite a des sign
 global SC_SIGS: u64 = 0                        // N_PAIR (nom) : les fonctions à struct par valeur (avant reached_only)
 global SF_ALL: u64 = 0                         // 1 : sf_raw les garde toutes (SF_SEEN), sans s'arrêter
 global SF_SEEN: u64 = 0                        // (ligne, nœud) des opérations brutes hors de unsafe (N_PAIR a, b)
+global SF_EVERY: u64 = 0                       // 1 : sf_raw garde aussi celles dans unsafe (f.raw, --front)
+global SF_RAWS: u64 = 0                        // --front : f.raw de chaque fonction (N_PAIR a nom, b liste)
 
 // --- generators.fuse : for (x in g(a)) { corps } -> le corps de g recopié, celui de la boucle à
 // chaque yield ; les gen fn ensuite oubliées (rien ne les appelle). next(&g) et les frames : pas encore
@@ -42876,8 +42889,73 @@ fn safety_all(p: ptr<P>, l: ptr<L>) {
         var fa: u64 = get(p, f, 6)
         if (!generic_fn(p, f) && !(fa != NIL && fa != NONE && (get(p, fa, 5) & F_GEN) != 0)) {
             safety_check(p, l, f, vget(&l[0].fmod, j))   // une gen fn : fondue dans sa boucle (generators.fuse) avant sema
+            if (FRONT == 1) {
+                raw_mark(p, l, f)
+            }
         }
     }
+}
+
+// unsafes.mark, pour --front : f.raw, (ligne, texte, admise) de chaque opération brute, une fois
+// par (ligne, texte) ; admise : @unsafe, @trusted, ou dans un bloc unsafe
+fn raw_mark(p: ptr<P>, l: ptr<L>, f: u64) {
+    var a: u64 = get(p, f, 6)
+    if ((get(p, a, 5) & F_EXTERN) != 0) {
+        return
+    }
+    var admitted: u64 = 0
+    if ((get(p, a, 5) & F_UNSAFE) != 0 || get(p, get(p, a, 6), 4) != NONE) {
+        admitted = 1
+    }
+    SF_ALL = 1
+    SF_EVERY = 1
+    SF_SEEN = NIL
+    sf_raw(p, l, f, get(p, f, 5), get(p, f, 1), 1)
+    SF_ALL = 0
+    SF_EVERY = 0
+    var out: u64 = NIL
+    var w: u64 = SF_SEEN
+    while (w != NIL) {
+        var at: u64 = get(p, w, 1)
+        var tm: u64 = mark(p)
+        put_expr(p, get(p, w, 2))
+        var t: u64 = since(p, tm)
+        var seen: u64 = 0
+        var o: u64 = out
+        while (o != NIL && seen == 0) {
+            if (get(p, o, 1) == at && same_text(p, get(p, o, 2), t)) {
+                seen = 1
+            }
+            o = get(p, o, 7)
+        }
+        if (seen == 0) {
+            var inside: u64 = admitted
+            if (sf_inside(p, f, at)) {
+                inside = 1
+            }
+            var r: u64 = node(p, N_PAIR, at, t, inside, 0, 0, 0)
+            set(p, r, 7, NIL)
+            out = append(p, out, r)
+        }
+        w = get(p, w, 7)
+    }
+    if (out != NIL) {
+        var pr: u64 = node(p, N_PAIR, 0, get(p, f, 2), out, 0, 0, 0)
+        set(p, pr, 7, NIL)
+        SF_RAWS = append(p, SF_RAWS, pr)
+    }
+}
+
+// f.raw de la fonction nommée name (raw_mark) ; NIL : aucune
+fn raw_of(p: ptr<P>, name: u64) -> u64 {
+    var k: u64 = SF_RAWS
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), name)) {
+            return get(p, k, 3)
+        }
+        k = get(p, k, 7)
+    }
+    return NIL
 }
 
 // la fonction (pas une générique) nommée r, parmi toutes celles du module ; NONE sinon
@@ -59281,6 +59359,7 @@ fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
         }
         if (get(p, ss[j], 3) == 1 && union_niche(p, l, ss[j], get(p, ss[j], 2))) {
             niche_mark(p, ss[j])
+            niche_note(p, l, ss[j], get(p, ss[j], 2))
         }
         vec_push_or_exit(u64, &own_s, &p[0].heap, ss[j])
     }
@@ -59702,8 +59781,60 @@ fn instance_of(p: ptr<P>, l: ptr<L>, g: u64, args: ptr<u64>, na: u64, ln: u64) -
     set(p, st, 4, fields)
     if (get(p, st, 3) == 1 && union_niche(p, l, st, get(p, g, 2))) {
         niche_mark(p, st)
+        niche_note(p, l, st, get(p, g, 2))
+    }
+    if (FRONT == 1) {                          // instance="Option<ptr<u8>>" (generics, pour --front)
+        var sm: u64 = mark(p)
+        put_ref(p, get(p, g, 2))
+        put_byte(p, '<')
+        for (var j: u64 = 0; j < na; j += 1) {
+            if (j > 0) {
+                put_str(p, ", ")
+            }
+            var shown: u64 = ad_instance(p, args[j])
+            if (shown == NONE) {
+                shown = args[j]
+            }
+            put_ref(p, shown)
+        }
+        put_byte(p, '>')
+        var ip: u64 = node(p, N_PAIR, 0, name, since(p, sm), g, 0, 0)
+        set(p, ip, 7, NIL)
+        AD_INSTANCES = append(p, AD_INSTANCES, ip)
     }
     return name
+}
+
+// enums._with_niche, pour --front : niche=(la variante vide, sa valeur), 0 d'un pointeur ou d'une
+// slice, 2 d'un bool ; celle d'une enum (une valeur qu'aucune variante n'a) : pas encore
+fn niche_note(p: ptr<P>, l: ptr<L>, st: u64, uname: u64) {
+    if (FRONT == 0) {
+        return
+    }
+    var payload: u64 = get(p, get(p, st, 4), 7)
+    var k: slice<u8> = text_of(p, get(p, payload, 3))
+    var v: u64 = 0
+    if (word_is(k, "bool")) {
+        v = 2
+    } else if (!(word_is(k, "ptr") || (k.len > 4 && word_is(k[0..4], "ptr<")) || (k.len > 6 && word_is(k[0..6], "slice<")))) {
+        unsupported("--front : la niche d'une union dont la valeur est une enum")
+    }
+    var empty: u64 = NONE
+    var ens: slice<u64> = niche_enums(p, l, uname)
+    for (var j: u64 = 0; j < ens.len; j += 1) {
+        if (get(p, ens[j], 5) != NONE && same_text(p, get(p, ens[j], 5), uname)) {
+            var vr: u64 = get(p, ens[j], 4)
+            while (vr != NIL) {
+                if (empty == NONE && !same_text(p, get(p, vr, 2), get(p, payload, 2))) {
+                    empty = get(p, vr, 2)
+                }
+                vr = get(p, vr, 7)
+            }
+        }
+    }
+    var np: u64 = node(p, N_PAIR, v, get(p, st, 2), empty, 0, 0, 0)
+    set(p, np, 7, NIL)
+    AD_NICHES = append(p, AD_NICHES, np)
 }
 
 fn template_field(p: ptr<P>, l: ptr<L>, k: u64) -> bool {
@@ -64957,6 +65088,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     prof_map(slice(name, len))                 // pgo.apply : X.profile à côté du fichier
     var p: P
     jc_args(argc, argv)                        // --jit-check : le JIT comparé à l'interpréteur (#258)
+    for (var k: u64 = 2; k < u64(argc); k += 1) {   // --front : les passes notent aussi ce que l'arbre montre (raw, niche, instance)
+        if (arg_is(argv[k], "--front")) {
+            FRONT = 1
+        }
+    }
     if (parse_source(&p, slice(name, len), slice(src, u64(n))) != 0) {
         return 2
     }
@@ -65330,7 +65466,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle
     if (FRONT == 1) {                          // --front : l'arbre que l'abaissement reçoit (sema.prepared)
-        front_dump(&p, &w, nlow, exs, &fmods, &gmods)
+        p.tests.len = 0                        // les tests du fichier, tels que les passes les ont laissés
+        for (var j: u64 = ld.t0[km]; j < ld.t1[km]; j += 1) {
+            vec_push_or_exit(u64, &p.tests, &p.heap, vget(&ld.tst, j))
+        }
+        front_dump(&p, &w, nlow, exs, &fmods, &gmods, m[0].x[0].finst)
         ir_flush_or_exit(&w)
         return 0
     }
@@ -65436,7 +65576,82 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
 // --front (cpu-lang ir --front) : le module que l'abaissement reçoit, comme astdump.dump l'écrit :
 // ses globales, ses structs, ses fonctions atteintes, puis externs=[...]. Écrit d'abord en mémoire :
 // un nœud que dump ne sait pas écrire est un refus, jamais un arbre tronqué ou autre
-fn front_dump(p: ptr<P>, w: ptr<Writer>, nlow: u64, exs: slice<u64>, fmods: ptr<Vec<u64>>, gmods: ptr<Vec<u64>>) {
+fn front_sep(w: ptr<Writer>, n: ptr<u64>) {
+    if (n[0] > 0) {
+        write_byte(w, ' ')
+    }
+    n[0] += 1
+}
+
+// sema.front : syscall (bit 0), cl_clone3 (1), cl_tls_init (2) appelées par une fonction ou un test
+// sans être déclarées : les externes du compilateur, ajoutées au module
+fn front_builtins(p: ptr<P>, nlow: u64, exs: slice<u64>) -> u64 {
+    var out: u64 = 0
+    var names: [u64; 3]
+    names[0] = word_ref(p, "syscall")
+    names[1] = word_ref(p, "cl_clone3")
+    names[2] = word_ref(p, "cl_tls_init")
+    for (var b: u64 = 0; b < 3; b += 1) {
+        var declared: u64 = 0
+        for (var j: u64 = 0; j < p[0].functions.len; j += 1) {
+            if (same_text(p, get(p, vget(&p[0].functions, j), 2), names[b])) {
+                declared = 1
+            }
+        }
+        for (var j: u64 = 0; j < exs.len; j += 1) {
+            if (same_text(p, get(p, exs[j], 2), names[b])) {
+                declared = 1
+            }
+        }
+        var called: u64 = 0
+        for (var j: u64 = 0; j < nlow && called == 0; j += 1) {
+            called = front_calls(p, get(p, vget(&p[0].functions, j), 5), names[b], 1)
+        }
+        for (var j: u64 = 0; j < p[0].tests.len && called == 0; j += 1) {
+            called = front_calls(p, get(p, vget(&p[0].tests, j), 5), names[b], 1)
+        }
+        if (declared == 0 && called == 1) {
+            out = out | (1 << b)
+        }
+    }
+    return out
+}
+
+// sema._calls_named : un appel direct à name dans e (chain : toute la liste)
+fn front_calls(p: ptr<P>, e: u64, name: u64, chain: u64) -> u64 {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL && same_text(p, get(p, k, 2), name)) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && front_calls(p, get(p, k, fd), name, 0) == 1) {
+                return 1
+            }
+            if (((rr >> (fd + 8)) & 1) != 0 && front_calls(p, get(p, k, fd), name, 1) == 1) {
+                return 1
+            }
+        }
+        if ((kd == N_FOREACH || kd == N_CFOR) && front_calls(p, get(p, k, 6), name, 1) == 1) {
+            return 1
+        }
+        if ((kd == N_SCOPE || kd == N_DEFER) && front_calls(p, get(p, k, 4), name, 1) == 1) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+fn front_dump(p: ptr<P>, w: ptr<Writer>, nlow: u64, exs: slice<u64>, fmods: ptr<Vec<u64>>, gmods: ptr<Vec<u64>>, finst: ptr<u64>) {
     var fw: Writer
     var fbuf: ptr<u8> = alloc_or_exit(u8, &p[0].heap, 1 << 30)
     writer_init(&fw, -1, fbuf[0..1 << 30])
@@ -65446,11 +65661,22 @@ fn front_dump(p: ptr<P>, w: ptr<Writer>, nlow: u64, exs: slice<u64>, fmods: ptr<
     }
     for (var j: u64 = 0; j < p[0].globals.len; j += 1) {
         AD_MODULE = vget(gmods, j)             // module="std.alloc" : une globale importée
-        dump(p, &fw, vget(&p[0].globals, j))
+        var g: u64 = vget(&p[0].globals, j)
+        var size: u64 = expects_of(p, g)       // [T; N] : N compté (comptime._sized), le nombre écrit
+        if (size != NIL) {
+            var c: u64 = global_named(p, get(p, size, 2))
+            if (c != NONE && const_value(p, c) != NIL && get(p, const_value(p, c), 3) == 0) {
+                set(p, g, 4, get(p, const_value(p, c), 2))
+                AD_FOLDED = 1
+            }
+        }
+        dump(p, &fw, g)
+        AD_FOLDED = 0
         AD_MODULE = NONE
         write_byte(&fw, '\n')
     }
     items(p, &fw, &p[0].structs)
+    items(p, &fw, &p[0].enums)
     for (var j: u64 = 0; j < nlow; j += 1) {
         AD_MODULE = vget(fmods, j)             // module="std.io" source="/.../std/io.cl"
         AD_SOURCE = NONE
@@ -65458,18 +65684,53 @@ fn front_dump(p: ptr<P>, w: ptr<Writer>, nlow: u64, exs: slice<u64>, fmods: ptr<
         if (src != 0) {
             AD_SOURCE = src
         }
+        AD_RAW = raw_of(p, get(p, vget(&p[0].functions, j), 2))
+        AD_FINST = finst[j]
+        var fa: u64 = get(p, vget(&p[0].functions, j), 6)
+        AD_SAFETY = 0
+        if (fa != NIL && fa != NONE && (get(p, fa, 5) & F_SAFE_PTR) != 0) {
+            AD_SAFETY = 1
+        }
         dump(p, &fw, vget(&p[0].functions, j))
+        AD_RAW = NIL
+        AD_FINST = NONE
+        AD_SAFETY = NONE
         AD_MODULE = NONE
         AD_SOURCE = NONE
         write_byte(&fw, '\n')
     }
-    if (exs.len > 0) {
+    items(p, &fw, &p[0].tests)
+    if (p[0].target != NONE) {                 // les champs du module : nom=valeur
+        write_str(&fw, "target=")
+        text(p, &fw, p[0].target)
+        write_byte(&fw, '\n')
+    }
+    if (p[0].uarch != NONE) {
+        write_str(&fw, "uarch=")
+        text(p, &fw, p[0].uarch)
+        write_byte(&fw, '\n')
+    }
+    var builtins: u64 = front_builtins(p, nlow, exs)
+    if (exs.len > 0 || builtins != 0) {
         write_str(&fw, "externs=[")
         for (var j: u64 = 0; j < exs.len; j += 1) {
             if (j > 0) {
                 write_byte(&fw, ' ')
             }
             dump(p, &fw, exs[j])
+        }
+        var sep: u64 = exs.len
+        if ((builtins & 1) != 0) {             // sema.front : les externes que le compilateur fournit
+            front_sep(&fw, &sep)
+            write_str(&fw, "(Function \"syscall\" [(Param \"n\" \"u64\" 0)] [] 0 ret=\"i64\" extern=1 variadic=1 module=\"(builtin)\")")
+        }
+        if ((builtins & 2) != 0) {
+            front_sep(&fw, &sep)
+            write_str(&fw, "(Function \"cl_clone3\" [(Param \"args\" \"ptr<u64>\" 0)] [] 0 ret=\"i64\" extern=1 module=\"(builtin)\")")
+        }
+        if ((builtins & 4) != 0) {
+            front_sep(&fw, &sep)
+            write_str(&fw, "(Function \"cl_tls_init\" [] [] 0 extern=1 module=\"(builtin)\")")
         }
         write_str(&fw, "]\n")
     }

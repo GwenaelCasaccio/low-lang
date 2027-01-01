@@ -155,6 +155,12 @@ global AD_UNKNOWN: u64 = 0
 // et toujours pour parse.cl, dont l'arbre n'a pas d'imports)
 global AD_MODULE: u64 = 0xFFFFFFFFFFFFFFFF     // NONE
 global AD_SOURCE: u64 = 0xFFFFFFFFFFFFFFFF     // NONE
+global AD_INSTANCES: u64 = 0                    // instance= des structs : (N_PAIR a nom, b texte) ; NIL : aucune
+global AD_NICHES: u64 = 0                      // niche= des unions : (N_PAIR ligne valeur, a nom, b variante vide)
+global AD_FINST: u64 = 0xFFFFFFFFFFFFFFFF      // instance= de la fonction (generics) ; NONE : aucune
+global AD_FOLDED: u64 = 0                      // 1 : la taille [T; N] de la globale déjà comptée (comptime._sized)
+global AD_SAFETY: u64 = 0xFFFFFFFFFFFFFFFF     // ir.cl : @safety(ptr) du fichier de la fonction ; NONE : p.safety
+global AD_RAW: u64 = 0                          // f.raw (N_PAIR ligne, a texte, b admise) ; NIL : aucune
 
 fn ad_known(kd: u64) -> u64 {
     if (kd == N_ADDROF || kd == N_ARM || kd == N_ASSERT || kd == N_ASSIGN || kd == N_ATOMIC || kd == N_AWAIT || kd == N_BIND) {
@@ -318,6 +324,9 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (c != NIL) {
             write_str(w, " init=")
             dump(p, w, c)
+        }
+        if (e == 1) {                          // var it: Item devenu [Item; 1] (structvars, ir.cl seulement)
+            write_str(w, " by_value=1")
         }
         var vwhere: u64 = extra_of(p, id)      // var k: { k <= n } : ses comparaisons
         if (vwhere != NIL) {
@@ -833,6 +842,9 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             write_str(w, " ret_name=")
             text(p, w, get(p, rr, 2))
         }
+        if (field(w, &named, AD_FINST, NONE, "instance")) {
+            text(p, w, AD_FINST)
+        }
         if (field(w, &named, flags & F_GEN, 0, "generator")) {
             write_byte(w, '1')
         }
@@ -854,7 +866,28 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         if (field(w, &named, get(p, more, 6), NIL, "unsafe_blocks")) {
             pairs(p, w, get(p, more, 6), 0)
         }
+        if (field(w, &named, AD_RAW, NIL, "raw")) {
+            write_byte(w, '[')
+            var r: u64 = AD_RAW
+            while (r != NIL) {
+                write_byte(w, '[')
+                write_u64(w, get(p, r, 1))
+                space(w)
+                text(p, w, get(p, r, 2))
+                space(w)
+                write_u64(w, get(p, r, 3))
+                write_byte(w, ']')
+                r = get(p, r, 7)
+                if (r != NIL) {
+                    space(w)
+                }
+            }
+            write_byte(w, ']')
+        }
         var safe: u64 = p[0].safety
+        if (AD_SAFETY != NONE) {
+            safe = AD_SAFETY
+        }
         if ((flags & F_EXTERN) != 0) {         // extern : jamais sous @safety
             safe = 0
         }
@@ -972,13 +1005,22 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         ad_loop_expects(p, w, id, d)
         space(w)
         write_u64(w, ln)
-        if (a != 0) {
-            space(w)
+        var lnamed: u64 = 0
+        var role: u64 = a
+        if (role != 0 && text_of(p, role).len == 0) {
+            role = 0
+        }
+        if (field(w, &lnamed, role, 0, "role")) {
             text(p, w, a)
         }
-        if (get(p, id, 6) != NIL) {            // for (; c; pas) : le pas au latch (#722)
-            write_str(w, " latch=")
+        if (field(w, &lnamed, b >> 8, 0, "elements")) {   // ir.cl : les éléments par tour (sum)
+            write_u64(w, b >> 8)
+        }
+        if (field(w, &lnamed, get(p, id, 6), NIL, "latch")) {   // for (; c; pas) : le pas au latch (#722)
             list(p, w, get(p, id, 6))
+        }
+        if (field(w, &lnamed, b & 1, 0, "threaded")) {    // ir.cl : @threaded while
+            write_byte(w, '1')
         }
     }
     if (kd == N_DEFER) {
@@ -1129,6 +1171,9 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
             gnamed = 1
         }
         var size: u64 = expects_of(p, id)      // [T; N] : le nom du nombre
+        if (AD_FOLDED == 1) {
+            size = NIL
+        }
         if (field(w, &gnamed, size, NIL, "size")) {
             text(p, w, get(p, size, 2))
         }
@@ -1193,6 +1238,41 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
                 write_byte(w, ']')
             }
         }
+        var shown: u64 = ad_instance(p, a)
+        if (shown != NONE && d == NIL) {       // une instance garde les numbers de sa générique
+            var gn: u64 = 0
+            for (var q: u64 = get(p, ad_generic(p, a), 5); q != NIL; q = get(p, q, 7)) {
+                if (get(p, q, 3) != NONE) {
+                    if (gn == 0) {
+                        write_str(w, " numbers=[")
+                    } else {
+                        space(w)
+                    }
+                    gn = 1
+                    write_byte(w, '[')
+                    text(p, w, get(p, q, 2))
+                    space(w)
+                    text(p, w, get(p, q, 3))
+                    write_byte(w, ']')
+                }
+            }
+            if (gn == 1) {
+                write_byte(w, ']')
+            }
+        }
+        if (shown != NONE) {
+            write_str(w, " instance=")
+            text(p, w, shown)
+        }
+        for (var q: u64 = AD_NICHES; q != NIL; q = get(p, q, 7)) {
+            if (same_text(p, get(p, q, 2), a)) {
+                write_str(w, " niche=[")
+                text(p, w, get(p, q, 3))
+                space(w)
+                write_u64(w, get(p, q, 1))
+                write_byte(w, ']')
+            }
+        }
     }
     if (kd == N_IMPORT) {             // un tuple (nom, ligne, alias)
         write_byte(w, '[')
@@ -1209,6 +1289,26 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         return
     }
     write_byte(w, ')')
+}
+
+// instance= de la struct nommée name (ir.cl --front) ; NONE : aucune
+fn ad_instance(p: ptr<P>, name: u64) -> u64 {
+    for (var q: u64 = AD_INSTANCES; q != NIL; q = get(p, q, 7)) {
+        if (same_text(p, get(p, q, 2), name)) {
+            return get(p, q, 3)
+        }
+    }
+    return NONE
+}
+
+// la générique dont la struct nommée name est une instance (ad_instance l'a)
+fn ad_generic(p: ptr<P>, name: u64) -> u64 {
+    for (var q: u64 = AD_INSTANCES; q != NIL; q = get(p, q, 7)) {
+        if (same_text(p, get(p, q, 2), name)) {
+            return get(p, q, 4)
+        }
+    }
+    return NIL
 }
 
 // un champ de Function : à sa valeur par défaut, sauté (et les suivants nommés) ; vrai, son espace et son nom s'il le faut
