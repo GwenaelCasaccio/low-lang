@@ -8934,11 +8934,21 @@ copies `@inline` et les appels terminaux, avant `fields.promote`, les fonctions 
 entier, un tableau dans `v`, une opération atomique), `try(sroa(v))` les rapporte. L'IR et
 `--front` écrivent `applied=[...]` comme Python, sans le temps de chaque passe (jamais le même
 deux fois : `cpu-lang ir --front` ne l'écrit plus non plus). ir.cl refuse encore (code 3) les autres
-passes, un `@opt` ailleurs qu'en tête d'une fonction (avant une boucle, un `opt(...) { }`, une copie
-`@inline`), une passe refusée sans `try` (l'erreur de Python n'est pas encore écrite), `var q:
-ptr<S> = &v` et une union dont deux champs servent. `parser.cl` lit déjà `@opt(...)` avant une
-boucle et les blocs `opt(...) { }` (deux marques autour des instructions, comme `parser.py`), et
-rejette comme lui un `@opt` avant une autre instruction.
+passes, une passe refusée sans `try` (l'erreur de Python n'est pas encore écrite) et une union dont
+deux champs servent. `parser.cl` lit `@opt(...)` avant une boucle et les blocs `opt(...) { }` (deux
+marques autour des instructions, comme `parser.py`), et rejette comme lui un `@opt` avant une autre
+instruction.
+
+Les portées à l'intérieur d'une fonction suivent (#261, PR 3) : `@opt(...)` avant une boucle,
+`opt(...) { }`, dans une branche ou un bras, et le `@opt` d'une fonction `@inline` recopié avec son
+corps (refermé après la copie, comme `inline._closed`). ir.cl les prend comme `opt._innermost` :
+les plus intérieures d'abord, la portée détachée du corps pendant ses passes, le reste de la
+fonction, sans marques, servant de `Scope.rest`. `sroa(v)` d'une struct déclarée hors de la portée
+lit ses champs à l'entrée (`var v.a = v[0].a`, à la ligne de la marque) et range ceux écrits à la
+sortie, sauf si la portée finit par `return` ; ses refus : un `break` ou un `continue` qui sort de
+la portée, `v` déclarée dedans et lue dehors, son adresse gardée ou `v` copiée en entier hors de la
+portée (`fields._Flow` sur le reste, `_lent` du module). Une vue `var q: ptr<S> = &v` est `v` elle-
+même (`fields._forwarded`), sur une copie du corps : une passe refusée le rend tel quel.
 
 `inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
 par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un

@@ -48498,6 +48498,14 @@ fn fs_renamed(p: ptr<P>, fs: ptr<FS>, e: u64, views: u64, list: u64) -> u64 {
 
 // _forwarded : var p: ptr<S> = &v, p jamais réécrit, lu comme p[0].x ou en argument : v lui-même
 fn fs_forwarded(p: ptr<P>, fs: ptr<FS>, f: u64, decls: u64) {
+    var views: u64 = fs_views(p, fs, f, decls)
+    if (views != NIL) {
+        set(p, f, 5, fs_renamed(p, fs, get(p, f, 5), views, 1))
+    }
+}
+
+// les vues que _forwarded remplace (N_PAIR (nom, rang de v, parent ou NONE), chaînées par le champ 4)
+fn fs_views(p: ptr<P>, fs: ptr<FS>, f: u64, decls: u64) -> u64 {
     var views: u64 = NIL                       // N_PAIR (nom, rang de v, parent ou NONE)
     var d: u64 = decls
     while (d != NIL) {
@@ -48586,9 +48594,7 @@ fn fs_forwarded(p: ptr<P>, fs: ptr<FS>, f: u64, decls: u64) {
         }
         views = kept2
     }
-    if (views != NIL) {
-        set(p, f, 5, fs_renamed(p, fs, get(p, f, 5), views, 1))
-    }
+    return views
 }
 
 // --- _Rewriter
@@ -48708,6 +48714,26 @@ fn fs_promotable(p: ptr<P>, kind: u64) -> bool {
     return k.len > 4 && word_is(k[0..4], "ptr<")
 }
 
+// un _Flow neuf : aucun nœud, rien de refusé
+fn fs_start(fs: ptr<FS>) {
+    vec_init(u64, &fs[0].weight)
+    vec_init(u64, &fs[0].inloop)
+    vec_init(u64, &fs[0].lends)
+    vec_init(u64, &fs[0].declares)
+    vec_init(u64, &fs[0].u0)
+    vec_init(u64, &fs[0].u1)
+    vec_init(u64, &fs[0].d0)
+    vec_init(u64, &fs[0].d1)
+    vec_init(u64, &fs[0].ukeys)
+    vec_init(u64, &fs[0].dkeys)
+    vec_init(u64, &fs[0].efrom)
+    vec_init(u64, &fs[0].eto)
+    fs[0].refused = 0
+    fs[0].depth = 0
+    fs[0].call = NIL
+    fs[0].nj = 0
+}
+
 // fields._function : une fonction aux structs tenues
 fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
     var decls: u64 = NIL
@@ -48737,22 +48763,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
         taken = fs_list(p, get(p, pr, 2), taken)
         pr = get(p, pr, 7)
     }
-    vec_init(u64, &fs[0].weight)
-    vec_init(u64, &fs[0].inloop)
-    vec_init(u64, &fs[0].lends)
-    vec_init(u64, &fs[0].declares)
-    vec_init(u64, &fs[0].u0)
-    vec_init(u64, &fs[0].u1)
-    vec_init(u64, &fs[0].d0)
-    vec_init(u64, &fs[0].d1)
-    vec_init(u64, &fs[0].ukeys)
-    vec_init(u64, &fs[0].dkeys)
-    vec_init(u64, &fs[0].efrom)
-    vec_init(u64, &fs[0].eto)
-    fs[0].refused = 0
-    fs[0].depth = 0
-    fs[0].call = NIL
-    fs[0].nj = 0
+    fs_start(fs)
     fs_block(p, fs, get(p, f, 5), NIL, SF_ONE)
     fs_adjacency(p, fs)
     fs[0].nchosen = 0
@@ -48832,12 +48843,16 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
 }
 
 // --- @opt(...) (opt.py, #261) : les passes écrites, dans leur ordre, après inline.py et les appels
-// terminaux, avant fields.promote. Le parseur ne les prend qu'en tête d'une fonction : la portée est
-// tout son corps. Portée ici : sroa, inline (opt_inline) ; les autres passes, pas encore (un refus).
+// terminaux, avant fields.promote. Une portée : tout le corps (@opt en tête d'une fonction), une
+// boucle (@opt avant elle), un bloc opt(...) { } ; les plus intérieures d'abord (opt._innermost).
+// Portée ici : sroa, inline (opt_inline) ; les autres passes, pas encore (un refus).
 
 global OPT_ERR: u64 = 0                        // le refus d'une passe (OptError), son texte ; 0 : aucun
 global OPT_APPLIED: u64 = 0                    // --front : les Applied écrits (N_PAIR a adresse, b longueur)
 global OPT_NAMES: u64 = 0                      // Scope.names : les noms de la fonction (N_NAME, liste)
+global OPT_REST: u64 = 0                       // Scope.rest : le corps sans la portée ni les marques (une copie)
+global OPT_LINE: u64 = 0                       // Scope.line : la ligne de la marque
+global OPT_LENT: u64 = 0                       // 1 : _lent(module) calculé pour la fonction en cours
 global IL_OPT: u64 = 0                         // opt._inline : 1 + l'indice de la fonction de la portée ; 0 : inline.py
 global IL_ALL: u64 = 0                         // opt._inline, depth écrit : opt._asked sur le corps de chaque fonction
 global IL_NF: u64 = 0                          // opt._inline : by_name, les fonctions 0..IL_NF (sans les closures)
@@ -49139,9 +49154,6 @@ fn opt_only_fields(p: ptr<P>, head: u64, v: u64, st: u64, used: ptr<u64>) -> boo
         if (kd == N_INSTR || kd == N_GOTO || kd == N_LABEL) {
             unsupported("sroa : une instruction ou un saut écrit à la main (optscope.jumps_inside, pas encore)")
         }
-        if (kd == N_VARDECL && get(p, k, 4) != NIL && get(p, get(p, k, 4), 0) == N_REF && opt_named(p, get(p, k, 4), v, 0)) {
-            unsupported("sroa : var q: ptr<S> = &v (fields._forwarded), pas encore")
-        }
         if (kd == N_VARDECL && same_text(p, get(p, k, 2), v)) {
             continue
         }
@@ -49248,27 +49260,217 @@ fn opt_scalar_expr(p: ptr<P>, k: u64, v: u64, used: u64, news: u64) {
     }
 }
 
-// opt._sroa, la portée étant tout le corps de f (rest vide : v y est née) ; NIL et OPT_ERR au refus
-fn opt_sroa(p: ptr<P>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
+// t dans la liste de N_NAME names
+fn opt_listed(p: ptr<P>, names: u64, t: u64) -> bool {
+    for (var k: u64 = names; k != NIL; k = get(p, k, 7)) {
+        if (same_text(p, get(p, k, 2), t)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// optscope.names_in sur la liste e : ses noms (N_NAME), Scope.names laissé tel quel
+fn opt_names_of(p: ptr<P>, e: u64) -> u64 {
+    var kept: u64 = OPT_NAMES
+    OPT_NAMES = NIL
+    opt_names_in(p, e, 1)
+    var out: u64 = OPT_NAMES
+    OPT_NAMES = kept
+    return out
+}
+
+// opt._unmarked : les marques @opt ôtées, sur place (une copie)
+fn opt_unmarked(p: ptr<P>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var tail: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        if (kd != N_OPTMODE) {
+            if (kd == N_IF || kd == N_LOOP) {
+                set(p, k, 5, opt_unmarked(p, get(p, k, 5)))
+                set(p, k, 6, opt_unmarked(p, get(p, k, 6)))
+            } else if (kd == N_MATCH) {
+                for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                    set(p, am, 5, opt_unmarked(p, get(p, am, 5)))
+                }
+            }
+            set(p, k, 7, NIL)
+            if (tail == NIL) {
+                out = k
+            } else {
+                set(p, tail, 7, k)
+            }
+            tail = k
+        }
+        k = next
+    }
+    return out
+}
+
+// optscope.leaves : la ligne d'un break ou d'un continue d'une boucle hors du corps, NONE
+fn opt_leaves(p: ptr<P>, head: u64) -> u64 {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        var line: u64 = NONE
+        if (kd == N_BREAK || kd == N_CONTINUE) {
+            return get(p, k, 1)
+        }
+        if (kd == N_IF) {
+            line = opt_leaves(p, get(p, k, 5))
+            if (line == NONE) {
+                line = opt_leaves(p, get(p, k, 6))
+            }
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL && line == NONE; am = get(p, am, 7)) {
+                line = opt_leaves(p, get(p, am, 5))
+            }
+        }
+        if (line != NONE) {
+            return line
+        }
+    }
+    return NONE
+}
+
+// opt._only_fields, written : les champs de v écrits (v.x = ..., l'une des cibles de (a, v.x) = ...)
+fn opt_written(p: ptr<P>, head: u64, v: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            var t: u64 = get(p, k, 4)
+            var more: u64 = 0
+            if (get(p, t, 0) == N_VALUES) {
+                t = get(p, t, 4)
+                more = 1
+            }
+            while (t != NIL) {
+                var fl: u64 = get(p, t, 3)
+                if (get(p, t, 0) == N_INDEX && same_text(p, get(p, t, 2), v) && fl != NONE && fl != 0 && !opt_listed(p, out[0], fl)) {
+                    out[0] = append(p, out[0], node(p, N_NAME, 0, fl, 0, 0, 0, 0))
+                }
+                if (more == 0) {
+                    break
+                }
+                t = get(p, t, 7)
+            }
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            opt_written(p, get(p, k, 5), v, out)
+            opt_written(p, get(p, k, 6), v, out)
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                opt_written(p, get(p, am, 5), v, out)
+            }
+        }
+    }
+}
+
+// un _Flow, ou un _forwarded, sur la seule struct v (held, son N_STRUCT)
+fn opt_fs(p: ptr<P>, fs: ptr<FS>, m: ptr<M>, v: u64, held: u64, lent: ptr<Vec<u64>>) {
+    fs[0].nv = 1
+    fs[0].vname[0] = v
+    fs[0].vst[0] = held
+    fs[0].unknown = 0
+    fs[0].bad = 0
+    fs[0].m = m
+    fs[0].lent = lent
+    fs_start(fs)
+}
+
+// fields._forwarded(body, {v: S}) : les vues de v dans body (fs_views), NIL
+fn opt_views(p: ptr<P>, fs: ptr<FS>, body: u64) -> u64 {
+    var decls: u64 = NIL
+    fs_decls(p, body, &decls)
+    var fake: u64 = node(p, N_FUNCTION, 0, 0, NONE, NIL, body, 0)
+    var views: u64 = fs_views(p, fs, fake, decls)
+    if (fs[0].bad == 1) {
+        unsupported("sroa : fields._forwarded sur une forme que ce port ne parcourt pas")
+    }
+    return views
+}
+
+// opt._unreached : v déclarée hors de la portée ; ce qui y garde son adresse l'atteindrait. 1 au refus
+fn opt_unreached(p: ptr<P>, m: ptr<M>, v: u64, held: u64, body: u64, lent: ptr<Vec<u64>>) -> bool {
+    if (OPT_LENT == 0) {
+        unsupported("sroa : _lent sur une instruction que ce port ne parcourt pas")
+    }
+    var fsv: FS
+    opt_fs(p, &fsv, m, v, held, lent)
+    var rest: u64 = il_copy(p, OPT_REST, 1)
+    var views: u64 = opt_views(p, &fsv, rest)
+    var hit: u64 = 0
+    if (views != NIL) {
+        var inside: u64 = opt_names_of(p, body)
+        for (var q: u64 = views; q != NIL; q = get(p, q, 4)) {
+            if (opt_listed(p, inside, get(p, q, 2))) {
+                hit = 1
+            }
+        }
+        rest = fs_renamed(p, &fsv, rest, views, 1)
+    }
+    fs_block(p, &fsv, rest, NIL, SF_ONE)
+    if (fsv.bad == 1) {
+        unsupported("sroa : fields._Flow sur une forme que ce port ne parcourt pas")
+    }
+    if ((fsv.refused & 1) == 0 && hit == 0) {
+        return 0
+    }
+    var m0: u64 = mark(p)
+    put_str(p, "hors de la portée, ")
+    put_ref(p, v)
+    put_str(p, " est copiée en entier, ou son adresse est gardée : un autre pointeur peut l'atteindre")
+    OPT_ERR = since(p, m0)
+    return 1
+}
+
+// fields._structs sur (*rest, *body) : v tenue par valeur (var v: S), déclarée une fois, pas un
+// paramètre ; son N_STRUCT, NONE
+fn opt_struct_of(p: ptr<P>, f: u64, body: u64, v: u64) -> u64 {
+    var decls: u64 = NIL
+    fs_decls(p, OPT_REST, &decls)
+    fs_decls(p, body, &decls)
+    var held: u64 = NONE
+    var twice: u64 = 0
+    if (vw_param(p, f, v) != NIL) {
+        twice = 1
+    }
+    for (var d: u64 = decls; d != NIL; d = fs_next(p, d)) {
+        if (!same_text(p, get(p, d, 2), v)) {
+            continue
+        }
+        var decl: u64 = get(p, d, 3)
+        if (held != NONE || twice == 1) {
+            twice = 1
+        } else if (get(p, decl, 6) == 1) {
+            var kt: slice<u8> = text_of(p, get(p, decl, 3))
+            if (kt.len > 5 && kt[0] == '[') {
+                var m1: u64 = mark(p)
+                put_str(p, kt[1..kt.len - 4])
+                held = struct_named(p, since(p, m1))
+            }
+        }
+    }
+    if (twice == 1) {
+        return NONE
+    }
+    return held
+}
+
+// opt._sroa ; NIL et OPT_ERR au refus
+fn opt_sroa(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body0: u64, effect: ptr<u64>, lent: ptr<Vec<u64>>) -> u64 {
+    var body: u64 = body0
     var a: u64 = get(p, ps, 4)
-    if (a == NIL || get(p, a, 7) != NIL || get(p, a, 0) != N_NAME) {
+    if (a == NIL || get(p, a, 7) != NIL || get(p, a, 0) != N_NAME || get(p, ps, 5) != NIL) {
         var m0: u64 = mark(p)
         put_str(p, "le nom d'une struct locale, sroa(v)")
         OPT_ERR = since(p, m0)
         return NIL
     }
     var v: u64 = get(p, a, 2)
-    var decl: u64 = NIL                        // fields._structs : var v: S, tenue par valeur, une fois
-    var n: u64 = opt_decls_named(p, body, v, &decl)
-    var held: u64 = NONE
-    if (n == 1 && vw_param(p, f, v) == NIL && get(p, decl, 6) == 1) {
-        var kt: slice<u8> = text_of(p, get(p, decl, 3))
-        if (kt.len > 5 && kt[0] == '[') {
-            var m1: u64 = mark(p)
-            put_str(p, kt[1..kt.len - 4])
-            held = struct_named(p, since(p, m1))
-        }
-    }
+    var held: u64 = opt_struct_of(p, f, body, v)
     if (held == NONE) {
         var m2: u64 = mark(p)
         put_ref(p, v)
@@ -49278,12 +49480,56 @@ fn opt_sroa(p: ptr<P>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
         OPT_ERR = since(p, m2)
         return NIL
     }
+    if (il_has(p, body, 1, N_INSTR) || il_has(p, body, 1, N_GOTO) || il_has(p, body, 1, N_LABEL)) {
+        unsupported("sroa : une instruction ou un saut écrit à la main (optscope.jumps_inside, pas encore)")
+    }
+    var outside: u64 = opt_names_of(p, OPT_REST)
+    var fsv: FS
+    opt_fs(p, &fsv, m, v, held, lent)
+    var views: u64 = opt_views(p, &fsv, body)
+    var kept: u64 = 0
+    for (var q: u64 = views; q != NIL; q = get(p, q, 4)) {
+        if (opt_listed(p, outside, get(p, q, 2))) {
+            kept = 1                           // une vue déclarée dans la portée, lue hors d'elle
+        }
+    }
+    if (views != NIL && kept == 0) {           // sur une copie : un refus plus loin rend la portée telle quelle
+        body = fs_renamed(p, &fsv, il_copy(p, body, 1), views, 1)
+    }
+    var dn: u64 = NIL
+    var born: u64 = 0
+    if (opt_decls_named(p, body, v, &dn) > 0) {
+        born = 1
+    }
+    if (born == 1 && opt_listed(p, outside, v)) {
+        var m4: u64 = mark(p)
+        put_ref(p, v)
+        put_str(p, ", déclarée dans la portée, sert aussi en dehors")
+        OPT_ERR = since(p, m4)
+        return NIL
+    }
     var used: u64 = NIL
     if (opt_only_fields(p, body, v, held, &used)) {
         return NIL
     }
     if (get(p, held, 3) == 1 && used != NIL && get(p, used, 7) != NIL) {
         unsupported("sroa : deux champs d'une union (opt._apart), pas encore")
+    }
+    var written: u64 = NIL
+    opt_written(p, body, v, &written)
+    if (born == 0) {
+        if (opt_unreached(p, m, v, held, body, lent)) {
+            return NIL
+        }
+        var line: u64 = opt_leaves(p, body)
+        if (opt_listed(p, outside, v) && line != NONE) {
+            var m5: u64 = opt_error_at(p, line)
+            put_str(p, "break ou continue sort de la portée, les champs de ")
+            put_ref(p, v)
+            put_str(p, " n'y seraient pas rangés")
+            OPT_ERR = since(p, m5)
+            return NIL
+        }
     }
     var news: u64 = NIL
     var count: u64 = 0
@@ -49294,14 +49540,38 @@ fn opt_sroa(p: ptr<P>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
         count += 1
     }
     var out: u64 = opt_scalar(p, body, v, held, used, news)
+    if (born == 0) {                           // les champs lus à l'entrée, ceux écrits rangés à la sortie
+        var entry: u64 = NIL
+        var back: u64 = NIL
+        var nb: u64 = news
+        for (var u2: u64 = used; u2 != NIL; u2 = get(p, u2, 7)) {
+            var fl: u64 = opt_field(p, held, get(p, u2, 2))
+            var at: u64 = node(p, N_INDEX, OPT_LINE, v, get(p, u2, 2), imm_node(p, 0, 0), 0, 0)
+            entry = append(p, entry, node(p, N_VARDECL, OPT_LINE, get(p, nb, 2), get(p, fl, 3), at, 0, 0))
+            if (opt_listed(p, written, get(p, u2, 2))) {
+                var tgt: u64 = node(p, N_INDEX, OPT_LINE, v, get(p, u2, 2), imm_node(p, 0, 0), 0, 0)
+                var val: u64 = node(p, N_NAME, OPT_LINE, get(p, nb, 2), 0, 0, 0, 0)
+                back = append(p, back, node(p, N_ASSIGN, OPT_LINE, word_ref(p, ""), 0, tgt, val, 0))
+            }
+            nb = get(p, nb, 7)
+        }
+        var ends: u64 = 0
+        if (out != NIL && get(p, last_of(p, out), 0) == N_RETURN) {
+            ends = 1
+        }
+        if (opt_listed(p, outside, v) && ends == 0) {
+            out = append(p, out, back)
+        }
+        out = append(p, entry, out)
+    }
     var m3: u64 = mark(p)
     put_ref(p, v)
     put_str(p, " : ")
     put_number(p, count)
     put_str(p, " champ(s) en variables (")
-    for (var q: u64 = news; q != NIL; q = get(p, q, 7)) {
-        put_ref(p, get(p, q, 2))
-        if (get(p, q, 7) != NIL) {
+    for (var q2: u64 = news; q2 != NIL; q2 = get(p, q2, 7)) {
+        put_ref(p, get(p, q2, 2))
+        if (get(p, q2, 7) != NIL) {
             put_str(p, ", ")
         }
     }
@@ -49418,17 +49688,123 @@ fn opt_visit_fn(p: ptr<P>, m: ptr<M>, nf: u64, j: u64, seen: ptr<u8>, order: ptr
     vec_push_or_exit(u64, order, &p[0].heap, j)
 }
 
-// opt.run : chaque fonction dont le corps commence par @opt(...), les appelées d'abord, ses passes
-// dans l'ordre
+// opt._innermost : la première portée qui n'en contient aucune ; found[0] sa marque, found[1] celle
+// qui la ferme (NIL : @opt en tête, jusqu'à la fin)
+fn opt_innermost(p: ptr<P>, head: u64, found: ptr<u64>) -> bool {
+    var opened: u64 = NIL
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            if (opt_innermost(p, get(p, k, 5), found) || opt_innermost(p, get(p, k, 6), found)) {
+                return 1
+            }
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                if (opt_innermost(p, get(p, am, 5), found)) {
+                    return 1
+                }
+            }
+        }
+        if (kd == N_OPTMODE) {
+            if (get(p, k, 4) != NIL) {
+                opened = k
+            } else if (opened != NIL) {
+                found[0] = opened
+                found[1] = k
+                return 1
+            }
+        }
+    }
+    if (opened == NIL) {
+        return 0
+    }
+    found[0] = opened
+    found[1] = NIL
+    return 1
+}
+
+// opt._spliced : la portée de mk (mk suivie de sa marque de fin, la portée ôtée) remplacée par new
+fn opt_spliced(p: ptr<P>, head: u64, mk: u64, new: u64) -> u64 {
+    var prev: u64 = NIL
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        if (k == mk) {
+            var after: u64 = get(p, mk, 7)
+            if (after != NIL) {
+                after = get(p, after, 7)       // après la marque de fin
+            }
+            var out: u64 = after
+            if (new != NIL) {
+                set(p, last_of(p, new), 7, after)
+                out = new
+            }
+            if (prev == NIL) {
+                return out
+            }
+            set(p, prev, 7, out)
+            return head
+        }
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            set(p, k, 5, opt_spliced(p, get(p, k, 5), mk, new))
+            set(p, k, 6, opt_spliced(p, get(p, k, 6), mk, new))
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                set(p, am, 5, opt_spliced(p, get(p, am, 5), mk, new))
+            }
+        }
+        prev = k
+    }
+    return head
+}
+
+// les passes d'une portée, dans l'ordre (opt._Runner.one) : ses instructions après elles
+fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent: ptr<Vec<u64>>) -> u64 {
+    var f: u64 = m[0].fnode[jo]
+    var inside: u64 = inside0
+    for (var ps: u64 = get(p, mk, 4); ps != NIL; ps = get(p, ps, 7)) {
+        var attempt: u64 = 0
+        var one: u64 = ps
+        var pn: slice<u8> = text_of(p, get(p, ps, 2))
+        if (word_is(pn, "try")) {
+            var ta: u64 = get(p, ps, 4)
+            if (ta == NIL || get(p, ta, 7) != NIL || get(p, ta, 0) != N_OPTPASS) {
+                unsupported("@opt : try(...) sans une passe (une erreur pour opt.py)")
+            }
+            attempt = 1
+            one = ta
+        }
+        var on: slice<u8> = text_of(p, get(p, one, 2))
+        if (!word_is(on, "sroa") && !word_is(on, "inline")) {
+            unsupported("@opt : une passe autre que sroa et inline, pas encore")
+        }
+        OPT_ERR = 0
+        var effect: u64 = 0
+        var after: u64 = NIL
+        if (word_is(on, "inline")) {
+            after = opt_inline(p, m, jo, nf, one, inside, &effect)
+        } else {
+            after = opt_sroa(p, m, f, one, inside, &effect, lent)
+        }
+        if (OPT_ERR != 0) {
+            if (attempt == 0) {
+                unsupported("@opt : une passe refusée, son erreur (opt.py) pas encore écrite")
+            }
+            opt_applied(p, f, get(p, mk, 1), one, 0, OPT_ERR, inside)
+            continue
+        }
+        inside = after
+        opt_names_in(p, inside, 1)
+        opt_applied(p, f, get(p, mk, 1), one, 1, effect, inside)
+    }
+    return inside
+}
+
+// opt.run : chaque fonction où @opt(...) ouvre une portée, les appelées d'abord ; ses portées, les
+// plus intérieures d'abord
 fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
     var seen: u64 = 0
     for (var j: u64 = 0; j < nf; j += 1) {
-        var f: u64 = m[0].fnode[j]
-        var body: u64 = get(p, f, 5)
-        if (il_has(p, body, 1, N_OPTMODE)) {
-            if (get(p, body, 0) != N_OPTMODE || il_has(p, get(p, body, 7), 1, N_OPTMODE)) {
-                unsupported("@opt ailleurs qu'en tête d'une fonction (une boucle, un bloc opt, une copie @inline : pas encore)")
-            }
+        if (il_has(p, get(p, m[0].fnode[j], 5), 1, N_OPTMODE)) {
             seen += 1
         }
     }
@@ -49447,50 +49823,45 @@ fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
     for (var oi: u64 = 0; oi < order.len; oi += 1) {
         var jo: u64 = vget(&order, oi)
         var f: u64 = m[0].fnode[jo]
-        var mk: u64 = get(p, f, 5)
-        if (mk == NIL || get(p, mk, 0) != N_OPTMODE) {
+        var body: u64 = get(p, f, 5)
+        if (!il_has(p, body, 1, N_OPTMODE)) {
             continue
         }
         OPT_NAMES = NIL
         opt_names_in(p, get(p, f, 4), 1)
-        opt_names_in(p, mk, 1)
-        var inside: u64 = get(p, mk, 7)
-        for (var ps: u64 = get(p, mk, 4); ps != NIL; ps = get(p, ps, 7)) {
-            var attempt: u64 = 0
-            var one: u64 = ps
-            var pn: slice<u8> = text_of(p, get(p, ps, 2))
-            if (word_is(pn, "try")) {
-                var ta: u64 = get(p, ps, 4)
-                if (ta == NIL || get(p, ta, 7) != NIL || get(p, ta, 0) != N_OPTPASS) {
-                    unsupported("@opt : try(...) sans une passe (une erreur pour opt.py)")
-                }
-                attempt = 1
-                one = ta
+        opt_names_in(p, body, 1)
+        var lent: Vec<u64>                     // _lent(module), le module tel que les passes le trouvent
+        vec_init(u64, &lent)
+        OPT_LENT = 0
+        if (get(p, body, 0) != N_OPTMODE || il_has(p, get(p, body, 7), 1, N_OPTMODE)) {
+            var fsv: FS
+            fsv.unknown = 0
+            fsv.m = m
+            fsv.lent = &lent
+            fs_lent(p, &fsv, m[0].n)
+            if (fsv.unknown == 0) {
+                OPT_LENT = 1
             }
-            var on: slice<u8> = text_of(p, get(p, one, 2))
-            if (!word_is(on, "sroa") && !word_is(on, "inline")) {
-                unsupported("@opt : une passe autre que sroa et inline, pas encore")
-            }
-            OPT_ERR = 0
-            var effect: u64 = 0
-            var after: u64 = NIL
-            if (word_is(on, "inline")) {
-                after = opt_inline(p, m, jo, nf, one, inside, &effect)
-            } else {
-                after = opt_sroa(p, f, one, inside, &effect)
-            }
-            if (OPT_ERR != 0) {
-                if (attempt == 0) {
-                    unsupported("@opt : une passe refusée, son erreur (opt.py) pas encore écrite")
-                }
-                opt_applied(p, f, get(p, mk, 1), one, 0, OPT_ERR, inside)
-                continue
-            }
-            inside = after
-            opt_names_in(p, inside, 1)
-            opt_applied(p, f, get(p, mk, 1), one, 1, effect, inside)
         }
-        set(p, f, 5, inside)                   // opt._spliced : la marque ôtée
+        var found: [u64; 2]
+        while (opt_innermost(p, get(p, f, 5), &found[0])) {
+            var mk: u64 = found[0]
+            var closer: u64 = found[1]
+            var inside: u64 = NIL
+            if (get(p, mk, 7) != closer) {     // la portée détachée : le corps de f en devient rest
+                inside = get(p, mk, 7)
+                var last: u64 = inside
+                while (get(p, last, 7) != closer) {
+                    last = get(p, last, 7)
+                }
+                set(p, last, 7, NIL)
+            }
+            set(p, mk, 7, closer)
+            OPT_LINE = get(p, mk, 1)
+            OPT_REST = opt_unmarked(p, il_copy(p, get(p, f, 5), 1))
+            inside = opt_scope(p, m, jo, nf, mk, inside, &lent)
+            set(p, f, 5, opt_spliced(p, get(p, f, 5), mk, inside))
+        }
     }
 }
 
@@ -49609,13 +49980,21 @@ fn il_roles(kd: u64) -> u64 {
     return child_roles(kd)
 }
 
-// inline._closed : les modes overflow que la copie ouvre (à son niveau) refermés après elle,
-// l'appelant garde le sien
+// inline._closed : les portées @opt et les modes overflow que la copie ouvre (à son niveau)
+// refermés après elle, l'appelant garde les siens
 fn il_closed(p: ptr<P>, head: u64) -> u64 {
     var opened: u64 = 0
+    var scopes: u64 = 0                        // @opt en tête de f : la portée de sa copie seulement
     var line: u64 = 0
     var k: u64 = head
     while (k != NIL) {
+        if (get(p, k, 0) == N_OPTMODE) {
+            if (get(p, k, 4) != NIL) {
+                scopes += 1
+            } else {
+                scopes -= 1
+            }
+        }
         if (get(p, k, 0) == N_MODE) {
             var mk: slice<u8> = text_of(p, get(p, k, 2))
             var mv: slice<u8> = text_of(p, get(p, k, 3))
@@ -49629,6 +50008,10 @@ fn il_closed(p: ptr<P>, head: u64) -> u64 {
         k = get(p, k, 7)
     }
     var out: u64 = head
+    while ((scopes >> 63) == 0 && scopes > 0) {
+        out = append(p, out, node(p, N_OPTMODE, line, 0, 0, NIL, 0, 0))
+        scopes -= 1
+    }
     while ((opened >> 63) == 0 && opened > 0) {
         out = append(p, out, node(p, N_MODE, line, word_ref(p, "OverflowMode"), word_ref(p, "end"), 0, 0, 0))
         opened -= 1
@@ -50625,9 +51008,6 @@ fn il_typed(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, j: u64, call: u64, line: 
     var body: u64 = il_own(p, m, st, j)
     if (il_has(p, body, 1, N_GOTO) || il_has(p, body, 1, N_LABEL)) {
         unsupported("@inline : un corps avec des étiquettes ou un goto (pas encore)")
-    }
-    if (il_has(p, body, 1, N_OPTMODE)) {
-        unsupported("@inline : un mode @opt dans le corps copié (pas encore)")
     }
     var unread: u64 = NIL
     if (last == 0 && sink == NIL && get(p, f, 3) != NONE && il_acts(p, body, 1)) {
