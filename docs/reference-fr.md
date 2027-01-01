@@ -3013,6 +3013,14 @@ réécrits à la construction (sommes linéaires, lectures à travers les écrit
 portes dont elle dépend, les lectures d'une même mémoire reliées deux à deux) et un solveur CDCL. z3 ne
 sert plus qu'aux tests, qui lui reposent les questions. Une compilation ordinaire ne valide rien.
 
+Son portage dans ir.cl commence par les termes (#931, P2) : `bootstrap/smt.cl` est smtterm.py ligne à
+ligne, en cpu-lang 0 (tables de lignes et hachage, les mêmes réécritures, les mêmes numéros de ligne,
+l'évaluation sous des valeurs). Les largeurs de plus de 64 bits n'y sont pas encore (vecteurs, mulhi) :
+« largeur N : pas encore dans ir.cl ». `bootstrap/smtcheck.cl` rejoue un script d'appels (un par ligne :
+`add 2 0 1`, `extract 7 0 3`, `eval ...`) et écrit chaque résultat puis les tables ;
+`tests/test_bootstrap_smt.py` enregistre les appels qu'optproof fait en prouvant des passes, et les
+compare octet pour octet à ceux de Python, avec des scripts tirés au hasard.
+
 #### Chercher les passes : `explore --opt`
 
 ```
