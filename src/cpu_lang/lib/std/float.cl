@@ -1308,7 +1308,7 @@ fn float_parse_f32_bits(s: slice<u8>) -> (u64, u64) {
 
 // --- écrire comme Python (#947) -------------------------------------------------------------
 //
-// float_repr(out, x) : le texte de repr(x), soit float_write et l'exposant de Python (« 1e+22 »,
+// float_write_repr(out, x) : le texte de repr(x), soit float_write et l'exposant de Python (« 1e+22 »,
 // « 1.5e-07 » : un signe toujours, deux chiffres au moins). FLOAT_BYTES à out suffisent.
 //
 // float_fixed(out, x, n), float_exp(out, x, n), float_general(out, x, n) : f"{x:.{n}f}",
@@ -1325,7 +1325,7 @@ fn float_parse_f32_bits(s: slice<u8>) -> (u64, u64) {
 const FLOAT_MAX_PRECISION = 100
 const FLOAT_FIXED_BYTES = 320
 
-fn float_repr(out: ptr<u8>, x: f64) -> u64 {
+fn float_write_repr(out: ptr<u8>, x: f64) -> u64 {
     var n: u64 = float_write(out, x)
     var e: u64 = 0
     while (e < n) {

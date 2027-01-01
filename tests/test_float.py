@@ -351,7 +351,7 @@ fn formats(bits: u64, how: u64, n: u64, want: slice<u8>) -> u64 {
     } else if (how == 2) {
         k = float_general(out[..], x[0], n)
     } else {
-        k = float_repr(&out[0], x[0])
+        k = float_write_repr(&out[0], x[0])
     }
     return select(str_eq(out[0..k], want), 1, 0)
 }
@@ -382,7 +382,7 @@ def _python_texts() -> list[tuple[int, int, int, str]]:
 @pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 @pytest.mark.parametrize("target", ["x86_64", "aarch64"])
 def test_floats_are_written_as_python_writes_them(tmp_path: Path, target: str) -> None:
-    """float_repr, float_fixed, float_exp, float_general against repr and format (#947)."""
+    """float_write_repr, float_fixed, float_exp, float_general against repr and format (#947)."""
     cases = _python_texts()
     assert {"0.12", "2", "-0.00", "-0", "1e-05", "1e+16", "1.7976931348623157e+308", "5e-324"} <= {t for *_, t in cases}
     source = FORMATTER
