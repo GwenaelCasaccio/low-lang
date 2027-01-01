@@ -160,6 +160,8 @@ global AD_NICHES: u64 = 0                      // niche= des unions : (N_PAIR li
 global AD_FINST: u64 = 0xFFFFFFFFFFFFFFFF      // instance= de la fonction (generics) ; NONE : aucune
 global AD_FOLDED: u64 = 0                      // 1 : la taille [T; N] de la globale déjà comptée (comptime._sized)
 global AD_SAFETY: u64 = 0xFFFFFFFFFFFFFFFF     // ir.cl : @safety(ptr) du fichier de la fonction ; NONE : p.safety
+global AD_VIAS: u64 = 0                        // ir.cl : les appels indirects (N_PAIR a nom neuf, b type, c suivante)
+global AD_MISSING: u64 = 0                     // ir.cl : Match.missing (N_PAIR a match, b noms, c suivante)
 global AD_RAW: u64 = 0                          // f.raw (N_PAIR ligne, a texte, b admise) ; NIL : aucune
 
 fn ad_known(kd: u64) -> u64 {
@@ -228,6 +230,9 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
     if (kd == N_ADDROF) {                      // ir.cl : l'adresse d'un symbole (comptime, les chaînes)
         open(w, "AddrOf ")
         text(p, w, a)
+        if (b == 0x544C53) {                   // TLS_ADDR (ir.cl) : tls var, la copie du thread
+            write_str(w, " 1")
+        }
     }
     if (kd == N_BINOP) {
         open(w, "BinOp ")
@@ -242,8 +247,17 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         text(p, w, a)
         space(w)
         list(p, w, c)
-        if (b != 0) {                          // via : à son défaut
-            write_str(w, " mode=")
+        var fnamed: u64 = 0
+        var via: u64 = NONE                    // ir.cl : h(x), h une variable fn(...) (fnptrs, l.vias)
+        for (var q: u64 = AD_VIAS; q != NIL && via == NONE; q = get(p, q, 4)) {
+            if (get(p, q, 2) == a) {
+                via = get(p, q, 3)
+            }
+        }
+        if (field(w, &fnamed, via, NONE, "via")) {
+            text(p, w, via)
+        }
+        if (field(w, &fnamed, b, 0, "mode")) {
             text(p, w, b)
         }
     }
@@ -1007,8 +1021,11 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         write_u64(w, ln)
         var lnamed: u64 = 0
         var role: u64 = a
-        if (role != 0 && text_of(p, role).len == 0) {
-            role = 0
+        if (role != 0) {
+            var rt: slice<u8> = text_of(p, role)
+            if (rt.len == 0) {
+                role = 0
+            }
         }
         if (field(w, &lnamed, role, 0, "role")) {
             text(p, w, a)
@@ -1094,6 +1111,31 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         list(p, w, d)
         space(w)
         write_u64(w, ln)
+        if (a != 0 && get(p, a - 1, 0) == N_ENUM) {   // ir.cl : sur une enum (enums.py), a : l'enum + 1
+            var en: u64 = a - 1
+            var mnamed: u64 = 0
+            space(w)
+            if (get(p, en, 6) != NONE && get(p, en, 6) != 0) {
+                text(p, w, get(p, en, 6))      // union V
+            } else {
+                text(p, w, get(p, en, 2))
+            }
+            var total: u64 = 0
+            for (var q: u64 = get(p, en, 4); q != NIL; q = get(p, q, 7)) {
+                total += 1
+            }
+            space(w)
+            write_u64(w, total)
+            var gone: u64 = NIL
+            for (var q: u64 = AD_MISSING; q != NIL; q = get(p, q, 7)) {
+                if (get(p, q, 2) == id) {
+                    gone = get(p, q, 3)
+                }
+            }
+            if (field(w, &mnamed, gone, NIL, "missing")) {
+                names(p, w, gone)
+            }
+        }
     }
     if (kd == N_ARM) {
         open(w, "Arm ")

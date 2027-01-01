@@ -61034,6 +61034,7 @@ fn annotate_match(p: ptr<P>, l: ptr<L>, f: u64, st: u64) {
         prefix = get(p, en, 5)
     }
     var missing: u64 = 0
+    var gone: u64 = NIL
     var has_else: u64 = 0
     var vr: u64 = get(p, en, 4)
     while (vr != NIL) {                        // chaque variante : un bras la nomme-t-il ?
@@ -61057,8 +61058,18 @@ fn annotate_match(p: ptr<P>, l: ptr<L>, f: u64, st: u64) {
         }
         if (named == 0) {
             missing += 1
+            if (FRONT == 1) {                  // --front : Match.missing, les noms
+                var mn: u64 = node(p, N_NAME, 0, get(p, vr, 2), 0, 0, 0, 0)
+                set(p, mn, 7, NIL)
+                gone = append(p, gone, mn)
+            }
         }
         vr = get(p, vr, 7)
+    }
+    if (FRONT == 1) {
+        var mp: u64 = node(p, N_PAIR, 0, st, gone, 0, 0, 0)
+        set(p, mp, 7, AD_MISSING)
+        AD_MISSING = mp
     }
     if (has_else == 0 && (missing != 0 || !arms_named(p, st, en, prefix))) {
         unsupported("un match sur une enum sans else (une erreur pour sema)")
@@ -65479,6 +65490,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         for (var j: u64 = ld.t0[km]; j < ld.t1[km]; j += 1) {
             vec_push_or_exit(u64, &p.tests, &p.heap, vget(&ld.tst, j))
         }
+        AD_VIAS = ld.vias
         front_dump(&p, &w, nlow, exs, &fmods, &gmods, m[0].x[0].finst)
         ir_flush_or_exit(&w)
         return 0
