@@ -25,6 +25,7 @@ import std.file
 import std.io
 import std.sys
 import parser
+import astdump
 
 // --- les nœuds de l'IR (dans le même Vec que l'arbre) ------------------------------------------
 
@@ -51,7 +52,6 @@ const A_TPOFF = 10         // la taille d'un O_MEM [r + nom@tpoff] (tls, x86) : 
 const TLS_ADDR = 0x544C53  // N_ADDROF b : l'adresse de la copie du thread (comptime._with_tls)
 const G_RIP = 0xFFFE       // la base d'un O_MEM sur une globale : [rip + nom], le déplacement est le nom
 const I_SLOT = 205       // dans une expression : une variable en mémoire, sa case (a variable)
-const N_ADDROF = 220     // l'adresse d'un symbole (comptime : AddrOf) : a son nom ; lea [rip + nom], adrp + :lo12:
 const I_TABLE = 207      // la table de sauts d'un match (JumpTable) : a étiquette, c cibles (O_LABEL), d registre de l'indice
 // dispatch_part (un match : son aiguillage, ses sauts de fin de bras) : dans e, la pos, ce bit en
 // plus ; P_NONE_D, P_LOOP_D : sans pos ou -1, marqués
@@ -40047,6 +40047,9 @@ global BL_FN: u64 = 0                          // bool_all : la fonction vérifi
 global RU_WHY: u64 = 0                         // regunions : le cas refusé (le message)
 global SV_WHY: u64 = 0                         // structvars : le cas refusé (le message)
 global MU_MEM: u64 = 0                         // memunions : les unions en mémoire (N_PAIR a nom, c suivante)
+global FRONT: u64 = 0                          // --front : l'arbre que l'abaissement reçoit (astdump.cl)
+global FRONT_IMP: [u64; 64]                    // les imports du fichier : le module préparé les garde
+global FRONT_NIMP: u64 = 0
 global ASM_MODE: u64 = 0                       // --asm : l'assembleur, pas l'IR (#252, #253)
 global ASM_EXT: u64 = 0                        // aarch64 : les .arch_extension (1 lse, 2 aes, 4 dotprod, 8 rcpc)
 global ASM_CALLS: u64 = 0                      // appelées : 1 cl_clone3, 2 cl_tls_init, 4 cl_tls_thread
@@ -64959,6 +64962,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (JC_DIFF == 1) {
         return 4
     }
+    for (var ki: u64 = 0; ki < p.imports.len && ki < 64; ki += 1) {   // --front : les imports du fichier
+        FRONT_IMP[ki] = vget(&p.imports, ki)
+        FRONT_NIMP = ki + 1
+    }
     var ld: L
     ld.lib = NONE
     for (var k: u64 = 2; k + 1 < u64(argc); k += 1) {
@@ -65291,6 +65298,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             ASM_MODE = 1
         } else if (arg_is(argv[k], "--debug")) {
             DBG = 1                            // codegen.generate(debug=) : ce que cpu-lang build assemble
+        } else if (arg_is(argv[k], "--front")) {
+            FRONT = 1                          // cpu-lang ir --front : l'arbre, pas l'IR
         } else if (arg_is(argv[k], "--canon")) {
             CN_DUMP = 1                        // mise au point : pgo._canon de chaque fonction sur stderr
         } else if (arg_is(argv[k], "--jit-check")) {
@@ -65319,6 +65328,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle
+    if (FRONT == 1) {                          // --front : l'arbre que l'abaissement reçoit (sema.prepared)
+        front_dump(&p, &w, nlow, exs, &fmods, &gmods)
+        ir_flush_or_exit(&w)
+        return 0
+    }
     if (DBG == 1 && ASM_MODE == 0) {
         unsupported("--debug : seulement avec --asm")
     }
@@ -65416,6 +65430,57 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     ir_flush_or_exit(&w)
     return 0
+}
+
+// --front (cpu-lang ir --front) : le module que l'abaissement reçoit, comme astdump.dump l'écrit :
+// ses globales, ses structs, ses fonctions atteintes, puis externs=[...]. Écrit d'abord en mémoire :
+// un nœud que dump ne sait pas écrire est un refus, jamais un arbre tronqué ou autre
+fn front_dump(p: ptr<P>, w: ptr<Writer>, nlow: u64, exs: slice<u64>, fmods: ptr<Vec<u64>>, gmods: ptr<Vec<u64>>) {
+    var fw: Writer
+    var fbuf: ptr<u8> = alloc_or_exit(u8, &p[0].heap, 1 << 30)
+    writer_init(&fw, -1, fbuf[0..1 << 30])
+    for (var j: u64 = 0; j < FRONT_NIMP; j += 1) {
+        dump(p, &fw, FRONT_IMP[j])
+        write_byte(&fw, '\n')
+    }
+    for (var j: u64 = 0; j < p[0].globals.len; j += 1) {
+        AD_MODULE = vget(gmods, j)             // module="std.alloc" : une globale importée
+        dump(p, &fw, vget(&p[0].globals, j))
+        AD_MODULE = NONE
+        write_byte(&fw, '\n')
+    }
+    items(p, &fw, &p[0].structs)
+    for (var j: u64 = 0; j < nlow; j += 1) {
+        AD_MODULE = vget(fmods, j)             // module="std.io" source="/.../std/io.cl"
+        AD_SOURCE = NONE
+        var src: u64 = mod_source(p, AD_MODULE)
+        if (src != 0) {
+            AD_SOURCE = src
+        }
+        dump(p, &fw, vget(&p[0].functions, j))
+        AD_MODULE = NONE
+        AD_SOURCE = NONE
+        write_byte(&fw, '\n')
+    }
+    if (exs.len > 0) {
+        write_str(&fw, "externs=[")
+        for (var j: u64 = 0; j < exs.len; j += 1) {
+            if (j > 0) {
+                write_byte(&fw, ' ')
+            }
+            dump(p, &fw, exs[j])
+        }
+        write_str(&fw, "]\n")
+    }
+    if (AD_UNKNOWN != 0) {
+        var m: u64 = mark(p)
+        put_str(p, "--front : un nœud que astdump.cl n'écrit pas encore (genre ")
+        put_number(p, AD_UNKNOWN)
+        put_str(p, ")")
+        var why: slice<u8> = text_of(p, since(p, m))
+        unsupported(why)
+    }
+    write_str(w, fbuf[0..fw.len])
 }
 
 // --- l'assembleur x86-64 (#252) : codegen.generate, ce que cpu-lang asm écrit ----------------------

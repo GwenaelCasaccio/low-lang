@@ -8254,7 +8254,8 @@ cpu-lang ast examples/cat.cl | sed -n 2p
 ```
 
 `bootstrap/parser.cl` est ce parser écrit en cpu-lang 0, en bibliothèque (`bootstrap/parse.cl`
-en écrit l'arbre, `parse_source(&p, chemin, texte)` le donne) : une descente récursive, avec les
+en écrit l'arbre par la bibliothèque `bootstrap/astdump.cl`, `parse_source(&p, chemin, texte)` le
+donne) : une descente récursive, avec les
 priorités binaires par la méthode de Pratt. Il lit les lexèmes de `bootstrap/lexer.cl` (la
 bibliothèque que `lex.cl` utilise aussi) et range l'arbre dans un `Vec<u64>`, huit mots par
 nœud, les listes chaînées. Il écrit le texte de `cpu-lang ast` octet pour octet sur les
@@ -8849,6 +8850,20 @@ uv run cpu-lang build bootstrap/ir.cl -o ir-cl
 uv run python -m cpu_lang.bootstrap_oracle ./ir-cl                  # le corpus : tests du bootstrap, exemples, bancs, std
 uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --set fuzz --seed 7 --count 40   # les programmes de cpu-lang fuzz
 uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --set self      # ir.cl lui-même
+```
+
+`ir.cl FICHIER --front` écrit à la place l'arbre que l'abaissement reçoit, comme `cpu-lang ir
+--front` (`sema.prepared`) : les imports du fichier, ses globales et ses structs, les fonctions
+atteintes (`module=` et `source=` pour une fonction importée), puis `externs=[...]`, par la
+bibliothèque `bootstrap/astdump.cl` que `parse.cl` emploie aussi. Un nœud qu'elle ne sait pas écrire
+est un refus (code 3). C'est l'oracle des récritures de l'arbre, celles de `@opt` d'abord (#261) :
+`bootstrap_oracle --mode front` le compare à Python, à part du mode `both`. Au départ (#261, PR 0),
+un fichier sur cinq du corpus donne le même arbre. Les différences restantes sont surtout les champs
+que les passes de Python ajoutent aux fonctions (`raw=` des opérations de pointeur brutes,
+`instance=`, `by_value=`).
+
+```sh
+uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --mode front --out divergences
 ```
 
 `--part K/N` partage le corpus, `--out DOSSIER` y garde chaque divergence (source, deux sorties),
