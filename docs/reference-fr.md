@@ -9189,6 +9189,20 @@ une commande : c'est ce qui reste à migrer. `--ircl-counts` écrit ces comptes 
 liste de ces tests. Le job « tests sous ir.cl » de la CI lance toute la suite ainsi, en six parts.
 Il ne bloque pas : il mesure la migration et publie ses comptes dans le résumé du run.
 
+`build`, `asm` et `ir` prennent aussi `--compiler python|ircl` (sinon `CPU_LANG_COMPILER`, sinon
+`python`). Avec `ircl`, le texte est celui d'ir.cl : `ir.cl --asm` (avec `--debug` pour build) pour
+l'assembleur, son IR pour `cpu-lang ir`, identiques à ceux de Python octet pour octet. Ce qu'ir.cl
+ne sait pas encore faire est compilé par Python, précédé d'une note qui dit pourquoi :
+
+```
+note: compilé par Python (ir.cl : --overflow-check, pas encore)
+```
+
+Vont à Python : ce qu'ir.cl refuse (code 3), `--overflow-check`, `--bounds-check`, `-f`, un cœur
+avx512, les variantes par cible ou par cœur (`fn f() for x86_64`), `asm --passes` et `--validate`,
+et le `_start` que build ajoute à un programme sans libc (nolibc.py). Les erreurs du programme
+sont celles qu'ir.cl écrit (code 1).
+
 ## Développement
 
 ```sh
