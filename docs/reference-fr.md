@@ -8362,7 +8362,7 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 
 Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
 écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
-l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 4`), une fonction par
+l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 5`), une fonction par
 ligne, puis une globale par ligne, puis `externs=[...]`, `applied=[...]` (les passes de `@opt`,
 sans leur durée) et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
 leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
@@ -8376,7 +8376,11 @@ paramètres pointeurs, `entry_regs` : le registre d'arrivée d'un paramètre pla
 ligne, paramètre ou non : ce que le débogueur montre ; sur aarch64 les paramètres seuls), et
 `names`, le registre de chacune qui en a un (x86-64). En version 4, ce que les vérifications de
 sûreté admettent : `unsafe_blocks` (les lignes de chaque `unsafe { }`), `unsafe` (`@unsafe fn`),
-`trusted` (le texte de `@trusted`) et `borrows` (ses paramètres `mut`). Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
+`trusted` (le texte de `@trusted`) et `borrows` (ses paramètres `mut`). En version 5, `fused` : les
+générateurs recopiés dans ses boucles et ses machines à états (les notes de son assembleur). Ses
+opérations brutes sur pointeur (`raw`) et ce que `bounds(check)` a fait de chaque accès (`sites`)
+n'y sont pas : ce sont des analyses, que `cpu-lang check` refait depuis le source, comme les durées
+de vie. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
 du simulateur) n'en font pas partie : les outils les recalculent. Aucun chemin de la machine n'y figure : le texte est
 le même partout. `source` est donc relatif : `std/sys.cl` pour un module de la bibliothèque
 (depuis son dossier), `mods/couleurs.cl` pour un module de l'utilisateur (depuis le dossier du
@@ -8394,7 +8398,7 @@ du programme de départ ; les autres (les analyses) gardent leur valeur par déf
 fonction est celle du programme. La première ligne porte la version : elle monte quand un champ
 est ajouté, retiré ou écrit autrement. `irload` lit les versions 1 (le code seul), 2 (le code et
 sa meta) 3 (et `source`, `variables`, `names`) et 4 (et `unsafe_blocks`, `unsafe`, `trusted`,
-`borrows`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
+`borrows`) et 5 (et `fused`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
 ligne et la colonne). `irload.load(texte, dossier)` rend à `source` son chemin, cherché comme
 l'import : dans le dossier du fichier compilé d'abord, puis dans la bibliothèque (`lib=`, celle de
 cpu-lang par défaut) ; DWARF (`.file`) et les rapports le relisent ainsi. Sans dossier, `source`

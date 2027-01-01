@@ -44895,6 +44895,28 @@ fn fn_whence(c: ptr<C>, w: ptr<Writer>, f: u64, module: u64, a64: u64) {
         fn_names(c, w, f)
     }
     fn_safety(p, w, f)
+    fn_fused(p, w, c[0].fname)                 // version 5 : fused (raw, sites : des analyses, hors du format)
+}
+
+// fused=["..."] : les notes de la fonction (asm_note : générateurs fondus, machines, spawn)
+fn fn_fused(p: ptr<P>, w: ptr<Writer>, fname: u64) {
+    var n: u64 = 0
+    var k: u64 = ASM_NOTES
+    while (k != NIL) {
+        if (same_text(p, get(p, k, 2), fname)) {
+            if (n == 0) {
+                write_str(w, " fused=[")
+            } else {
+                write_byte(w, ' ')
+            }
+            n += 1
+            quoted_ref(p, w, get(p, k, 3))
+        }
+        k = get(p, k, 7)
+    }
+    if (n > 0) {
+        write_byte(w, ']')
+    }
 }
 
 // version 4 (irdump.SAFETY_FIELDS) : unsafe_blocks=[[début fin] ...] (N_FATTR2 e), unsafe=1 (@unsafe
@@ -65392,7 +65414,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         ir_flush_or_exit(&w)
         return 0
     }
-    write_str(&w, "cpu-lang-ir 4\n")           // irdump.HEADER : la version du format (#260)
+    write_str(&w, "cpu-lang-ir 5\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
