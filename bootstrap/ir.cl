@@ -50508,8 +50508,6 @@ fn mo_exits_list(p: ptr<P>, head: u64) -> bool {
 // licm._hoisted, block : les instructions d'un corps de la boucle
 fn mo_block(p: ptr<P>, mo: ptr<MO>, head: u64, sure0: u64) -> u64 {
     var sure: u64 = sure0
-    var out: u64 = NIL
-    var tail: u64 = NIL
     var k: u64 = head
     while (k != NIL) {
         var next: u64 = get(p, k, 7)
@@ -50531,31 +50529,16 @@ fn mo_block(p: ptr<P>, mo: ptr<MO>, head: u64, sure0: u64) -> u64 {
                 mo[0].name = NONE
             }
         }
-        if (drop == 1) {
-            set(p, k, 7, NIL)
-            if (tail == NIL) {
-                out = k
-            } else {
-                set(p, tail, 7, k)
-            }
-            tail = k
-        } else {
+        if (drop == 0) {                       // la liste gardée telle quelle : stays la parcourt
             mo_rewrite(p, mo, k, sure)
             mo_bodies(p, mo, k)
-            set(p, k, 7, NIL)
-            if (tail == NIL) {
-                out = k
-            } else {
-                set(p, tail, 7, k)
-            }
-            tail = k
             if (mo_exits(p, k)) {
                 sure = 0
             }
         }
         k = next
     }
-    return out
+    return head
 }
 
 // fields_changed(st, lambda b: block(b, False))
