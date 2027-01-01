@@ -8904,9 +8904,11 @@ copies `@inline` et les appels terminaux, avant `fields.promote`, les fonctions 
 entier, un tableau dans `v`, une opération atomique), `try(sroa(v))` les rapporte. L'IR et
 `--front` écrivent `applied=[...]` comme Python, sans le temps de chaque passe (jamais le même
 deux fois : `cpu-lang ir --front` ne l'écrit plus non plus). ir.cl refuse encore (code 3) les autres
-passes, un `@opt` ailleurs qu'en tête d'une fonction (une copie `@inline`, un `opt(...) { }`), une
-passe refusée sans `try` (l'erreur de Python n'est pas encore écrite), `var q: ptr<S> = &v` et une
-union dont deux champs servent.
+passes, un `@opt` ailleurs qu'en tête d'une fonction (avant une boucle, un `opt(...) { }`, une copie
+`@inline`), une passe refusée sans `try` (l'erreur de Python n'est pas encore écrite), `var q:
+ptr<S> = &v` et une union dont deux champs servent. `parser.cl` lit déjà `@opt(...)` avant une
+boucle et les blocs `opt(...) { }` (deux marques autour des instructions, comme `parser.py`), et
+rejette comme lui un `@opt` avant une autre instruction.
 
 `--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
 fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de

@@ -2270,7 +2270,10 @@ fn statement_core(p: ptr<P>) -> u64 {
         next(p)
         var opass: u64 = opt_passes(p)
         end_line(p)
-        var loops: bool = is(p, "while") || is(p, "for") || is(p, "do") || is_reduction(p) || is_expect(p)
+        var loops: bool = 0
+        if (is(p, "while") || is(p, "for") || is(p, "do") || is_reduction(p) || is_expect(p)) {
+            loops = 1
+        }
         if (is(p, "@") && (is_at(p, p[0].at + 1, "opt") || is_at(p, p[0].at + 1, "vectorize") || is_at(p, p[0].at + 1, "threaded"))) {
             loops = 1
         }

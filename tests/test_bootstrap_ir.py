@@ -450,6 +450,33 @@ def test_a_wide_vector_across_a_vzeroupper_is_refused(tmp_path: Path, x86_ir: li
     assert got.stdout == b""
 
 
+# @opt forms ir.cl parses but does not run yet (#261): refused, never another output than Python's
+OPT_LATER = {
+    "loop": "    @opt(sroa(v))\n    while (v.a < n) {\n        v.a += 1\n    }\n",
+    "block": "    opt(sroa(v)) {\n        v.a = n\n    }\n",
+    "licm": None,
+    "error": None,
+}
+
+
+@needs_cc
+@pytest.mark.parametrize("form", OPT_LATER, ids=list(OPT_LATER))
+def test_the_opt_forms_not_ported_yet_are_refused(tmp_path: Path, x86_ir: list[str], form: str) -> None:
+    """A scope inside a function (@opt before a loop, opt(...) { }), another pass than sroa, a pass
+    refused without try (the error of opt.py is not written yet): code 3."""
+    head = "struct S {\n    a: u64\n}\n"
+    attr = {"licm": "@opt(licm)\n", "error": "@opt(sroa(n))\n"}.get(form, "")
+    inner = OPT_LATER[form] or "    v.a = n\n"
+    path = tmp_path / "opt.cl"
+    path.write_text(f"{head}{attr}fn f(n: u64) -> u64 {{\n    var v: S\n    v.a = 0\n{inner}    return v.a\n}}\n")
+    res = CliRunner().invoke(app, ["ir", str(path)])
+    assert res.exit_code == (1 if form == "error" else 0), res.output
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[-400:]
+    assert got.stderr.startswith(b"ir : "), got.stderr
+    assert got.stdout == b""
+
+
 @needs_cc
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="/dev/full absent")
 @pytest.mark.parametrize("extra", [[], ["--asm"], ["--asm", "--target", "aarch64"]], ids=["ir", "asm", "a64"])

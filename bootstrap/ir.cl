@@ -49242,7 +49242,7 @@ fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
         var body: u64 = get(p, f, 5)
         if (il_has(p, body, 1, N_OPTMODE)) {
             if (get(p, body, 0) != N_OPTMODE || il_has(p, get(p, body, 7), 1, N_OPTMODE)) {
-                unsupported("@opt ailleurs qu'en tête d'une fonction (une copie @inline, pas encore)")
+                unsupported("@opt ailleurs qu'en tête d'une fonction (une boucle, un bloc opt, une copie @inline : pas encore)")
             }
             seen += 1
         }
