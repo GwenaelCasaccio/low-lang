@@ -80,13 +80,17 @@ def test_the_values_read_back() -> None:
     f.contents = {"p": Distribution("uniform", (0, 255))}
     f.elems, f.pointees, f.entry_regs = {"p": 4}, {"p": "f32"}, {"p": "x0"}
     f.aligns = {"p": ("x0", 32, 2)}
+    # where it comes from (version 3), what the safety checks admit (version 4)
+    f.source, f.variables, f.names = "std/mem.cl", [("p", "ptr<f32>", 2, True)], {"p": "rdi"}
+    f.unsafe_blocks, f.unsafe, f.trusted, f.borrows = ((3, 5), (7, 7)), True, 'le "bloc" rendu', ("p",)
     g = Global("G", "f64", 2, (1.5, 2), const=False, line=1, module="m")
     applied = (Applied("f", 3, "flatten(it)", True, "it : 2 champ(s)", (), cost=(1.5, 2.0), seconds=0.25),)
     program = Program([f], [g], ["puts"], "aarch64", applied)
     text = irdump.dump(program)
-    assert text.startswith("cpu-lang-ir 3\n")
+    assert text.startswith("cpu-lang-ir 4\n")
     assert ' vs_c=[(Expect "vs_c" "<=" "1.05" 1 uarch="golden_cove")] scaled=["t" [1 2 4]]' in text
     assert "seconds" not in text
+    assert ' unsafe_blocks=[[3 5] [7 7]] unsafe=1 trusted="le \\"bloc\\" rendu" borrows=["p"])' in text
     back = irload.load(text)
     same(back, program)
     assert irdump.dump(back) == text
@@ -96,22 +100,25 @@ def test_the_version_is_checked() -> None:
     text = irdump.dump(Program([IrFunction("f", [], 1)]))
     with pytest.raises(irload.IrFormatError, match="ligne 1 : « cpu-lang-ir N » attendu"):
         irload.load(text.removeprefix(irdump.HEADER))
-    with pytest.raises(irload.IrFormatError, match="version 4 inconnue"):
-        irload.load(text.replace("cpu-lang-ir 3", "cpu-lang-ir 4"))
+    with pytest.raises(irload.IrFormatError, match="version 5 inconnue"):
+        irload.load(text.replace("cpu-lang-ir 4", "cpu-lang-ir 5"))
 
 
 def test_older_versions_are_read_without_the_later_fields() -> None:
     """A text of version 1 (#903) or 2 (#906) still reads; a field of a later version in it is refused."""
     f = IrFunction("f", [IrInstr("ret", (), 2, "ret")], 1)
-    for old in ("1", "2"):
-        text = irdump.dump(Program([f])).replace("cpu-lang-ir 3", f"cpu-lang-ir {old}")
+    for old in ("1", "2", "3"):
+        text = irdump.dump(Program([f])).replace("cpu-lang-ir 4", f"cpu-lang-ir {old}")
         assert irload.load(text).functions[0].body == f.body
     f.same_as = "ref"
     with pytest.raises(irload.IrFormatError, match="version 1 : des champs de la version 2"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 3", "cpu-lang-ir 1"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 4", "cpu-lang-ir 1"))
     f.same_as, f.names = None, {"x": "rax"}
     with pytest.raises(irload.IrFormatError, match="version 2 : des champs de la version 3"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 3", "cpu-lang-ir 2"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 4", "cpu-lang-ir 2"))
+    f.names, f.unsafe_blocks, f.trusted = {}, ((3, 5),), "why"
+    with pytest.raises(irload.IrFormatError, match="version 3 : des champs de la version 4"):
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 4", "cpu-lang-ir 3"))
 
 
 def test_the_meta_fields_are_named() -> None:
@@ -129,7 +136,7 @@ def test_the_meta_fields_are_named() -> None:
         ('(IrFunction "f" 1 body=[] "x")', "un champ sans nom après un champ nommé"),
         ('(IrFunction "f" 1 body=[] body=[])', "champ body donné deux fois"),
         ('(IrFunction "f" 1 [] [] params=[] body=[])', "champ params inconnu ou donné deux fois"),
-        ('(IrFunction "f" 1 body=[] trusted="x")', "champ trusted inconnu"),
+        ('(IrFunction "f" 1 body=[] fused=[])', "champ fused inconnu"),
         ('(IrFunction "f" "1" body=[])', "'1' pour un <class 'int'>"),
         ('(IrFunction "f" 1 body=[] cold=[1])', "pour un tuple"),
         ('(IrFunction "f" 1 body=[]', "« ) » attendu en fin de ligne"),

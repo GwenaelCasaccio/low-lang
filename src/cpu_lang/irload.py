@@ -2,8 +2,9 @@
 from the text a compiler wrote (Python's or the self-hosted one) instead of from parser + sema.
 
 The text starts with `cpu-lang-ir N`, the version of the format: 1 (the code), 2 (the code and
-its meta fields, irdump.META_FIELDS, and `applied=`) or 3 (and where each function comes from,
-irdump.SOURCE_FIELDS); a later version is refused. Then irdump's
+its meta fields, irdump.META_FIELDS, and `applied=`), 3 (and where each function comes from,
+irdump.SOURCE_FIELDS) or 4 (and what the safety checks admit, irdump.SAFETY_FIELDS); a later
+version is refused. Then irdump's
 lines: `(IrFunction ...)` a function, `(Global ...)` a global, `externs=[...]`, `applied=[...]`,
 `target="..."`. A value is rebuilt from the type of the field it fills (a
 `[...]` is a list, a tuple or a dict `[[key value] ...]`, a float is written between quotes, a
@@ -25,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from cpu_lang import ir, syntax
-from cpu_lang.irdump import FUNCTION_FIELDS, META_FIELDS, SOURCE_FIELDS, VERSION
+from cpu_lang.irdump import FUNCTION_FIELDS, META_FIELDS, SAFETY_FIELDS, SOURCE_FIELDS, VERSION
 from cpu_lang.modules import LIB
 
 
@@ -303,6 +304,8 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
         raise IrFormatError("version 1 : des champs de la version 2 (meta, applied=)")
     if version in ("1", "2") and any(_has(f, SOURCE_FIELDS) for f in program.functions):
         raise IrFormatError(f"version {version} : des champs de la version 3 (source, variables, names)")
+    if version in ("1", "2", "3") and any(_has(f, SAFETY_FIELDS) for f in program.functions):
+        raise IrFormatError(f"version {version} : des champs de la version 4 (unsafe_blocks, unsafe, trusted, borrows)")
     for f in program.functions:
         f.target = program.target
         if base is not None and f.source is not None:
