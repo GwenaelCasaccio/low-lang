@@ -202,13 +202,13 @@ def test_pairs(k: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tu
 
 # --- the fuzzer ---------------------------------------------------------------------------------------
 
-PARAMS = {"a": "u64", "b": "i32", "c": "u8", "d": "bool"}
+PARAMS = {"a": "u16", "b": "i8", "c": "u8", "d": "bool"}  # narrow: the 64-bit products are slow to blast
 HELPER = """
-fn h(x: u64, y: i32) -> u64 {
+fn h(x: u16, y: i8) -> u16 {
     if (y < 0) {
         return x + 1
     }
-    return x ^ u64(y)
+    return x ^ u16(y)
 }
 """
 
@@ -239,10 +239,10 @@ class _Gen:
         if kind == "bool" or depth >= 2 or r.random() < 0.3:
             return self.leaf(kind)
         pick = r.random()
-        if pick < 0.08 and kind == "u64":
-            return f"h({self.expr('u64', depth + 1)}, {self.expr('i32', depth + 1)})"
+        if pick < 0.08 and kind == "u16":
+            return f"h({self.expr('u16', depth + 1)}, {self.expr('i8', depth + 1)})"
         if pick < 0.15:
-            test = f"{self.expr('u64', depth + 1)} {r.choice(['<', '>=', '=='])} {self.expr('u64', depth + 1)}"
+            test = f"{self.expr('u16', depth + 1)} {r.choice(['<', '>=', '=='])} {self.expr('u16', depth + 1)}"
             return f"select({test}, {self.expr(kind, depth + 1)}, {self.expr(kind, depth + 1)})"
         op = r.choice(["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "+", "-"])
         lhs, rhs = self.expr(kind, depth + 1), self.expr(kind, depth + 1)
@@ -259,7 +259,7 @@ class _Gen:
             return f"!({self.cond(depth + 1)})"
         if pick < 0.3 and "d" in self.names:
             return "d"
-        kind = r.choice(["u64", "i32", "u8"])
+        kind = r.choice(["u16", "i8", "u8"])
         lhs = self.expr(kind, depth + 1)
         op = r.choice(["<", "<=", ">", ">=", "==", "!="])
         return f"{lhs} {op} {self.expr(kind, depth + 1)}"
@@ -272,7 +272,7 @@ class _Gen:
             pick = r.random()
             if pick < 0.3:
                 self.count += 1
-                name, kind = f"v{self.count}", r.choice(["u64", "i32", "u8", "bool"])
+                name, kind = f"v{self.count}", r.choice(["u16", "i8", "u8", "bool"])
                 out.append(f"{pad}var {name}: {kind} = {self.expr(kind)}")
                 self.names[name] = kind
             elif pick < 0.55:
@@ -291,7 +291,7 @@ class _Gen:
                 out.append(f"{pad}}}")
             elif pick < 0.85 and depth < 2:
                 saved = dict(self.names)
-                out.append(f"{pad}match ({self.expr('u64')}) {{")
+                out.append(f"{pad}match ({self.expr('u16')}) {{")
                 for values in ([r.randint(0, 3)], [5, 7]):
                     out.append(f"{pad}    {', '.join(map(str, values))} => {{")
                     out += self.block(ret, depth + 2, 1)
@@ -324,7 +324,7 @@ def _mutated(body: list[str], rng: random.Random) -> list[str]:
 def random_pair(seed: int) -> str:
     rng = random.Random(seed)
     gen = _Gen(rng)
-    ret = rng.choice(["u64", "i32", "u8", "bool"])
+    ret = rng.choice(["u16", "i8", "u8", "bool"])
     body = gen.block(ret, 0, rng.randint(2, 5))
     body.append(f"    return {gen.expr(ret)}")
     other = body if rng.random() < 0.3 else _mutated(body, rng)

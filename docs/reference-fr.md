@@ -3047,10 +3047,13 @@ sur des paires écrites et des paires tirées au hasard.
 Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
 adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio
 du code, et ir.cl en porte déjà environ 1 Gio (les tables de l'assembleur, `bootstrap/elf.cl`). Les
-tailles de smt.cl, smtsat.cl et smtblast.cl sont le quart de celles de P3, sauf deux que les tests de
-boucles remplissent (les littéraux des clauses du CDCL, 8 388 608, et les variables de tous les
-circuits, 2 097 152) : 437 Mio en tout. Les scripts de `tests/test_opt_proof.py` et des tests de boucles
-n'en remplissent aucune. Les grandes tables d'optproof.cl (les paires de ses dict, la trace, les réponses connues) sont
+tailles de smt.cl, smtsat.cl et smtblast.cl sont le quart de celles de P3, sauf trois que les tests de
+boucles remplissent (les littéraux des clauses du CDCL, 8 388 608 ; les variables de tous les circuits,
+1 048 576, et la table des portes, deux fois plus grande) : 421 Mio en tout. Les scripts de
+`tests/test_opt_proof.py` et des tests de boucles n'en remplissent aucune ; une preuve plus longue
+(beaucoup de chemins, des produits sur 64 bits) peut en remplir une, et ir.cl s'arrête alors. Les tables
+de hachage de smtblast.cl (portes, mots des termes, paires) restent pleines à moitié au plus : au-delà,
+« trop de portes » (« mots », « paires »), plutôt qu'une recherche sans fin. Les grandes tables d'optproof.cl (les paires de ses dict, la trace, les réponses connues) sont
 projetées (mmap) à la première preuve : une compilation sans `--validate` ne les touche pas. Une table
 pleine reste une erreur, « trop de … », et ir.cl s'arrête.
 

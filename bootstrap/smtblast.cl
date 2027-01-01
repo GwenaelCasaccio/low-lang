@@ -17,10 +17,10 @@
 import smt
 import smtsat
 
-const SB_NV = 2097152                   // variables de tous les circuits
+const SB_NV = 1048576                   // variables de tous les circuits
 const SB_NP = 4194304                   // les mots de littéraux
 const SB_NO = 262144                    // les mots des termes (out) : table de hachage
-const SB_NG = 1048576                   // les portes : table de hachage
+const SB_NG = 2097152                   // les portes : table de hachage, pleine à moitié au plus
 const SB_NS = 4096                      // solveurs
 const SB_NE = 65536                    // groupes, lectures, variables, listes
 const SB_NLP = 262144
@@ -117,6 +117,9 @@ global SB_PAIRX: [u64; SB_NO]           // les paires déjà tentées
 global SB_PAIRY: [u64; SB_NO]
 global SB_PAIRG: [u64; SB_NO]
 global SB_PGEN: u64 = 0
+global SB_GN: u64 = 0                   // les portes, les mots et les paires entrés : leurs tables
+global SB_ON: u64 = 0                   // restent pleines à moitié au plus (sinon « trop de … »)
+global SB_PN: u64 = 0
 global SB_INSIDE: [u64; SB_NE]
 
 fn sb_fail_full(what: slice<u8>) {
@@ -132,6 +135,8 @@ fn sb_fail_full(what: slice<u8>) {
 // tout oublier (avec les termes : chaque preuve recommence)
 fn sb_reset() {
     SB_GEN += 1
+    SB_GN = 0
+    SB_ON = 0
     SB_N = 1
     SB_PTOP = 0
     SB_GRC = 1
@@ -314,6 +319,11 @@ fn sb_gate(kind: u64, a: u64, b: u64) -> u64 {
         }
         slot = (slot + 1) & (SB_NG - 1)
     }
+    if (2 * (SB_GN + 1) >= SB_NG) {
+        sb_fail_full("portes")
+        return ST_FALSE
+    }
+    SB_GN += 1
     var g: u64 = sb_fresh(kind, a, b)
     SB_HGEN[slot] = SB_GEN
     SB_HK[slot] = kind
@@ -883,6 +893,12 @@ fn sb_word(sv: u64, term: u64) -> u64 {
                 SB_TODON -= 1
                 var made: u64 = sb_made(sv, x)
                 var slot: u64 = sb_oslot(sv, x)
+                if (2 * (SB_ON + 1) >= SB_NO) {
+                    sb_fail_full("mots")
+                    SB_TODON = base
+                    return 0
+                }
+                SB_ON += 1
                 SB_OGEN[slot] = SB_GEN
                 SB_OB[slot] = sv
                 SB_OT[slot] = x
@@ -1001,6 +1017,11 @@ fn sb_paired(x: u64, y: u64) -> u64 {
         }
         slot = (slot + 1) & (SB_NO - 1)
     }
+    if (2 * (SB_PN + 1) >= SB_NO) {
+        sb_fail_full("paires")
+        return 1
+    }
+    SB_PN += 1
     SB_PAIRG[slot] = SB_PGEN
     SB_PAIRX[slot] = x
     SB_PAIRY[slot] = y
@@ -1117,6 +1138,7 @@ fn sb_gate_clause(v: u64, k: u64) -> u64 {
 fn sb_solver(sv: u64, from: u64) {
     SB_SGEN += 1
     SB_PGEN += 1
+    SB_PN = 0
     SB_ORDN = 0
     SB_USEDN = 0
     for (var k: u64 = from; k < SB_TODON; k += 1) {
