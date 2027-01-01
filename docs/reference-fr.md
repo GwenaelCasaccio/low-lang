@@ -9327,8 +9327,11 @@ CPU_LANG_COMPILER=ircl uv run pytest tests/test_calls.py --ircl-counts comptes.j
 À la fin, `ir.cl : N programmes abaissés, R refusés, E en erreur ; T test(s) appellent encore le
 compilateur Python`. T compte les tests qui passent encore par `sema.analyze`, directement ou par
 une commande : c'est ce qui reste à migrer. `--ircl-counts` écrit ces comptes en JSON, avec la
-liste de ces tests. Le job « tests sous ir.cl » de la CI lance toute la suite ainsi, en six parts.
-Il ne bloque pas : il mesure la migration et publie ses comptes dans le résumé du run.
+liste de ces tests et `reasons` : les refus et les erreurs groupés par cause, la première ligne de
+ce qu'a dit ir.cl sans le fichier, les noms cités (`'x'`, `` `x` ``, « x ») devenus X et les nombres
+devenus N (`ircl.reason`), du plus fréquent au plus rare. Le job « tests sous ir.cl » de la CI lance
+toute la suite ainsi, en six parts. Il ne bloque pas : il mesure la migration et publie ses comptes
+dans le résumé du run, avec les dix causes les plus fréquentes de chaque part.
 
 `build`, `asm` et `ir` prennent aussi `--compiler python|ircl` (sinon `CPU_LANG_COMPILER`, sinon
 `python`). Avec `ircl`, le texte est celui d'ir.cl : `ir.cl --asm` (avec `--debug` pour build) pour

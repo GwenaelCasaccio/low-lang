@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -32,7 +33,7 @@ def compile_source(source: str, *, avx512: bool = False, base: Path | None = Non
     """`base`: the folder of its imports (`import dot` in examples/expr.cl)."""
     if COMPILER == "ircl":
         if avx512:  # ir.cl has no option for it yet: refused, counted as such
-            ircl.TALLY.refused += 1
+            ircl.TALLY.note(ircl.REFUSED, "ir : avx512 (pas encore)")
             return Program([]), [Diagnostic(Level.ERROR, 0, "ir.cl : avx512 (pas encore)")]
         return ircl.compile_source(source, base=base)
     return sema.analyze(parser.parse(source, base=base), avx512=avx512)
@@ -169,6 +170,7 @@ _python_users: set[str] = set()
 _current: list[str] = [""]
 _counts: dict[str, int] = {"lowered": 0, "refused": 0, "rejected": 0}
 _users: set[str] = set()  # the controller's union of its workers'
+_reasons: Counter[str] = Counter()  # why ir.cl did not lower, by cause (ircl.reason)
 
 
 def _counted(analyze: Callable[..., Any]) -> Callable[..., Any]:
@@ -188,6 +190,7 @@ def _ircl_counts() -> dict[str, Any]:
         "lowered": ircl.TALLY.lowered,
         "refused": ircl.TALLY.refused,
         "rejected": ircl.TALLY.rejected,
+        "reasons": dict(ircl.TALLY.reasons),
         "python_users": sorted(_python_users - {""}),
     }
 
@@ -199,6 +202,7 @@ def pytest_testnodedown(node: Any, error: object) -> None:
         done = json.loads(got)
         for k in _counts:
             _counts[k] += done[k]
+        _reasons.update(done["reasons"])
         _users.update(done["python_users"])
 
 
@@ -233,12 +237,14 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
         return
     for k in _counts:
         _counts[k] += mine[k]
+    _reasons.update(mine["reasons"])
     _users.update(mine["python_users"])
     line = (
         f"ir.cl : {_counts['lowered']} programmes abaissés, {_counts['refused']} refusés, "
         f"{_counts['rejected']} en erreur ; {len(_users)} test(s) appellent encore le compilateur Python"
     )
-    total = {**_counts, "line": line, "python_users": sorted(_users)}
+    reasons = dict(_reasons.most_common())
+    total = {**_counts, "line": line, "reasons": reasons, "python_users": sorted(_users)}
     print(f"\n{line}", file=sys.stderr)
     counts = session.config.getoption("--ircl-counts")
     if counts is not None:

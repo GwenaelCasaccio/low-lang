@@ -187,7 +187,7 @@ jobs:
             echo "### tests sous ir.cl · part ${{ matrix.part }}"
             echo '```'
             tail -n 1 pytest.txt
-            uv run python -c "import json; print(json.load(open('ircl-${{ matrix.part }}.json'))['line'])"
+            uv run python -c "import json; d = json.load(open('ircl-${{ matrix.part }}.json')); print(d['line']); [print(f'{n:5} {k}') for k, n in list(d['reasons'].items())[:10]]"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit $status
