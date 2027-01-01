@@ -213,7 +213,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     after the names already taken, recursion and depth refused under try; opt_scope.cl: scopes inside
     a function (before a loop, opt(...) { }, in a branch or an arm, nested, copied with an @inline
     body), sroa(v) of a struct declared outside (its fields read at the entry, stored at the exit),
-    its refusals (break leaving, address kept or whole copy outside, declared inside used outside)."""
+    its refusals (break leaving, address kept or whole copy outside, declared inside used outside);
+    opt_motion.cl: @opt(licm) and @opt(cse), their new variables licm.N and cse.N, their refusals."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -388,6 +389,7 @@ FRONT_FILES = [
             "opt_sroa.cl",
             "opt_inline.cl",
             "opt_scope.cl",
+            "opt_motion.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -405,7 +407,8 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     (structvars), a match's enum, total and missing (enums.py); generics.cl, array_fields.cl and
     std/niches.cl have them. opt_sroa.cl: the body after @opt(sroa(v)), applied=[...] without the
     seconds a pass took; opt_inline.cl: the copies of @opt(inline(f, depth <= 3)), its refusals;
-    opt_scope.cl: the scopes inside a function, innermost first, their entry and exit."""
+    opt_scope.cl: the scopes inside a function, innermost first, their entry and exit; opt_motion.cl:
+    what @opt(licm) moves before a loop, what @opt(cse) computes once."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(
@@ -457,19 +460,22 @@ def test_a_wide_vector_across_a_vzeroupper_is_refused(tmp_path: Path, x86_ir: li
     assert got.stdout == b""
 
 
-# @opt passes ir.cl does not run yet (#261): refused, never another output than Python's
-OPT_LATER = ["licm", "error"]
+# @opt forms ir.cl does not run yet (#261): refused, never another output than Python's
+OPT_LATER = {
+    "pass": "@opt(try(lftr))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n    return v.a\n}\n",
+    "error": "@opt(sroa(n))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n    return v.a\n}\n",
+    "alias": "@opt(try(cse))\nfn f(p: ptr<u64>, q: ptr<S>) -> u64 {\n    var r: u64 = p[1] * 2 + q[0].a\n"
+    "    p[0] = r\n    r += p[1] * 2 + q[0].a\n    return r\n}\n",
+}
 
 
 @needs_cc
 @pytest.mark.parametrize("form", OPT_LATER)
 def test_the_opt_forms_not_ported_yet_are_refused(tmp_path: Path, x86_ir: list[str], form: str) -> None:
-    """Another pass than sroa and inline, a pass refused without try (the error of opt.py is not
-    written yet): code 3."""
-    head = "struct S {\n    a: u64\n}\n"
-    attr = {"licm": "@opt(try(licm))\n", "error": "@opt(sroa(n))\n"}[form]
+    """A pass other than sroa, inline, licm and cse; a pass refused without try (the error of opt.py
+    is not written yet); licm or cse asking alias.may_alias (a store to p, a read of q): code 3."""
     path = tmp_path / "opt.cl"
-    path.write_text(f"{head}{attr}fn f(n: u64) -> u64 {{\n    var v: S\n    v.a = 0\n    v.a = n\n    return v.a\n}}\n")
+    path.write_text("struct S {\n    a: u64\n}\n" + OPT_LATER[form])
     res = CliRunner().invoke(app, ["ir", str(path)])
     assert res.exit_code == (1 if form == "error" else 0), res.output
     got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)

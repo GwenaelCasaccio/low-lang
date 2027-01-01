@@ -8950,6 +8950,16 @@ la portée, `v` déclarée dedans et lue dehors, son adresse gardée ou `v` copi
 portée (`fields._Flow` sur le reste, `_lent` du module). Une vue `var q: ptr<S> = &v` est `v` elle-
 même (`fields._forwarded`), sur une copie du corps : une passe refusée le rend tel quel.
 
+`licm` et `cse` suivent (#261, PR 4), avec les textes d'`optmotion.py` : ce qu'une boucle calcule
+pareil à chaque tour sorti avant elle (les boucles intérieures d'abord, puis les variables qu'elles
+ont laissées, sorties encore si elles le peuvent), ce qu'un bloc calcule deux fois fait une fois (le
+plus grand calcul d'abord, jusqu'à la boucle ou l'affectation qui le change). Les types viennent
+d'un port de `conditions.Kinds` (un nom déclaré deux fois de deux types est refusé, code 3), les
+lectures de `Motion.reaches` pour une même base. Deux analyses manquent encore à ir.cl et sont
+refusées (code 3) là où Python les consulte : `alias.may_alias` (une écriture et une lecture de deux
+bases) et `effects.function_effects` (un appel dans une boucle ou entre deux calculs qui lisent la
+mémoire).
+
 `inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
 par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
 générique comprises), les appels de la portée, la récursion et la profondeur, avec les messages de
