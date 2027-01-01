@@ -14685,10 +14685,13 @@ fn scalar_ptr(p: ptr<P>, kind: u64) -> bool {
     if (el == NONE || fp_kind(p, el)) {        // ptr<fn(...)> : des adresses, pas des nombres (exprs.TYPES)
         return 0
     }
+    var et: slice<u8> = text_of(p, el)
+    if (ptr_elem(p, el) != NONE || word_is(et, "ptr")) {   // ptr<ptr<u8>>, ptr<ptr> : des adresses (#977)
+        return 0
+    }
     if (int_bits(p, el) != 0) {
         return 1
     }
-    var et: slice<u8> = text_of(p, el)
     return word_is(et, "f32") || word_is(et, "f64") || word_is(et, "bool")
 }
 
