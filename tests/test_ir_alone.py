@@ -1,5 +1,6 @@
 """The IR read back is enough (#260, #922): in a process that has only its text, with the front end
-refused at import, irload then codegen give the assembly of the direct path.
+refused at import, irload then codegen give the assembly of the direct path, with --debug too (DWARF
+reads the live ranges of the text, version 8).
 
 What is refused grows with #260's last steps: the parser everywhere (nothing compiles here), sema on
 x86-64; exprs (5b), then sema on aarch64 (5c, aarch64.py lowers and emits) come next."""
@@ -35,7 +36,8 @@ sys.meta_path.insert(0, Refuse())
 from cpu_lang import codegen, irload
 source = Path(sys.argv[2])
 program = irload.load(Path(sys.argv[1]).read_text(), source.parent)
-sys.stdout.write(codegen.generate(program, source.name))
+debug = str(source) if sys.argv[4] == "1" else None
+sys.stdout.write(codegen.generate(program, source.name, debug=debug))
 """
 
 LAID_OUT = """\
@@ -70,22 +72,23 @@ fn weigh(o: ptr<Outer>, k: u64) -> u64 {
 """
 
 
-def _direct(path: Path, target: str) -> tuple[str, str]:
-    """The IR text and the assembly of the direct path."""
+def _direct(path: Path, target: str, debug: bool) -> tuple[str, str]:
+    """The IR text and the assembly of the direct path (with DWARF when `debug`)."""
     cwd = Path.cwd()
     os.chdir(path.parent)
     try:
         program, _ = cli._load(path, None, target, False)
     finally:
         os.chdir(cwd)
-    return irdump.dump(program, path.parent), codegen.generate(program, path.name)
+    dwarf = str(path) if debug else None
+    return irdump.dump(program, path.parent), codegen.generate(program, path.name, debug=dwarf)
 
 
-def _alone(text: str, path: Path, target: str, where: Path) -> str:
+def _alone(text: str, path: Path, target: str, where: Path, debug: bool) -> str:
     ir_text = where / f"{path.stem}.{target}.ir"
     ir_text.write_text(text)
     done = subprocess.run(
-        [sys.executable, "-c", ALONE, str(ir_text), str(path), " ".join(REFUSED[target])],
+        [sys.executable, "-c", ALONE, str(ir_text), str(path), " ".join(REFUSED[target]), str(int(debug))],
         capture_output=True,
         text=True,
         check=False,
@@ -94,17 +97,21 @@ def _alone(text: str, path: Path, target: str, where: Path) -> str:
     return done.stdout
 
 
+@pytest.mark.parametrize("debug", [False, True])
 @pytest.mark.parametrize("target", ["x86_64", "aarch64"])
-def test_structs_unions_and_tls_need_no_compiler(tmp_path: Path, target: str) -> None:
+def test_structs_unions_and_tls_need_no_compiler(tmp_path: Path, target: str, debug: bool) -> None:
     path = (tmp_path / "laid_out.cl").resolve()
     path.write_text(LAID_OUT)
-    text, want = _direct(path, target)
+    text, want = _direct(path, target, debug)
     assert 'structs=[(Layout "Inner" 8 4 [["a" "u8" 0] ["b" "u32" 4]])' in text
-    assert _alone(text, path, target, tmp_path) == want
+    if target == "x86_64":
+        assert ' spans=[["o" [0 ' in text and ' segments=[["o" [[0 ' in text
+    assert _alone(text, path, target, tmp_path, debug) == want
 
 
-def test_a_program_with_struct_tables(tmp_path: Path) -> None:
+@pytest.mark.parametrize("debug", [False, True])
+def test_a_program_with_struct_tables(tmp_path: Path, debug: bool) -> None:
     """luavm: `global TABS: [Tab; TABLES]`, where the IR read back alone failed (KeyError: 'Tab')."""
     path = (ROOT / "examples" / "luavm.cl").resolve()
-    text, want = _direct(path, "x86_64")
-    assert _alone(text, path, "x86_64", tmp_path) == want
+    text, want = _direct(path, "x86_64", debug)
+    assert _alone(text, path, "x86_64", tmp_path, debug) == want

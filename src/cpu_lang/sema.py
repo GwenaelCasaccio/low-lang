@@ -2074,16 +2074,18 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
         ir.entry_regs = dict(fn.alloc.entry_moves)
         ir.source = f.source
         ir.ret = f.ret if f.ret is not None and not f.ret.startswith("(") else None
-        ir.spans = dict(fn.alloc.spans) if fn.alloc.positions else None  # None: not known (goto)
-        if ir.spans is not None:  # a bool left in the flags is in no register: the debugger says so
-            for i in unmade:
-                reg = _canon(i.operands[0])
-                for v in [v for v, (lo, _) in ir.spans.items() if lo == i.pos and _where(allocated, v) == reg]:
-                    del ir.spans[v]
-            ir.segments = {v: p for v, p in fn.alloc.segments.items() if v in ir.spans}
         ir.variables = [(p.name, p.kind, p.line, True) for p in f.params]
         declared = [d for d in exprs.walk(written_f.body) if isinstance(d, s.VarDecl)]
         ir.variables += [(d.name, d.kind, d.line, False) for d in declared]
+        if fn.alloc.positions:  # else None: not known (goto)
+            # the debugger's variables only, in their order (version 8 of the IR: what DWARF reads)
+            spans = {v: fn.alloc.spans[v] for v, *_ in ir.variables if v in fn.alloc.spans}
+            for i in unmade:  # a bool left in the flags is in no register: the debugger says so
+                reg = _canon(i.operands[0])
+                for v in [v for v, (lo, _) in spans.items() if lo == i.pos and _where(allocated, v) == reg]:
+                    del spans[v]
+            ir.spans = spans
+            ir.segments = {v: fn.alloc.segments[v] for v in spans if v in fn.alloc.segments}
         ir.stack = _frame(f, fn)
         ir.stack_arrays = fn.alloc.dynamic
         ir.tables = list(fn.tables)

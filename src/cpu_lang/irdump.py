@@ -18,8 +18,11 @@ where the allocator put each variable: `allocated` (variable -> register, `[rsp 
 `[x29, #16]` in the frame) and `frame_arrays` (aarch64: the offsets from x29 of its local arrays, a
 range written [start stop]). Version 7 adds the program's `structs=[(Layout name size align
 [[field type offset] ...]) ...]`, by name: every struct and union laid out, what a global of its
-type takes and what DWARF shows of it (#922). `globals` is recomputed by irload; `spans` and `segments` (the live
-ranges for DWARF) stay out: only the compiler reads them.
+type takes and what DWARF shows of it (#922). `globals` is recomputed by irload. Version 8 adds, next
+to `allocated`, the live ranges DWARF gives the debugger (x86-64): `spans` (variable -> [first last],
+in statement positions) and `segments` (variable -> its runs [[start end] ...], holes where its
+register serves another), for the function's `variables` only, in their order; absent when they
+are not known (a goto) and on aarch64.
 
 What the assembler is written from: for each function, its name, line, parameters, frame,
 instructions (labels and loops in place), jump tables; then the globals and the externs. An
@@ -39,7 +42,7 @@ from cpu_lang import astdump
 from cpu_lang.ir import IrFunction, Program
 from cpu_lang.modules import LIB
 
-VERSION = 7
+VERSION = 8
 HEADER = f"cpu-lang-ir {VERSION}\n"
 
 # the fields of a function that its code depends on, in this order
@@ -59,8 +62,9 @@ SAFETY_FIELDS = ("unsafe_blocks", "unsafe", "trusted", "borrows")
 # version 5: the generators copied into it (its assembly's comments); raw and sites are analyses,
 # recomputed from the source (cpu-lang check)
 REPORT_FIELDS = ("fused",)
-# version 6: where the allocator put its variables
-ALLOC_FIELDS = ("allocated", "frame_arrays")
+# version 6: where the allocator put its variables; version 8: where they are live (DWARF)
+LIVE_FIELDS = ("spans", "segments")
+ALLOC_FIELDS = ("allocated", "frame_arrays", *LIVE_FIELDS)
 FUNCTION_FIELDS = CODE_FIELDS + META_FIELDS + SOURCE_FIELDS + SAFETY_FIELDS + REPORT_FIELDS + ALLOC_FIELDS
 
 

@@ -23116,7 +23116,7 @@ fn liveness(c: ptr<C>) {
             touch1(c, c[0].declared[v], v, 1)
         }
     }
-    for (var a: u64 = 0; a < c[0].nla && DBG == 1; a += 1) {   // --debug : un tableau jamais lu non plus
+    for (var a: u64 = 0; a < c[0].nla && LIVE == 1; a += 1) {  // --debug, l'IR : un tableau jamais lu non plus
         if (DBG_ADECL[a] != NONE && !vs_has(&seen[0], MAXV - 1 - a)) {
             touch1(c, DBG_ADECL[a], MAXV - 1 - a, 1)
         }
@@ -23237,7 +23237,7 @@ fn liveness(c: ptr<C>) {
         }
         c[0].seg[v] = pieces
     }
-    for (var a: u64 = 0; a < c[0].nla && DBG == 1; a += 1) {   // --debug : les tableaux locaux (dwarf.plan)
+    for (var a: u64 = 0; a < c[0].nla && LIVE == 1; a += 1) {  // --debug, l'IR : les tableaux locaux (dwarf.plan)
         var aopen: u64 = NONE
         var aprev: u64 = 0
         var apieces: u64 = NIL
@@ -36832,7 +36832,7 @@ fn bf_drop(b: ptr<BF>, made: u64, ext: ptr<Vec<u64>>, at: u64, reg: u64) {
         }
     }
     var setter: u64 = bf_instr(b, made)
-    if (DBG == 1 && setter != NIL) {           // sema : ir.spans sans la variable de ce setcc
+    if (LIVE == 1 && setter != NIL) {          // sema : ir.spans sans la variable de ce setcc
         var so: u64 = get(p, setter, 4)
         if (so != NIL && get(p, so, 0) == O_REG) {
             var gn: u64 = node(p, N_PAIR, 0, dw_pos(p, setter), get(p, so, 2), 0, 0, 0)
@@ -44928,9 +44928,105 @@ fn fn_whence(c: ptr<C>, w: ptr<Writer>, f: u64, module: u64, a64: u64) {
     fn_fused(p, w, c[0].fname)                 // version 5 : fused (raw, sites : des analyses, hors du format)
     if (a64 == 0) {
         fn_allocated(c, w)                     // version 6 : allocated
+        fn_live(c, w, f)                       // version 8 : spans, segments
     } else {
         a_allocated(c, w)                      // version 6 : allocated, frame_arrays
     }
+}
+
+// spans=[["a" [0 9]] ...] segments=[["a" [[0 3] [6 9]]] ...] (version 8, sema : ir.spans) : où
+// chaque variable de `variables` est vivante (dwarf.plan), dans leur ordre, un nom une fois ;
+// rien sans durées de vie (un goto, un corps vide)
+fn fn_live(c: ptr<C>, w: ptr<Writer>, f: u64) {
+    var p: ptr<P> = c[0].p
+    if (c[0].nolive == 1 || get(p, c[0].f, 5) == NIL) {
+        DBG_GONE = NIL
+        return
+    }
+    var names: Vec<u64>                        // les noms, dans l'ordre de variables
+    vec_init(u64, &names)
+    var all: Vec<u64>                          // leurs morceaux (NIL : pas dans spans)
+    vec_init(u64, &all)
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 0) == N_PARAM) {
+            live_add(c, &names, &all, get(p, prm, 2))
+        }
+        prm = get(p, prm, 7)
+    }
+    var dv: u64 = DBG_DV[c[0].me]
+    while (dv != NIL) {
+        live_add(c, &names, &all, get(p, dv, 2))
+        dv = get(p, dv, 7)
+    }
+    DBG_GONE = NIL
+    for (var round: u64 = 0; round < 2; round += 1) {
+        if (round == 0) {
+            write_str(w, " spans=[")
+        } else {
+            write_str(w, " segments=[")
+        }
+        var nw: u64 = 0
+        for (var k: u64 = 0; k < names.len; k += 1) {
+            var pieces: u64 = vget(&all, k)
+            if (pieces == NIL) {
+                continue
+            }
+            if (nw > 0) {
+                write_byte(w, ' ')
+            }
+            nw += 1
+            write_byte(w, '[')
+            quoted_ref(p, w, vget(&names, k))
+            write_str(w, " [")
+            if (round == 0) {
+                var last: u64 = pieces
+                while (get(p, last, 7) != NIL) {
+                    last = get(p, last, 7)
+                }
+                write_u64(w, get(p, pieces, 2))
+                write_byte(w, ' ')
+                write_u64(w, get(p, last, 3))
+            } else {
+                var pc: u64 = pieces
+                while (pc != NIL) {
+                    if (pc != pieces) {
+                        write_byte(w, ' ')
+                    }
+                    write_byte(w, '[')
+                    write_u64(w, get(p, pc, 2))
+                    write_byte(w, ' ')
+                    write_u64(w, get(p, pc, 3))
+                    write_byte(w, ']')
+                    pc = get(p, pc, 7)
+                }
+            }
+            write_str(w, "]]")
+        }
+        write_byte(w, ']')
+    }
+}
+
+// fn_live : name et ses morceaux (dw_pieces, DBG_ASEG d'un tableau), s'il n'est pas déjà là
+fn live_add(c: ptr<C>, names: ptr<Vec<u64>>, all: ptr<Vec<u64>>, name: u64) {
+    var p: ptr<P> = c[0].p
+    for (var k: u64 = 0; k < names[0].len; k += 1) {
+        if (same_text(p, vget(names, k), name)) {
+            return
+        }
+    }
+    var pieces: u64 = NIL
+    var v: u64 = vindex(c, name)
+    if (v != NONE) {
+        pieces = dw_pieces(c, v)
+    } else {
+        var ai: u64 = arr_index(c, name)
+        if (ai != NONE) {
+            pieces = DBG_ASEG[ai]
+        }
+    }
+    vec_push_or_exit(u64, names, &p[0].heap, name)
+    vec_push_or_exit(u64, all, &p[0].heap, pieces)
 }
 
 // allocated=[["a" "x8"] ["s" "d31"] ["k" "v31.4s"] ["y" "[x29, #24]"] ["t" "[x29, #48]"]]
@@ -45497,10 +45593,10 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             m[0].writes[me] = written_by(c, rir)
             return
         }
+        if (LIVE == 1) {
+            dw_raw_spans(c, body)              // sema : live_ranges aussi pour une fonction écrite (ir.spans)
+        }
         if (ASM_MODE == 1) {
-            if (DBG == 1) {
-                dw_raw_spans(c, body)          // sema : live_ranges aussi pour une fonction écrite (ir.spans)
-            }
             x86_asm_function(c, w, rir)
         } else {
             dump_function(c, w, rir)
@@ -45534,12 +45630,12 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (no_ranges(p, c[0].f, body)) {
         c[0].nrf = 1
     }
-    DBG_ARR = DBG                              // --debug : les tableaux locaux aussi, dans les bits du haut
+    DBG_ARR = LIVE                             // --debug, l'IR : les tableaux locaux aussi, dans les bits du haut
     for (var da: u64 = 0; da < 32; da += 1) {
         DBG_ADECL[da] = NONE
     }
-    if (DBG == 1 && c[0].nv + c[0].nla > MAXV) {
-        unsupported("asm --debug : trop de variables et de tableaux locaux")
+    if (LIVE == 1 && c[0].nv + c[0].nla > MAXV) {
+        unsupported("spans : trop de variables et de tableaux locaux")
     }
     visit(c, body)
     DBG_ARR = 0
@@ -65557,6 +65653,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             unsupported("asm --debug : plus de FMAX fonctions")
         }
     }
+    LIVE = DBG                                 // les durées de vie des variables : DWARF, l'IR x86-64 (version 8)
+    if (ASM_MODE == 0 && m[0].a64 == 0) {
+        LIVE = 1
+    }
     for (var j: u64 = 0; j < nlow; j += 1) {
         prepare_views(&p, m, j)
     }
@@ -65617,7 +65717,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         ir_flush_or_exit(&w)
         return 0
     }
-    write_str(&w, "cpu-lang-ir 7\n")           // irdump.HEADER : la version du format (#260)
+    write_str(&w, "cpu-lang-ir 8\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
@@ -67106,6 +67206,7 @@ fn as_data(p: ptr<P>, m: ptr<M>, w: ptr<Writer>) {
 // (chaque fonction, ses paramètres et ses variables, là où l'allocateur les a mis).
 
 global DBG: u64 = 0                            // --debug
+global LIVE: u64 = 0                           // --debug ou l'IR x86-64 : les morceaux des tableaux, les setcc retirés
 global DBG_A64: u64 = 0                        // --debug sur aarch64 : .file et .loc (aarch64.generate)
 global DBG_LAST: u64 = 0                       // aarch64._text : la ligne du dernier .loc
 global DBG_NUM: u64 = 0                        // le numéro .file de la fonction écrite
@@ -68527,12 +68628,12 @@ fn dw_raw_spans(c: ptr<C>, body: u64) {
     if (no_ranges(p, c[0].f, body)) {
         c[0].nrf = 1
     }
-    DBG_ARR = DBG                              // --debug : les tableaux locaux aussi, dans les bits du haut
+    DBG_ARR = LIVE                             // --debug, l'IR : les tableaux locaux aussi, dans les bits du haut
     for (var da: u64 = 0; da < 32; da += 1) {
         DBG_ADECL[da] = NONE
     }
-    if (DBG == 1 && c[0].nv + c[0].nla > MAXV) {
-        unsupported("asm --debug : trop de variables et de tableaux locaux")
+    if (LIVE == 1 && c[0].nv + c[0].nla > MAXV) {
+        unsupported("spans : trop de variables et de tableaux locaux")
     }
     visit(c, body)
     DBG_ARR = 0
