@@ -8951,6 +8951,8 @@ Le débogage (#860) se fait comme gas :
   suite : la première vaut à l'adresse courante. La colonne reste celle de la dernière `.loc` qui en
   donne une. Une séquence par section, dans l'ordre de leur première ligne, réadressée par
   `DW_LNE_set_address`. Sur aarch64, les avances d'adresse comptent des instructions de 4 octets.
+  Le répertoire et le nom se séparent au dernier `/` ; un fichier à la racine (`"/x.cl"`) garde
+  son nom entier, dans le répertoire 0, comme gas (#897).
 - `.cfi_startproc` à `.cfi_endproc` deviennent `.eh_frame` (« zR », pcrel sdata4). Les opérations
   écrites avant la première instruction de la procédure vont dans un CIE, partagé par les FDE qui
   commencent pareil. Chaque FDE est aligné sur 4 octets, le dernier sur 8. Un décalage du CFA qui

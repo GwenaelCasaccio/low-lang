@@ -28956,10 +28956,13 @@ fn cond_jumps(c: ptr<C>, e: u64, target: u64, when: u64, text: u64, skip: u64) -
         if (is_kind(p, lhs, N_IMM) || (is_kind(p, rhs, N_IMM) && !fits32(p, rhs))) {
             wide = 1
         }
-        if (wide == 1 && is_kind(p, rhs, N_IMM) && !is_kind(p, lhs, N_IMM) && !side_ok(p, lhs) && int_bits(p, x_source(c, lhs)) == 64) {
+        // _trivial(c.lhs) et source_type(c.lhs) sur le côté écrit : u64(k2) d'un u64 n'est pas un nom (#915)
+        if (wide == 1 && is_kind(p, rhs, N_IMM) && !is_kind(p, lhs, N_IMM) && !side_ok(p, written_l) && int_bits(p, x_source(c, written_l)) == 64) {
             // (p7 >> p6) * x < (1 << 40) : l'expression d'abord (comparée à 0, pour son texte), puis la constante
             c[0].origin = cond_text_s(p, written_l, op, imm_node(p, 0, 0), named)
-            if (is_kind(p, lhs, N_INDEX)) {    // b[n] < 0 d'abord : l'élément comparé en place, ses indices gardés
+            if (is_kind(p, lhs, N_NAME)) {     // u64(k2) : _same_bits, k2 comparée telle quelle
+                lop = operand(c, ul)
+            } else if (is_kind(p, lhs, N_INDEX)) {    // b[n] < 0 d'abord : l'élément comparé en place, ses indices gardés
                 lop = cond_element(c, lhs, imm_node(p, 0, 0), &tl, &lok)
                 if (tl == NONE) {
                     kept_idx = kept_idx | c[0].itemps
