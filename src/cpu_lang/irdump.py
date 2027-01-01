@@ -11,7 +11,9 @@ from the library's folder, another one from the compiled file's folder, `../` wh
 `variables` (its parameters and declarations, for the debugger) and `names` (variable ->
 register). Version 4 adds what the safety checks admit: `unsafe_blocks` (the lines of each
 unsafe { }), `unsafe` (@unsafe fn), `trusted` (@trusted("why")) and `borrows` (its `mut`
-parameters).
+parameters). Version 5 adds what the passes report on it: `raw` (its raw pointer operations, each
+with its line and whether unsafe admits it), `sites` (what bounds(check) did with each access) and
+`fused` (the generators copied into its loops).
 
 What the assembler is written from: for each function, its name, line, parameters, frame,
 instructions (labels and loops in place), jump tables; then the globals and the externs. An
@@ -31,7 +33,7 @@ from cpu_lang import astdump
 from cpu_lang.ir import IrFunction, Program
 from cpu_lang.modules import LIB
 
-VERSION = 4
+VERSION = 5
 HEADER = f"cpu-lang-ir {VERSION}\n"
 
 # the fields of a function that its code depends on, in this order
@@ -48,7 +50,9 @@ META_FIELDS = (
 SOURCE_FIELDS = ("source", "variables", "names")
 # version 4: what the safety checks admitted (@safety(ptr))
 SAFETY_FIELDS = ("unsafe_blocks", "unsafe", "trusted", "borrows")
-FUNCTION_FIELDS = CODE_FIELDS + META_FIELDS + SOURCE_FIELDS + SAFETY_FIELDS
+# version 5: what the passes report on it (cpu-lang check, explain)
+REPORT_FIELDS = ("raw", "sites", "fused")
+FUNCTION_FIELDS = CODE_FIELDS + META_FIELDS + SOURCE_FIELDS + SAFETY_FIELDS + REPORT_FIELDS
 
 
 def relative(source: str, base: Path | None) -> str:
