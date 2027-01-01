@@ -44596,10 +44596,10 @@ fn xo_init(p: ptr<P>) {
     var n: ptr<IrNodes> = alloc_or_exit(IrNodes, &p[0].heap, 1)
     xn_init(n)
     xr_schema(n)
-    var (wl: u64, bl: u64) = xb_size(n)
+    var (wlen: u64, blen: u64) = xb_size(n)
     IRN = u64(n)
-    IRN_W = wl
-    IRN_B = bl
+    IRN_W = wlen
+    IRN_B = blen
 }
 
 fn xo_reset() {
@@ -44942,20 +44942,20 @@ fn xo_branch(p: ptr<P>, n: u64) -> u64 {
     if (prof == NIL || prof == 0) {
         xo_put(h, XO_BranchInfo_profile, xo_nil())
     } else {                                   // (BranchProfile 0.3), (BranchProfile pattern="TTN")
-        var bp: u64 = xo_obj(XO_BranchProfile)
+        var prf: u64 = xo_obj(XO_BranchProfile)
         if (get(p, prof, 2) != NONE) {
-            xo_put(bp, XO_BranchProfile_taken, xo_float(p, get(p, prof, 2)))
+            xo_put(prf, XO_BranchProfile_taken, xo_float(p, get(p, prof, 2)))
         }
         if (get(p, prof, 3) != NONE) {
-            xo_put(bp, XO_BranchProfile_pattern, xo_ref(p, get(p, prof, 3)))
+            xo_put(prf, XO_BranchProfile_pattern, xo_ref(p, get(p, prof, 3)))
         }
         if (get(p, prof, 4) != 0) {
-            xo_put(bp, XO_BranchProfile_bounds, xo_u(1))   // @branch(check) : BranchProfile(0.0, bounds=True)
+            xo_put(prf, XO_BranchProfile_bounds, xo_u(1))   // @branch(check) : BranchProfile(0.0, bounds=True)
         }
         if (get(p, prof, 5) == 1) {
-            xo_put(bp, XO_BranchProfile_measured, xo_u(1)) // pgo.apply : la part comptée
+            xo_put(prf, XO_BranchProfile_measured, xo_u(1)) // pgo.apply : la part comptée
         }
-        xo_put(h, XO_BranchInfo_profile, bp)
+        xo_put(h, XO_BranchInfo_profile, prf)
     }
     if (get(p, n, 0) == I_BR0) {
         xo_put(h, XO_BranchInfo_jumps_when_true, xo_u(0))
