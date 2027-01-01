@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from cpu_lang import dwarf
-from cpu_lang.exprs import ELEM_SIZE, global_alignment
-from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLabel, IrLoop, IrNode, IrOperand, LabelOp, MemOp, Program, RegOp
+from cpu_lang import dwarf, sizes
+from cpu_lang.ir import (
+    ImmOp,
+    IrFunction,
+    IrInstr,
+    IrLabel,
+    IrLoop,
+    IrNode,
+    IrOperand,
+    LabelOp,
+    Layout,
+    MemOp,
+    Program,
+    RegOp,
+)
 from cpu_lang.syntax import Global
 
 
@@ -246,8 +258,9 @@ def generate(
             out.append("    .cfi_endproc")
         out += jump_tables(f)
         out.append(f"    .size {f.name}, .-{f.name}")
-    out += spawn_code("x86_64", out, program.globals, races=races)
-    out += data_sections(program.globals)
+    structs = sizes.table(program.structs)
+    out += spawn_code("x86_64", out, program.globals, structs, races=races)
+    out += data_sections(program.globals, structs)
     if debug is not None and program.functions:
         out += dwarf.sections(program, files, debug, plans)  # functions and variables: gdb `print acc`
     out += ["", '    .section .note.GNU-stack,"",@progbits', ""]
@@ -360,14 +373,14 @@ class TlsBlock:
     align: int
 
 
-def tls_block(globals_: list[Global], target: str) -> TlsBlock | None:
+def tls_block(globals_: list[Global], target: str, structs: Mapping[str, Layout]) -> TlsBlock | None:
     """Enough room for the .tbss the linker lays out (each variable at its alignment, the whole
-    rounded up to the largest one), None without `tls var`."""
+    rounded up to the largest one), None without `tls var`. `structs`: the sizes (sizes.table)."""
     tls = [g for g in globals_ if g.tls]
     if not tls:
         return None
-    align = max(16, *(global_alignment(g) for g in tls))
-    data = sum(ELEM_SIZE[g.kind] * (g.count or 1) + global_alignment(g) for g in tls)
+    align = max(16, *(sizes.global_alignment(g, structs) for g in tls))
+    data = sum(sizes.size(g.kind, structs) * (g.count or 1) + sizes.global_alignment(g, structs) for g in tls)
     data = -(-data // align) * align
     if target == "x86_64":
         return TlsBlock(data, data + max(align, 64), align)
@@ -490,11 +503,18 @@ TOLD_END = [
 ]
 
 
-def spawn_code(target: str, out: list[str], globals_: list[Global] | None = None, *, races: bool = False) -> list[str]:
+def spawn_code(
+    target: str,
+    out: list[str],
+    globals_: list[Global] | None = None,
+    structs: Mapping[str, Layout] | None = None,
+    *,
+    races: bool = False,
+) -> list[str]:
     """cl_clone3's code, when a function calls it; cl_tls_init and cl_tls_thread, when the program
     has `tls var` (weak stubs where the harness calls them and the program has none). `races`
     (x86-64, cpu-lang test --helgrind / --drd): the thread's end told to valgrind."""
-    b = tls_block(globals_ or [], target)
+    b = tls_block(globals_ or [], target, structs or {})
     init = [*_tls_init(target, b), *_tls_thread(target, b)] if b is not None else []
     if b is not None and b.room + b.align > TLS_THREAD_ROOM:
         raise ValueError(f"tls var : {b.room} octets, plus que les {TLS_THREAD_ROOM} d'un thread du banc")
@@ -559,8 +579,9 @@ def section_of(g: Global) -> str:
     return ".data" if any(g.values) else ".bss"
 
 
-def data_sections(globals_: list[Global]) -> list[str]:
-    """const -> .rodata, global with values -> .data, global without -> .bss (zeros)."""
+def data_sections(globals_: list[Global], structs: Mapping[str, Layout]) -> list[str]:
+    """const -> .rodata, global with values -> .data, global without -> .bss (zeros). `structs`: the
+    sizes (sizes.table)."""
     out: list[str] = []
     for section, pick in (
         (".section .rodata", lambda g: g.const),
@@ -572,9 +593,9 @@ def data_sections(globals_: list[Global]) -> list[str]:
             continue
         out += ["", f"    {section}"]
         for g in chosen:
-            size = ELEM_SIZE[g.kind]
+            size = sizes.size(g.kind, structs)
             total = size * (g.count or 1)
-            align = global_alignment(g)
+            align = sizes.global_alignment(g, structs)
             if g.name.startswith(".L"):  # a literal: local to the file
                 out.append(f"    .p2align {align.bit_length() - 1}")
             else:
@@ -601,8 +622,8 @@ def data_sections(globals_: list[Global]) -> list[str]:
     if tls:  # one copy per thread (#192): zeros, laid out by the linker at each thread pointer
         out += ["", '    .section .tbss,"awT",@nobits']
         for g in tls:
-            total = ELEM_SIZE[g.kind] * (g.count or 1)
-            align = global_alignment(g)
+            total = sizes.size(g.kind, structs) * (g.count or 1)
+            align = sizes.global_alignment(g, structs)
             out += [
                 f"    .globl {g.name}",
                 f"    .p2align {align.bit_length() - 1}",

@@ -21,9 +21,9 @@ from collections.abc import Callable, Iterator, Mapping, Set
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from cpu_lang import calls, isa
+from cpu_lang import calls, isa, sizes
 from cpu_lang import syntax as s
-from cpu_lang.ir import ImmOp, IrInstr, IrLabel, IrNode, IrOperand, JumpTable, LabelOp, MemOp, RegOp
+from cpu_lang.ir import ImmOp, IrInstr, IrLabel, IrNode, IrOperand, JumpTable, LabelOp, Layout, MemOp, RegOp
 from cpu_lang.registers import REGISTERS, RegClass, RegInfo, reg_info
 from cpu_lang.target import X86_64
 
@@ -73,9 +73,7 @@ TYPES = {
     )
 }
 
-ELEM_SIZE = {
-    "u8": 1, "u16": 2, "u32": 4, "u64": 8, "i8": 1, "i16": 2, "i32": 4, "i64": 8, "f32": 4, "f64": 8, "bool": 1,
-}  # fmt: skip
+ELEM_SIZE = dict(sizes.SCALAR)  # and the structs of the program, register_structs
 SIZE_NAME = {1: "byte", 2: "word", 4: "dword", 8: "qword"}
 STRUCTS: dict[str, dict[str, tuple[str, int]]] = {}  # struct -> field -> (type, offset); see register_structs
 
@@ -234,6 +232,18 @@ SHOWN: dict[str, str] = {}  # Option__u64 -> Option<u64>: an instance of a gener
 FRAMES: dict[str, tuple[str, dict[str, str]]] = {}  # range.frame: (title, field -> why), generators.py
 NICHES: dict[str, tuple[str, int]] = {}  # Option<ptr<T>>: no tag, ("None", 0) (enums.py, regunions.py)
 LAYOUT_METRICS = ("size", "padding", "align")
+
+
+def layouts() -> tuple[Layout, ...]:
+    """The structs register_structs laid out, by name, as the IR carries them (Program.structs):
+    their fields those DWARF shows, a struct inside by itself, by offset (#922)."""
+    out: list[Layout] = []
+    for name in sorted(STRUCTS):
+        fields = {k: v for k, v in STRUCTS[name].items() if "." not in k}
+        fields |= {k: v for k, v in SUBSTRUCTS.get(name, {}).items() if "." not in k}
+        ordered = sorted(fields.items(), key=lambda kv: kv[1][1])
+        out.append(Layout(name, ELEM_SIZE[name], STRUCT_ALIGN[name], tuple((f, k, at) for f, (k, at) in ordered)))
+    return tuple(out)
 
 
 def _register_union(st: s.Struct, names: set[str]) -> list[tuple[int, str]]:

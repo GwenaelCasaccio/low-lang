@@ -27,6 +27,7 @@ from cpu_lang import (
     placement,
     probes,
     products,
+    sizes,
     stacks,
     structvars,
     tailcall,
@@ -2131,9 +2132,11 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     diags.sort(key=lambda d: d.line)
     externs = [f.name for f in module.externs if not exprs.is_builtin(f)]  # syscall, cl_clone3: ours
     functions = [lowered[f.name] for f in module.functions]
-    block = codegen.tls_block(module.globals, "x86_64")  # the tls var: at the bottom of each thread's stack
+    structs = exprs.layouts()  # the structs laid out, in the IR (#922)
+    # the tls var: at the bottom of each thread's stack
+    block = codegen.tls_block(module.globals, "x86_64", sizes.table(structs))
     diags += stacks.check(functions, module.spawns, comptime.constants(module), block.room if block else 0)
     globals_ = placement.decide(functions, module.spawns, [*module.globals, *pool.values()], X86_64.name)
     for ir in functions:  # like aarch64: the program's globals in memory, the float literals included (#260)
         ir.globals = {g.name: g for g in globals_ if g.symbol}
-    return Program([lowered[f.name] for f in module.functions], globals_, externs, X86_64.name, module.applied), diags
+    return Program(functions, globals_, externs, X86_64.name, module.applied, structs), diags

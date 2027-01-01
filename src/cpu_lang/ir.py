@@ -366,6 +366,18 @@ class IrFunction:
         return instrs, labels
 
 
+@dataclass(frozen=True)
+class Layout:
+    """A struct or a union as laid out (exprs.register_structs): its size and alignment (a global of
+    its type, sizes.py) and its fields, each at its offset (DWARF; a struct inside by itself, not
+    its own fields). In the IR so that a program read back needs no compiler (#922)."""
+
+    name: str
+    size: int
+    align: int
+    fields: tuple[tuple[str, str, int], ...] = ()  # (name, type, offset), by offset
+
+
 @dataclass
 class Program:
     functions: list[IrFunction]
@@ -373,6 +385,7 @@ class Program:
     externs: list[str] = field(default_factory=list)  # functions defined elsewhere (libc)
     target: str = "x86_64"
     applied: tuple[Applied, ...] = ()  # the passes of @opt(...), for `asm --passes`
+    structs: tuple[Layout, ...] = ()  # every struct of the program, by name (#922)
 
     def function(self, name: str) -> IrFunction | None:
         return next((f for f in self.functions if f.name == name), None)

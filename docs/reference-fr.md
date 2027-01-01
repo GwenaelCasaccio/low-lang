@@ -8362,9 +8362,9 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 
 Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
 écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
-l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 6`), une fonction par
+l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 7`), une fonction par
 ligne, puis une globale par ligne, puis `externs=[...]`, `applied=[...]` (les passes de `@opt`,
-sans leur durée) et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
+sans leur durée), `structs=[...]` (version 7) et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
 leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
 instruction avec ses opérandes, sa ligne, son texte source et son origine) et ses tables de
 saut. Viennent ensuite ses champs meta (version 2), toujours nommés et omis à leur défaut : ses
@@ -8385,7 +8385,13 @@ case : `[rsp + 8] (pile)` sur x86-64, `[x29, #24]` sur aarch64, ses tableaux loc
 ce que `cpu-lang check` affiche et ce que le simulateur lit pour les spills) et `frame_arrays`
 (aarch64 : les octets de chaque tableau local depuis x29, un intervalle écrit `[début fin]`). Les
 durées de vie par variable (`spans`, `segments`) n'y sont pas : seul le compilateur les lit, pour
-DWARF. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
+DWARF. En version 7, la ligne `structs=[...]` du programme donne chaque struct et chaque union
+telles qu'elles sont disposées, par nom : `(Layout "Inner" 8 4 [["a" "u8" 0] ["b" "u32" 4]])`, sa
+taille, son alignement, puis ses champs avec leur type et leur décalage, dans l'ordre où DWARF les
+montre (une struct tenue par valeur y est un champ, pas ses champs à elle ; une `slice<T>` est la
+struct `slice__T`). C'est ce qu'une globale de ce type occupe et ce que le débogueur en montre :
+le `Program` relu n'a plus besoin du registre des tailles qu'`exprs.register_structs` remplit
+pendant l'analyse (#922). `sizes.py` les lit. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
 du simulateur) n'en font pas partie : les outils les recalculent. Aucun chemin de la machine n'y figure : le texte est
 le même partout. `source` est donc relatif : `std/sys.cl` pour un module de la bibliothèque
 (depuis son dossier), `mods/couleurs.cl` pour un module de l'utilisateur (depuis le dossier du
@@ -8424,6 +8430,12 @@ avant (`sema`), puis recopié fonction par fonction. Ce que disent les outils ne
 `sim`, `check` et `asm` écrivent le même texte sur les deux cibles, DWARF compris, et `bench`
 construit la même mesure (les mêmes arguments, tampons et globales). Seuls ses temps mesurés
 varient d'une mesure à l'autre.
+
+Le texte suffit au chemin du code : dans un processus qui ne tient que lui, l'analyseur syntaxique
+refusé à l'import (et `sema` sur x86-64), `irload` puis `codegen` redonnent l'assembleur du
+chemin direct, les structs, unions et `tls var` compris (`tests/test_ir_alone.py`). Ce qui y est
+refusé grandit avec les dernières marches de #260 : `exprs`, puis `sema` sur aarch64. `check`,
+`advise`, le TUI, `explore` et `calibrate` gardent le front Python jusqu'à #263.
 
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
 `./ir FICHIER` écrit l'IR de `cpu-lang ir`, octet pour octet. Pour chaque fonction, comme

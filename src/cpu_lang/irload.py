@@ -310,7 +310,7 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
                 raise r.fail(f"une fonction ou une globale attendue, lu {type(item).__name__}")
             continue
         name, eq, rest = line.partition("=")
-        if not eq or name not in ("externs", "applied", "target"):
+        if not eq or name not in ("externs", "applied", "structs", "target"):
             raise IrFormatError(f"ligne {k} : ligne inconnue {line[:40]!r}")
         r = _Reader(rest, k)
         setattr(program, name, _value(r, r.whole(), hints[name]))
@@ -324,6 +324,8 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
         raise IrFormatError(f"version {version} : des champs de la version 5 (fused)")
     if version in ("1", "2", "3", "4", "5") and any(_has(f, ALLOC_FIELDS) for f in program.functions):
         raise IrFormatError(f"version {version} : des champs de la version 6 (allocated, frame_arrays)")
+    if version in ("1", "2", "3", "4", "5", "6") and program.structs:
+        raise IrFormatError(f"version {version} : une ligne de la version 7 (structs=)")
     symbols = [g for g in program.globals if g.symbol]
     for f in program.functions:
         f.target = program.target

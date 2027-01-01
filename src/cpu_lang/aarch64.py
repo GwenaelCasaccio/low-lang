@@ -27,7 +27,7 @@ import os
 import struct
 from dataclasses import dataclass, field
 
-from cpu_lang import boolflags, codegen, comptime, exprs, isa, placement, stacks, views
+from cpu_lang import boolflags, codegen, comptime, exprs, isa, placement, sizes, stacks, views
 from cpu_lang import sema as sema_checks
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, TYPES, Type
@@ -2918,10 +2918,12 @@ def lower_module(module: s.Module, diags: list[Diagnostic]) -> tuple[Program, li
         else:
             diags.append(Diagnostic(Level.ERROR, refused.line, str(refused), file=f.source))
     externs = [f.name for f in module.externs if not exprs.is_builtin(f)]  # syscall, cl_clone3: ours
-    block = codegen.tls_block(module.globals, "aarch64")  # the tls var: at the bottom of each thread's stack
+    structs = exprs.layouts()  # the structs laid out, in the IR (#922)
+    # the tls var: at the bottom of each thread's stack
+    block = codegen.tls_block(module.globals, "aarch64", sizes.table(structs))
     diags += stacks.check(functions, module.spawns, comptime.constants(module), block.room if block else 0)
     placed = placement.decide(functions, module.spawns, list(module.globals), AARCH64.name)
-    return Program(functions, placed, externs, AARCH64.name, module.applied), diags
+    return Program(functions, placed, externs, AARCH64.name, module.applied, structs), diags
 
 
 def generate(
@@ -2970,10 +2972,11 @@ def generate(
         out.insert(2, "    .arch_extension aes  // pmull on 64 bits: optional in ARMv8.0 (the N2 has it)")
     if firsts & LSE:
         out.insert(2, "    .arch_extension lse  // ldaddal, casal, swpal: ARMv8.1 atomics (the N2 has them)")
-    out += codegen.spawn_code("aarch64", out, program.globals)
+    structs = sizes.table(program.structs)
+    out += codegen.spawn_code("aarch64", out, program.globals, structs)
     out += [
         line.replace("@object", "%object").replace("@tls_object", "%tls_object").replace("@nobits", "%nobits")
-        for line in codegen.data_sections(program.globals)
+        for line in codegen.data_sections(program.globals, structs)
     ]
     out += ["", '    .section .note.GNU-stack,"",%progbits', ""]
     return "\n".join(out)
