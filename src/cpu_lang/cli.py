@@ -518,6 +518,8 @@ def ir_cmd(
     """L'IR dont l'assembleur est écrit, une ligne par fonction puis par globale (S-expressions) :
     le format que le compilateur auto-hébergé doit donner octet pour octet (#251)."""
     if front:
+        if _compiler(compiler) == "ircl":  # ir.cl --front differs on most files: an oracle, never the CLI's
+            err.print("[yellow]note:[/] compilé par Python (ir.cl : --front, pour l'oracle seulement)", soft_wrap=True)
         module, machine, _, chosen = _expanded(file, None, target)
         module, diags = sema.prepared(module, target=machine)
         diags = [*chosen, *diags]

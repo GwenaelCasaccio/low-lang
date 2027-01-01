@@ -8862,6 +8862,10 @@ un fichier sur cinq du corpus donne le même arbre. Les différences restantes s
 que les passes de Python ajoutent aux fonctions (`raw=` des opérations de pointeur brutes,
 `instance=`, `by_value=`).
 
+`--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
+fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de
+Python, après la note `compilé par Python (ir.cl : --front, pour l'oracle seulement)`.
+
 ```sh
 uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --mode front --out divergences
 ```
