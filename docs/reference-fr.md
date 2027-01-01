@@ -8924,9 +8924,22 @@ notent : `raw=` (`unsafes.mark`, chaque opération de pointeur brute, admise ou 
 `numbers=` d'une instance générique, `niche=` (`enums._with_niche`), `by_value=` (structvars),
 l'enum d'un `match`, son total et ses variantes sans bras, les enums, les tests, `target=`, `uarch=`
 et les externes que le compilateur fournit (`syscall`). Environ trois fichiers sur cinq du corpus
-donnent alors le même arbre. Une exception : `unsafes._size` ne connaît pas encore les structs du
-module (`exprs.ELEM_SIZE` n'est rempli qu'après, #930). `ir.cl` suit donc pour `raw=` un processus
-neuf, où `ptr<S>(p)` compte comme une opération brute.
+donnent alors le même arbre. Pour `raw=`, `unsafes._size` lit les tailles de `exprs.struct_sizes`
+(#930, #937) : les structs du module posées avant `enums.resolve`, hors génériques et unions ;
+`ir.cl` les suit (`sf_laid_size`) : une struct tenant une union ou une enum reste de taille
+inconnue, un champ que ce port ne pose pas encore (tableau, vecteur) est refusé (code 3).
+
+`@opt(...)` sur une fonction passe par `ir.cl` comme par `opt.run` (#261, PR 1 de 8) : après les
+copies `@inline` et les appels terminaux, avant `fields.promote`, les fonctions appelées d'abord.
+`sroa(v)` est portée avec ses refus (l'adresse de `v` donnée à un appel ou gardée, `v` copiée en
+entier, un tableau dans `v`, une opération atomique), `try(sroa(v))` les rapporte. L'IR et
+`--front` écrivent `applied=[...]` comme Python, sans le temps de chaque passe (jamais le même
+deux fois : `cpu-lang ir --front` ne l'écrit plus non plus). ir.cl refuse encore (code 3) les autres
+passes, un `@opt` ailleurs qu'en tête d'une fonction (avant une boucle, un `opt(...) { }`, une copie
+`@inline`), une passe refusée sans `try` (l'erreur de Python n'est pas encore écrite), `var q:
+ptr<S> = &v` et une union dont deux champs servent. `parser.cl` lit déjà `@opt(...)` avant une
+boucle et les blocs `opt(...) { }` (deux marques autour des instructions, comme `parser.py`), et
+rejette comme lui un `@opt` avant une autre instruction.
 
 `--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
 fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de

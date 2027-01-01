@@ -63,6 +63,8 @@ def dump(module: s.Module) -> str:
         if f.name in _ITEMS or f.name == "path":
             continue
         v = getattr(module, f.name)
+        if f.name == "applied":  # the time a pass took: measured, not the same twice (irdump too)
+            v = tuple(dataclasses.replace(a, seconds=0.0) for a in v)
         default = f.default if f.default is not dataclasses.MISSING else f.default_factory()  # type: ignore[operator]
         if v != default:
             lines.append(f"{f.name}={node(v)}")
