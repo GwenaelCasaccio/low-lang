@@ -80,7 +80,7 @@ def _build(exe: Path) -> None:
         made = Path(work) / "ir-cl"
         cli = "from cpu_lang.cli import app; app()"
         cmd = [sys.executable, "-c", cli, "build", str(BOOTSTRAP / "ir.cl"), "-o", str(made), "--no-debug"]
-        cmd += ["--target", elfas.host().name]
+        cmd += ["--target", elfas.host().name, "--compiler", "python"]  # never itself
         done = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if done.returncode != 0 or not made.is_file():
             raise IrclError(f"ir.cl ne se bâtit pas :\n{done.stdout}{done.stderr}")
@@ -126,32 +126,50 @@ class Tally:
 TALLY = Tally()
 
 
+@dataclass
+class Compiled:
+    """ir.cl on one file: its Program (empty unless `code` is 0), its diagnostics, its exit code, the
+    first line of what it said (a refusal: `ir : ...`) and its IR."""
+
+    program: Program
+    diags: list[Diagnostic]
+    code: int
+    why: str
+    ir: str = ""  # its text, as written
+
+
+def compile_file(path: Path, target: str | None = None) -> Compiled:
+    """path through ir.cl (its imports beside it): the Program irload reads from its IR, or an empty
+    one and the error diagnostics (its refusal, or the program's errors)."""
+    done = run(path, target)
+    diags = diagnostics(done.stderr, path)
+    why = (done.stderr.strip() or done.stdout.strip() or f"code {done.returncode}").splitlines()[0]
+    if done.returncode == 0:
+        TALLY.lowered += 1
+        return Compiled(irload.load(done.stdout, base=path.parent, lib=LIB), diags, 0, "", done.stdout)
+    if done.returncode == REFUSED:
+        TALLY.refused += 1
+    else:
+        TALLY.rejected += 1
+    if not any(d.level is Level.ERROR for d in diags):
+        diags.append(Diagnostic(Level.ERROR, 0, f"ir.cl : {why}"))
+    return Compiled(Program([], target=target or "x86_64"), diags, done.returncode, why)
+
+
 def compile_source(
     source: str, *, base: Path | None = None, target: str | None = None
 ) -> tuple[Program, list[Diagnostic]]:
-    """source through ir.cl: the Program irload reads from its IR, or an empty one and the error
-    diagnostics (its refusal, or the program's errors). `base`: the folder of its imports, where
-    the file is written for the time of the call."""
+    """source through ir.cl, as compile_file. `base`: the folder of its imports, where the file is
+    written for the time of the call."""
     folder = base if base is not None else Path(tempfile.mkdtemp(prefix="ircl-"))
     fd, name = tempfile.mkstemp(suffix=".cl", prefix=".ircl-", dir=folder)
     path = Path(name)
     try:
         with os.fdopen(fd, "w") as f:
             f.write(source)
-        done = run(path, target)
+        done = compile_file(path, target)
     finally:
         path.unlink(missing_ok=True)
         if base is None:
             folder.rmdir()
-    diags = diagnostics(done.stderr, path)
-    if done.returncode == 0:
-        TALLY.lowered += 1
-        return irload.load(done.stdout, base=folder, lib=LIB), diags
-    if done.returncode == REFUSED:
-        TALLY.refused += 1
-    else:
-        TALLY.rejected += 1
-    if not any(d.level is Level.ERROR for d in diags):
-        why = (done.stderr.strip() or done.stdout.strip() or f"code {done.returncode}").splitlines()[0]
-        diags.append(Diagnostic(Level.ERROR, 0, f"ir.cl : {why}"))
-    return Program([], target=target or "x86_64"), diags
+    return done.program, done.diags
