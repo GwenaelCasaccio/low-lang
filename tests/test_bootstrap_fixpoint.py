@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from cpu_lang import bootstrap_fixpoint as fixpoint_module
+from cpu_lang import bootstrap_seed
 from cpu_lang.bootstrap_fixpoint import FixpointError, Stage, compare, ddc, link
 from cpu_lang.target import X86_64
 
@@ -121,3 +122,46 @@ def test_diverse_double_compiling_finds_a_hidden_difference(tmp_path: Path, monk
     regenerated.exe.write_bytes(tested.read_bytes())
     with pytest.raises(FixpointError, match=r"one\.cl compilé par s3 diffère"):
         ddc(X86_64, tmp_path, trusted, regenerated, tested)
+
+
+def _seed_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed_text: str) -> tuple[Stage, Path]:
+    """A seed whose ir.s is a shell script (the link copies a text into an executable): `cat` of
+    the script itself, so that it compiles anything into its own text, as stage 1 does."""
+    script = tmp_path / "quine.sh"
+    script.write_text(f"#!/bin/sh\ncat {script}\n")
+    script.chmod(0o755)
+
+    def copy(target: object, asm: Path, exe: Path, **_: object) -> Path:
+        shutil.copy(asm, exe)
+        exe.chmod(0o755)
+        return exe
+
+    monkeypatch.setattr(fixpoint_module, "link", copy)
+    seed = tmp_path / "seed" / "x86_64"
+    seed.mkdir(parents=True)
+    (seed / "ir.s.gz").write_bytes(bootstrap_seed.packed(seed_text))
+    (seed / "elfas.s.gz").write_bytes(bootstrap_seed.packed(script.read_text()))
+    (seed / "entry.cl").write_text("@entry\nfn _start() {\n}\n")
+    return Stage("stage1", None, script, 0.0), seed
+
+
+@pytest.mark.skipif(not X86_64.native, reason="sh scripts run as x86-64 compilers")
+def test_the_seed_leads_to_the_compiler_of_the_chain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#262: the chain from the seed reaches stage 2 (without debug info); an older seed
+    is not compared further, one made from the sources has stage 1's texts."""
+    trusted, seed = _seed_setup(tmp_path, monkeypatch, "")
+    (seed / "ir.s.gz").write_bytes(bootstrap_seed.packed(trusted.exe.read_text()))
+    lines = fixpoint_module.seed_check(X86_64, tmp_path / "out", trusted, seed)
+    assert "la chaîne de la graine mène au stage2 sans debug" in lines[0]
+    assert "graine plus ancienne" in lines[1]
+    (seed.parent / "SOURCES").write_text(bootstrap_seed.manifest())
+    lines = fixpoint_module.seed_check(X86_64, tmp_path / "out", trusted, seed)
+    assert "graine à jour" in lines[1]
+
+
+@pytest.mark.skipif(not X86_64.native, reason="sh scripts run as x86-64 compilers")
+def test_a_seed_that_compiles_otherwise_is_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    other = "#!/bin/sh\nprintf '#!/bin/sh\\necho other\\n'\n"  # compiles into a script that differs
+    trusted, seed = _seed_setup(tmp_path, monkeypatch, other)
+    with pytest.raises(FixpointError, match="compilé par la chaîne de la graine diffère"):
+        fixpoint_module.seed_check(X86_64, tmp_path / "out", trusted, seed)

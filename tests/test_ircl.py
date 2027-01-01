@@ -85,6 +85,15 @@ def test_what_ir_cl_refuses_is_an_error() -> None:
     assert [d.level for d in diags] == [Level.ERROR]
     assert diags[0].message.startswith("ir.cl : ")
     assert ircl.TALLY.refused == before + 1
+    assert sum(n for k, n in ircl.TALLY.reasons.items() if k.startswith("refusé : ")) >= 1
+
+
+def test_a_reason_is_a_cause_without_its_file_names_or_numbers() -> None:
+    """The counts of the tests-ircl job group the refusals by cause (#261)."""
+    assert ircl.reason("/tmp/x/.ircl-ab12.cl:14: erreur: 'y' inconnu") == "erreur: X inconnu"
+    assert ircl.reason("ir : le champ `pos` de 3 octets") == "ir : le champ X de N octets"
+    assert ircl.reason("ir : @opt (pas encore)") == "ir : @opt (pas encore)"
+    assert ircl.reason("ir : une struct n'est pas 'S' ici") == "ir : une struct n'est pas X ici"
 
 
 @needs_ircl

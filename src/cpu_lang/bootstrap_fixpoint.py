@@ -18,7 +18,13 @@ of `cpu-lang build` (the cache, or $CPU_LANG_ELFAS), built once by the Python co
 `--ddc` also assembles elfas by itself: elfas₂ is elfas's text assembled by elfas₁, elfas₃ the same
 text by elfas₂, and the two objects and executables must be equal (no `as` left in the chain).
 
+`--check-seed bootstrap/seed/TARGET` (#262): the seed's compiler (its ir.s, assembled) compiles
+the current ir.cl, which compiles it again, without debug info, into the text and the executable of
+the chain issued from Python; when the seed is that of the sources (bootstrap/seed/SOURCES), its
+texts are those already.
+
     python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out DIR [--stage1 EXE] [--ddc [--check BINARY]]
+        [--check-seed bootstrap/seed/x86_64]
 """
 
 from __future__ import annotations
@@ -102,10 +108,20 @@ def python_asm(target: Target, out: Path, source: Path = SOURCE, *, timeout: int
     return asm
 
 
-def asm_by(compiler: Path, target: Target, source: Path, asm: Path, *, timeout: int = 1800) -> Path:
-    """A source's assembly by a binary of ir.cl (`--asm`, `--debug` where it writes the debug info)."""
-    cmd = [*target.emulator, str(compiler), str(source), "--lib", str(LIB), "--target", target.name, "--asm"]
-    if target.name in DEBUG:
+def asm_by(
+    compiler: Path,
+    target: Target,
+    source: Path,
+    asm: Path,
+    *,
+    timeout: int = 1800,
+    debug: bool = True,
+    extra: tuple[str, ...] = (),
+) -> Path:
+    """A source's assembly by a binary of ir.cl (`--asm`, `--debug` where it writes the debug info,
+    unless `debug` is False: the seed's text, #262)."""
+    cmd = [*target.emulator, str(compiler), str(source), "--lib", str(LIB), "--target", target.name, "--asm", *extra]
+    if debug and target.name in DEBUG:
         cmd.append("--debug")
     _run(cmd, timeout=timeout, stdout=asm)
     return asm
@@ -197,12 +213,54 @@ def ddc(target: Target, out: Path, trusted: Stage, regenerated: Stage, tested: P
     return lines
 
 
+def seed_check(target: Target, out: Path, trusted: Stage, seed: Path) -> list[str]:
+    """The seed (#262, bootstrap/seed/TARGET): its ir.s assembled by elfas₁ (seed_ir) compiles the
+    current ir.cl (seed1: the compiler of the sources, compiled as the seed compiles), which compiles
+    it again, without debug info, into the text and the executable that stage 1 (the chain issued
+    from Python) gives: whatever release the seed is from, it leads to the same compiler. When the
+    seed is that of the sources (SOURCES), its ir.s and elfas.s are those texts already."""
+    from cpu_lang import bootstrap_seed  # noqa: PLC0415
+
+    t = target.name
+    where = out / "seed"
+    where.mkdir(parents=True, exist_ok=True)
+    seed_s = where / "ir.s"
+    seed_s.write_text(bootstrap_seed.unpacked(seed / "ir.s.gz"))
+    link(target, seed_s, where / "seed_ir")
+    plain = asm_by(trusted.exe, target, SOURCE, where / "stage2n.s", debug=False)  # stage 2, no debug info
+    link(target, plain, where / "stage2n")
+    link(target, asm_by(where / "seed_ir", target, SOURCE, where / "seed1.s", debug=False), where / "seed1")
+    mine = asm_by(where / "seed1", target, SOURCE, where / "seed2.s", debug=False)
+    link(target, mine, where / "seed2")
+    if not same(mine, plain):
+        raise FixpointError(f"{t} : ir.cl compilé par la chaîne de la graine diffère du stage2 sans debug ({where})")
+    if not same(where / "seed2", where / "stage2n"):
+        raise FixpointError(f"{t} : seed2 et stage2n diffèrent, pas leur texte ({where})")
+    lines = [f"{t} : la chaîne de la graine mène au stage2 sans debug de Python ({digest(where / 'seed2')[:16]})"]
+    if not bootstrap_seed.current(seed.parent):
+        return [*lines, f"{t} : graine plus ancienne que les sources (SOURCES) : ses textes pas comparés"]
+    if not same(seed_s, plain) or not same(where / "seed_ir", where / "stage2n"):
+        raise FixpointError(f"{t} : la graine est celle des sources (SOURCES), mais pas son ir.s ({where})")
+    entry = ("--entry", str(seed / "entry.cl"))
+    theirs = asm_by(trusted.exe, target, ROOT / "bootstrap" / "elfas.cl", where / "elfas.s", debug=False, extra=entry)
+    if theirs.read_text() != bootstrap_seed.unpacked(seed / "elfas.s.gz"):
+        raise FixpointError(f"{t} : elfas.s de la graine n'est pas le texte du stage 1 ({where})")
+    return [*lines, f"{t} : graine à jour, ir.s et elfas.s = les textes du stage 1, seed_ir = stage2n"]
+
+
 def fixpoint(
-    target: Target, out: Path, *, given: Path | None = None, check_ddc: bool = False, tested: Path | None = None
+    target: Target,
+    out: Path,
+    *,
+    given: Path | None = None,
+    check_ddc: bool = False,
+    tested: Path | None = None,
+    seed: Path | None = None,
 ) -> list[str]:
     """Stage 1 (or `given`, a stage 1 built already), 2, 3; the lines of a report. Raises
     FixpointError if stage 2 and 3 differ, or if stage 2 is not `cpu-lang asm`'s text; with
-    `check_ddc`, diverse double-compiling of `tested` (stage 3 without it)."""
+    `check_ddc`, diverse double-compiling of `tested` (stage 3 without it); with `seed`, the seed
+    of the target (seed_check)."""
     out.mkdir(parents=True, exist_ok=True)
     s1 = Stage("stage1", None, given, 0.0) if given is not None else stage1(target, out)
     s2 = compile_with(s1, target, "stage2", out)
@@ -217,6 +275,8 @@ def fixpoint(
     if check_ddc:
         lines += ddc(target, out, s1, s2, tested if tested is not None else s3.exe)
         lines += self_assembled(target, out)
+    if seed is not None:
+        lines += seed_check(target, out, s1, seed)
     return lines
 
 
@@ -227,12 +287,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stage1", type=Path, help="l'étape 1 déjà bâtie (cpu-lang build bootstrap/ir.cl)")
     ap.add_argument("--ddc", action="store_true", help="la double compilation de Wheeler (#256)")
     ap.add_argument("--check", type=Path, help="le binaire sous test de --ddc (l'étape 3 sans lui)")
+    ap.add_argument("--check-seed", type=Path, help="la graine de la cible (bootstrap/seed/CIBLE, #262)")
     args = ap.parse_args(argv)
     given = args.stage1.resolve() if args.stage1 is not None else None
     tested = args.check.resolve() if args.check is not None else None
     wanted = args.ddc or tested is not None
     try:
-        lines = fixpoint(TARGETS[args.target], args.out.resolve(), given=given, check_ddc=wanted, tested=tested)
+        seed = args.check_seed.resolve() if args.check_seed is not None else None
+        lines = fixpoint(
+            TARGETS[args.target], args.out.resolve(), given=given, check_ddc=wanted, tested=tested, seed=seed
+        )
     except FixpointError as e:
         print(f"erreur : {e}", file=sys.stderr)
         return 1
