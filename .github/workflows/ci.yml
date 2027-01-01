@@ -9,6 +9,10 @@ on:
   push:
     branches: [master]
   pull_request:
+    # les PR sur master seulement : une PR empilée (base = une autre branche) ne lance rien seule,
+    # la branche d'essai du haut de la pile la couvre ; une PR brouillon attend d'être prête
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "17 3 * * *"  # chaque nuit, le jeu complet sur master
   workflow_call:  # reused by the release workflow (a tag push: the full set)
@@ -31,6 +35,9 @@ jobs:
   elfas:
     name: elfas (l'assembleur de cpu-lang, bâti une fois par clé)
     runs-on: ubuntu-latest
+    # tous les jobs en dépendent : une PR brouillon ne lance rien (push, nuit, workflow_dispatch et
+    # workflow_call n'ont pas de pull_request, la condition y vaut vrai)
+    if: github.event.pull_request.draft != true
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
