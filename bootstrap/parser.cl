@@ -3848,9 +3848,10 @@ fn global(p: ptr<P>, ln: u64, is_const: u64) -> u64 {
             return node(p, N_GLOBAL, ln, name, word_ref(p, "u8"), bytes.len + 1, values, is_const)
         } else if (is(p, "|") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, "|")) {
             next(p)                            // = |i| f(i) : la table, remplie quand le fichier est lu
+            var fline: u64 = line(p)           // la ligne de |i| (meta.line de _ConstFill)
             var index: u64 = dotted(p)
             expect(p, "|")
-            values = node(p, N_FILL, 0, index, 0, value(p), 0, 0)
+            values = node(p, N_FILL, fline, index, 0, value(p), 0, 0)
         } else {
             values = gexpr(p, 0)
             if (k == NONE) {
@@ -4071,6 +4072,10 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
         fail(p)
     }
     p[0].steps = MAX_STEPS + STEPS_PER_ELEMENT * count
+    EV_LIMIT = p[0].steps
+    EV_G = g
+    EV_FN = get(p, g, 2)                       // le cadre de |i| : la table, sa ligne (evaluate.fill)
+    EV_LINE = get(p, f, 1)
     var jit: u64 = 0                           // 1 : le JIT calcule les éléments (#258)
     if (jc_compile_fill(p, f, ek) == 0) {
         jit = 1
@@ -4118,7 +4123,7 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
             }
         }
         if (kd_fits(ek, v, neg) == 0) {        // wrap(elem, v) != v : ne tient pas (-1 dans un u8), une erreur
-            fail(p)
+            ev_elem_fail(p, k, v, neg, ek)
         }
         var cell: u64 = node(p, N_IMM, 0, v, neg, 0, 0, 0)
         if (out == NIL) {                      // la queue gardée : append la chercherait à chaque élément
@@ -4332,9 +4337,152 @@ fn kd_jt(k: u64) -> u64 {
 
 fn tick(p: ptr<P>) {
     if (p[0].steps == 0) {
-        fail(p)
+        ev_steps_fail(p)
     }
     p[0].steps -= 1
+}
+
+// --- les erreurs de l'évaluation, celles de evaluate.py ----------------------------------------
+//
+// FICHIER:L:1: erreur: 'T': pourquoi (la ParseError du parseur, L la ligne de la table T) ; une
+// erreur d'Evaluator.stop nomme la fonction qui tourne et la ligne de son instruction en cours,
+// une erreur d'Evaluator.call l'appel (f(3) : se termine sans return).
+
+global EV_G: u64 = 0                     // la table qui se remplit
+global EV_FN: u64 = 0                    // la fonction qui tourne : son nom (la table pour |i| …)
+global EV_LINE: u64 = 0                  // la ligne de son instruction en cours (frame.line)
+global EV_LIMIT: u64 = 0                 // le budget de la table, en pas
+
+fn ev_open(p: ptr<P>, w: ptr<Writer>) {
+    write_str(w, p[0].path)
+    write_byte(w, ':')
+    write_u64(w, get(p, EV_G, 1))
+    write_str(w, ":1: erreur: '")
+    write_str(w, text_of(p, get(p, EV_G, 2)))
+    write_str(w, "': ")
+}
+
+// Evaluator.stop : « f, à la compilation : »
+fn ev_stop_open(p: ptr<P>, w: ptr<Writer>) {
+    ev_open(p, w)
+    write_str(w, text_of(p, EV_FN))
+    write_str(w, ", à la compilation : ")
+}
+
+// « (ligne n) » après le pourquoi d'Evaluator.stop
+fn ev_stop_close(w: ptr<Writer>) {
+    write_str(w, " (ligne ")
+    write_u64(w, EV_LINE)
+    write_byte(w, ')')
+    ev_close(w)
+}
+
+fn ev_close(w: ptr<Writer>) {
+    write_byte(w, '\n')
+    writer_flush(w)
+    sys_exit_group(1)
+}
+
+// un entier de Python : ses bits, son signe
+fn ev_int(w: ptr<Writer>, v: u64, neg: u64) {
+    if (neg == 1) {
+        write_byte(w, '-')
+        write_u64(w, 0 - v)
+        return
+    }
+    write_u64(w, v)
+}
+
+// le nom d'un type : bool, u8 … i64
+fn ev_kind(w: ptr<Writer>, k: u64) {
+    if (k == KD_BOOL) {
+        write_str(w, "bool")
+        return
+    }
+    if ((k & KD_SIGNED) != 0) {
+        write_byte(w, 'i')
+    } else {
+        write_byte(w, 'u')
+    }
+    write_u64(w, k & 255)
+}
+
+fn ev_steps_fail(p: ptr<P>) {
+    var out: [u8; 4096]
+    var w: Writer
+    writer_init(&w, 1, out[..])
+    ev_stop_open(p, &w)
+    write_str(&w, "plus de ")
+    write_u64(&w, EV_LIMIT)
+    write_str(&w, " pas")
+    ev_stop_close(&w)
+}
+
+// l'erreur de kd_apply (KD_ERR) : a o b, dans le type k
+fn ev_apply_fail(p: ptr<P>, o: slice<u8>, k: u64, a: u64, na: u64, b: u64, nb: u64) {
+    var out: [u8; 4096]
+    var w: Writer
+    writer_init(&w, 1, out[..])
+    ev_stop_open(p, &w)
+    if (KD_ERR == 1) {
+        write_str(&w, "division par zéro")
+        ev_stop_close(&w)
+    }
+    ev_int(&w, a, na)
+    write_byte(&w, ' ')
+    write_str(&w, o)
+    write_byte(&w, ' ')
+    ev_int(&w, b, nb)
+    if (KD_ERR == 2) {
+        write_str(&w, " ne tient pas dans ")
+        ev_kind(&w, k)
+        ev_stop_close(&w)
+    }
+    write_str(&w, " déborde d'un ")
+    ev_kind(&w, k)
+    write_str(&w, ", sous overflow(check)")
+    ev_stop_close(&w)
+}
+
+// wrap(elem, v) != v pour l'élément k de la table (evaluate.fill)
+fn ev_elem_fail(p: ptr<P>, k: u64, v: u64, neg: u64, ek: u64) {
+    var out: [u8; 4096]
+    var w: Writer
+    writer_init(&w, 1, out[..])
+    ev_open(p, &w)
+    write_str(&w, "élément ")
+    write_u64(&w, k)
+    write_str(&w, " : ")
+    ev_int(&w, v, neg)
+    write_str(&w, " ne tient pas dans ")
+    ev_kind(&w, ek)
+    write_str(&w, " (")
+    ev_kind(&w, ek)
+    write_str(&w, "(...) le tronque)")
+    ev_close(&w)
+}
+
+// une erreur d'Evaluator.call : « f(1, 2) : pourquoi », les arguments tels que reçus (args, la
+// liste des paramètres que run a faite : leur valeur d'origine en 5, son signe en 4)
+fn ev_call_fail(p: ptr<P>, f: u64, args: u64, why: slice<u8>) {
+    var out: [u8; 4096]
+    var w: Writer
+    writer_init(&w, 1, out[..])
+    ev_open(p, &w)
+    write_str(&w, text_of(p, get(p, f, 2)))
+    write_byte(&w, '(')
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        var c: u64 = slot(p, args, get(p, prm, 2))
+        ev_int(&w, get(p, c, 5), get(p, c, 4))
+        prm = get(p, prm, 7)
+        if (prm != NIL) {
+            write_str(&w, ", ")
+        }
+    }
+    write_str(&w, ") : ")
+    write_str(&w, why)
+    ev_close(&w)
 }
 
 // la case d'une variable dans l'environnement (une liste de N_PAIR nom, valeur), NIL sinon
@@ -4441,9 +4589,10 @@ fn ev(p: ptr<P>, e: u64, want: u64, env: ptr<u64>) -> u64 {
             }
         }
         var b: u64 = ev(p, get(p, e, 5), bk, env)
-        var v: u64 = kd_apply(p, ot, k, a, oa, b, EV_NEG)
-        if (v == NONE && KD_ERR == 1) {
-            fail(p)
+        var nb: u64 = EV_NEG
+        var v: u64 = kd_apply(p, ot, k, a, oa, b, nb)
+        if (v == NONE && KD_ERR != 0) {
+            ev_apply_fail(p, ot, k, a, oa, b, nb)
         }
         return v
     }
@@ -4454,7 +4603,8 @@ fn ev(p: ptr<P>, e: u64, want: u64, env: ptr<u64>) -> u64 {
     return 0
 }
 
-global KD_ERR: u64 = 0                   // kd_apply : 1, l'opération est une erreur (rend NONE)
+global KD_ERR: u64 = 0                   // kd_apply, une erreur (rend NONE) : 1 division par zéro,
+                                         // 2 un quotient hors de i32 / i64, 3 un débordement (overflow(check))
 
 // a < b et les autres, a et b des entiers de Python (leurs bits et leur signe) : 1 si vraie
 fn kd_test(o: slice<u8>, a: u64, na: u64, b: u64, nb: u64) -> u64 {
@@ -4488,7 +4638,7 @@ fn kd_test(o: slice<u8>, a: u64, na: u64, b: u64, nb: u64) -> u64 {
 }
 
 // Evaluator.apply : a o b dans le type k (a, b : des entiers de Python, leurs bits et leur signe) ;
-// le résultat ramené à k, EV_NEG son signe. Une erreur : KD_ERR = 1 et NONE.
+// le résultat ramené à k, EV_NEG son signe. Une erreur : KD_ERR (son genre) et NONE.
 fn kd_apply(p: ptr<P>, o: slice<u8>, k: u64, a: u64, na: u64, b: u64, nb: u64) -> u64 {
     KD_ERR = 0
     if (word_is(o, "<<")) {
@@ -4555,7 +4705,7 @@ fn kd_apply(p: ptr<P>, o: slice<u8>, k: u64, a: u64, na: u64, b: u64, nb: u64) -
     if (o[0] == '/' && (k == 64 + KD_SIGNED || k == 32 + KD_SIGNED)) {   // le quotient tient dans i32, i64
         var top: u64 = 1 << ((k & 255) - 1)
         if (q > top || (q == top && na == nb)) {
-            KD_ERR = 1
+            KD_ERR = 2
             return NONE
         }
     }
@@ -4582,8 +4732,8 @@ fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
         if (!word_is(pk, "u64")) {
             fail(p)
         }
-        var av: u64 = ev(p, arg, 64, env)
-        var cell: u64 = node(p, N_PAIR, 0, get(p, prm, 2), av, 0, 0, 0)
+        var av: u64 = ev(p, arg, 64, env)      // son signe en 4, la valeur reçue en 5 (ev_call_fail)
+        var cell: u64 = node(p, N_PAIR, 0, get(p, prm, 2), av, EV_NEG, av, 0)
         set(p, cell, 7, inner)
         inner = cell
         prm = get(p, prm, 7)
@@ -4597,11 +4747,25 @@ fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
         fail(p)
     }
     var outer: u64 = EV_RET
+    var ofn: u64 = EV_FN                       // le cadre de l'appelant, rendu au retour
+    var oline: u64 = EV_LINE
+    var args: u64 = inner
     EV_RET = rk
-    if (exec(p, get(p, f, 5), &inner) != 1) {  // sans return : une erreur
-        fail(p)
+    EV_FN = get(p, f, 2)
+    EV_LINE = get(p, f, 1)
+    var r: u64 = exec(p, get(p, f, 5), &inner)
+    if (r == 0) {                              // sans return : une erreur
+        ev_call_fail(p, f, args, "se termine sans return")
+    }
+    if (r == 2) {
+        ev_call_fail(p, f, args, "break hors d'une boucle")
+    }
+    if (r == 3) {
+        ev_call_fail(p, f, args, "continue hors d'une boucle")
     }
     EV_RET = outer
+    EV_FN = ofn
+    EV_LINE = oline
     return kd_wrap(rk, p[0].returned)          // EV_NEG : son signe
 }
 
@@ -4633,6 +4797,9 @@ fn exec(p: ptr<P>, body: u64, env: ptr<u64>) -> u64 {
 
 // une instruction d'un bloc : un pas, puis elle (Evaluator.block)
 fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
+    if (get(p, s, 1) != 0) {                   // frame.line = st.line or frame.line
+        EV_LINE = get(p, s, 1)
+    }
     tick(p)
     return ev_act(p, s, env)
 }
@@ -4678,9 +4845,10 @@ fn ev_act(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
             }
         }
         var nv: u64 = ev(p, get(p, s, 5), bk, env)
-        var r: u64 = kd_apply(p, op, 64, get(p, cell2, 3), 0, nv, EV_NEG)
-        if (r == NONE && KD_ERR == 1) {
-            fail(p)
+        var nn: u64 = EV_NEG
+        var r: u64 = kd_apply(p, op, 64, get(p, cell2, 3), 0, nv, nn)
+        if (r == NONE && KD_ERR != 0) {
+            ev_apply_fail(p, op, 64, get(p, cell2, 3), 0, nv, nn)
         }
         set(p, cell2, 3, r)
         return 0
@@ -4705,6 +4873,7 @@ fn ev_act(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
         return exec(p, get(p, s, 6), env)
     }
     if (kd == N_WHILE) {
+        var wline: u64 = EV_LINE               // Evaluator.loop : la ligne remise après chaque tour
         while (ev(p, get(p, s, 4), KD_BOOL, env) != 0) {
             var wr: u64 = exec(p, get(p, s, 5), env)
             if (wr == 1) {
@@ -4713,6 +4882,7 @@ fn ev_act(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
             if (wr == 2) {
                 return 0
             }
+            EV_LINE = wline
         }
         return 0
     }
@@ -4720,6 +4890,7 @@ fn ev_act(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
         if (get(p, s, 2) != NIL && ev_act(p, get(p, s, 2), env) != 0) {
             fail(p)
         }
+        var fline: u64 = EV_LINE
         while (ev(p, get(p, s, 4), KD_BOOL, env) != 0) {
             var fr: u64 = exec(p, get(p, s, 6), env)
             if (fr == 1) {
@@ -4728,9 +4899,10 @@ fn ev_act(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
             if (fr == 2) {
                 return 0
             }
-            if (get(p, s, 5) != NIL) {
+            if (get(p, s, 5) != NIL) {         // le pas, à la ligne de la dernière instruction
                 ev_act(p, get(p, s, 5), env)
             }
+            EV_LINE = fline
         }
         return 0
     }

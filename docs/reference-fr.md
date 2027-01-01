@@ -9087,6 +9087,17 @@ la compilation : négative dès que son bit 63 l'est pour un `iN` ou un littéra
 - `i8(i8(a) * i8(3))` déborde dans `i8`, `bool(2)` vaut 1 ;
 - un élément qui ne tient pas dans le type de la table (`wrap(elem, v) != v`) est une erreur.
 
+Les erreurs sont celles de `evaluate.py`, mot pour mot (#905), précédées de `FICHIER:L:1: erreur:
+'T': `, `L` la ligne de la table `T`. Une erreur d'`Evaluator.stop` nomme la fonction qui tourne (la
+table elle-même pour le corps de `|i|`) et la ligne de son instruction en cours (`d, à la
+compilation : division par zéro (ligne 4)`, `plus de 2002000 pas`, `-9223372036854775808 / -1 ne
+tient pas dans i64`). Cette ligne suit `frame.line` : celle de l'appelant revient après un appel, le
+pas d'un `for` garde celle de la dernière instruction de son corps, la boucle reprend la sienne à
+chaque tour. Une erreur d'`Evaluator.call` montre l'appel, ses arguments tels que reçus (`f(-1, 0) :
+se termine sans return`, `break hors d'une boucle`, `continue hors d'une boucle`). Un élément :
+`élément 2 : 300 ne tient pas dans u8 (u8(...) le tronque)`. `ev_*_fail` les écrivent dans
+`parser.cl`. Les formes que l'interpréteur ne prend pas gardent l'erreur de syntaxe générale.
+
 `python -m cpu_lang.fuzzcomptime SEED` écrit un programme `@comptime` au hasard dans ce
 sous-ensemble (des constantes négatives, des fonctions de chaque type entier, des tables qu'une
 fonction lit). L'oracle du bootstrap le compare à Python (`bootstrap_oracle --set comptime`, un job
