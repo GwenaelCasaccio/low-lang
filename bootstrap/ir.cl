@@ -49690,9 +49690,8 @@ fn opt_visit_fn(p: ptr<P>, m: ptr<M>, nf: u64, j: u64, seen: ptr<u8>, order: ptr
 }
 
 // --- licm, cse (optmotion.py) : un calcul fait une fois, là où le programme l'écrit plusieurs fois.
-// Portés : les noms, les types (conditions.Kinds), les lectures d'une même base (Motion.reaches).
-// Refusés (code 3) : ce qui demande alias.may_alias (une écriture sur une autre base) ou effects
-// (un appel passé par une lecture), pas encore dans ir.cl.
+// Portés : les noms, les types (conditions.Kinds), Motion.reaches avec alias.bases et
+// alias.may_alias, la pureté des appelées (effects.function_effects).
 
 struct MO {
     f: u64                  // la fonction
@@ -49709,6 +49708,239 @@ struct MO {
     count: u64
     name: u64               // licm : le nom imposé (une variable sortie d'une boucle intérieure), NONE
     drops: u64              // licm : ces variables, sorties aussi de cette boucle (ôtées après le tour)
+    m: ptr<M>
+    pure: ptr<u8>           // effects, par fonction du module : 0 pas vue, 1 ses effets à elle purs, 2 non
+    pured: u64              // 1 : pure alloué
+}
+
+global MO_CUR: u64 = 0                         // le MO de la passe en cours (Motion.reaches, stays)
+
+// alias.bases : ce qu'est la base n dans la fonction ; 0 inconnue, 1 global, 2 local, 3 pointer,
+// 4 param, 5 param noalias
+fn mo_where(p: ptr<P>, mo: ptr<MO>, n: u64) -> u64 {
+    var prm: u64 = vw_param(p, mo[0].f, n)
+    if (prm != NIL) {
+        var pk: slice<u8> = text_of(p, get(p, prm, 3))
+        if (word_is(pk, "ptr") || (pk.len > 4 && word_is(pk[0..4], "ptr<"))) {
+            if (get(p, prm, 4) == 2) {
+                return 5
+            }
+            return 4
+        }
+    }
+    if (mo_global_array(p, n)) {
+        return 1
+    }
+    if (global_named(p, n) != NONE) {
+        return 0                               // une globale sans tableau : sa déclaration `var G` est ôtée
+    }
+    var where: u64 = 0
+    var kind: u64 = NONE
+    for (var d: u64 = mo[0].decls; d != NIL; d = fs_next(p, d)) {
+        if (!same_text(p, get(p, d, 2), n)) {
+            continue
+        }
+        var k: u64 = get(p, get(p, d, 3), 3)
+        if (kind != NONE && !same_text(p, kind, k)) {
+            unsupported("licm/cse : une base déclarée deux fois, de deux types (l'ordre d'alias._decls)")
+        }
+        kind = k
+        var t: slice<u8> = text_of(p, k)
+        if (t.len > 2 && t[0] == '[' && t[t.len - 1] == ']') {
+            var j: u64 = 1
+            while (j < t.len && (t[j] == '_' || (t[j] >= 'a' && t[j] <= 'z') || (t[j] >= 'A' && t[j] <= 'Z') || (t[j] >= '0' && t[j] <= '9'))) {
+                j += 1
+            }
+            if (j > 1 && j < t.len && t[j] == ';') {
+                where = 2
+            }
+        } else if (word_is(t, "ptr") || (t.len > 4 && word_is(t[0..4], "ptr<"))) {
+            where = 3
+        }
+    }
+    return where
+}
+
+// @data(a = global(B)) : a est dans le tampon de B (alias.may_alias, certain)
+fn mo_contents(p: ptr<P>, mo: ptr<MO>, a: u64, b: u64) -> bool {
+    var fa: u64 = get(p, mo[0].f, 6)
+    if (fa == NIL) {
+        return 0
+    }
+    for (var q: u64 = get(p, fa, 3); q != NIL; q = get(p, q, 7)) {
+        var dist: u64 = get(p, q, 3)
+        var sym: u64 = get(p, dist, 3)
+        if (mo_ref_is(p, get(p, dist, 2), "global") && sym != NONE) {
+            var nm: u64 = get(p, q, 2)
+            if ((same_text(p, nm, a) && same_text(p, sym, b)) || (same_text(p, nm, b) && same_text(p, sym, a))) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+// Motion.reaches sur deux bases : alias.may_alias, « peut » ou « certain » ; « non » seulement pour
+// deux objets, un tableau local et un paramètre, noalias entre deux paramètres
+fn mo_apart(p: ptr<P>, mo: ptr<MO>, a: u64, b: u64) -> bool {
+    var x: u64 = mo_where(p, mo, a)
+    var y: u64 = mo_where(p, mo, b)
+    if (x == 0 || y == 0 || mo_contents(p, mo, a, b)) {
+        return 0
+    }
+    if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
+        return 1
+    }
+    if ((x == 2 && y >= 4) || (y == 2 && x >= 4)) {
+        return 1
+    }
+    if (x == 5 || y == 5) {
+        return x >= 4 && y >= 4                // noalias : entre deux paramètres seulement
+    }
+    return 0
+}
+
+// effects, les effets d'une fonction à elle : 1 si elle écrit en mémoire, du code brut, un appel
+// indirect, une globale (hors ses paramètres et ses variables)
+fn mo_impure(p: ptr<P>, f: u64, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN) {
+            var t: u64 = get(p, k, 4)
+            var more: u64 = 0
+            if (get(p, t, 0) == N_VALUES) {
+                t = get(p, t, 4)
+                more = 1
+            }
+            while (t != NIL) {
+                if (get(p, t, 0) != N_NAME) {
+                    return 1
+                }
+                var g: u64 = global_named(p, get(p, t, 2))
+                if (g != NONE && (get(p, g, 6) & 1) == 0 && vw_param(p, f, get(p, t, 2)) == NIL && pf_decl_count(p, f, get(p, f, 5), get(p, t, 2)) == 0) {
+                    return 1
+                }
+                if (more == 0) {
+                    break
+                }
+                t = get(p, t, 7)
+            }
+        }
+        if (kd == N_ATOMIC || kd == N_INSTR) {
+            return 1
+        }
+        if (kd == N_FNCALL && mo_via(p, k)) {
+            return 1
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            if (kd != N_MODE && kd != N_LABEL && kd != N_PROFILE && kd != N_CLET && kd != N_GOTO) {
+                unsupported("licm/cse : effects sur un nœud pas encore parcouru")
+            }
+            rr = 0
+        }
+        if (kd == N_LOOP) {
+            rr = rr | (1 << 14)
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && mo_impure(p, f, get(p, k, fd), 0)) {
+                return 1
+            }
+            if (((rr >> (fd + 8)) & 1) != 0 && mo_impure(p, f, get(p, k, fd), 1)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// un appel par un pointeur de fonction (FnCall.via)
+fn mo_via(p: ptr<P>, c: u64) -> bool {
+    for (var q: u64 = AD_VIAS; q != NIL; q = get(p, q, 4)) {
+        if (get(p, q, 2) == get(p, c, 2)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// les appels directs de e, chacun : 0 si l'un mène à une fonction impure ou hors du module
+fn mo_calls_pure(p: ptr<P>, mo: ptr<MO>, e: u64, chain: u64, seen: ptr<u8>) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL && !mo_via(p, k) && !mo_pure_at(p, mo, opt_index_of(p, mo[0].m, mo[0].m[0].n, get(p, k, 2)), seen)) {
+            return 0
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        if (kd == N_LOOP) {
+            rr = rr | (1 << 14)
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0 && !mo_calls_pure(p, mo, get(p, k, fd), 0, seen)) {
+                return 0
+            }
+            if (((rr >> (fd + 8)) & 1) != 0 && !mo_calls_pure(p, mo, get(p, k, fd), 1, seen)) {
+                return 0
+            }
+        }
+        if (chain == 0) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 1
+}
+
+// Summary.pure de la fonction j, ce qu'elle appelle compris (seen : déjà sur le chemin ou vue)
+fn mo_pure_at(p: ptr<P>, mo: ptr<MO>, j: u64, seen: ptr<u8>) -> bool {
+    if (j == NONE) {
+        return 0                               // hors du module : opaque
+    }
+    if (seen[j] == 1) {
+        return 1
+    }
+    seen[j] = 1
+    var f: u64 = mo[0].m[0].fnode[j]
+    if (mo[0].pure[j] == 0) {
+        mo[0].pure[j] = 1
+        if (mo_impure(p, f, get(p, f, 5), 1)) {
+            mo[0].pure[j] = 2
+        }
+    }
+    if (mo[0].pure[j] == 2) {
+        return 0
+    }
+    return mo_calls_pure(p, mo, get(p, f, 5), 1, seen)
+}
+
+// effects.function_effects(module)[fn].pure, fn dans le module
+fn mo_pure(p: ptr<P>, mo: ptr<MO>, fname: u64) -> bool {
+    var n: u64 = mo[0].m[0].n
+    var j: u64 = opt_index_of(p, mo[0].m, n, fname)
+    if (j == NONE) {
+        return 0
+    }
+    if (mo[0].pured == 0) {
+        mo[0].pured = 1
+        mo[0].pure = alloc_or_exit(u8, &p[0].heap, n + 1)
+        for (var i: u64 = 0; i <= n; i += 1) {
+            mo[0].pure[i] = 0
+        }
+    }
+    var seen: ptr<u8> = alloc_or_exit(u8, &p[0].heap, n + 1)
+    for (var i2: u64 = 0; i2 <= n; i2 += 1) {
+        seen[i2] = 0
+    }
+    return mo_pure_at(p, mo, j, seen)
 }
 
 fn mo_ref_is(p: ptr<P>, r: u64, w: slice<u8>) -> bool {
@@ -50111,10 +50343,10 @@ fn mo_union(p: ptr<P>, st: u64) -> bool {
     return 0
 }
 
-// Motion.reaches : l'écriture st peut atteindre la lecture ld (même base ; une autre : alias, pas encore)
+// Motion.reaches : l'écriture st peut atteindre la lecture ld
 fn mo_reaches(p: ptr<P>, st: u64, ld: u64) -> bool {
     if (!same_text(p, get(p, st, 2), get(p, ld, 2))) {
-        unsupported("licm/cse : une écriture et une lecture de deux bases (alias.may_alias, pas encore)")
+        return !mo_apart(p, ptr<MO>(MO_CUR), get(p, st, 2), get(p, ld, 2))
     }
     var fs1: u64 = get(p, st, 3)
     var fl1: u64 = get(p, ld, 3)
@@ -50186,7 +50418,9 @@ fn mo_stays_walk(p: ptr<P>, k: u64, names: u64, loads: u64, stores: ptr<u64>) ->
         return 0
     }
     if (kd == N_FNCALL && loads != NIL) {
-        unsupported("licm/cse : un appel passé par une lecture (effects.function_effects, pas encore)")
+        if (mo_via(p, k) || !mo_pure(p, ptr<MO>(MO_CUR), get(p, k, 2))) {
+            return 0
+        }
     }
     var rr: u64 = child_roles(kd)
     if (rr == NONE) {
@@ -50657,11 +50891,14 @@ fn mo_out_of_loops(p: ptr<P>, mo: ptr<MO>, head: u64, moved: ptr<u64>) -> u64 {
 }
 
 // Motion(scope, body) : les noms, les types et les écritures de la fonction
-fn mo_start(p: ptr<P>, mo: ptr<MO>, f: u64, body: u64) {
+fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) {
     if (il_has(p, body, 1, N_INSTR) || il_has(p, body, 1, N_GOTO) || il_has(p, body, 1, N_LABEL)) {
         unsupported("licm/cse : une instruction ou un saut écrit à la main (optscope.by_hand, pas encore)")
     }
     mo[0].f = f
+    mo[0].m = m
+    mo[0].pured = 0
+    MO_CUR = u64(mo)
     mo[0].decls = NIL
     fs_decls(p, OPT_REST, &mo[0].decls)
     fs_decls(p, body, &mo[0].decls)
@@ -50801,7 +51038,7 @@ fn mo_no_args(p: ptr<P>, ps: u64) -> bool {
 }
 
 // optmotion.licm ; NIL et OPT_ERR au refus
-fn opt_licm(p: ptr<P>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
+fn opt_licm(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
     if (!mo_no_args(p, ps)) {
         return NIL
     }
@@ -50813,7 +51050,7 @@ fn opt_licm(p: ptr<P>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, mo, f, body)
+    mo_start(p, m, mo, f, body)
     mo[0].mode = 1
     var work: u64 = il_copy(p, body, 1)      // un refus (rien à sortir) rend la portée telle quelle
     var moved: u64 = NIL
@@ -50952,13 +51189,13 @@ fn mo_shared(p: ptr<P>, mo: ptr<MO>, head: u64, shared: ptr<u64>) -> u64 {
 }
 
 // optmotion.cse ; NIL et OPT_ERR au refus
-fn opt_cse(p: ptr<P>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
+fn opt_cse(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
     if (!mo_no_args(p, ps)) {
         return NIL
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, mo, f, body)
+    mo_start(p, m, mo, f, body)
     var work: u64 = il_copy(p, body, 1)
     var shared: u64 = NIL
     var out: u64 = mo_shared(p, mo, work, &shared)
@@ -51080,9 +51317,9 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
         if (word_is(on, "inline")) {
             after = opt_inline(p, m, jo, nf, one, inside, &effect)
         } else if (word_is(on, "licm")) {
-            after = opt_licm(p, f, one, inside, &effect)
+            after = opt_licm(p, m, f, one, inside, &effect)
         } else if (word_is(on, "cse")) {
-            after = opt_cse(p, f, one, inside, &effect)
+            after = opt_cse(p, m, f, one, inside, &effect)
         } else {
             after = opt_sroa(p, m, f, one, inside, &effect, lent)
         }

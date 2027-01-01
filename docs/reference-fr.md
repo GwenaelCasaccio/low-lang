@@ -9011,10 +9011,13 @@ pareil à chaque tour sorti avant elle (les boucles intérieures d'abord, puis l
 ont laissées, sorties encore si elles le peuvent), ce qu'un bloc calcule deux fois fait une fois (le
 plus grand calcul d'abord, jusqu'à la boucle ou l'affectation qui le change). Les types viennent
 d'un port de `conditions.Kinds` (un nom déclaré deux fois de deux types est refusé, code 3), les
-lectures de `Motion.reaches` pour une même base. Deux analyses manquent encore à ir.cl et sont
-refusées (code 3) là où Python les consulte : `alias.may_alias` (une écriture et une lecture de deux
-bases) et `effects.function_effects` (un appel dans une boucle ou entre deux calculs qui lisent la
-mémoire).
+lectures de `Motion.reaches`. Pour deux bases, ir.cl porte ce qu'en dit `alias.may_alias`
+(PR 4b) : deux objets (globaux ou tableaux locaux), un tableau local et un paramètre, deux
+paramètres dont l'un est `noalias` ne se touchent pas ; tout le reste (un pointeur calculé, des
+types d'éléments distincts, une base inconnue) peut. Un appel dans une boucle ou entre deux calculs
+qui lisent la mémoire ne les arrête pas si la fonction appelée est pure
+(`effects.function_effects`) : elle, et tout ce qu'elle appelle, n'écrit ni en mémoire ni dans une
+globale, sans code brut ni appel indirect ; une fonction hors du module ne l'est pas.
 
 `inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
 par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
