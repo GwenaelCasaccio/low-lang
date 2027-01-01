@@ -39896,7 +39896,7 @@ fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
         }
         var kd: u64 = get(p, k, 0)
         var ix: u64 = get(p, k, 4)
-        if (kd == N_REF && is_kind(p, ix, N_INDEX) && (SF_KEEP == 1 || !sf_inside(p, f, at)) && sf_raw_old(p, l, f, ix) && !sf_root(p, l, f, get(p, ix, 2)) && !imm_is(p, get(p, ix, 4), 0) && !is_view(p, ix) && sf_pointer_name(p, l, f, get(p, ix, 2))) {
+        if (kd == N_REF && is_kind(p, ix, N_INDEX) && !sf_inside(p, f, at) && sf_raw_old(p, l, f, ix) && !sf_root(p, l, f, get(p, ix, 2)) && !imm_is(p, get(p, ix, 4), 0) && !is_view(p, ix) && sf_pointer_name(p, l, f, get(p, ix, 2))) {
             if (sf_note(p, k, at)) {
                 return 1                       // &p[i] : une opération, puis i seulement
             }
@@ -39904,7 +39904,7 @@ fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
                 return 1
             }
         } else {
-            if ((SF_KEEP == 1 || !sf_inside(p, f, at)) && sf_raw_node(p, l, f, k) && sf_note(p, k, at)) {
+            if (!sf_inside(p, f, at) && sf_raw_node(p, l, f, k) && sf_note(p, k, at)) {
                 return 1
             }
             var rr: u64 = child_roles(kd)
@@ -40076,8 +40076,6 @@ global TW_ROOT: [u64; 2048]
 global TW_N: u64 = 0
 global SC_FRESH: u64 = 0                       // structcalls.rewrite a des signatures : tous les nœuds recréés
 global SC_SIGS: u64 = 0                        // N_PAIR (nom) : les fonctions à struct par valeur (avant reached_only)
-global SF_KEEP: u64 = 0                        // 1 : sf_raw garde aussi celles des blocs unsafe (ir.raw)
-global RAW_FNS: u64 = 0                         // NIL : (nom, ses opérations brutes) de chaque fonction (ir.raw)
 global SF_ALL: u64 = 0                         // 1 : sf_raw les garde toutes (SF_SEEN), sans s'arrêter
 global SF_SEEN: u64 = 0                        // (ligne, nœud) des opérations brutes hors de unsafe (N_PAIR a, b)
 
@@ -42852,100 +42850,12 @@ fn gm_frames_note(p: ptr<P>, l: ptr<L>, mt: ptr<MT>, e: u64, chain: u64) {
     }
 }
 
-// unsafes.mark : f.raw, (ligne, texte, admise) de chaque opération brute, une fois par (ligne, texte) ;
-// admise : @unsafe, @trusted ou dans un bloc unsafe (unsafes.inside)
-fn raw_collect(p: ptr<P>, l: ptr<L>, f: u64) {
-    SF_ALL = 1
-    SF_KEEP = 1
-    SF_SEEN = NIL
-    sf_raw(p, l, f, get(p, f, 5), get(p, f, 1), 1)
-    SF_ALL = 0
-    SF_KEEP = 0
-    var a: u64 = get(p, f, 6)
-    var admitted: u64 = 0
-    var blocks: u64 = 0
-    if (a != NIL && a != NONE) {
-        if ((get(p, a, 5) & F_UNSAFE) != 0) {
-            admitted = 1
-        }
-        var more: u64 = get(p, a, 6)
-        if (more != NIL && more != NONE) {
-            blocks = 1
-            if (get(p, more, 4) != NONE) {
-                admitted = 1
-            }
-        }
-    }
-    var list: u64 = NIL
-    var sn: u64 = SF_SEEN
-    while (sn != NIL) {
-        var line: u64 = get(p, sn, 1)
-        var tm: u64 = mark(p)
-        put_expr(p, get(p, sn, 2))
-        var text: u64 = since(p, tm)
-        var dup: u64 = 0
-        var o: u64 = list
-        while (o != NIL) {
-            if (get(p, o, 2) == line && same_text(p, get(p, o, 3), text)) {
-                dup = 1
-            }
-            o = get(p, o, 7)
-        }
-        if (dup == 0) {
-            var inside: u64 = admitted
-            if (inside == 0 && blocks == 1 && sf_inside(p, f, line)) {
-                inside = 1
-            }
-            var e: u64 = node(p, N_PAIR, 0, line, text, inside, 0, 0)
-            set(p, e, 7, NIL)
-            list = append(p, list, e)
-        }
-        sn = get(p, sn, 7)
-    }
-    SF_SEEN = NIL
-    if (list != NIL) {
-        var r: u64 = node(p, N_PAIR, 0, get(p, f, 2), list, 0, 0, 0)
-        set(p, r, 7, RAW_FNS)
-        RAW_FNS = r
-    }
-}
-
-// raw=[[ligne "p[i]" admise] ...] : celles de la fonction nommée fname (unsafes.mark)
-fn fn_raw(p: ptr<P>, w: ptr<Writer>, fname: u64) {
-    var r: u64 = RAW_FNS
-    while (r != NIL && !same_text(p, get(p, r, 2), fname)) {
-        r = get(p, r, 7)
-    }
-    if (r == NIL) {
-        return
-    }
-    write_str(w, " raw=[")
-    var e: u64 = get(p, r, 3)
-    var first: u64 = 1
-    while (e != NIL) {
-        if (first == 0) {
-            write_byte(w, ' ')
-        }
-        first = 0
-        write_byte(w, '[')
-        write_u64(w, get(p, e, 2))
-        write_byte(w, ' ')
-        quoted_ref(p, w, get(p, e, 3))
-        write_byte(w, ' ')
-        write_u64(w, get(p, e, 4))
-        write_byte(w, ']')
-        e = get(p, e, 7)
-    }
-    write_byte(w, ']')
-}
-
 // unsafes.mark : sur chaque fonction après generics.instantiate, avant slices.rewrite (s.ptr encore écrit)
 fn safety_all(p: ptr<P>, l: ptr<L>) {
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
         var f: u64 = vget(&l[0].fns, j)
         var fa: u64 = get(p, f, 6)
         if (!generic_fn(p, f) && !(fa != NIL && fa != NONE && (get(p, fa, 5) & F_GEN) != 0)) {
-            raw_collect(p, l, f)
             safety_check(p, l, f, vget(&l[0].fmod, j))   // une gen fn : fondue dans sa boucle (generators.fuse) avant sema
         }
     }
@@ -44974,8 +44884,7 @@ fn fn_whence(c: ptr<C>, w: ptr<Writer>, f: u64, module: u64, a64: u64) {
         fn_names(c, w, f)
     }
     fn_safety(p, w, f)
-    fn_raw(p, w, c[0].fname)                   // version 5 : raw, sites, fused
-    fn_fused(p, w, c[0].fname)
+    fn_fused(p, w, c[0].fname)                 // version 5 : fused (raw, sites : des analyses, hors du format)
 }
 
 // fused=["..."] : les notes de la fonction (asm_note : générateurs fondus, machines, spawn)

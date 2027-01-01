@@ -11,9 +11,9 @@ from the library's folder, another one from the compiled file's folder, `../` wh
 `variables` (its parameters and declarations, for the debugger) and `names` (variable ->
 register). Version 4 adds what the safety checks admit: `unsafe_blocks` (the lines of each
 unsafe { }), `unsafe` (@unsafe fn), `trusted` (@trusted("why")) and `borrows` (its `mut`
-parameters). Version 5 adds what the passes report on it: `raw` (its raw pointer operations, each
-with its line and whether unsafe admits it), `sites` (what bounds(check) did with each access) and
-`fused` (the generators copied into its loops).
+parameters). Version 5 adds `fused` (the generators copied into its loops, the state machines: the
+notes of its assembly). `raw` and `sites` (the raw pointer operations, what bounds(check) did with
+each access) stay out: analyses, recomputed from the source by `cpu-lang check`.
 
 What the assembler is written from: for each function, its name, line, parameters, frame,
 instructions (labels and loops in place), jump tables; then the globals and the externs. An
@@ -50,8 +50,9 @@ META_FIELDS = (
 SOURCE_FIELDS = ("source", "variables", "names")
 # version 4: what the safety checks admitted (@safety(ptr))
 SAFETY_FIELDS = ("unsafe_blocks", "unsafe", "trusted", "borrows")
-# version 5: what the passes report on it (cpu-lang check, explain)
-REPORT_FIELDS = ("raw", "sites", "fused")
+# version 5: the generators copied into it (its assembly's comments); raw and sites are analyses,
+# recomputed from the source (cpu-lang check)
+REPORT_FIELDS = ("fused",)
 FUNCTION_FIELDS = CODE_FIELDS + META_FIELDS + SOURCE_FIELDS + SAFETY_FIELDS + REPORT_FIELDS
 
 

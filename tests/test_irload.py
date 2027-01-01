@@ -83,8 +83,7 @@ def test_the_values_read_back() -> None:
     # where it comes from (version 3), what the safety checks admit (version 4)
     f.source, f.variables, f.names = "std/mem.cl", [("p", "ptr<f32>", 2, True)], {"p": "rdi"}
     f.unsafe_blocks, f.unsafe, f.trusted, f.borrows = ((3, 5), (7, 7)), True, 'le "bloc" rendu', ("p",)
-    # what the passes report (version 5)
-    f.raw, f.sites = ((4, "p[i]", True),), ((4, "a[i]", "i < a.len : prouvé"),)
+    # the generators copied in (version 5)
     f.fused = ("for (x in g(n)) : fusionné, aucune frame",)
     g = Global("G", "f64", 2, (1.5, 2), const=False, line=1, module="m")
     applied = (Applied("f", 3, "flatten(it)", True, "it : 2 champ(s)", (), cost=(1.5, 2.0), seconds=0.25),)
@@ -93,7 +92,7 @@ def test_the_values_read_back() -> None:
     assert text.startswith("cpu-lang-ir 5\n")
     assert ' vs_c=[(Expect "vs_c" "<=" "1.05" 1 uarch="golden_cove")] scaled=["t" [1 2 4]]' in text
     assert "seconds" not in text
-    assert ' unsafe_blocks=[[3 5] [7 7]] unsafe=1 trusted="le \\"bloc\\" rendu" borrows=["p"] raw=' in text
+    assert ' unsafe=1 trusted="le \\"bloc\\" rendu" borrows=["p"] fused=["for (x in g(n))' in text
     back = irload.load(text)
     same(back, program)
     assert irdump.dump(back) == text
