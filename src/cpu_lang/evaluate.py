@@ -255,6 +255,10 @@ class Evaluator:
             self.block(f.body, frame, [])
         except _Returned as r:
             return r.value
+        except _Broken:
+            raise EvaluationError(f"{shown} : break hors d'une boucle", line) from None
+        except _Continued:
+            raise EvaluationError(f"{shown} : continue hors d'une boucle", line) from None
         finally:
             self.depth -= 1
         raise EvaluationError(f"{shown} : se termine sans return", line)

@@ -9079,7 +9079,8 @@ les appels de fonctions `@comptime` à paramètres `u64`. Le texte (une machine 
 Les gardes reprennent les erreurs de l'interpréteur : le budget de pas (le même compte, un pas
 par expression et par instruction, retiré d'un registre, `r15` / `x28`, à chaque tronçon sans
 branchement), la division par zéro, une fin de fonction sans `return`, un `break` hors d'une
-boucle, et 2 Mio de pile au plus. Une garde qui part rend la main tout de suite. L'élément se
+boucle, 150 appels imbriqués au plus (`evaluate.MAX_DEPTH`, compté dans `JT_ST[5]` ; l'interpréteur
+compte les siens dans `EV_DEPTH`), et 2 Mio de pile au plus. Une garde qui part rend la main tout de suite. L'élément se
 rejoue alors dans l'interpréteur, qui écrit l'erreur exacte. Une forme que l'interpréteur
 refuserait, ou un nom lu là où sa déclaration n'a peut-être pas tourné, et la table entière
 passe par l'interpréteur seul.
@@ -9112,7 +9113,25 @@ la compilation : négative dès que son bit 63 l'est pour un `iN` ou un littéra
   est une erreur (`jt_divide`, une garde) ;
 - `>>` d'un `iN` négatif est arithmétique (`JT_SAR`), `min` et `max` comparent dans leur type ;
 - `i8(i8(a) * i8(3))` déborde dans `i8`, `bool(2)` vaut 1 ;
-- un élément qui ne tient pas dans le type de la table (`wrap(elem, v) != v`) est une erreur.
+- un élément qui ne tient pas dans le type de la table (`wrap(elem, v) != v`) est une erreur ;
+- sous `overflow(check)` (un bloc ou `@overflow(check)`), `+ - *` dont le résultat exact ne tient
+  pas dans le type est une erreur (`2 * 9223372036854775808 déborde d'un u64, sous overflow(check)`).
+  L'interpréteur calcule ce résultat sur 128 bits (`kd_exact`) ; ses modes suivent
+  `Evaluator.block` (`ev_mode_act`) : chaque appel repart en `wrap`, la fin d'un bloc rend le mode
+  du bloc qui l'entoure, mais pas un `break` (le contrôle reste jusqu'au mode suivant, comme dans
+  `evaluate.py`). Le JIT refuse une fonction qui contient `overflow(check)` : la table passe par
+  l'interpréteur.
+
+Les erreurs sont celles de `evaluate.py`, mot pour mot (#905), précédées de `FICHIER:L:1: erreur:
+'T': `, `L` la ligne de la table `T`. Une erreur d'`Evaluator.stop` nomme la fonction qui tourne (la
+table elle-même pour le corps de `|i|`) et la ligne de son instruction en cours (`d, à la
+compilation : division par zéro (ligne 4)`, `plus de 2002000 pas`, `-9223372036854775808 / -1 ne
+tient pas dans i64`). Cette ligne suit `frame.line` : celle de l'appelant revient après un appel, le
+pas d'un `for` garde celle de la dernière instruction de son corps, la boucle reprend la sienne à
+chaque tour. Une erreur d'`Evaluator.call` montre l'appel, ses arguments tels que reçus (`f(-1, 0) :
+se termine sans return`, `break hors d'une boucle`, `continue hors d'une boucle`). Un élément :
+`élément 2 : 300 ne tient pas dans u8 (u8(...) le tronque)`. `ev_*_fail` les écrivent dans
+`parser.cl`. Les formes que l'interpréteur ne prend pas gardent l'erreur de syntaxe générale.
 
 `python -m cpu_lang.fuzzcomptime SEED` écrit un programme `@comptime` au hasard dans ce
 sous-ensemble (des constantes négatives, des fonctions de chaque type entier, des tables qu'une
