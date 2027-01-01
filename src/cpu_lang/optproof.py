@@ -9,7 +9,9 @@ every byte of memory is unknown. Then z3 looks for values that tell the two apar
 - a trap (a failed bounds check) on one side only;
 - a read the function did not make before: it could fault.
 
-None exists: the pass is proved for all inputs, within the bound below. One exists: an error, with the values.
+None exists: the pass is proved for all inputs, within the bound below. One exists: an error, with the
+values: the smallest ones (each parameter in its order, its bits from the highest), the same whatever
+the solver that finds them.
 
 What the proof covers:
 
@@ -24,15 +26,21 @@ What the proof covers:
 What it does not know (an atomic, an instruction written by hand) makes it say so: not checked. It looks at
 the statements, not at the instructions made from them (#140).
 
+The same answer on every machine (#931): the budgets are counted, never timed (statements followed,
+z3 resource units), and the text of a proof holds no time (Applied.seconds does, the command prints it).
+CPU_LANG_PROOF_TRACE names a file where each proof appends what it followed and asked: the oracle of
+the port to ir.cl.
+
 z3 is an optional dependency: `uv sync --extra preuve`."""
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
+import os
 import struct
-import time
 from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from cpu_lang import syntax as s
@@ -43,9 +51,11 @@ if TYPE_CHECKING:
 
 TURNS = 3
 MOST_TURNS = 100  # of a loop that decides nothing on the inputs: a constant count
-TIMEOUT_MS = 20_000  # for each question
-BUDGET_S = 30  # for a pass, all its paths
-PATH_MS = 100  # to see that a path is impossible; not seen: it is followed
+# The budgets are counted, never timed: the same answer on every machine, whatever its load.
+QUESTION_RLIMIT = 50_000_000  # z3 resource units for each question (a few seconds)
+PATH_RLIMIT = 2_000_000  # to see that a path is impossible (about 0.1 s); not seen: it is followed
+BUDGET_STATEMENTS = 10_000  # for a pass, all its paths, both functions
+TRACE = "CPU_LANG_PROOF_TRACE"  # a file: each proof appends what it followed and asked (ir.cl's oracle)
 MAX_PATHS = 150
 MAX_STATEMENTS = 20_000  # run, all turns together
 MAX_DEPTH = 8  # calls inside calls
@@ -76,6 +86,8 @@ class Proof:
 @dataclasses.dataclass
 class _Validation:
     turns: int
+    statements: int = 0  # run by the proof of the current pass, all its paths
+    trace: list[str] = dataclasses.field(default_factory=list)
 
 
 _current: _Validation | None = None
@@ -109,21 +121,39 @@ def check(scope: Scope, before: Body, after: Body) -> Proof:
     import z3  # noqa: PLC0415
 
     assert _current is not None
-    start = time.perf_counter()
     turns = _current.turns
+    _current.statements = 0
+    _current.trace = [f"preuve {scope.f.name} ligne {scope.line}"]
     old = dataclasses.replace(scope.f, body=scope.placed(before))
     new = dataclasses.replace(scope.f, body=scope.placed(after))
     try:
         try:
             holds, said = _by_paths(z3, scope, old, new, turns)
         except _TooManyPathsError:
+            _note("tous les chemins à la fois")
             holds, said = _against(z3, scope, _Run(scope.module, turns), old, new)
     except (UnknownFormError, z3.Z3Exception) as e:
-        return Proof(None, str(e))
-    spent = time.perf_counter() - start
+        holds, said = None, str(e)
     if holds:
         said = f"prouvée pour toutes les entrées, jusqu'à {turns} tours par boucle"
-    return Proof(holds, f"{said} ({1000 * spent:.0f} ms)")
+    _note(f"verdict {holds} : {said}")
+    _flush()
+    return Proof(holds, said)
+
+
+def _note(line: str) -> None:
+    """A line of the trace (CPU_LANG_PROOF_TRACE)."""
+    if _current is not None:
+        _current.trace.append(line)
+
+
+def _flush() -> None:
+    target = os.environ.get(TRACE)
+    if target and _current is not None:
+        with Path(target).open("a", encoding="utf-8") as out:
+            out.write("".join(f"{line}\n" for line in _current.trace))
+    if _current is not None:
+        _current.trace = []
 
 
 def _by_paths(z3: Any, scope: Scope, old: s.Function, new: s.Function, turns: int) -> tuple[bool | None, str]:
@@ -131,14 +161,15 @@ def _by_paths(z3: Any, scope: Scope, old: s.Function, new: s.Function, turns: in
     another, the formulas stay short."""
     todo: list[list[bool]] = [[]]
     count = followed = 0
-    start = time.perf_counter()
     while todo:
         choices = todo.pop()
         count += 1
         if count > MAX_PATHS:
             raise _TooManyPathsError
-        if time.perf_counter() - start > BUDGET_S:
-            return None, f"pas de conclusion en {BUDGET_S} s"
+        assert _current is not None
+        if _current.statements > BUDGET_STATEMENTS:
+            return None, f"pas de conclusion en {BUDGET_STATEMENTS} instructions suivies"
+        _note(f"chemin {''.join('1' if c else '0' for c in choices) or '-'}")
         a = _Run(scope.module, turns, choices)
         holds, said = _against(z3, scope, a, old, new)
         if not holds:
@@ -188,36 +219,71 @@ def _compare(z3: Any, f: s.Function, a: _Run, b: _Run, was: list[Any], now: list
         same = [z3.And(h, where_ == at_) for q, at_, m, h in a.reads if q == r and m >= n]
         differs.append(("une lecture que la fonction ne faisait pas", z3.And(g, z3.Not(z3.Or(same)))))
     solver = z3.Solver()
-    solver.set("timeout", TIMEOUT_MS)
+    solver.set("rlimit", QUESTION_RLIMIT)
     solver.add(*(z3.Not(g) for g in a.beyond), *a.assumed, *a.path)
-    if a.beyond and solver.check() != z3.sat:
+    if a.beyond and _asked(z3, solver, "des entrées dans les tours suivis") != z3.sat:
         return None, NEVER
     if b.beyond:
         solver.push()
         solver.add(z3.Or(b.beyond))
-        answer = solver.check()
+        answer = _asked(z3, solver, "plus de tours après la passe")
         solver.pop()
         if answer != z3.unsat:
             raise _MoreTurnsError
     for what, question in differs:
         solver.push()
         solver.add(question)
-        answer = solver.check()
+        answer = _asked(z3, solver, what)
         if answer == z3.sat:
-            return False, f"{what} change{_example(z3, solver.model(), f)}"
+            return False, f"{what} change{_example(z3, _smallest(z3, solver, f), f)}"
         if answer == z3.unknown:
-            return None, f"z3 ne conclut pas en {TIMEOUT_MS // 1000} s sur {what}"
+            return None, f"z3 ne conclut pas sur {what}"
         solver.pop()
     return True, ""
 
 
-def _example(z3: Any, model: Any, f: s.Function) -> str:
-    said = []
+def _asked(z3: Any, solver: Any, what: str, *assumed: Any) -> Any:
+    answer = solver.check(*assumed)
+    _note(f"question {what} : {answer}")
+    return answer
+
+
+def _shown(z3: Any, f: s.Function) -> list[tuple[s.Param, Any]]:
+    """The parameters a counterexample gives, each with its symbol."""
+    shown = []
     for p in f.params:
         bits = _bits(p.kind)
-        if type_of(p.kind) is None or bits is None or bits > 64:
+        if type_of(p.kind) is not None and bits is not None and bits <= 64:
+            shown.append((p, z3.BitVec(p.name, bits)))
+    return shown
+
+
+def _smallest(z3: Any, solver: Any, f: s.Function) -> Any:
+    """The smallest model: the parameters in their order, each bit from the highest made 0 when it can be.
+    The same values whatever the solver that finds them (a solver unsure of a bit stops there)."""
+    solver.push()
+    for _, v in _shown(z3, f):
+        for k in reversed(range(v.size())):
+            bit = z3.Extract(k, k, v)
+            answer = solver.check(bit == 0)
+            if answer == z3.unknown:
+                break
+            solver.add(bit == (0 if answer == z3.sat else 1))
+        else:
             continue
-        v = model.eval(z3.BitVec(p.name, bits), model_completion=True)
+        break
+    answer = solver.check()
+    assert answer == z3.sat, answer  # each bit kept a model
+    model = solver.model()
+    solver.pop()
+    return model
+
+
+def _example(z3: Any, model: Any, f: s.Function) -> str:
+    said = []
+    for p, symbol in _shown(z3, f):
+        bits = symbol.size()
+        v = model.eval(symbol, model_completion=True)
         if p.kind in ("f32", "f64"):
             raw = v.as_long().to_bytes(bits // 8, "little")
             said.append(f"{p.name} = {struct.unpack('<f' if bits == 32 else '<d', raw)[0]!r}")
@@ -334,7 +400,7 @@ class _Run:
         self.trapped: Any = z3.BoolVal(False)
         self.known: dict[int, bool] = {}  # a condition: whether an input makes it true
         self.solver = z3.Solver()
-        self.solver.set("timeout", PATH_MS)
+        self.solver.set("rlimit", PATH_RLIMIT)
         self.choices = choices
         self.chosen: list[bool] = []  # where both ways were open
         self.path: list[Any] = []  # the conditions of the path
@@ -428,7 +494,9 @@ class _Run:
         if self.z3.is_true(c) or self.z3.is_false(c):
             return c
         if c.get_id() not in self.known:
-            self.known[c.get_id()] = self.solver.check(c) != self.z3.unsat
+            answer = self.solver.check(c)
+            _note(f"possible : {answer}")
+            self.known[c.get_id()] = answer != self.z3.unsat
             self.kept.append(c)
         return c if self.known[c.get_id()] else self.z3.BoolVal(False)
 
@@ -878,6 +946,8 @@ class _Run:
                 continue
             self.line = getattr(st, "line", 0) or self.line
             self.count += 1
+            if _current is not None:
+                _current.statements += 1
             if self.count > MAX_STATEMENTS:
                 raise self.stop(f"plus de {MAX_STATEMENTS} instructions à suivre")
             self.statement(st, frame)

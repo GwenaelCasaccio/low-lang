@@ -182,6 +182,21 @@ def test_asm_overflow_check_through_ir_cl_is_python_s(tmp_path: Path, target: st
     assert got.output == want.output
 
 
+def test_the_front_tree_is_python_s(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ir --front --compiler ircl: Python's tree after a note; ir.cl --front is the oracle's alone
+    until it gives Python's tree on every file (it is never run, so no ir.cl is needed)."""
+    path = tmp_path / "f.cl"
+    path.write_text(SOURCE)
+    monkeypatch.setattr(ircl, "run", None)
+    monkeypatch.setattr(ircl, "compile_file", None)
+    want = _cli("ir", str(path), "--front", "--compiler", "python")
+    got = _cli("ir", str(path), "--front", "--compiler", "ircl")
+    assert want.exit_code == got.exit_code == 0, got.output
+    note, _, rest = got.output.partition("\n")
+    assert note == "note: compilé par Python (ir.cl : --front, pour l'oracle seulement)"
+    assert rest == want.output
+
+
 @needs_ircl
 def test_an_object_built_through_ir_cl_is_python_s(tmp_path: Path) -> None:
     """build --obj: the same object file (its assembly is ir.cl's, the same as codegen's)."""
