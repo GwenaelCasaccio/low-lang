@@ -13,7 +13,11 @@ register). Version 4 adds what the safety checks admit: `unsafe_blocks` (the lin
 unsafe { }), `unsafe` (@unsafe fn), `trusted` (@trusted("why")) and `borrows` (its `mut`
 parameters). Version 5 adds `fused` (the generators copied into its loops, the state machines: the
 notes of its assembly). `raw` and `sites` (the raw pointer operations, what bounds(check) did with
-each access) stay out: analyses, recomputed from the source by `cpu-lang check`.
+each access) stay out: analyses, recomputed from the source by `cpu-lang check`. Version 6 adds
+where the allocator put each variable: `allocated` (variable -> register, `[rsp + 8]` or
+`[x29, #16]` in the frame) and `frame_arrays` (aarch64: the offsets from x29 of its local arrays, a
+range written [start stop]). `globals` is recomputed by irload; `spans` and `segments` (the live
+ranges for DWARF) stay out: only the compiler reads them.
 
 What the assembler is written from: for each function, its name, line, parameters, frame,
 instructions (labels and loops in place), jump tables; then the globals and the externs. An
@@ -33,7 +37,7 @@ from cpu_lang import astdump
 from cpu_lang.ir import IrFunction, Program
 from cpu_lang.modules import LIB
 
-VERSION = 5
+VERSION = 6
 HEADER = f"cpu-lang-ir {VERSION}\n"
 
 # the fields of a function that its code depends on, in this order
@@ -53,7 +57,9 @@ SAFETY_FIELDS = ("unsafe_blocks", "unsafe", "trusted", "borrows")
 # version 5: the generators copied into it (its assembly's comments); raw and sites are analyses,
 # recomputed from the source (cpu-lang check)
 REPORT_FIELDS = ("fused",)
-FUNCTION_FIELDS = CODE_FIELDS + META_FIELDS + SOURCE_FIELDS + SAFETY_FIELDS + REPORT_FIELDS
+# version 6: where the allocator put its variables
+ALLOC_FIELDS = ("allocated", "frame_arrays")
+FUNCTION_FIELDS = CODE_FIELDS + META_FIELDS + SOURCE_FIELDS + SAFETY_FIELDS + REPORT_FIELDS + ALLOC_FIELDS
 
 
 def relative(source: str, base: Path | None) -> str:
@@ -74,6 +80,8 @@ def node(x: Any) -> str:
         return "[" + " ".join(f"[{node(k)} {node(v)}]" for k, v in x.items()) + "]"
     if isinstance(x, list | tuple):
         return "[" + " ".join(node(e) for e in x) + "]"
+    if isinstance(x, range):  # a step of 1 (frame_arrays)
+        return f"[{x.start} {x.stop}]"
     return astdump.node(x)
 
 

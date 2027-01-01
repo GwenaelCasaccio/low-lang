@@ -8362,7 +8362,7 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 
 Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
 écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
-l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 5`), une fonction par
+l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 6`), une fonction par
 ligne, puis une globale par ligne, puis `externs=[...]`, `applied=[...]` (les passes de `@opt`,
 sans leur durée) et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
 leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
@@ -8380,7 +8380,12 @@ sûreté admettent : `unsafe_blocks` (les lignes de chaque `unsafe { }`), `unsaf
 générateurs recopiés dans ses boucles et ses machines à états (les notes de son assembleur). Ses
 opérations brutes sur pointeur (`raw`) et ce que `bounds(check)` a fait de chaque accès (`sites`)
 n'y sont pas : ce sont des analyses, que `cpu-lang check` refait depuis le source, comme les durées
-de vie. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
+de vie. En version 6, où l'allocateur a mis ses variables : `allocated` (variable → registre, ou sa
+case : `[rsp + 8] (pile)` sur x86-64, `[x29, #24]` sur aarch64, ses tableaux locaux compris ;
+ce que `cpu-lang check` affiche et ce que le simulateur lit pour les spills) et `frame_arrays`
+(aarch64 : les octets de chaque tableau local depuis x29, un intervalle écrit `[début fin]`). Les
+durées de vie par variable (`spans`, `segments`) n'y sont pas : seul le compilateur les lit, pour
+DWARF. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
 du simulateur) n'en font pas partie : les outils les recalculent. Aucun chemin de la machine n'y figure : le texte est
 le même partout. `source` est donc relatif : `std/sys.cl` pour un module de la bibliothèque
 (depuis son dossier), `mods/couleurs.cl` pour un module de l'utilisateur (depuis le dossier du
@@ -8395,15 +8400,30 @@ Ce texte est aussi le format d'échange des outils Python (#260) : `irload.load(
 relue selon le type du champ qu'elle remplit (un flottant s'écrit entre guillemets, un dict
 `[[clé valeur] ...]`) : `irdump.dump(irload.load(t)) == t`, et les champs écrits sont égaux à ceux
 du programme de départ ; les autres (les analyses) gardent leur valeur par défaut, la cible d'une
-fonction est celle du programme. La première ligne porte la version : elle monte quand un champ
+fonction est celle du programme et ses `globals` (ce que l'interpréteur du simulateur place en
+mémoire, dans cet ordre) les globales du programme qui vivent en mémoire, les constantes
+flottantes (`.LC0`...) comprises : la même règle sur les deux cibles, que le compilateur suit
+aussi. La première ligne porte la version : elle monte quand un champ
 est ajouté, retiré ou écrit autrement. `irload` lit les versions 1 (le code seul), 2 (le code et
-sa meta) 3 (et `source`, `variables`, `names`) et 4 (et `unsafe_blocks`, `unsafe`, `trusted`,
-`borrows`) et 5 (et `fused`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
+sa meta), 3 (et `source`, `variables`, `names`), 4 (et `unsafe_blocks`, `unsafe`, `trusted`,
+`borrows`), 5 (et `fused`) et 6 (et `allocated`, `frame_arrays`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
 ligne et la colonne). `irload.load(texte, dossier)` rend à `source` son chemin, cherché comme
 l'import : dans le dossier du fichier compilé d'abord, puis dans la bibliothèque (`lib=`, celle de
 cpu-lang par défaut) ; DWARF (`.file`) et les rapports le relisent ainsi. Sans dossier, `source`
 reste tel qu'écrit. `bootstrap/ir.cl` écrit la meta lui aussi ; un champ qu'il ne sait pas
 encore écrire le fait refuser (code 3), jamais écrire un autre texte.
+
+`--via ir` fait travailler les outils sur ce texte : `cpu-lang sim`, `bench`, `check`, `advise` et
+`asm` prennent le programme tel qu'`irload` le relit depuis le texte de son IR (`irload.through`),
+au lieu de celui que `sema` leur donne (`--via python`, le défaut). `advise` relit ainsi chaque
+version qu'il compile, l'originale et chaque réécriture. Le code, l'allocation, les contrats et les
+globales viennent alors du texte seul. Ce que le format laisse de côté (`irload.ANALYSES` : les
+variables repliées dans les adresses, les durées de vie de DWARF, ce que `bounds(check)` a fait de
+chaque accès, les opérations brutes sur pointeur) est refait depuis le source par la même passe
+avant (`sema`), puis recopié fonction par fonction. Ce que disent les outils ne change pas :
+`sim`, `check` et `asm` écrivent le même texte sur les deux cibles, DWARF compris, et `bench`
+construit la même mesure (les mêmes arguments, tampons et globales). Seuls ses temps mesurés
+varient d'une mesure à l'autre.
 
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
 `./ir FICHIER` écrit l'IR de `cpu-lang ir`, octet pour octet. Pour chaque fonction, comme
@@ -9193,7 +9213,9 @@ note: compilé par Python (ir.cl : --overflow-check, pas encore)
 Vont à Python : ce qu'ir.cl refuse (code 3), `--overflow-check`, `--bounds-check`, `-f`, un cœur
 avx512, les variantes par cible ou par cœur (`fn f() for x86_64`), `asm --passes` et `--validate`,
 et le `_start` que build ajoute à un programme sans libc (nolibc.py). Les erreurs du programme
-sont celles qu'ir.cl écrit (code 1).
+sont celles qu'ir.cl écrit (code 1). `asm --compiler ircl --via ir` est admis et ne change rien : le programme
+d'ir.cl est déjà relu depuis le texte de son IR ; s'il revient à Python, `--via ir` s'applique à
+celui-ci.
 
 ## Développement
 
