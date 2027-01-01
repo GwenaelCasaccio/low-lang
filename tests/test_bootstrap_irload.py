@@ -27,7 +27,8 @@ TARGETS = ["x86_64", pytest.param("aarch64", marks=needs_qemu)]
 # frame_arrays), the syntax tree of @opt (applied=), globals, structs=, externs=
 FILES = [
     ROOT / "examples" / "cat.cl",
-    ROOT / "examples" / "dot.cl",
+    ROOT / "examples" / "alias.cl",
+    ROOT / "tests" / "data" / "bootstrap" / "ir" / "opt_motion.cl",
     ROOT / "examples" / "alloc_vs_malloc.cl",
     ROOT / "src" / "cpu_lang" / "lib" / "std" / "json.cl",
 ]
