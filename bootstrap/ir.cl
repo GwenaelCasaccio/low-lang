@@ -57549,6 +57549,9 @@ fn mention(p: ptr<P>, l: ptr<L>, e: u64) {
         vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, e, 2))
     } else if (kd == N_INDEX || kd == N_RANGE) {
         vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, e, 2))
+        if (kd == N_INDEX && get(p, e, 3) != NONE && get(p, e, 3) != 0) {
+            vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, e, 3))   // v[0].data : le champ aussi, un mot pour _mentioned
+        }
         mention(p, l, get(p, e, 4))
         if (kd == N_RANGE) {
             mention(p, l, get(p, e, 5))
@@ -57558,6 +57561,12 @@ fn mention(p: ptr<P>, l: ptr<L>, e: u64) {
         mention_list(p, l, get(p, e, 4))
     } else if (kd == N_ATOMIC) {
         mention_list(p, l, get(p, e, 4))
+    } else if (kd == N_CHAINED) {             // a[i].f[j] : ses deux parts, et le champ
+        if (get(p, e, 2) != NONE && get(p, e, 2) != 0) {
+            vec_push_or_exit(u64, &l[0].names, &p[0].heap, get(p, e, 2))
+        }
+        mention(p, l, get(p, e, 4))
+        mention(p, l, get(p, e, 5))
     } else if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP || kd == N_ASSIGN) {
         mention(p, l, get(p, e, 4))
         mention(p, l, get(p, e, 5))
