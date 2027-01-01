@@ -65852,6 +65852,30 @@ fn ly_union_fields(p: ptr<P>, w: ptr<Writer>, st: u64) -> u64 {
 }
 
 // (Layout "S" taille alignement [[champ type décalage] ...]) : les champs dans l'ordre de leurs décalages
+// une niche sans pointeur (exprs._register_union, st.niche) : la taille et l'alignement de sa variante,
+// 16 et 8 pour une slice<T> (slice__T), sinon ceux du scalaire
+fn ly_niche_size(p: ptr<P>, w: ptr<Writer>, st: u64) {
+    var f: u64 = get(p, st, 4)
+    if (f != NIL) {
+        var ft: slice<u8> = text_of(p, get(p, f, 2))
+        if (word_is(ft, "tag")) {
+            f = get(p, f, 7)
+        }
+    }
+    if (f == NIL) {
+        unsupported("structs= : une niche sans variante")
+    }
+    var n: u64 = 16
+    var a: u64 = 8
+    if (sl_elem(p, get(p, f, 3)) == NONE) {
+        n = field_size(p, get(p, f, 3))
+        a = n
+    }
+    write_u64(w, n)
+    write_byte(w, ' ')
+    write_u64(w, a)
+}
+
 fn ly_struct(p: ptr<P>, w: ptr<Writer>, name: u64, st: u64, el: u64) {
     write_str(w, "(Layout ")
     quoted_ref(p, w, name)
@@ -65868,9 +65892,13 @@ fn ly_struct(p: ptr<P>, w: ptr<Writer>, name: u64, st: u64, el: u64) {
         return
     }
     write_byte(w, ' ')
-    write_u64(w, struct_size(p, st))
-    write_byte(w, ' ')
-    write_u64(w, struct_align(p, st))
+    if (get(p, st, 3) == 1 && (get(p, st, 6) & NICHE_BAD) != 0) {
+        ly_niche_size(p, w, st)                // Option<slice<T>>, Option<bool> : la variante seule
+    } else {
+        write_u64(w, struct_size(p, st))
+        write_byte(w, ' ')
+        write_u64(w, struct_align(p, st))
+    }
     var f: u64 = get(p, st, 4)
     if (get(p, st, 3) == 1 && (get(p, st, 6) & (NICHE_BIT | NICHE_BAD)) != 0 && f != NIL) {
         var ft: slice<u8> = text_of(p, get(p, f, 2))
