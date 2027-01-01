@@ -44875,13 +44875,71 @@ fn src_name(c: ptr<C>, w: ptr<Writer>, name: u64, kind: u64, nw: u64, f: u64, dv
     return nw + 1
 }
 
-// version 3 : source, variables, names
+// version 3 : source, variables, names ; version 4 : fn_safety
 fn fn_whence(c: ptr<C>, w: ptr<Writer>, f: u64, module: u64, a64: u64) {
     var p: ptr<P> = c[0].p
     fn_source(p, w, module)
     fn_variables(c, w, f, c[0].me, a64)
     if (a64 == 0) {
         fn_names(c, w, f)
+    }
+    fn_safety(p, w, f)
+}
+
+// version 4 (irdump.SAFETY_FIELDS) : unsafe_blocks=[[début fin] ...] (N_FATTR2 e), unsafe=1 (@unsafe
+// fn), trusted="pourquoi" (N_FATTR2 c), borrows=["p"] (ses paramètres mut)
+fn fn_safety(p: ptr<P>, w: ptr<Writer>, f: u64) {
+    var attrs: u64 = get(p, f, 6)
+    var flags: u64 = 0
+    var more: u64 = NIL
+    if (attrs != NIL && attrs != 0) {
+        flags = get(p, attrs, 5)
+        more = get(p, attrs, 6)
+    }
+    if (more != NIL && more != 0) {
+        var nb: u64 = 0
+        var b: u64 = get(p, more, 6)
+        while (b != NIL) {
+            if (nb == 0) {
+                write_str(w, " unsafe_blocks=[")
+            } else {
+                write_byte(w, ' ')
+            }
+            nb += 1
+            write_byte(w, '[')
+            write_u64(w, get(p, b, 2))
+            write_byte(w, ' ')
+            write_u64(w, get(p, b, 3))
+            write_byte(w, ']')
+            b = get(p, b, 7)
+        }
+        if (nb > 0) {
+            write_byte(w, ']')
+        }
+    }
+    if ((flags & F_UNSAFE) != 0) {
+        write_str(w, " unsafe=1")
+    }
+    if (more != NIL && more != 0 && get(p, more, 4) != NONE) {
+        write_str(w, " trusted=")
+        quoted_ref(p, w, get(p, more, 4))
+    }
+    var nm: u64 = 0
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 0) == N_PARAM && get(p, prm, 5) == 1) {
+            if (nm == 0) {
+                write_str(w, " borrows=[")
+            } else {
+                write_byte(w, ' ')
+            }
+            nm += 1
+            quoted_ref(p, w, get(p, prm, 2))
+        }
+        prm = get(p, prm, 7)
+    }
+    if (nm > 0) {
+        write_byte(w, ']')
     }
 }
 
@@ -65321,7 +65379,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         ir_flush_or_exit(&w)
         return 0
     }
-    write_str(&w, "cpu-lang-ir 3\n")           // irdump.HEADER : la version du format (#260)
+    write_str(&w, "cpu-lang-ir 4\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
