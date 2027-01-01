@@ -2979,7 +2979,7 @@ $ cpu-lang asm gemm.cl --validate -o gemm.s
 ```
 
 Après chaque passe, la fonction d'avant et celle d'après sont exécutées sur des symboles : paramètres et mémoire
-quelconques. z3 cherche alors des valeurs qui les distinguent : un résultat, un octet écrit, un arrêt du
+quelconques. Le prouveur cherche alors des valeurs qui les distinguent : un résultat, un octet écrit, un arrêt du
 programme, ou une lecture que la fonction ne faisait pas. S'il en trouve, c'est une erreur, avec les plus
 petites de ces valeurs (chaque paramètre dans l'ordre, ses bits de poids fort à 0 tant que c'est possible) :
 les mêmes quel que soit le solveur qui les trouve.
@@ -2993,18 +2993,25 @@ La même option existe pour `cpu-lang test`. Ce que la preuve ne couvre pas :
 - **Les tours au-delà de la borne**, 3 par boucle, réglable par `--turns`. Une boucle au nombre de tours
   constant est suivie en entier, jusqu'à 100 tours, si rien dans son corps ne dépend des données.
 - **L'arithmétique flottante** : prouvé veut dire les mêmes opérations sur les mêmes opérandes.
+- **Deux appels d'une même fonction externe aux opérandes écrits autrement** (`ext(p, k)` puis
+  `ext(p, (k & 1) | (k & ~1))`) : la mémoire qu'ils laissent n'est la même que pour des opérandes écrits
+  pareil. La passe est non vérifiée : « deux appels de ext aux opérandes écrits autrement ».
 - **Le passage à l'assembleur** : la preuve porte sur les instructions du source.
 - **Ce qu'elle ne sait pas suivre** (opérations atomiques, instructions écrites à la main,
   `overflow(check)`) ou ne conclut pas dans son budget : la passe est marquée `?`, non vérifiée, avec la
   raison. Ce n'est pas une erreur.
 
 La réponse est la même sur toute machine (#931) : les budgets sont comptés, pas chronométrés (10 000
-instructions suivies par passe, tous chemins compris ; une quantité de travail de z3 par question), et le
+instructions suivies par passe, tous chemins compris ; 100 000 conflits du solveur par question), et le
 texte d'une preuve ne contient pas de durée : la commande l'affiche à part, entre parenthèses. La variable
 `CPU_LANG_PROOF_TRACE` nomme un fichier où chaque preuve ajoute ce qu'elle a suivi et demandé (les chemins,
 les questions et leurs réponses, le verdict) : l'oracle du portage dans ir.cl.
 
-z3 est une dépendance facultative : `uv sync --extra preuve`. Une compilation ordinaire ne valide rien.
+Le prouveur est écrit en Python, sans dépendance, pour être porté dans ir.cl (#931) : des termes
+réécrits à la construction (sommes linéaires, lectures à travers les écritures, octets recollés), une
+évaluation sur les valeurs du dernier modèle, puis un passage aux bits (chaque question n'emporte que les
+portes dont elle dépend, les lectures d'une même mémoire reliées deux à deux) et un solveur CDCL. z3 ne
+sert plus qu'aux tests, qui lui reposent les questions. Une compilation ordinaire ne valide rien.
 
 #### Chercher les passes : `explore --opt`
 
@@ -9291,7 +9298,9 @@ src/cpu_lang/
   evaluate.py                              # les fonctions @comptime, exécutées à la compilation
   comptime.py                              # constantes, répétitions, planifications (schedule), réductions sum
   explore.py                               # comparaison de planifications
-  optproof.py                              # validation des passes @opt par z3 (--validate)
+  optproof.py                              # validation des passes @opt (--validate)
+  smtterm.py  smtblast.py  smtsat.py       # son prouveur : termes, bits, CDCL
+  smtops.py                                # les termes avec les opérateurs de Python
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
   tui.py                                   # vue interactive (Textual)
 ```

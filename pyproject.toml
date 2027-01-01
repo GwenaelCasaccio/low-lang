@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-preuve = ["z3-solver>=4.15"]  # asm --validate, test --validate: optproof.py
+preuve = ["z3-solver>=4.15"]  # check --prove: refine.py (#856); --validate needs nothing
 
 [project.scripts]
 cpu-lang = "cpu_lang:main"

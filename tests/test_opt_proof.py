@@ -20,8 +20,6 @@ from .test_comptime_functions import both
 from .test_opt import build
 from .test_opt_require import ODDS
 
-pytest.importorskip("z3")
-
 
 def proofs(source: str, target: str = "x86_64", turns: int = 3) -> tuple[list[str], list[str]]:
     with optproof.validated(turns):
@@ -217,6 +215,32 @@ def test_what_is_not_followed_says_so() -> None:
     assert said[0].startswith("non vérifiée : ligne ")
 
 
+EXTERN = """
+extern fn ext(p: ptr<u64>, k: u64)
+fn f(a: ptr<u64>, k: u64) -> u64 {
+    opt(licm) {
+        ext(a, k)
+    }
+    return a[0]
+}
+"""
+
+
+def test_two_calls_of_an_extern_on_operands_written_otherwise_are_not_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The memory an extern leaves is known equal to another only when their operands are written the same
+    (#931): k and (k & 1) | (k & ~1) are the same value, not the same term. z3 proved it, the prover says
+    it does not know."""
+
+    def rewritten(n: Any) -> Any:
+        k = s.Name("k")
+        return s.BinOp("|", s.BinOp("&", k, s.Imm(1)), s.BinOp("&", k, s.Imm(2**64 - 2))) if n == k else None
+
+    monkeypatch.setitem(opt.PASSES, "licm", lambda scope, p, body: (changed(body, rewritten), "réécrite"))
+    said, errors = proofs(EXTERN)
+    assert not errors
+    assert said == ["non vérifiée : deux appels de ext aux opérandes écrits autrement : le résultat"]
+
+
 def test_a_loop_longer_than_the_bound_is_not_called_proved() -> None:
     """Every run takes 50 turns, each decided by the data."""
     source = SUM.replace("i < n", "i < 50") % ("", "@opt(licm)", "if (a[i] > k) { t += k * k }")
@@ -240,9 +264,6 @@ def test_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     broken(monkeypatch, "licm", _another_product)
     result = CliRunner().invoke(app, options)
     assert result.exit_code == 1 and "la passe change le programme" in result.output.replace("\n", " ")
-    monkeypatch.setattr(optproof, "available", lambda: False)
-    result = CliRunner().invoke(app, options)
-    assert result.exit_code == 2 and "z3" in result.output
 
 
 def test_the_example(tmp_path: Path) -> None:
