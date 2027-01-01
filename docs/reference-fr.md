@@ -8397,9 +8397,9 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 
 Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
 écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
-l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 6`), une fonction par
+l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 8`), une fonction par
 ligne, puis une globale par ligne, puis `externs=[...]`, `applied=[...]` (les passes de `@opt`,
-sans leur durée) et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
+sans leur durée), `structs=[...]` (version 7) et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
 leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
 instruction avec ses opérandes, sa ligne, son texte source et son origine) et ses tables de
 saut. Viennent ensuite ses champs meta (version 2), toujours nommés et omis à leur défaut : ses
@@ -8414,14 +8414,24 @@ sûreté admettent : `unsafe_blocks` (les lignes de chaque `unsafe { }`), `unsaf
 `trusted` (le texte de `@trusted`) et `borrows` (ses paramètres `mut`). En version 5, `fused` : les
 générateurs recopiés dans ses boucles et ses machines à états (les notes de son assembleur). Ses
 opérations brutes sur pointeur (`raw`) et ce que `bounds(check)` a fait de chaque accès (`sites`)
-n'y sont pas : ce sont des analyses, que `cpu-lang check` refait depuis le source, comme les durées
-de vie. En version 6, où l'allocateur a mis ses variables : `allocated` (variable → registre, ou sa
+n'y sont pas : ce sont des analyses, que `cpu-lang check` refait depuis le source. En version 6, où l'allocateur a mis ses variables : `allocated` (variable → registre, ou sa
 case : `[rsp + 8] (pile)` sur x86-64, `[x29, #24]` sur aarch64, ses tableaux locaux compris ;
 ce que `cpu-lang check` affiche et ce que le simulateur lit pour les spills) et `frame_arrays`
-(aarch64 : les octets de chaque tableau local depuis x29, un intervalle écrit `[début fin]`). Les
-durées de vie par variable (`spans`, `segments`) n'y sont pas : seul le compilateur les lit, pour
-DWARF. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
-du simulateur) n'en font pas partie : les outils les recalculent. Aucun chemin de la machine n'y figure : le texte est
+(aarch64 : les octets de chaque tableau local depuis x29, un intervalle écrit `[début fin]`). En
+version 8, à côté d'`allocated`, les durées de vie que DWARF donne au débogueur (x86-64) : `spans`
+(variable → `[première dernière]`, en positions d'instructions de l'arbre) et `segments` (variable →
+ses morceaux `[[début fin] ...]`, des trous où son registre sert à une autre). Ils ne portent que
+sur les noms de `variables`, dans leur ordre, un nom une fois : les autres noms que voit
+`live_ranges` (globales, temporaires des passes) n'intéressent pas DWARF, seul lecteur de ces
+champs. Une variable dans les drapeaux (un `setcc` retiré par `boolflags`) n'y est pas ; les deux
+champs manquent quand les durées de vie ne sont pas connues (un `goto`) et sur aarch64. En version 7, la ligne `structs=[...]` du programme donne chaque struct et chaque union
+telles qu'elles sont disposées, par nom : `(Layout "Inner" 8 4 [["a" "u8" 0] ["b" "u32" 4]])`, sa
+taille, son alignement, puis ses champs avec leur type et leur décalage, dans l'ordre où DWARF les
+montre (une struct tenue par valeur y est un champ, pas ses champs à elle ; une `slice<T>` est la
+struct `slice__T`). C'est ce qu'une globale de ce type occupe et ce que le débogueur en montre :
+le `Program` relu n'a plus besoin du registre des tailles qu'`exprs.register_structs` remplit
+pendant l'analyse (#922). `sizes.py` les lit. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (`folded`, `raw`,
+`sites`, état du simulateur) n'en font pas partie : les outils les recalculent. Aucun chemin de la machine n'y figure : le texte est
 le même partout. `source` est donc relatif : `std/sys.cl` pour un module de la bibliothèque
 (depuis son dossier), `mods/couleurs.cl` pour un module de l'utilisateur (depuis le dossier du
 fichier compilé), `../ailleurs/m.cl` pour un module hors de ce dossier (un lien symbolique : le
@@ -8441,7 +8451,8 @@ flottantes (`.LC0`...) comprises : la même règle sur les deux cibles, que le c
 aussi. La première ligne porte la version : elle monte quand un champ
 est ajouté, retiré ou écrit autrement. `irload` lit les versions 1 (le code seul), 2 (le code et
 sa meta), 3 (et `source`, `variables`, `names`), 4 (et `unsafe_blocks`, `unsafe`, `trusted`,
-`borrows`), 5 (et `fused`) et 6 (et `allocated`, `frame_arrays`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
+`borrows`), 5 (et `fused`), 6 (et `allocated`, `frame_arrays`), 7 (et `structs=`) et 8 (et `spans`,
+`segments`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
 ligne et la colonne). `irload.load(texte, dossier)` rend à `source` son chemin, cherché comme
 l'import : dans le dossier du fichier compilé d'abord, puis dans la bibliothèque (`lib=`, celle de
 cpu-lang par défaut) ; DWARF (`.file`) et les rapports le relisent ainsi. Sans dossier, `source`
@@ -8453,12 +8464,23 @@ encore écrire le fait refuser (code 3), jamais écrire un autre texte.
 au lieu de celui que `sema` leur donne (`--via python`, le défaut). `advise` relit ainsi chaque
 version qu'il compile, l'originale et chaque réécriture. Le code, l'allocation, les contrats et les
 globales viennent alors du texte seul. Ce que le format laisse de côté (`irload.ANALYSES` : les
-variables repliées dans les adresses, les durées de vie de DWARF, ce que `bounds(check)` a fait de
+variables repliées dans les adresses, ce que `bounds(check)` a fait de
 chaque accès, les opérations brutes sur pointeur) est refait depuis le source par la même passe
 avant (`sema`), puis recopié fonction par fonction. Ce que disent les outils ne change pas :
 `sim`, `check` et `asm` écrivent le même texte sur les deux cibles, DWARF compris, et `bench`
 construit la même mesure (les mêmes arguments, tampons et globales). Seuls ses temps mesurés
 varient d'une mesure à l'autre.
+
+Le texte suffit au chemin du code : dans un processus qui ne tient que lui, l'analyseur syntaxique
+refusé à l'import (et `sema` sur x86-64), `irload` puis `codegen` redonnent l'assembleur du
+chemin direct, les structs, unions et `tls var` compris, avec `--debug` aussi : les durées de vie
+de DWARF viennent du texte (`tests/test_ir_alone.py`). `exprs` y est refusé aussi sur x86-64 : les
+outils qui travaillent sur l'IR (`codegen`, `dwarf`, le simulateur, `bench`, `values`, le harnais)
+n'importent rien du compilateur. Les types des valeurs (`Type`, `TYPES`) sont dans le module feuille
+`valuetypes.py`, les tailles des structs dans `sizes.py`, lues du programme (`IrFunction.layouts`,
+la table de `structs=`) ; le harnais n'importe le front qu'au moment de compiler son moteur. Reste
+`sema` sur aarch64, la dernière marche de #260. `check`,
+`advise`, le TUI, `explore` et `calibrate` gardent le front Python jusqu'à #263.
 
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
 `./ir FICHIER` écrit l'IR de `cpu-lang ir`, octet pour octet. Pour chaque fonction, comme
@@ -8916,9 +8938,14 @@ atteintes (`module=` et `source=` pour une fonction importée), puis `externs=[.
 bibliothèque `bootstrap/astdump.cl` que `parse.cl` emploie aussi. Un nœud qu'elle ne sait pas écrire
 est un refus (code 3). C'est l'oracle des récritures de l'arbre, celles de `@opt` d'abord (#261) :
 `bootstrap_oracle --mode front` le compare à Python, à part du mode `both`. Au départ (#261, PR 0),
-un fichier sur cinq du corpus donne le même arbre. Les différences restantes sont surtout les champs
-que les passes de Python ajoutent aux fonctions (`raw=` des opérations de pointeur brutes,
-`instance=`, `by_value=`).
+un fichier sur cinq du corpus donnait le même arbre. L'arbre porte maintenant aussi ce que les passes
+notent : `raw=` (`unsafes.mark`, chaque opération de pointeur brute, admise ou non), `instance=` et
+`numbers=` d'une instance générique, `niche=` (`enums._with_niche`), `by_value=` (structvars),
+l'enum d'un `match`, son total et ses variantes sans bras, les enums, les tests, `target=`, `uarch=`
+et les externes que le compilateur fournit (`syscall`). Environ trois fichiers sur cinq du corpus
+donnent alors le même arbre. Une exception : `unsafes._size` ne connaît pas encore les structs du
+module (`exprs.ELEM_SIZE` n'est rempli qu'après, #930). `ir.cl` suit donc pour `raw=` un processus
+neuf, où `ptr<S>(p)` compte comme une opération brute.
 
 `--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
 fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de
@@ -9260,15 +9287,22 @@ l'assembleur, son IR pour `cpu-lang ir`, identiques à ceux de Python octet pour
 ne sait pas encore faire est compilé par Python, précédé d'une note qui dit pourquoi :
 
 ```
-note: compilé par Python (ir.cl : --overflow-check, pas encore)
+note: compilé par Python (ir.cl : des variantes par cible ou par cœur, pas encore)
 ```
 
-Vont à Python : ce qu'ir.cl refuse (code 3), `--overflow-check`, `--bounds-check`, `-f`, un cœur
-avx512, les variantes par cible ou par cœur (`fn f() for x86_64`), `asm --passes` et `--validate`,
-et le `_start` que build ajoute à un programme sans libc (nolibc.py). Les erreurs du programme
-sont celles qu'ir.cl écrit (code 1). `asm --compiler ircl --via ir` est admis et ne change rien : le programme
-d'ir.cl est déjà relu depuis le texte de son IR ; s'il revient à Python, `--via ir` s'applique à
-celui-ci.
+`--overflow-check` est passé à ir.cl. ir.cl l'applique comme Python (`parser.checked`) : chaque
+fonction du fichier est dans ce mode dès son début, après ses constantes comptime, et son
+`X.profile` n'est pas lu. ir.cl prend de même `--bounds-check` (`parser.bounded`, ce que lit
+`check --prove`), mais il refuse encore bounds(check). Vont à Python : ce qu'ir.cl refuse (code 3), un cœur
+avx512, les variantes par cible ou par cœur (`fn f() for x86_64`), `asm --passes` et `--validate`.
+Les erreurs du programme sont celles qu'ir.cl écrit (code 1). `asm --compiler ircl --via ir` est admis et ne change
+rien : le programme d'ir.cl est déjà relu depuis le texte de son IR ; s'il revient à Python, `--via ir`
+s'applique à celui-ci.
+
+Le `_start` que build ajoute à un programme sans libc reste écrit par Python
+(`nolibc.entry_source`), dans un fichier que la CLI donne à ir.cl par `--entry FICHIER`. ir.cl
+le lit après tout le reste, comme `cli._expanded` l'ajoute après `expand_module` : ses fonctions
+viennent après celles que le programme atteint, avec les lignes de ce texte.
 
 ## Développement
 

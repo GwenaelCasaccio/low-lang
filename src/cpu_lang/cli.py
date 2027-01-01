@@ -176,9 +176,10 @@ def _load(
     `asm` (`debug`): its assembly too, in _IRCL_ASM. `via` ir: the program read back from its IR
     text (irload.through); ir.cl's already is (`--via ir --compiler ircl`: nothing more to do)."""
     if _compiler(compiler) == "ircl":
-        why = _not_for_ircl(overflow_check=overflow_check, bounds_check=bounds_check, function=function)
+        why = _not_for_ircl(function=function)
         why = why or (f"{python_for}, pas encore" if python_for else None)
-        done = _through_ircl(path, uarch_key, target, entry=entry, asm=asm, debug=debug) if why is None else why
+        checks = (*(["--overflow-check"] if overflow_check else []), *(["--bounds-check"] if bounds_check else []))
+        done = _through_ircl(path, uarch_key, target, checks, entry=entry, asm=asm, debug=debug) if why is None else why
         if not isinstance(done, str):
             return done
         err.print(f"[yellow]note:[/] compilé par Python (ir.cl : {escape(done)})", soft_wrap=True)
@@ -209,19 +210,22 @@ def _asm_only(validate: bool, passes: bool) -> str | None:
     return "--validate" if validate else "--passes" if passes else None
 
 
-def _not_for_ircl(*, overflow_check: bool, bounds_check: bool, function: str | None) -> str | None:
+def _not_for_ircl(*, function: str | None) -> str | None:
     """What ir.cl has no option for yet: Python compiles it."""
-    if overflow_check:
-        return "--overflow-check, pas encore"
-    if bounds_check:
-        return "--bounds-check, pas encore"
     if function is not None:
         return "-f, pas encore"
     return None
 
 
 def _through_ircl(
-    path: Path, uarch_key: str | None, target: str | None, *, entry: bool, asm: bool, debug: bool
+    path: Path,
+    uarch_key: str | None,
+    target: str | None,
+    checks: tuple[str, ...],
+    *,
+    entry: bool,
+    asm: bool,
+    debug: bool,
 ) -> tuple[Program, Uarch] | str:
     """The program by ir.cl (#261), or why Python compiles it: what ir.cl refused, or cannot be
     asked yet. Its errors are the program's: told, exit code 1. With `asm`, ir.cl's assembly (the
@@ -235,7 +239,7 @@ def _through_ircl(
         return f"{ua.key} : avx512, pas encore"
     if variants.has_variants(module):
         return "des variantes par cible ou par cœur, pas encore"
-    done = ircl.compile_file(path, machine.name)
+    done = ircl.compile_file(path, machine.name, *checks)
     if done.code == ircl.REFUSED:
         return done.why.removeprefix("ir : ")
     print_diagnostics(err, done.diags, str(path))
@@ -243,15 +247,33 @@ def _through_ircl(
         raise typer.Exit(1)
     program = done.program
     names = {f.name for f in program.functions}
-    if entry and "main" in names and not program.externs and not any(f.entry for f in module.functions):
-        return "le _start que build ajoute (nolibc), pas encore"
-    if asm:
-        text = ircl.run(path, machine.name, "--asm", *(["--debug"] if debug else []))
-        if text.returncode != 0:
-            return (text.stderr.strip() or f"--asm : code {text.returncode}").splitlines()[0].removeprefix("ir : ")
-        _IRCL_ASM[path] = text.stdout
+    main = next((f for f in module.functions if f.name == "main"), None)
+    added = entry and "main" in names and not program.externs and not any(f.entry for f in module.functions)
+    if added and main is None:
+        return "un main importé et le _start que build ajoute, pas encore"
+    with tempfile.TemporaryDirectory(prefix="cpu-lang-entry-") as work:
+        extra = list(checks)
+        if added:  # nolibc.needs_entry: its @entry _start, written here, read by ir.cl after the rest
+            assert main is not None
+            try:
+                start = nolibc.entry_source(main, machine.name)
+            except nolibc.EntryError as e:
+                err.print(f"[bold]{path}:[/] [bold red]erreur:[/] {escape(str(e))}")
+                raise typer.Exit(2) from e
+            written = Path(work, "entry.cl")
+            written.write_text(start)
+            extra += ["--entry", str(written)]
+            done = ircl.compile_file(path, machine.name, *extra)
+            if done.code != 0:
+                return done.why.removeprefix("ir : ")
+            program = done.program
+        if asm:
+            text = ircl.run(path, machine.name, *extra, "--asm", *(["--debug"] if debug else []))
+            if text.returncode != 0:
+                return (text.stderr.strip() or f"--asm : code {text.returncode}").splitlines()[0].removeprefix("ir : ")
+            _IRCL_ASM[path] = text.stdout
     _IRCL_IR[path] = done.ir
-    _LIBC[path] = (list(program.externs), False)
+    _LIBC[path] = (list(program.externs), added)
     return program, ua
 
 

@@ -375,6 +375,10 @@ FRONT_FILES = [
             "externs.cl",
             "branches.cl",
             "consts.cl",
+            "array_fields.cl",
+            "generics.cl",
+            "overflow_check.cl",
+            "std/niches.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -385,8 +389,12 @@ FRONT_FILES = [
 @pytest.mark.parametrize("target", ["x86_64", "aarch64"])
 def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) -> None:
     """--front: the module as the lowering gets it (sema.prepared), written by bootstrap/astdump.cl
-    as `cpu-lang ir --front` writes it: the file's imports, its globals and structs, the functions
-    reached (module= and source= for an imported one), then externs=[...]."""
+    as `cpu-lang ir --front` writes it: the file's imports, its globals, structs and enums, the
+    functions reached (module= and source= for an imported one), its tests, then externs=[...].
+    What the passes add shows too: raw= (unsafes.mark, each raw pointer operation, in unsafe or
+    not), instance= and numbers= of a generic's instance, niche= (enums._with_niche), by_value=
+    (structvars), a match's enum, total and missing (enums.py); generics.cl, array_fields.cl and
+    std/niches.cl have them."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(

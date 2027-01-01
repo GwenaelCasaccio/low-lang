@@ -18,9 +18,10 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpu_lang import exprs
-from cpu_lang.ir import IrFunction, IrInstr, IrLoop, IrNode, Program
+from cpu_lang import sizes
+from cpu_lang.ir import IrFunction, IrInstr, IrLoop, IrNode, Layout, Program
 from cpu_lang.registers import reg_info
+from cpu_lang.valuetypes import TYPES
 
 # System V x86-64 DWARF register numbers
 _GPR = ["rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp", *(f"r{n}" for n in range(8, 16))]
@@ -156,6 +157,7 @@ def plan(fn: IrFunction) -> Plan:
 class _Types:
     """Type DIEs, each once, labelled `.Ldbg_tN`; emitted after the functions."""
 
+    structs: dict[str, Layout] = field(default_factory=dict)  # the program's (sizes.table)
     out: list[str] = field(default_factory=list)
     labels: dict[str, str] = field(default_factory=dict)
 
@@ -189,30 +191,27 @@ class _Types:
                 return None
             return [f"    .uleb128 {ARRAY}", f"    .long {target} - .Ldbg_info", f"    .uleb128 {RANGE}",
                     f"    .uleb128 {count}", "    .byte 0"]  # fmt: skip
-        if kind in exprs.STRUCTS:
-            return self._struct(kind)
+        if kind in self.structs:
+            return self._struct(self.structs[kind])
         if kind == "bool":
             return [f"    .uleb128 {BASE}", '    .string "bool"', f"    .byte {DW_ATE_BOOLEAN}", "    .byte 1"]
-        t = exprs.TYPES.get(kind)
+        t = TYPES.get(kind)
         if t is None:
             return None
         if t.elem is not None and not t.scalar:  # f32x8 in ymm1: a vector of 8 floats (DW_OP_reg18 + 32 bytes: ymm1)
             target = self.ref(t.elem)
-            if target is None or t.elem not in exprs.ELEM_SIZE:
+            if target is None or t.elem not in sizes.SCALAR:
                 return None
-            lanes = t.bits // (8 * exprs.ELEM_SIZE[t.elem])
+            lanes = t.bits // (8 * sizes.SCALAR[t.elem])
             return [f"    .uleb128 {VECTOR}", f"    .long {target} - .Ldbg_info", f"    .uleb128 {RANGE}",
                     f"    .uleb128 {lanes}", "    .byte 0"]  # fmt: skip
         encoding = DW_ATE_FLOAT if t.scalar else (DW_ATE_SIGNED if t.signed else DW_ATE_UNSIGNED)
         size = (32 if t.elem == "f32" else 64) // 8 if t.scalar else t.width // 8
         return [f"    .uleb128 {BASE}", f'    .string "{kind}"', f"    .byte {encoding}", f"    .byte {size}"]
 
-    def _struct(self, name: str) -> list[str]:
-        fields = {k: v for k, v in exprs.STRUCTS[name].items() if "." not in k}
-        fields |= {k: v for k, v in exprs.SUBSTRUCTS.get(name, {}).items() if "." not in k}  # a struct inside
-        size = exprs.ELEM_SIZE.get(name, 0)
-        out = [f"    .uleb128 {STRUCT}", f'    .string "{name}"', f"    .uleb128 {size}"]
-        for fname, (fkind, offset) in sorted(fields.items(), key=lambda kv: kv[1][1]):
+    def _struct(self, st: Layout) -> list[str]:
+        out = [f"    .uleb128 {STRUCT}", f'    .string "{st.name}"', f"    .uleb128 {st.size}"]
+        for fname, fkind, offset in st.fields:  # a struct inside by itself, by offset (exprs.layouts)
             target = self.ref(fkind)
             if target is not None:
                 out += [f"    .uleb128 {MEMBER}", f'    .string "{fname}"', f"    .long {target} - .Ldbg_info",
@@ -269,7 +268,7 @@ def _quoted(text: str) -> str:
 def sections(program: Program, files: dict[str, int], main: str, plans: dict[str, Plan]) -> list[str]:
     """`.debug_abbrev`, `.debug_info` and `.debug_loc` for the functions of `program` (already
     emitted with their end labels and the labels of `plans`); `files`: path -> number of its `.file`."""
-    types = _Types()
+    types = _Types(sizes.table(program.structs))
     body: list[str] = []
     loc: list[str] = ["", '    .section .debug_loc,"",@progbits']
     base = program.functions[0].name  # addresses of a location list: from the start of the unit
