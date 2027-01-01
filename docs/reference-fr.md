@@ -9444,6 +9444,17 @@ Il se compose de quatre bibliothèques :
   sauté et ceux qui le suivent sont nommés, tous à partir de `vs_c` pour `IrFunction`. Le temps des
   passes de `applied=` est mis à 0.
 
+ir.cl n'a plus d'écrivain à lui : son texte de `cpu-lang ir` passe par ces mêmes bibliothèques.
+Chaque fonction est construite dans l'arène en objets des classes d'`irschema.cl` (le rang de chaque
+classe et de chaque champ y est généré en constante : `XO_IrInstr`, `XO_IrInstr_pos`), un champ
+laissé absent étant à son défaut ; `irwrite.cl` l'écrit, puis l'arène est vidée avant la fonction
+suivante. Les globales, les `.LCk` des littéraux flottants, `externs=`, `structs=` et `target=`
+suivent de la même façon. Pour `applied=`, l'instantané que `astdump.cl` écrit au moment où la passe
+tourne (le corps change ensuite) est relu par `irread.cl` en nœuds typés, les classes de `syntax.py`,
+puis écrit comme le reste : un seul écrivain, et un instantané mal formé est refusé plutôt qu'écrit.
+Plus tard (#975), `astdump.cl` construira ces nœuds lui-même, et `--front` passera aussi par
+`irwrite.cl`.
+
 Ce qu'`irload.cl` ne relit pas encore comme Python est refusé avec le code 3, jamais écrit
 autrement : un entier hors de 64 bits, un flottant qui n'est pas écrit par `repr` (`1_0.5`, ` inf`),
 un `frozenset`, une `source` absolue. Les messages d'erreur identiques à ceux d'`IrFormatError`

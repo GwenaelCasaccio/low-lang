@@ -8,7 +8,9 @@ Each class is written as calls, its fields in the order irdump writes them: `xs_
 type, default)`, the type spelled as in Python (`str | nil`, `tuple[int, ...]`, a class or an alias
 by its name), the default as irdump writes that value (`nil`, `0`, `"x86_64"`, `[]`, `(Imm 1)`), ""
 when the field has none. IrFunction also says from which field on they are all named
-(`xs_named`) and the version of the format each group of fields came with (`xs_version`).
+(`xs_named`) and the version of the format each group of fields came with (`xs_version`). Before
+the calls, the rank of each class and of each of its fields as constants (`XO_IrInstr`,
+`XO_IrInstr_pos`): what ir.cl builds its IR in the arena with.
 
 Once the Python compiler is gone (#263), ir.py goes with it: irschema.cl becomes the source of truth,
 edited by hand, and this generator is removed.
@@ -109,12 +111,15 @@ def schema() -> str:
     aliases: dict[str, str] = {}
     enums: dict[str, str] = {}
     body: list[str] = []
-    for cname, cls in irload.CLASSES.items():
+    ranks: list[str] = []
+    for rank, (cname, cls) in enumerate(irload.CLASSES.items()):
+        ranks.append(f"const XO_{cname} = {rank}")
         hints = irload._hints(cls)
         fields = {f.name: f for f in dataclasses.fields(cls)}
         body.append(f"    xs_class(n, {_quoted(cname)})")
         version = 1
-        for name in irload._order(cls):
+        for k, name in enumerate(irload._order(cls)):
+            ranks.append(f"const XO_{cname}_{name} = {k}")
             if cls is ir.IrFunction:
                 if name == irdump.META_FIELDS[0]:
                     body.append("    xs_named(n)")
@@ -128,6 +133,10 @@ def schema() -> str:
     head += [f"    xs_alias(n, {_quoted(n)}, {_quoted(v)})" for n, v in aliases.items()]
     lines = [
         HEADER.rstrip("\n"),
+        "",
+        "// le rang de chaque classe (XO_Classe) et de chacun de ses champs (XO_Classe_champ) : ce que",
+        "// ir.cl construit dans l'arène avec (xb_obj, xb_put)",
+        *ranks,
         "",
         "// les enums (leurs valeurs), les alias de types (IrNode, Expr...), puis chaque classe de irload.CLASSES",
         "fn irschema(n: ptr<IrNodes>) {",

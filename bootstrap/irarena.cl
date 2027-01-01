@@ -568,3 +568,71 @@ fn xt_set_arg(n: ptr<IrNodes>, t: u64, i: u64, x: u64) {
     var ty: slice<u64> = vec_slice(u64, &n[0].ty)
     ty[t + 2 + i] = x
 }
+
+// --- construire des valeurs (ir.cl : son IR, écrite par irwrite.cl) ------------------------------
+
+// un objet de la classe c, chaque champ absent (son défaut) ; xb_put les remplit
+fn xb_obj(n: ptr<IrNodes>, c: u64) -> u64 {
+    return xn_slots(n, VK_OBJ, c, xc_count(n, c))
+}
+
+// le champ de rang k (XO_Classe_champ) de l'objet h
+fn xb_put(n: ptr<IrNodes>, h: u64, k: u64, v: u64) {
+    xn_set(n, h, 1 + k, v)
+}
+
+fn xb_uint(n: ptr<IrNodes>, v: u64) -> u64 {
+    return xn_int(n, 0, v)
+}
+
+// un entier signé (i64 dans un u64)
+fn xb_sint(n: ptr<IrNodes>, v: u64) -> u64 {
+    if ((v >> 63) == 1) {
+        return xn_int(n, 1, 0 - v)
+    }
+    return xn_int(n, 0, v)
+}
+
+// une liste en construction : son début sur la pile st, puis xb_add pour chaque élément
+fn xb_mark(n: ptr<IrNodes>) -> u64 {
+    return n[0].st.len
+}
+
+fn xb_add(n: ptr<IrNodes>, v: u64) {
+    vec_push_or_exit(u64, &n[0].st, &n[0].heap, v)
+}
+
+// les éléments ajoutés depuis mark, en une liste (VK_LIST) ou un tuple (VK_TUPLE) ; VK_DICT : par paires
+fn xb_close(n: ptr<IrNodes>, mark: u64, kind: u64) -> u64 {
+    var count: u64 = n[0].st.len - mark
+    var aux: u64 = count
+    if (kind == VK_DICT) {
+        aux = count / 2
+    }
+    var h: u64 = xn_slots(n, kind, aux, count)
+    var st: slice<u64> = vec_slice(u64, &n[0].st)
+    var w: slice<u64> = vec_slice(u64, &n[0].w)
+    for (var i: u64 = 0; i < count; i += 1) {
+        w[h + 1 + i] = st[mark + i]
+    }
+    vec_truncate(u64, &n[0].st, mark)
+    return h
+}
+
+// une paire [a b] (un tuple de deux valeurs)
+fn xb_pair(n: ptr<IrNodes>, a: u64, b: u64) -> u64 {
+    var h: u64 = xn_slots(n, VK_TUPLE, 2, 2)
+    xn_set(n, h, 1, a)
+    xn_set(n, h, 2, b)
+    return h
+}
+
+// la taille de l'arène, pour la vider ensuite (xb_reset) : après le schéma, après chaque fonction
+fn xb_size(n: ptr<IrNodes>) -> (u64, u64) {
+    return (n[0].w.len, n[0].b.len)
+}
+
+fn xb_reset(n: ptr<IrNodes>, wlen: u64, blen: u64) {
+    vec_truncate(u64, &n[0].w, wlen)
+    vec_truncate(u8, &n[0].b, blen)
+}
