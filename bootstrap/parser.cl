@@ -525,6 +525,9 @@ fn source_ref(p: ptr<P>, from: u64, to: u64) -> u64 {
 }
 
 fn same_text(p: ptr<P>, a: u64, b: u64) -> bool {
+    if ((a & 0xFFFFFF) != (b & 0xFFFFFF)) {    // les longueurs d'abord, sans lire les textes (#946)
+        return 0
+    }
     var x: slice<u8> = text_of(p, a)
     var y: slice<u8> = text_of(p, b)
     if (x.len != y.len) {

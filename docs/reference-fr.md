@@ -9235,6 +9235,16 @@ gros fichiers réels, l'écart est bien plus grand : 557 000 instructions par le
 2,6 millions pour ir.cl lui-même. Presque tout ce coût vient de l'allocation de registres, qui
 reparcourt le corps de la fonction pour chaque paire de variables (`copy_of`).
 
+Après #879 (#946) : environ 25 600 instructions par lexème sur la rampe (pente 1,06), mais encore
+935 000 par lexème pour ir.cl. Le profil (perf, `--call-graph lbr`) en donne trois causes :
+pointers.check, qui relisait tout le corps pour chaque nom qu'il type (28 %) ; les comparaisons de
+noms, qui lisaient les deux textes même de longueurs différentes ; et `append`, qui reparcourait une
+liste jusqu'au bout à chaque ajout. La table des déclarations par fonction (`pk_declared`), la
+longueur comparée d'abord dans `same_text` et une queue gardée (`tail_push`) ramènent ir.cl à
+493 milliards d'instructions (797 avant), parse.cl à 27 (50) et std.json à 2,0 (2,3), avec la même
+sortie. Restent les recherches linéaires par nom (`global_named`, `fn_index`, `pk_sig`, `vindex` :
+environ 30 % sur parse.cl).
+
 ### Les tests par ir.cl (#261)
 
 La suite de tests passe peu à peu du compilateur Python à ir.cl. `CPU_LANG_COMPILER` choisit celui
