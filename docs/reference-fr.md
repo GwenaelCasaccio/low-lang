@@ -8889,9 +8889,14 @@ atteintes (`module=` et `source=` pour une fonction importée), puis `externs=[.
 bibliothèque `bootstrap/astdump.cl` que `parse.cl` emploie aussi. Un nœud qu'elle ne sait pas écrire
 est un refus (code 3). C'est l'oracle des récritures de l'arbre, celles de `@opt` d'abord (#261) :
 `bootstrap_oracle --mode front` le compare à Python, à part du mode `both`. Au départ (#261, PR 0),
-un fichier sur cinq du corpus donne le même arbre. Les différences restantes sont surtout les champs
-que les passes de Python ajoutent aux fonctions (`raw=` des opérations de pointeur brutes,
-`instance=`, `by_value=`).
+un fichier sur cinq du corpus donnait le même arbre. L'arbre porte maintenant aussi ce que les passes
+notent : `raw=` (`unsafes.mark`, chaque opération de pointeur brute, admise ou non), `instance=` et
+`numbers=` d'une instance générique, `niche=` (`enums._with_niche`), `by_value=` (structvars),
+l'enum d'un `match`, son total et ses variantes sans bras, les enums, les tests, `target=`, `uarch=`
+et les externes que le compilateur fournit (`syscall`). Environ trois fichiers sur cinq du corpus
+donnent alors le même arbre. Une exception : `unsafes._size` ne connaît pas encore les structs du
+module (`exprs.ELEM_SIZE` n'est rempli qu'après, #930). `ir.cl` suit donc pour `raw=` un processus
+neuf, où `ptr<S>(p)` compte comme une opération brute.
 
 `--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
 fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de
