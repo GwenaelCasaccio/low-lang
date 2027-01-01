@@ -1305,3 +1305,386 @@ fn float_parse_f32_bits(s: slice<u8>) -> (u64, u64) {
     var b: u32 = bitcast(y)
     return (u64(b), used)
 }
+
+// --- écrire comme Python (#947) -------------------------------------------------------------
+//
+// float_repr(out, x) : le texte de repr(x), soit float_write et l'exposant de Python (« 1e+22 »,
+// « 1.5e-07 » : un signe toujours, deux chiffres au moins). FLOAT_BYTES à out suffisent.
+//
+// float_fixed(out, x, n), float_exp(out, x, n), float_general(out, x, n) : f"{x:.{n}f}",
+// f"{x:.{n}e}" et f"{x:.{n}g}" (« g » sans précision : n = 6). Arrondi correct de la valeur
+// binaire exacte, au pair dans une égalité exacte (0.125 en .2f : « 0.12 ») ; « -0.00 » garde
+// son signe ; « inf », « -inf », « nan » (jamais signé). n va jusqu'à FLOAT_MAX_PRECISION ; rend
+// le nombre d'octets écrits dans out, 0 si n est trop grand ou si out est trop courte
+// (FLOAT_FIXED_BYTES + n suffit toujours). Le « % » de Python (x * 100.0 puis f), le signe « + »
+// et la largeur restent à l'appelant.
+//
+// Les chiffres viennent d'un grand entier sur la pile : round(2 * |x| * 10^s), divisé par 5 et 2
+// morceau par morceau en gardant un bit « reste non nul » pour départager l'égalité.
+
+const FLOAT_MAX_PRECISION = 100
+const FLOAT_FIXED_BYTES = 320
+
+fn float_repr(out: ptr<u8>, x: f64) -> u64 {
+    var n: u64 = float_write(out, x)
+    var e: u64 = 0
+    while (e < n) {
+        unsafe { var b: u8 = out[e] }
+        if (b == 'e') {
+            break
+        }
+        e += 1
+    }
+    if (e == n) {
+        return n
+    }
+    unsafe { var minus: u64 = select(out[e + 1] == '-', 1, 0) }
+    var at: u64 = e + 1 + minus
+    var v: u64 = 0
+    for (var j: u64 = at; j < n; j += 1) {
+        unsafe { v = v * 10 + u64(out[j]) - 48 }
+    }
+    unsafe { out[e + 1] = select(minus != 0, '-', '+') }
+    unsafe { var len: u64 = _float_exponent_digits(&out[e + 2], v) }
+    return e + 2 + len
+}
+
+// au moins deux chiffres
+fn _float_exponent_digits(out: ptr<u8>, v: u64) -> u64 {
+    if (v < 10) {
+        out[0] = '0'
+        unsafe { out[1] = u8(48 + v) }
+        return 2
+    }
+    return num_write_u64(out, v)
+}
+
+// a = a / d, d < 2^32 ; rend le reste
+fn _float_big_div(a: slice<u64>, len: u64, d: u64) -> u64 {
+    var r: u64 = 0
+    var i: u64 = len
+    while (i > 0) {
+        i -= 1
+        var x: u64 = a[i]
+        var hi: u64 = (r << 32) | (x >> 32)
+        var qh: u64 = hi / d
+        r = hi - qh * d
+        var lo: u64 = (r << 32) | (x & 4294967295)
+        var ql: u64 = lo / d
+        r = lo - ql * d
+        a[i] = (qh << 32) | ql
+    }
+    return r
+}
+
+fn _float_big_trim(a: slice<u64>, len: u64) -> u64 {
+    while (len > 0 && a[len - 1] == 0) {
+        len -= 1
+    }
+    return len
+}
+
+// a = a >> k ; rend la longueur, et 1 si un bit non nul est tombé
+fn _float_big_shr(a: slice<u64>, len: u64, k: u64) -> (u64, u64) {
+    var words: u64 = k >> 6
+    var bits: u64 = k & 63
+    var lost: u64 = 0
+    if (words >= len) {
+        for (var j: u64 = 0; j < len; j += 1) {
+            lost = lost | a[j]
+            a[j] = 0
+        }
+        return (0, select(lost != 0, 1, 0))
+    }
+    for (var j: u64 = 0; j < words; j += 1) {
+        lost = lost | a[j]
+    }
+    if (bits != 0) {
+        lost = lost | (a[words] << (64 - bits))
+    }
+    var n: u64 = len - words
+    for (var j: u64 = 0; j < n; j += 1) {
+        var w: u64 = a[j + words] >> bits
+        if (bits != 0 && j + words + 1 < len) {
+            w = w | (a[j + words + 1] << (64 - bits))
+        }
+        a[j] = w
+    }
+    for (var j: u64 = n; j < len; j += 1) {
+        a[j] = 0
+    }
+    return (_float_big_trim(a, n), select(lost != 0, 1, 0))
+}
+
+// a = round(c * 2^q * 10^s), au pair dans une égalité ; rend la longueur (0 : zéro)
+fn _float_scaled(a: slice<u64>, c: u64, q: i64, s: i64) -> u64 {
+    if (c == 0) {
+        return 0
+    }
+    for (var j: u64 = 0; j < a.len; j += 1) {
+        a[j] = 0
+    }
+    a[0] = c
+    var len: u64 = 1
+    var two: i64 = q + s + 1                                     // 2 * x * 10^s : le bit du milieu
+    if (s > 0) {
+        len = _float_big_pow5(&a[0], len, u64(s))
+    }
+    if (two > 0) {
+        len = _float_big_shift(&a[0], len, u64(two))
+    }
+    var sticky: u64 = 0
+    var k: u64 = select(s < 0, u64(0 - s), 0)
+    while (k > 0) {
+        var step: u64 = select(k > 13, 13, k)
+        var d: u64 = 1
+        for (var j: u64 = 0; j < step; j += 1) {
+            d *= 5
+        }
+        sticky = sticky | _float_big_div(a, len, d)
+        len = _float_big_trim(a, len)
+        k -= step
+    }
+    if (two < 0) {
+        var (n: u64, lost: u64) = _float_big_shr(a, len, u64(0 - two))
+        len = n
+        sticky = sticky | lost
+    }
+    if (len == 0) {
+        return 0
+    }
+    var half: u64 = a[0] & 1
+    var (m: u64, gone: u64) = _float_big_shr(a, len, 1)
+    len = m
+    if (half != 0 && (sticky != 0 || (a[0] & 1) != 0)) {
+        len = _float_big_mul(&a[0], len, 1, 1)
+    }
+    return len
+}
+
+// les chiffres décimaux de a (détruit) à out, au moins un ; rend leur nombre
+fn _float_big_text(a: slice<u64>, len: u64, out: slice<u8>) -> u64 {
+    var chunks: [u64; 64]
+    var nc: u64 = 0
+    while (len > 0) {
+        chunks[nc] = _float_big_div(a, len, 1000000000)
+        nc += 1
+        len = _float_big_trim(a, len)
+    }
+    if (nc == 0) {
+        out[0] = '0'
+        return 1
+    }
+    var n: u64 = num_write_u64(&out[0], chunks[nc - 1])
+    var i: u64 = nc - 1
+    while (i > 0) {
+        i -= 1
+        var v: u64 = chunks[i]
+        for (var j: u64 = 0; j < 9; j += 1) {
+            out[n + 8 - j] = u8(48 + v % 10)
+            v = v / 10
+        }
+        n += 9
+    }
+    return n
+}
+
+// x = c * 2^q (x fini)
+fn _float_parts(x: f64) -> (u64, i64) {
+    var bits: u64 = _float_to_bits(x)
+    var mant: u64 = bits & 4503599627370495
+    var exp: u64 = (bits >> 52) & 2047
+    if (exp == 0) {
+        return (mant, -1074)
+    }
+    return (mant + 4503599627370496, i64(exp) - 1075)
+}
+
+// 0 : fini ; 1 : un nan ; 2 : un infini. Le signe : 2^63 de plus
+fn _float_kind(x: f64) -> u64 {
+    var bits: u64 = _float_to_bits(x)
+    var kind: u64 = 0
+    if (((bits >> 52) & 2047) == 2047) {
+        kind = select((bits & 4503599627370495) != 0, 1, 2)
+    }
+    return kind | (bits & 9223372036854775808)
+}
+
+// « nan », « inf », « -inf » à out ; 0 si trop courte
+fn _float_special(out: slice<u8>, neg: u64, kind: u64) -> u64 {
+    if (kind == 1) {
+        return _float_put(out, 0, "nan")
+    }
+    var at: u64 = 0
+    if (neg != 0) {
+        at = _float_put(out, 0, "-")
+    }
+    return _float_put(out, at, "inf")
+}
+
+// s à out[at..] ; rend at + s.len, 0 si out est trop courte
+fn _float_put(out: slice<u8>, at: u64, s: slice<u8>) -> u64 {
+    if (at + s.len > out.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        out[at + j] = s[j]
+    }
+    return at + s.len
+}
+
+fn float_fixed(out: slice<u8>, x: f64, n: u64) -> u64 {
+    if (n > FLOAT_MAX_PRECISION) {
+        return 0
+    }
+    var kind: u64 = _float_kind(x)
+    var neg: u64 = kind >> 63
+    if ((kind & 3) != 0) {
+        return _float_special(out, neg, kind & 3)
+    }
+    var (c: u64, q: i64) = _float_parts(x)
+    var a: [u64; 48]
+    var d: [u8; 448]
+    var len: u64 = _float_scaled(a[..], c, q, i64(n))
+    var nd: u64 = _float_big_text(a[..], len, d[..])
+    var t: [u8; 448]
+    var at: u64 = 0
+    if (neg != 0) {
+        t[0] = '-'
+        at = 1
+    }
+    var lead: u64 = select(nd <= n, n + 1 - nd, 0)               // des 0 devant : 0.05
+    var whole: u64 = nd + lead - n
+    for (var j: u64 = 0; j < nd + lead; j += 1) {
+        if (j == whole) {
+            t[at] = '.'
+            at += 1
+        }
+        t[at] = select(j < lead, '0', d[j - select(j < lead, j, lead)])
+        at += 1
+    }
+    return _float_put(out, 0, t[0..at])
+}
+
+// les n + 1 chiffres de |x| (c, q) arrondis, à d, et l'exposant du premier
+fn _float_sig(d: slice<u8>, c: u64, q: i64, n: u64) -> i64 {
+    if (c == 0) {
+        for (var j: u64 = 0; j <= n; j += 1) {
+            d[j] = '0'
+        }
+        return 0
+    }
+    var width: i64 = 0
+    var t: u64 = c
+    while (t != 0) {
+        width += 1
+        t = t >> 1
+    }
+    var k: i64 = ((q + width - 1) * 78913) >> 18                   // floor(log10 2^(q + width - 1))
+    var a: [u64; 48]
+    while (1) {
+        var len: u64 = _float_scaled(a[..], c, q, i64(n) - k)
+        var nd: u64 = _float_big_text(a[..], len, d)
+        if (nd == n + 1) {
+            return k
+        }
+        k = select(nd > n + 1, k + 1, k - 1)
+    }
+    return k
+}
+
+fn float_exp(out: slice<u8>, x: f64, n: u64) -> u64 {
+    if (n > FLOAT_MAX_PRECISION) {
+        return 0
+    }
+    var kind: u64 = _float_kind(x)
+    var neg: u64 = kind >> 63
+    if ((kind & 3) != 0) {
+        return _float_special(out, neg, kind & 3)
+    }
+    var (c: u64, q: i64) = _float_parts(x)
+    var d: [u8; 448]
+    var k: i64 = _float_sig(d[..], c, q, n)
+    return _float_exp_text(out, neg, d[0..n + 1], k)
+}
+
+// les chiffres d, le point après le premier, « e », l'exposant k à deux chiffres au moins
+fn _float_exp_text(out: slice<u8>, neg: u64, d: slice<u8>, k: i64) -> u64 {
+    var t: [u8; 160]
+    var at: u64 = 0
+    if (neg != 0) {
+        t[0] = '-'
+        at = 1
+    }
+    t[at] = d[0]
+    at += 1
+    if (d.len > 1) {
+        t[at] = '.'
+        at += 1
+        for (var j: u64 = 1; j < d.len; j += 1) {
+            t[at] = d[j]
+            at += 1
+        }
+    }
+    t[at] = 'e'
+    t[at + 1] = select(k < 0, '-', '+')
+    at += 2
+    at += _float_exponent_digits(&t[at], select(k < 0, u64(0 - k), u64(k)))
+    return _float_put(out, 0, t[0..at])
+}
+
+fn float_general(out: slice<u8>, x: f64, n: u64) -> u64 {
+    if (n > FLOAT_MAX_PRECISION) {
+        return 0
+    }
+    var kind: u64 = _float_kind(x)
+    var neg: u64 = kind >> 63
+    if ((kind & 3) != 0) {
+        return _float_special(out, neg, kind & 3)
+    }
+    var (c: u64, q: i64) = _float_parts(x)
+    var p: u64 = select(n == 0, 1, n)
+    var d: [u8; 448]
+    var k: i64 = _float_sig(d[..], c, q, p - 1)
+    var digits: u64 = p                                          // sans les 0 de la fin
+    while (digits > 1 && d[digits - 1] == '0') {
+        digits -= 1
+    }
+    if (k < -4 || k >= i64(p)) {
+        return _float_exp_text(out, neg, d[0..digits], k)
+    }
+    var t: [u8; 160]
+    var at: u64 = 0
+    if (neg != 0) {
+        t[0] = '-'
+        at = 1
+    }
+    if (k < 0) {                                                 // 0.000ddd
+        t[at] = '0'
+        t[at + 1] = '.'
+        at += 2
+        for (var j: i64 = -1; j > k; j -= 1) {
+            t[at] = '0'
+            at += 1
+        }
+        for (var j: u64 = 0; j < digits; j += 1) {
+            t[at] = d[j]
+            at += 1
+        }
+        return _float_put(out, 0, t[0..at])
+    }
+    var whole: u64 = u64(k) + 1
+    for (var j: u64 = 0; j < whole; j += 1) {
+        t[at] = select(j < digits, d[j], '0')
+        at += 1
+    }
+    if (digits > whole) {
+        t[at] = '.'
+        at += 1
+        for (var j: u64 = whole; j < digits; j += 1) {
+            t[at] = d[j]
+            at += 1
+        }
+    }
+    return _float_put(out, 0, t[0..at])
+}

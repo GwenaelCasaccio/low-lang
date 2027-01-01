@@ -336,6 +336,68 @@ def test_the_shortest_text_of_an_f32(tmp_path: Path, target: str) -> None:
     assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
 
 
+FORMATTER = """import std.float
+import std.str
+fn formats(bits: u64, how: u64, n: u64, want: slice<u8>) -> u64 {
+    var v: [u64; 1]
+    v[0] = bits
+    var x: ptr<f64> = ptr<f64>(&v[0])
+    var out: [u8; 448]
+    var k: u64 = 0
+    if (how == 0) {
+        k = float_fixed(out[..], x[0], n)
+    } else if (how == 1) {
+        k = float_exp(out[..], x[0], n)
+    } else if (how == 2) {
+        k = float_general(out[..], x[0], n)
+    } else {
+        k = float_repr(&out[0], x[0])
+    }
+    return select(str_eq(out[0..k], want), 1, 0)
+}
+"""
+
+
+def _python_texts() -> list[tuple[int, int, int, str]]:
+    """(bits, how, n, Python's text): fixed, exp, general and repr, the hard cases by name."""
+    rnd = random.Random(947)
+    hard = [0.125, 0.375, 2.5, 0.5, 1.5, 9.995, 0.1 + 0.2, 1e-5, 1e-4, 1e16, 1e15, 123456.0, 1234567.0, 9.5, 0.05]
+    hard += [5e-324, 1e-323, 2.2250738585072014e-308, 1.7976931348623157e308, 0.0, -0.0, -0.001, 1e22, 1e23]
+    hard += [float("inf"), float("-inf"), float("nan"), 0.1, 100.0, 1234.5678, 2.0**-30, 2.0**60, 999999.5]
+    values = hard + [rnd.uniform(-1e4, 1e4) for _ in range(40)]
+    values += [rnd.random() * 10.0 ** rnd.randrange(-30, 30) for _ in range(40)]
+    values += [struct.unpack("<d", struct.pack("<Q", rnd.getrandbits(63)))[0] for _ in range(20)]
+    specs = [(0, n, f".{n}f") for n in (0, 1, 2, 3, 17, 20)] + [(1, n, f".{n}e") for n in (0, 1, 3, 17)]
+    specs += [(2, n, f".{n}g") for n in (0, 2, 3, 6, 17)] + [(3, 0, "r")]
+    cases = []
+    for v in values:
+        bits = struct.unpack("<Q", struct.pack("<d", v))[0]
+        for how, n, spec in specs:
+            if how == 0 and abs(v) > 1e40 and n > 3:
+                continue  # 300 digits: a few are enough
+            cases.append((bits, how, n, repr(v) if how == 3 else format(v, spec)))
+    return cases
+
+
+@pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_floats_are_written_as_python_writes_them(tmp_path: Path, target: str) -> None:
+    """float_repr, float_fixed, float_exp, float_general against repr and format (#947)."""
+    cases = _python_texts()
+    assert {"0.12", "2", "-0.00", "-0", "1e-05", "1e+16", "1.7976931348623157e+308", "5e-324"} <= {t for *_, t in cases}
+    source = FORMATTER
+    for k in range(0, len(cases), 60):
+        batch = cases[k : k + 60]
+        calls = "".join(f'    ok = formats({b}, {h}, {n}, "{t}")\n    assert(ok == 1)\n' for b, h, n, t in batch)
+        source += f'test "{k}" {{\n    var ok: u64\n{calls}}}\n'
+    path = tmp_path / "formats.cl"
+    path.write_text(source)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert len(outcomes) == (len(cases) + 59) // 60
+    assert all(o.ok for o in outcomes), [o for o in outcomes if not o.ok]
+
+
 def test_a_result_declared_after_the_variable_it_replaces() -> None:
     """`j` takes the place of i, whose declaration comes first: j's goes up there (fields.py)."""
     compile_ok("""
