@@ -53345,20 +53345,20 @@ fn opt_lftr(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>, 
     }
     var work: u64 = il_copy(p, body, 1)
     mo[0].work = work
-    var rgv: RG
     RG_CUR = 0
+    var rgp: ptr<RG> = alloc_or_exit(RG, &p[0].heap, 1)   // sur le tas : RG_CUR le garde
     if (mo[0].ranges == 1) {                   // Ranges(f) avant la réécriture : la portée telle que reçue
-        rg_start(&rgv, p, mo, f, mk, work)
-        RG_CUR = u64(&rgv)
+        rg_start(rgp, p, mo, f, mk, work)
+        RG_CUR = u64(rgp)
     }
     lf_block(p, mo, work)
     if (RG_CUR != 0) {
-        var rgp: ptr<RG> = &rgv
         vec_free(u64, &rgp[0].w, &p[0].heap)
         vec_free(u64, &rgp[0].modes, &p[0].heap)
         vec_free(u64, &rgp[0].pinned, &p[0].heap)
         vec_free(u64, &rgp[0].recs, &p[0].heap)
     }
+    dealloc(RG, &p[0].heap, rgp, 1)
     RG_CUR = 0
     if (mo[0].done == NIL) {
         if (mo[0].why != NIL) {
