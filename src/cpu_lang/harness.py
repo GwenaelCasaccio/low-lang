@@ -19,7 +19,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import codegen, elfas, exprs, parser, sema, structcalls, variants
+from cpu_lang import codegen, elfas
 from cpu_lang.target import TARGETS, Target
 
 FOLDER = Path(__file__).parent / "lib" / "harness"
@@ -41,7 +41,10 @@ def local_symbols(asm: str) -> str:
 @contextlib.contextmanager
 def _another_program() -> Iterator[None]:
     """The layouts of the program being compiled are tables of exprs.py, filled again by each
-    analysis: kept aside while a module of the harness is compiled."""
+    analysis: kept aside while a module of the harness is compiled. The compiler is imported here
+    only: running a program read back from its IR needs none (#260)."""
+    from cpu_lang import exprs, structcalls  # noqa: PLC0415
+
     tables: list[Any] = [
         exprs.ELEM_SIZE, exprs.STRUCTS, exprs.SUBSTRUCTS, exprs.STRUCT_ALIGN, exprs.UNIONS,
         exprs.SHOWN, exprs.FRAMES, exprs.NICHES, structcalls.BY_POINTER,
@@ -58,6 +61,8 @@ def _another_program() -> Iterator[None]:
 @_another_program()
 def assembled(source: str, target: str, base: Path, name: str) -> str:
     """The assembly of a module of the harness; its errors are errors of cpu-lang itself."""
+    from cpu_lang import parser, sema, variants  # noqa: PLC0415 - the front end, for the engine only
+
     module = parser.parse(source, expand=False, base=base)
     on = variants.default_machine(dataclasses.replace(module, target=target))
     program, diags = sema.analyze(parser.expand_module(module, on), target=TARGETS[target])

@@ -296,6 +296,7 @@ class IrFunction:
     spans: dict[str, tuple[int, int]] | None = None  # live range of each variable in statement positions
     segments: dict[str, tuple[tuple[int, int], ...]] | None = None  # ... exactly: runs, with holes
     globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
+    layouts: dict[str, Layout] = field(default_factory=dict)  # the program's structs by name (sizes.table)
     stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
     frame_arrays: tuple[range, ...] = ()  # aarch64: the offsets from x29 of the local arrays
     # #373: the bytes its `on stack @max(N)` arrays take at most (0: none); the frame then holds
@@ -366,6 +367,18 @@ class IrFunction:
         return instrs, labels
 
 
+@dataclass(frozen=True)
+class Layout:
+    """A struct or a union as laid out (exprs.register_structs): its size and alignment (a global of
+    its type, sizes.py) and its fields, each at its offset (DWARF; a struct inside by itself, not
+    its own fields). In the IR so that a program read back needs no compiler (#922)."""
+
+    name: str
+    size: int
+    align: int
+    fields: tuple[tuple[str, str, int], ...] = ()  # (name, type, offset), by offset
+
+
 @dataclass
 class Program:
     functions: list[IrFunction]
@@ -373,6 +386,7 @@ class Program:
     externs: list[str] = field(default_factory=list)  # functions defined elsewhere (libc)
     target: str = "x86_64"
     applied: tuple[Applied, ...] = ()  # the passes of @opt(...), for `asm --passes`
+    structs: tuple[Layout, ...] = ()  # every struct of the program, by name (#922)
 
     def function(self, name: str) -> IrFunction | None:
         return next((f for f in self.functions if f.name == name), None)

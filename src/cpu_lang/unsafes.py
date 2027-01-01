@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from collections.abc import Mapping
 
 from cpu_lang import pointers, refine, slices
 from cpu_lang import syntax as s
@@ -41,6 +42,11 @@ def mark(module: s.Module) -> s.Module:
     sizes = {g.name: g for g in [*module.functions, *module.externs] if slices.sized(g) is not None}
     marked = frozenset(f.name for f in module.functions if f.unsafe)  # a call to one is raw too
     contracts = _contracts(module)
+    from cpu_lang import exprs  # noqa: PLC0415 (exprs imports the passes)
+
+    # the sizes of the structs of this module, not those the process happened to lay out before (#930);
+    # the unions wait for their tags (enums.resolve, later): a struct holding one has no size yet
+    laid = _BASE_SIZES | exprs.struct_sizes([st for st in module.structs if not st.params and not st.union])
     functions = []
     for f in module.functions:
         if f.extern:
@@ -48,7 +54,7 @@ def mark(module: s.Module) -> s.Module:
             continue
         kinds = outside | {p.name: p.kind for p in f.params} | pointers._declared(f.body)
         origins, blocks = _origins(f, kinds, sizes)
-        found = _Raw(pointers._Checker(structs, results, kinds), origins, marked, contracts)
+        found = _Raw(pointers._Checker(structs, results, kinds), origins, marked, contracts, sizes=laid)
         found.visit(f.body, f.line)
         admitted = f.unsafe or f.trusted is not None
         raw = tuple((line, text, admitted or inside(f, line)) for line, text in dict.fromkeys(found.seen))
@@ -334,6 +340,7 @@ class _Raw:
     marked: frozenset[str] = frozenset()  # the @unsafe functions
     contracts: dict[str, dict[int, s.Expr]] = dataclasses.field(default_factory=dict)
     seen: list[tuple[int, str]] = dataclasses.field(default_factory=list)
+    sizes: Mapping[str, int] = dataclasses.field(default_factory=dict)  # element type -> bytes (_size)
 
     def visit(self, node: object, line: int) -> None:
         at = getattr(node, "line", None)
@@ -382,7 +389,7 @@ class _Raw:
         were = self.types.kind(arg) or ""
         if not (kind.startswith("ptr<") and were.startswith("ptr<") and kind.endswith(">") and were.endswith(">")):
             return False
-        new, old = _size(kind[4:-1]), _size(were[4:-1])
+        new, old = _size(kind[4:-1], self.sizes), _size(were[4:-1], self.sizes)
         if new == 1:  # bytes: never past what p points to
             return False
         return kind != were and (new is None or old is None or new > old)
@@ -396,15 +403,29 @@ class _Raw:
 _LANES = re.compile(r"([iuf](?:8|16|32|64))x(\d+)")
 
 
-def _size(kind: str) -> int | None:
-    """The size of an element type: a number, a vector, a struct laid out (exprs.ELEM_SIZE); None
-    when unknown."""
-    from cpu_lang.exprs import ELEM_SIZE  # noqa: PLC0415
+# the numbers: their sizes never depend on what the process compiled before (exprs.ELEM_SIZE does)
+_BASE_SIZES = {
+    "u8": 1,
+    "u16": 2,
+    "u32": 4,
+    "u64": 8,
+    "i8": 1,
+    "i16": 2,
+    "i32": 4,
+    "i64": 8,
+    "f32": 4,
+    "f64": 8,
+    "bool": 1,
+}
 
+
+def _size(kind: str, sizes: Mapping[str, int]) -> int | None:
+    """The size of an element type: a number, a vector, a struct of the module (`sizes`); None
+    when unknown."""
     if (m := _LANES.fullmatch(kind)) is not None:
-        lane = ELEM_SIZE.get(m.group(1))
+        lane = sizes.get(m.group(1))
         return None if lane is None else lane * int(m.group(2))
-    return ELEM_SIZE.get(kind)
+    return sizes.get(kind)
 
 
 def _zero(e: object) -> bool:
