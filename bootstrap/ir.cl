@@ -44612,14 +44612,9 @@ global SRC_LIB: u64 = 0                         // --lib, absolu (dw_absolute) ;
 global SRC_BASE: u64 = 0                        // le dossier du fichier compilé, absolu
 global SRC_READY: u64 = 0                       // 1 : SRC_LIB et SRC_BASE rendus absolus
 
-// O_NOFOLLOW : son nombre dépend de la cible
-fn src_nofollow() -> i32 for x86_64 {
-    return 131072
-}
-
-fn src_nofollow() -> i32 for aarch64 {
-    return 32768
-}
+// O_NOFOLLOW : 0x20000 sur x86-64, 0x8000 sur aarch64 ; l'autre bit y est O_LARGEFILE, sans effet
+// (un nombre pour les deux cibles : une fonction par cible est hors de cpu-lang 0)
+const SRC_NOFOLLOW = 163840
 
 // un « .. » après un nom : Python le résout après les liens, dw_absolute le retire du texte
 fn src_climbs(t: slice<u8>) -> u64 {
@@ -44701,7 +44696,7 @@ fn src_no_link(p: ptr<P>, root: u64, rest: u64) {
             var whole: u64 = since(p, m)
             var buf: [u8; 4096]
             c_path(p, whole, &buf[0])
-            var fd: i64 = sys_openat(AT_FDCWD, &buf[0], O_RDONLY | src_nofollow(), 0)
+            var fd: i64 = sys_openat(AT_FDCWD, &buf[0], O_RDONLY | SRC_NOFOLLOW, 0)
             if (fd >= 0) {
                 sys_close(i32(fd))
             } else if (fd == -40) {            // ELOOP
