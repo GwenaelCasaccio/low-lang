@@ -63,3 +63,21 @@ def test_a_refusal_is_counted_not_failed(tmp_path: Path, capsys: pytest.CaptureF
     assert _run(_fake(tmp_path, body), "--mode", "ir") == 0
     text = capsys.readouterr().out
     assert "refusés 1" in text and "refus 2 × pas encore" in text
+
+
+def _comptime(exe: str) -> int:
+    """fuzzcomptime's programs 5 to 9: Python refuses the 8th (a division by zero)."""
+    return bootstrap_oracle.main([exe, "--set", "comptime", "--seed", "1", "--count", "1", "--jobs", "2"])
+
+
+def test_the_comptime_set_passes_a_faithful_compiler(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _comptime(_fake(tmp_path, "sys.stdout.write(out)\nsys.exit(res.exit_code)\n")) == 0
+    text = capsys.readouterr().out
+    assert "ir x86_64 : identiques 4, différents 0, refusés 0, erreurs Python 1" in text
+
+
+def test_the_comptime_set_fails_a_compiler_accepting_python_s_refusal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _comptime(_fake(tmp_path, "sys.stdout.write(out)\n")) == 1
+    assert "c8.cl --target x86_64 (code 0)" in capsys.readouterr().out

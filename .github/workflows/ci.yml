@@ -355,6 +355,7 @@ jobs:
           - {set: corpus, part: 3/3}
           - {set: fuzz, part: 1/1}
           - {set: self, part: 1/1}
+          - {set: comptime, part: 1/1}  # les tables @comptime : JIT contre interpréteur contre Python (#258)
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
