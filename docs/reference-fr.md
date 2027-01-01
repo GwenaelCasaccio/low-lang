@@ -9183,10 +9183,13 @@ l'assembleur, son IR pour `cpu-lang ir`, identiques à ceux de Python octet pour
 ne sait pas encore faire est compilé par Python, précédé d'une note qui dit pourquoi :
 
 ```
-note: compilé par Python (ir.cl : --overflow-check, pas encore)
+note: compilé par Python (ir.cl : le _start que build ajoute (nolibc), pas encore)
 ```
 
-Vont à Python : ce qu'ir.cl refuse (code 3), `--overflow-check`, `--bounds-check`, `-f`, un cœur
+`--overflow-check` est passé à ir.cl. ir.cl l'applique comme Python (`parser.checked`) : chaque
+fonction du fichier est dans ce mode dès son début, après ses constantes comptime, et son
+`X.profile` n'est pas lu. ir.cl prend de même `--bounds-check` (`parser.bounded`, ce que lit
+`check --prove`), mais il refuse encore bounds(check). Vont à Python : ce qu'ir.cl refuse (code 3), un cœur
 avx512, les variantes par cible ou par cœur (`fn f() for x86_64`), `asm --passes` et `--validate`,
 et le `_start` que build ajoute à un programme sans libc (nolibc.py). Les erreurs du programme
 sont celles qu'ir.cl écrit (code 1).

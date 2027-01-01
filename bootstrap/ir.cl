@@ -59178,6 +59178,28 @@ fn from_lib(p: ptr<P>, l: ptr<L>, path: u64) -> bool {
     return 1
 }
 
+// --overflow-check, --bounds-check (parser.checked, parser.bounded) : chaque fonction du fichier
+// dans ce mode dès son début, après ses constantes comptime (parser._from_start), comme si c'était
+// écrit ; les siens (@overflow(wrap)) viennent après, ceux des imports restent ce qu'ils sont
+fn checked_from_start(p: ptr<P>, what: slice<u8>) {
+    for (var j: u64 = 0; j < p[0].functions.len; j += 1) {
+        var f: u64 = vget(&p[0].functions, j)
+        var mark: u64 = node(p, N_MODE, get(p, f, 1), word_ref(p, what), word_ref(p, "check"), 0, 0, 0)
+        var body: u64 = get(p, f, 5)
+        if (body == NIL || get(p, body, 0) != N_CLET) {
+            set(p, mark, 7, body)
+            set(p, f, 5, mark)
+        } else {
+            var k: u64 = body
+            while (get(p, k, 7) != NIL && get(p, get(p, k, 7), 0) == N_CLET) {
+                k = get(p, k, 7)
+            }
+            set(p, mark, 7, get(p, k, 7))
+            set(p, k, 7, mark)
+        }
+    }
+}
+
 fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     for (var j: u64 = 0; j < p[0].schedules.len && l[0].ns != 0; j += 1) {
         var isc: u64 = vget(&p[0].schedules, j)  // d'un import : sur une générique seulement (std.reduce)
@@ -64936,7 +64958,15 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     while (name[len] != 0) {
         len += 1
     }
-    prof_map(slice(name, len))                 // pgo.apply : X.profile à côté du fichier
+    var checks: u64 = 0                        // --overflow-check, --bounds-check : sans X.profile (cli._expanded)
+    for (var kc: u64 = 2; kc < u64(argc); kc += 1) {
+        if (arg_is(argv[kc], "--overflow-check") || arg_is(argv[kc], "--bounds-check")) {
+            checks = 1
+        }
+    }
+    if (checks == 0) {
+        prof_map(slice(name, len))             // pgo.apply : X.profile à côté du fichier
+    }
     var p: P
     jc_args(argc, argv)                        // --jit-check : le JIT comparé à l'interpréteur (#258)
     if (parse_source(&p, slice(name, len), slice(src, u64(n))) != 0) {
@@ -64944,6 +64974,13 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     if (JC_DIFF == 1) {
         return 4
+    }
+    for (var kc: u64 = 2; kc < u64(argc) && checks == 1; kc += 1) {
+        if (arg_is(argv[kc], "--overflow-check")) {
+            checked_from_start(&p, "OverflowMode")
+        } else if (arg_is(argv[kc], "--bounds-check")) {
+            checked_from_start(&p, "BoundsMode")
+        }
     }
     var ld: L
     ld.lib = NONE
@@ -65281,6 +65318,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             CN_DUMP = 1                        // mise au point : pgo._canon de chaque fonction sur stderr
         } else if (arg_is(argv[k], "--jit-check")) {
             // lu par jc_args, avant le parse (#258)
+        } else if (arg_is(argv[k], "--overflow-check") || arg_is(argv[k], "--bounds-check")) {
+            // lus par checked_from_start, après le parse du fichier
         } else {
             debug = 1
         }
