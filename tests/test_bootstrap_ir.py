@@ -803,3 +803,44 @@ def test_the_soft_floats_are_ieee_doubles(tmp_path: Path) -> None:
         assert int(r, 16) == bits(want), line
         if op != "4":
             assert lt == ("1" if x < y else "0"), line
+
+
+UNARMED_MATCH = """enum Kind {
+    One
+    Two
+}
+
+fn armed(n: u64, k: Kind) -> u64 {
+    var r: u64 = 0
+    match (k) {
+        Kind.One => {
+            r = 1
+        }
+        Kind.Two => {
+            r = 2
+        }
+    }
+    return r + n
+}
+"""
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_match_on_an_enum_without_else_is_refused(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """#950: every variant has an arm, but a value outside the enum (read in memory, computed) would
+    take none: an error for Python (enums.check_matches, #264), refused by ir.cl, never lowered.
+    With `else`, both lower it."""
+    path = tmp_path / "m.cl"
+    path.write_text(UNARMED_MATCH)
+    said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert said.exit_code == 1 and "ne prendrait aucun bras" in said.output, said.output
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:200]
+    assert got.stderr.startswith(b"ir : "), got.stderr
+    assert got.stdout == b""
+    path.write_text(UNARMED_MATCH.replace("        Kind.Two => {", "        else => {"))
+    said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert said.exit_code == 0, said.output
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.decode() == said.stdout
