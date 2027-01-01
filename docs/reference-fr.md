@@ -9019,6 +9019,12 @@ qui lisent la mémoire ne les arrête pas si la fonction appelée est pure
 (`effects.function_effects`) : elle, et tout ce qu'elle appelle, n'écrit ni en mémoire ni dans une
 globale, sans code brut ni appel indirect ; une fonction hors du module ne l'est pas.
 
+`strength_reduce` et `lftr` suivent (#261, PR 5), avec les textes d'`optinduct.py` : `i * k`, i un
+compteur de la boucle et k qui n'y change pas, devient une variable augmentée à chaque pas de i ;
+puis le test `i < n` passe sur ce produit et i disparaît. ir.cl ne le fait que pour une borne
+constante : une autre demande ce que `intervals.Ranges` sait de n avant la boucle, pas encore porté,
+et est refusée (code 3).
+
 `inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
 par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
 générique comprises), les appels de la portée, la récursion et la profondeur, avec les messages de
