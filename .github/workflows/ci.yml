@@ -98,7 +98,7 @@ jobs:
   tests:
     name: tests, part ${{ matrix.part }} sur 6
     runs-on: ubuntu-latest
-    needs: elfas
+    needs: [elfas, ir-cl]  # ir.cl du job ir-cl : les tests bootstrap ne le rebâtissent plus par worker
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
     timeout-minutes: 45  # filet : une part dure ~15 min, pytest est interrompu à 40
     strategy:
@@ -113,6 +113,12 @@ jobs:
           path: elfas-bin
       - name: elfas de cette machine (CPU_LANG_ELFAS)
         run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ir-cl
+          path: ir-cl-bin
+      - name: ir.cl de ce commit pour les tests (CPU_LANG_IR_CL, tests/conftest.py)
+        run: chmod +x ir-cl-bin/* && echo "CPU_LANG_IR_CL=$PWD/ir-cl-bin" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - name: gdb, valgrind, compilateur croisé aarch64 et qemu (tests du débogage, de --memcheck, d'aarch64)

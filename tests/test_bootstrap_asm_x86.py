@@ -15,6 +15,8 @@ from typer.testing import CliRunner
 from cpu_lang import fuzz, fuzztypes
 from cpu_lang.cli import app
 
+from .conftest import built_ir_cl
+
 ROOT = Path(__file__).parent.parent
 DATA = ROOT / "tests" / "data" / "bootstrap"
 LIB = ROOT / "src" / "cpu_lang" / "lib"
@@ -29,10 +31,7 @@ needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 @pytest.fixture(scope="module")
 def ir_cl(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """ir.cl built once for the host (each build takes most of a minute)."""
-    exe = tmp_path_factory.mktemp("asm") / "ir"
-    res = CliRunner().invoke(app, ["build", str(ROOT / "bootstrap" / "ir.cl"), "-o", str(exe)])
-    assert res.exit_code == 0, res.output
-    return exe
+    return built_ir_cl(tmp_path_factory.mktemp("asm"), "x86_64")
 
 
 def _check(ir_cl: Path, source: Path) -> None:

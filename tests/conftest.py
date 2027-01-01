@@ -13,7 +13,8 @@ from cpu_lang.ir import Diagnostic, Level, Program
 
 from .concerned import changed_files, concerned
 
-EXAMPLES = Path(__file__).parent.parent / "examples"
+ROOT = Path(__file__).parent.parent
+EXAMPLES = ROOT / "examples"
 DURATIONS = Path(__file__).parent / "durations.json"  # seconds per test on a CI runner: the weights of --part
 
 # the SMT's answers (smt.py): a cache of the run's own, not the user's
@@ -35,6 +36,24 @@ def compile_ok(source: str, *, base: Path | None = None) -> Program:
 @pytest.fixture
 def examples() -> Path:
     return EXAMPLES
+
+
+def built_ir_cl(folder: Path, target: str) -> Path:
+    """bootstrap/ir.cl built by the Python compiler for `target` (most of a minute, several under
+    load): the CI's, built once per run from the same commit by the ir-cl job (CPU_LANG_IR_CL, the
+    folder of ir-cl-x86_64 and ir-cl-aarch64), else built here into `folder`."""
+    if given := os.environ.get("CPU_LANG_IR_CL"):
+        exe = Path(given) / f"ir-cl-{target}"
+        assert exe.is_file(), f"CPU_LANG_IR_CL : {exe} absent"
+        return exe
+    from typer.testing import CliRunner
+
+    from cpu_lang.cli import app
+
+    exe = folder / "ir"
+    res = CliRunner().invoke(app, ["build", str(ROOT / "bootstrap" / "ir.cl"), "-o", str(exe), "--target", target])
+    assert res.exit_code == 0, res.output
+    return exe
 
 
 def part_of(items: list[str], part: int, parts: int, durations: dict[str, float] | None = None) -> set[str]:
