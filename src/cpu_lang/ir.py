@@ -296,6 +296,7 @@ class IrFunction:
     spans: dict[str, tuple[int, int]] | None = None  # live range of each variable in statement positions
     segments: dict[str, tuple[tuple[int, int], ...]] | None = None  # ... exactly: runs, with holes
     globals: dict[str, Global] = field(default_factory=dict)  # globals of the program (for the interpreter)
+    layouts: dict[str, Layout] = field(default_factory=dict)  # the program's structs by name (sizes.table)
     stack: Frame | None = None  # spills and local arrays (cpu-lang layout)
     frame_arrays: tuple[range, ...] = ()  # aarch64: the offsets from x29 of the local arrays
     # #373: the bytes its `on stack @max(N)` arrays take at most (0: none); the frame then holds

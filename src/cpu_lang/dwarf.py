@@ -18,9 +18,10 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from cpu_lang import exprs, sizes
+from cpu_lang import sizes
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, IrNode, Layout, Program
 from cpu_lang.registers import reg_info
+from cpu_lang.valuetypes import TYPES
 
 # System V x86-64 DWARF register numbers
 _GPR = ["rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp", *(f"r{n}" for n in range(8, 16))]
@@ -194,7 +195,7 @@ class _Types:
             return self._struct(self.structs[kind])
         if kind == "bool":
             return [f"    .uleb128 {BASE}", '    .string "bool"', f"    .byte {DW_ATE_BOOLEAN}", "    .byte 1"]
-        t = exprs.TYPES.get(kind)
+        t = TYPES.get(kind)
         if t is None:
             return None
         if t.elem is not None and not t.scalar:  # f32x8 in ymm1: a vector of 8 floats (DW_OP_reg18 + 32 bytes: ymm1)

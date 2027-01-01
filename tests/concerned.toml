@@ -27,6 +27,7 @@ simulateur = [
 "irdump" = ["irdump", "irload", "bootstrap_ir", "ir_alone"]
 "irload" = ["irload", "bootstrap_oracle", "via", "ir_alone"]
 "sizes" = ["ir_alone", "@socle", "debug", "tls", "spawn"]
+"valuetypes" = ["ir_alone", "@socle", "debug", "against_values"]
 "ircl" = ["ircl"]
 "bootstrap_oracle" = ["bootstrap_oracle"]
 "fuzzcomptime" = ["bootstrap_ctjit", "bootstrap_oracle"]

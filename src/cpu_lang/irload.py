@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import ir, irdump, syntax
+from cpu_lang import ir, irdump, sizes, syntax
 from cpu_lang.irdump import (
     ALLOC_FIELDS,
     FUNCTION_FIELDS,
@@ -331,8 +331,10 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
     if version in ("1", "2", "3", "4", "5", "6") and program.structs:
         raise IrFormatError(f"version {version} : une ligne de la version 7 (structs=)")
     symbols = [g for g in program.globals if g.symbol]
+    layouts = sizes.table(program.structs)
     for f in program.functions:
         f.target = program.target
+        f.layouts = layouts  # the structs' sizes (sizes.size), for the interpreter
         f.globals = {g.name: g for g in symbols}  # the program's globals in memory (sema, aarch64.lower)
         if base is not None and f.source is not None:
             inside = os.path.normpath(base / f.source)

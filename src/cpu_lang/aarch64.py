@@ -2923,6 +2923,9 @@ def lower_module(module: s.Module, diags: list[Diagnostic]) -> tuple[Program, li
     block = codegen.tls_block(module.globals, "aarch64", sizes.table(structs))
     diags += stacks.check(functions, module.spawns, comptime.constants(module), block.room if block else 0)
     placed = placement.decide(functions, module.spawns, list(module.globals), AARCH64.name)
+    layouts = sizes.table(structs)
+    for ir in functions:  # the sizes of the structs, for the interpreter (sim)
+        ir.layouts = layouts
     return Program(functions, placed, externs, AARCH64.name, module.applied, structs), diags
 
 

@@ -20,8 +20,7 @@ import random
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
-from cpu_lang import isa
-from cpu_lang.exprs import ELEM_SIZE, global_alignment
+from cpu_lang import isa, sizes
 from cpu_lang.ir import ImmOp, IrFunction, IrInstr, IrLoop, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import RegClass, any_reg_info
 from cpu_lang.sim.code import CodeError, is_indirect_call, loop_code
@@ -855,7 +854,9 @@ def setup(fn: IrFunction, data: dict[str, int]) -> tuple[dict[str, int], list[Bu
     for g in fn.globals.values():  # .rodata / .data / .bss: one block, after the code
         values = g.values or (0,) * (g.count or 1)
         floats = g.kind in ("f32", "f64")
-        buffers.append(Buffer(g.name, placed[g.name], None, g.count or 1, values, ELEM_SIZE[g.kind], floats))
+        buffers.append(
+            Buffer(g.name, placed[g.name], None, g.count or 1, values, sizes.size(g.kind, fn.layouts), floats)
+        )
     return regs, buffers
 
 
@@ -869,10 +870,10 @@ def _global_bases(fn: IrFunction) -> dict[str, int]:
     out: dict[str, int] = {}
     offset = 0
     for g in fn.globals.values():
-        align = global_alignment(g)
+        align = sizes.global_alignment(g, fn.layouts)
         offset = -(-offset // align) * align
         out[g.name] = GLOBALS_BASE + offset
-        offset += ELEM_SIZE[g.kind] * (g.count or 1)
+        offset += sizes.size(g.kind, fn.layouts) * (g.count or 1)
     return out
 
 

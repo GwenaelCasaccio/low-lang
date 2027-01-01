@@ -27,51 +27,13 @@ from cpu_lang.ir import ImmOp, IrInstr, IrLabel, IrNode, IrOperand, JumpTable, L
 from cpu_lang.registers import REGISTERS, RegClass, RegInfo, reg_info
 from cpu_lang.target import X86_64
 
+# re-exported: the compiler names them exprs.TYPES and exprs.Type; the tools import valuetypes
+from cpu_lang.valuetypes import TYPES as TYPES  # noqa: PLC0414
+from cpu_lang.valuetypes import Type as Type  # noqa: PLC0414
+
 if TYPE_CHECKING:
     from cpu_lang.sema import _Fn
 
-
-@dataclass(frozen=True)
-class Type:
-    name: str
-    cls: RegClass
-    bits: int
-    elem: str | None = None  # "f32" / "f64" for vectors; None: a vector register without element type
-    signed: bool = False
-    scalar: bool = False  # f32 / f64: one element in lane 0 of an xmm register (ss / sd forms)
-    pointee: str | None = None  # ptr<f32>: element type of a typed pointer
-    width: int = 64  # integers: bits of the value; held in a 64-bit register, zero- or sign-extended
-
-
-TYPES = {
-    t.name: t
-    for t in (
-        Type("u64", RegClass.GPR, 64),
-        Type("i64", RegClass.GPR, 64, signed=True),
-        Type("u32", RegClass.GPR, 64, width=32),
-        Type("i32", RegClass.GPR, 64, signed=True, width=32),
-        Type("u16", RegClass.GPR, 64, width=16),
-        Type("i16", RegClass.GPR, 64, signed=True, width=16),
-        Type("u8", RegClass.GPR, 64, width=8),
-        Type("i8", RegClass.GPR, 64, signed=True, width=8),
-        Type("bool", RegClass.GPR, 64, width=8),  # 0 or 1
-        Type("ptr", RegClass.GPR, 64),
-        Type("f32x4", RegClass.VEC, 128, "f32"),
-        Type("f32x8", RegClass.VEC, 256, "f32"),
-        Type("f64x2", RegClass.VEC, 128, "f64"),
-        Type("f64x4", RegClass.VEC, 256, "f64"),
-        Type("f32", RegClass.VEC, 128, "f32", scalar=True),
-        Type("f64", RegClass.VEC, 128, "f64", scalar=True),
-        # integer lanes: comparison masks (all ones = -1) and counters, + and - only
-        Type("i32x8", RegClass.VEC, 256, "i32"),
-        Type("u8x32", RegClass.VEC, 256, "u8"),  # 32 bytes: a search for a byte (vpcmpeqb)
-        Type("i64x4", RegClass.VEC, 256, "i64"),
-        # NEON (aarch64): 128 bits, the searches of @vectorize (cmeq)
-        Type("i32x4", RegClass.VEC, 128, "i32"),
-        Type("i64x2", RegClass.VEC, 128, "i64"),
-        Type("u8x16", RegClass.VEC, 128, "u8"),
-    )
-}
 
 ELEM_SIZE = dict(sizes.SCALAR)  # and the structs of the program, register_structs
 SIZE_NAME = {1: "byte", 2: "word", 4: "dword", 8: "qword"}

@@ -2139,6 +2139,8 @@ def _x86(module: s.Module, diags: list[Diagnostic], avx512: bool) -> tuple[Progr
     block = codegen.tls_block(module.globals, "x86_64", sizes.table(structs))
     diags += stacks.check(functions, module.spawns, comptime.constants(module), block.room if block else 0)
     globals_ = placement.decide(functions, module.spawns, [*module.globals, *pool.values()], X86_64.name)
+    layouts = sizes.table(structs)
     for ir in functions:  # like aarch64: the program's globals in memory, the float literals included (#260)
         ir.globals = {g.name: g for g in globals_ if g.symbol}
+        ir.layouts = layouts
     return Program(functions, globals_, externs, X86_64.name, module.applied, structs), diags

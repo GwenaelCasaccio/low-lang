@@ -8447,8 +8447,12 @@ varient d'une mesure à l'autre.
 Le texte suffit au chemin du code : dans un processus qui ne tient que lui, l'analyseur syntaxique
 refusé à l'import (et `sema` sur x86-64), `irload` puis `codegen` redonnent l'assembleur du
 chemin direct, les structs, unions et `tls var` compris, avec `--debug` aussi : les durées de vie
-de DWARF viennent du texte (`tests/test_ir_alone.py`). Ce qui y est
-refusé grandit avec les dernières marches de #260 : `exprs`, puis `sema` sur aarch64. `check`,
+de DWARF viennent du texte (`tests/test_ir_alone.py`). `exprs` y est refusé aussi sur x86-64 : les
+outils qui travaillent sur l'IR (`codegen`, `dwarf`, le simulateur, `bench`, `values`, le harnais)
+n'importent rien du compilateur. Les types des valeurs (`Type`, `TYPES`) sont dans le module feuille
+`valuetypes.py`, les tailles des structs dans `sizes.py`, lues du programme (`IrFunction.layouts`,
+la table de `structs=`) ; le harnais n'importe le front qu'au moment de compiler son moteur. Reste
+`sema` sur aarch64, la dernière marche de #260. `check`,
 `advise`, le TUI, `explore` et `calibrate` gardent le front Python jusqu'à #263.
 
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
