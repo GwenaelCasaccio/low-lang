@@ -850,6 +850,12 @@ fn refuse_in(c: ptr<C>, msg: slice<u8>, what: u64) {
 fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     var p: ptr<P> = c[0].p
     var kt: slice<u8> = text_of(p, kind)
+    var vt: slice<u8> = text_of(p, name)
+    if (c[0].m[0].a64 == 0 && x86_reg(vt) != NONE) {
+        // sema.bind : « 'si' est un nom de registre, choisis un autre nom de variable » (#953) ;
+        // aarch64 les accepte
+        unsupported("une variable qui porte le nom d'un registre")
+    }
     if (kt.len > 0 && kt[0] == '[' && param == 0) {
         add_local_array(c, name, kind)
         return
