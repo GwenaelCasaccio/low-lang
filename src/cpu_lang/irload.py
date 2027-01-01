@@ -10,7 +10,8 @@ lines: `(IrFunction ...)` a function, `(Global ...)` a global, `externs=[...]`, 
 `[...]` is a list, a tuple or a dict `[[key value] ...]`, a float is written between quotes, a
 bool `1` or `0`), so that `irdump.dump(load(text)) == text` and the fields irdump writes compare
 equal. The fields it leaves out (live ranges, the simulator's snapshot) keep their defaults:
-analyses, recomputed by the tools; a function's `target` is the program's.
+analyses, recomputed by the tools; a function's `target` is the program's, its `globals` those
+of the program that live in memory (the float literals included), in their order.
 """
 
 from __future__ import annotations
@@ -308,8 +309,10 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
         raise IrFormatError(f"version {version} : des champs de la version 4 (unsafe_blocks, unsafe, trusted, borrows)")
     if version in ("1", "2", "3", "4") and any(_has(f, REPORT_FIELDS) for f in program.functions):
         raise IrFormatError(f"version {version} : des champs de la version 5 (fused)")
+    symbols = [g for g in program.globals if g.symbol]
     for f in program.functions:
         f.target = program.target
+        f.globals = {g.name: g for g in symbols}  # the program's globals in memory (sema, aarch64.lower)
         if base is not None and f.source is not None:
             inside = os.path.normpath(base / f.source)
             f.source = inside if Path(inside).is_file() else os.path.normpath((lib or LIB).resolve() / f.source)

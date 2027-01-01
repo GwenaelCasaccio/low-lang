@@ -8395,7 +8395,10 @@ Ce texte est aussi le format d'échange des outils Python (#260) : `irload.load(
 relue selon le type du champ qu'elle remplit (un flottant s'écrit entre guillemets, un dict
 `[[clé valeur] ...]`) : `irdump.dump(irload.load(t)) == t`, et les champs écrits sont égaux à ceux
 du programme de départ ; les autres (les analyses) gardent leur valeur par défaut, la cible d'une
-fonction est celle du programme. La première ligne porte la version : elle monte quand un champ
+fonction est celle du programme et ses `globals` (ce que l'interpréteur du simulateur place en
+mémoire, dans cet ordre) les globales du programme qui vivent en mémoire, les constantes
+flottantes (`.LC0`...) comprises : la même règle sur les deux cibles, que le compilateur suit
+aussi. La première ligne porte la version : elle monte quand un champ
 est ajouté, retiré ou écrit autrement. `irload` lit les versions 1 (le code seul), 2 (le code et
 sa meta) 3 (et `source`, `variables`, `names`) et 4 (et `unsafe_blocks`, `unsafe`, `trusted`,
 `borrows`) et 5 (et `fused`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
