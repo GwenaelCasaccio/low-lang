@@ -9409,6 +9409,51 @@ Le `_start` que build ajoute à un programme sans libc reste écrit par Python
 le lit après tout le reste, comme `cli._expanded` l'ajoute après `expand_module` : ses fonctions
 viennent après celles que le programme atteint, avec les lignes de ce texte.
 
+### L'IR relue en cpu-lang (#947)
+
+Les outils portés en cpu-lang (#947 : simulateur, uarch, advise, bench, profile...) lisent l'IR
+comme les outils Python la lisent aujourd'hui par `irload`. `bootstrap/irload.cl` est ce lecteur,
+suivi de l'écrivain : il relit un texte de `cpu-lang ir` et l'écrit à nouveau, comme
+`irdump.dump(irload.load(texte))`.
+
+```sh
+cpu-lang build bootstrap/irload.cl -o irload
+cpu-lang ir prog.cl > prog.ir
+./irload prog.ir                     # le même texte, octet pour octet
+```
+
+Il se compose de quatre bibliothèques :
+
+- `irarena.cl` : l'arène. Chaque valeur est un nœud étiqueté (nil, entier, flottant, texte, liste,
+  tuple, dict, range, objet d'une classe) rangé dans des `Vec` sur le tas dynamique. Il n'y a
+  aucune grande table statique (la limite de 2 Gio, décision de #947). L'arène fournit aussi
+  l'égalité de Python (`1 == 1.0`, `[] != ()`, un dict sans ordre).
+- `irschema.cl` : les classes de l'IR (celles d'`irload.CLASSES`). Pour chaque champ : son nom, son
+  type écrit comme en Python (`str | nil`, `tuple[int, ...]`), son défaut écrit comme irdump l'écrit
+  (`nil`, `[]`, `(Imm 1)`) et, pour `IrFunction`, la version du format qui l'a apporté. Ce fichier
+  est **généré** depuis les dataclasses d'`ir.py` et `syntax.py` (`python -m cpu_lang.irschema
+  --write`), et un test échoue s'il n'est pas à jour. Après le retrait du compilateur Python (#263),
+  `ir.py` disparaît : `irschema.cl` devient alors la source de vérité et le générateur est retiré.
+- `irread.cl` : le lecteur. Il lit les versions 1 à 8 en deux temps, comme `irload.py` : les valeurs
+  brutes de la ligne, puis chacune typée par le champ qu'elle remplit (`_value`, `_member` : un objet
+  dans un champ de liste, une union, une clé de dict répétée, un entier dans un champ flottant, tout
+  se lit comme en Python). Il refuse ce que Python refuse (code 2, `irload : ...`), y compris un champ
+  d'une version plus récente que l'en-tête.
+- `irwrite.cl` : l'écrivain, pour la version 8. Une valeur s'écrit comme avec `astdump.node` (un
+  flottant comme `repr`, par `float_write_repr_bits` de std.float). Un champ égal à son défaut est
+  sauté et ceux qui le suivent sont nommés, tous à partir de `vs_c` pour `IrFunction`. Le temps des
+  passes de `applied=` est mis à 0.
+
+Ce qu'`irload.cl` ne relit pas encore comme Python est refusé avec le code 3, jamais écrit
+autrement : un entier hors de 64 bits, un flottant qui n'est pas écrit par `repr` (`1_0.5`, ` inf`),
+un `frozenset`, une `source` absolue. Les messages d'erreur identiques à ceux d'`IrFormatError`
+viennent dans une seconde PR.
+
+L'oracle : `python -m cpu_lang.bootstrap_oracle ./irload --set irload [--count N] [--part K/N]`.
+Pour chaque fichier du corpus, pour `bootstrap/ir.cl` lui-même et pour les programmes du fuzz
+(graines `--seed`, `--count`), sur les deux cibles, le texte de `cpu-lang ir` relu par `irload.cl`
+doit revenir octet pour octet.
+
 ## Développement
 
 ```sh

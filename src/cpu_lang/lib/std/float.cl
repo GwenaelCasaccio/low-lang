@@ -1349,6 +1349,11 @@ fn float_write_repr(out: ptr<u8>, x: f64) -> u64 {
     return e + 2 + len
 }
 
+// float_write_repr d'un f64 donné par ses bits (IEEE 754) : pour un code sans flottants (bootstrap/irwrite.cl)
+fn float_write_repr_bits(out: ptr<u8>, bits: u64) -> u64 {
+    return float_write_repr(out, _float_of_bits(bits))
+}
+
 // au moins deux chiffres
 fn _float_exponent_digits(out: ptr<u8>, v: u64) -> u64 {
     if (v < 10) {
