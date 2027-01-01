@@ -3013,6 +3013,26 @@ réécrits à la construction (sommes linéaires, lectures à travers les écrit
 portes dont elle dépend, les lectures d'une même mémoire reliées deux à deux) et un solveur CDCL. z3 ne
 sert plus qu'aux tests, qui lui reposent les questions. Une compilation ordinaire ne valide rien.
 
+Son portage dans ir.cl commence par les termes (#931, P2) : `bootstrap/smt.cl` est smtterm.py ligne à
+ligne, en cpu-lang 0 (tables de lignes et hachage, les mêmes réécritures, les mêmes numéros de ligne,
+l'évaluation sous des valeurs). Les largeurs de plus de 64 bits n'y sont pas encore (vecteurs, mulhi) :
+« largeur N : pas encore dans ir.cl ». `bootstrap/smtcheck.cl` rejoue un script d'appels (un par ligne :
+`add 2 0 1`, `extract 7 0 3`, `eval ...`) et écrit chaque résultat puis les tables ;
+`tests/test_bootstrap_smt.py` enregistre les appels qu'optproof fait en prouvant des passes, et les
+compare octet pour octet à ceux de Python, avec des scripts tirés au hasard.
+
+Puis les questions (#931, P3) : `bootstrap/smtsat.cl` est le CDCL de smtsat.py et
+`bootstrap/smtblast.cl` les bits et le `Solver` de smtblast.py, ligne à ligne eux aussi : les mêmes
+portes, le même cône renuméroté pour chaque question, les mêmes paires d'Ackermann, les mêmes choix
+du solveur (activités entières, tas, redémarrages), donc les mêmes réponses, le même nombre de
+conflits et les mêmes modèles, le plus petit compris. Les variables de tous les circuits partagent une
+numérotation : dans un circuit elles gardent l'ordre de Python, le seul qui compte. Le script de
+smtcheck y ajoute les solveurs (`solver 2000`, `sadd 0 1 17`, `spush 0`, `check 0 1 18`, `model 0`,
+`smallest 0 2 3 4`, `meval 0 5`, `spop 0`) ; les tests les enregistrent de même, et tirent au hasard
+des questions (une factorisation `x * y = c` pour que le CDCL ait des conflits, deux solveurs
+interrogés tour à tour). Une table pleine est une erreur (« trop de clauses »), jamais une autre
+réponse.
+
 #### Chercher les passes : `explore --opt`
 
 ```
