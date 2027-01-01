@@ -32,6 +32,7 @@ def test_the_grammar_gives_the_tests_of_the_parser() -> None:
 def test_a_test_gives_itself_and_a_text_nothing() -> None:
     assert concerned(["tests/test_lsd.py", "README.md"]).tests == {"test_lsd.py"}
     assert concerned(["tests/test_removed_long_ago.py"]).tests == set()
+    assert concerned(["tests/durations.json"]).tests == {"test_parts.py"}
 
 
 def test_a_library_gives_the_tests_of_what_imports_it() -> None:

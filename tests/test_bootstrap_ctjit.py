@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang import astdump, parser
+from cpu_lang import astdump, evaluate, fuzzcomptime, parser
 from cpu_lang.cli import app
 from cpu_lang.target import AARCH64, X86_64
 
@@ -49,6 +49,13 @@ CHECKS = {
         "L : identique, éléments : 2",
         "X : identique, éléments : 6",
     ],
+    "arith.cl": [
+        "D : identique, éléments : 8",
+        "S : identique, éléments : 8",
+        "N : identique, éléments : 8",
+        "P : identique, éléments : 8",
+        "B : identique, éléments : 4",
+    ],
     "refused.cl": ["T : refusée", "U : identique, éléments : 3"],
     "err_div.cl": ["T : garde à l'élément 5"],
     "err_noret.cl": ["T : garde à l'élément 3"],
@@ -69,10 +76,12 @@ def _build(tmp_path: Path, target: str) -> list[str]:
 def test_the_jit_fills_the_tables_as_the_interpreter(tmp_path: Path, target: str) -> None:
     """tables.cl: loops with break and continue, recursion, narrow and signed results, signed
     comparisons, && and ||, a constant of the file, a table without a call; signed.cl: comparisons
-    in the type of their sides, as evaluate.py (#891); refused.cl: a name read
+    in the type of their sides, as evaluate.py (#891); arith.cl: arithmetic in evaluate.py's types
+    (division by a negative constant, >> of a negative iN, narrow wrapping, min/max, bool); refused.cl: a name read
     where its declaration may not have run (the interpreter alone); err_*.cl: a division by zero,
     no return, more steps than the budget, a break outside a loop: the guard fires at the element
-    the interpreter stops at, and its error is the one written."""
+    the interpreter stops at, and its error is the one written. Then fuzzcomptime's programs, with
+    the same build (20 under qemu: each one is slow there)."""
     runner = _build(tmp_path, target)
     for name, checks in CHECKS.items():
         path = DATA / name
@@ -88,3 +97,32 @@ def test_the_jit_fills_the_tables_as_the_interpreter(tmp_path: Path, target: str
             assert plain.returncode == 0, (name, plain.stderr)
             want = astdump.dump(parser.parse(path.read_text(), expand=False, imports=False))
             assert plain.stdout.decode() == want, name
+    _random_programs(runner, tmp_path, 20 if target == "aarch64" else 60)
+
+
+def _python_tree(text: str) -> str | None:
+    try:
+        return str(astdump.dump(parser.parse(text, expand=False, imports=False)))
+    except parser.ParseError, evaluate.EvaluationError:
+        return None
+
+
+def _random_programs(runner: list[str], tmp_path: Path, count: int) -> None:
+    """fuzzcomptime's programs (the CI oracle runs more, through ir.cl): the JIT, checked against the
+    interpreter (--jit-check), gives Python's tables; a program Python refuses (an element that does
+    not fit, a division by zero) is refused too."""
+    refused = 0
+    for seed in range(count):
+        text = fuzzcomptime.program(seed)
+        path = tmp_path / f"c{seed}.cl"
+        path.write_text(text)
+        want = _python_tree(text)
+        got = subprocess.run([*runner, str(path), "--jit-check"], capture_output=True, check=False, timeout=120)
+        assert "différence" not in got.stderr.decode(), (seed, got.stderr)
+        if want is None:
+            refused += 1
+            assert got.returncode == 1, (seed, got.stderr)
+        else:
+            assert got.returncode == 0, (seed, got.stderr)
+            assert got.stdout.decode() == want, seed
+    assert refused < count // 3
