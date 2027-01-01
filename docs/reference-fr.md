@@ -2980,11 +2980,12 @@ $ cpu-lang asm gemm.cl --validate -o gemm.s
 
 Après chaque passe, la fonction d'avant et celle d'après sont exécutées sur des symboles : paramètres et mémoire
 quelconques. z3 cherche alors des valeurs qui les distinguent : un résultat, un octet écrit, un arrêt du
-programme, ou une lecture que la fonction ne faisait pas. S'il en trouve, c'est une erreur, avec ces
-valeurs :
+programme, ou une lecture que la fonction ne faisait pas. S'il en trouve, c'est une erreur, avec les plus
+petites de ces valeurs (chaque paramètre dans l'ordre, ses bits de poids fort à 0 tant que c'est possible) :
+les mêmes quel que soit le solveur qui les trouve.
 
 ```
-@opt(if_convert) : la passe change le programme : le résultat change avec a = 0xffffffffffffffe8, b = 0x0, n = 3, k = 0
+@opt(if_convert) : la passe change le programme : le résultat change avec a = 0x0, b = 0x0, n = 3, k = 0
 ```
 
 La même option existe pour `cpu-lang test`. Ce que la preuve ne couvre pas :
@@ -2994,8 +2995,14 @@ La même option existe pour `cpu-lang test`. Ce que la preuve ne couvre pas :
 - **L'arithmétique flottante** : prouvé veut dire les mêmes opérations sur les mêmes opérandes.
 - **Le passage à l'assembleur** : la preuve porte sur les instructions du source.
 - **Ce qu'elle ne sait pas suivre** (opérations atomiques, instructions écrites à la main,
-  `overflow(check)`) ou ne conclut pas en 30 s : la passe est marquée `?`, non vérifiée, avec la raison. Ce
-  n'est pas une erreur.
+  `overflow(check)`) ou ne conclut pas dans son budget : la passe est marquée `?`, non vérifiée, avec la
+  raison. Ce n'est pas une erreur.
+
+La réponse est la même sur toute machine (#931) : les budgets sont comptés, pas chronométrés (10 000
+instructions suivies par passe, tous chemins compris ; une quantité de travail de z3 par question), et le
+texte d'une preuve ne contient pas de durée : la commande l'affiche à part, entre parenthèses. La variable
+`CPU_LANG_PROOF_TRACE` nomme un fichier où chaque preuve ajoute ce qu'elle a suivi et demandé (les chemins,
+les questions et leurs réponses, le verdict) : l'oracle du portage dans ir.cl.
 
 z3 est une dépendance facultative : `uv sync --extra preuve`. Une compilation ordinaire ne valide rien.
 
@@ -8254,7 +8261,8 @@ cpu-lang ast examples/cat.cl | sed -n 2p
 ```
 
 `bootstrap/parser.cl` est ce parser écrit en cpu-lang 0, en bibliothèque (`bootstrap/parse.cl`
-en écrit l'arbre, `parse_source(&p, chemin, texte)` le donne) : une descente récursive, avec les
+en écrit l'arbre par la bibliothèque `bootstrap/astdump.cl`, `parse_source(&p, chemin, texte)` le
+donne) : une descente récursive, avec les
 priorités binaires par la méthode de Pratt. Il lit les lexèmes de `bootstrap/lexer.cl` (la
 bibliothèque que `lex.cl` utilise aussi) et range l'arbre dans un `Vec<u64>`, huit mots par
 nœud, les listes chaînées. Il écrit le texte de `cpu-lang ast` octet pour octet sur les
@@ -8885,6 +8893,24 @@ uv run cpu-lang build bootstrap/ir.cl -o ir-cl
 uv run python -m cpu_lang.bootstrap_oracle ./ir-cl                  # le corpus : tests du bootstrap, exemples, bancs, std
 uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --set fuzz --seed 7 --count 40   # les programmes de cpu-lang fuzz
 uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --set self      # ir.cl lui-même
+```
+
+`ir.cl FICHIER --front` écrit à la place l'arbre que l'abaissement reçoit, comme `cpu-lang ir
+--front` (`sema.prepared`) : les imports du fichier, ses globales et ses structs, les fonctions
+atteintes (`module=` et `source=` pour une fonction importée), puis `externs=[...]`, par la
+bibliothèque `bootstrap/astdump.cl` que `parse.cl` emploie aussi. Un nœud qu'elle ne sait pas écrire
+est un refus (code 3). C'est l'oracle des récritures de l'arbre, celles de `@opt` d'abord (#261) :
+`bootstrap_oracle --mode front` le compare à Python, à part du mode `both`. Au départ (#261, PR 0),
+un fichier sur cinq du corpus donne le même arbre. Les différences restantes sont surtout les champs
+que les passes de Python ajoutent aux fonctions (`raw=` des opérations de pointeur brutes,
+`instance=`, `by_value=`).
+
+`--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
+fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de
+Python, après la note `compilé par Python (ir.cl : --front, pour l'oracle seulement)`.
+
+```sh
+uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --mode front --out divergences
 ```
 
 `--part K/N` partage le corpus, `--out DOSSIER` y garde chaque divergence (source, deux sorties),

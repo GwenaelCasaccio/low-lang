@@ -148,12 +148,13 @@ def _validation(wanted: bool, turns: int) -> contextlib.AbstractContextManager[N
 
 
 def _print_proofs(program: Program) -> None:
-    """One line for each pass; a pass that changes the program is an error already (opt.py)."""
+    """One line for each pass, with its time (not in the proof: the same text on every machine); a pass
+    that changes the program is an error already (opt.py)."""
     checked = [a for a in program.applied if a.proof]
     for a in checked:
         proved = not a.proof.startswith("non vérifiée")
         mark = Text("✔ ", style="green") if proved else Text("? ", style="yellow")
-        err.print(Text.assemble(mark, (f"{a.function}, {a.what}", "bold"), f" : {a.proof}"))
+        err.print(Text.assemble(mark, (f"{a.function}, {a.what}", "bold"), f" : {a.proof} ({1000 * a.seconds:.0f} ms)"))
     if not checked:
         err.print("aucune passe de @opt(...) à valider")
 
@@ -549,6 +550,8 @@ def ir_cmd(
     """L'IR dont l'assembleur est écrit, une ligne par fonction puis par globale (S-expressions) :
     le format que le compilateur auto-hébergé doit donner octet pour octet (#251)."""
     if front:
+        if _compiler(compiler) == "ircl":  # ir.cl --front differs on most files: an oracle, never the CLI's
+            err.print("[yellow]note:[/] compilé par Python (ir.cl : --front, pour l'oracle seulement)", soft_wrap=True)
         module, machine, _, chosen = _expanded(file, None, target)
         module, diags = sema.prepared(module, target=machine)
         diags = [*chosen, *diags]

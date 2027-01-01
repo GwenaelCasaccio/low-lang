@@ -363,6 +363,42 @@ def test_random_functions_give_the_same_ir(tmp_path: Path, x86_ir: list[str], ta
     assert lowered >= 30
 
 
+FRONT_FILES = [
+    *(
+        ROOT / "tests" / "data" / "bootstrap" / "ir" / name
+        for name in (
+            "loop.cl",
+            "flow.cl",
+            "calls.cl",
+            "spills.cl",
+            "strings.cl",
+            "externs.cl",
+            "branches.cl",
+            "consts.cl",
+        )
+    ),
+    *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
+]
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) -> None:
+    """--front: the module as the lowering gets it (sema.prepared), written by bootstrap/astdump.cl
+    as `cpu-lang ir --front` writes it: the file's imports, its globals and structs, the functions
+    reached (module= and source= for an imported one), then externs=[...]."""
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    for path in FRONT_FILES:
+        got = subprocess.run(
+            [*x86_ir, str(path), "--lib", lib, "--target", target, "--front"],
+            capture_output=True, check=False, timeout=120, cwd=path.parent,
+        )  # fmt: skip
+        assert got.returncode == 0, (path.name, got.stderr)
+        res = CliRunner().invoke(app, ["ir", str(path), "--front", "--target", target])
+        assert res.exit_code == 0, res.output
+        assert got.stderr.decode() + got.stdout.decode() == res.output, path.name
+
+
 @needs_cc
 def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
     runner = x86_ir
@@ -448,7 +484,9 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     own imports too (l.bump beside bump, l.SEEN beside SEEN), a local variable hiding a global, a
     name of the file reusing one of the module (number, twice); namespaces_nested.cl: one module under two
     aliases, twice under the same one, a module importing under its own alias (m.b.helper);
-    namespaces_closures.cl: a comptime function and its closures under the alias (c.apply__closure1)."""
+    namespaces_closures.cl: a comptime function and its closures under the alias (c.apply__closure1);
+    field_names.cl: a field named like an imported function reaches it (modules._mentioned takes every
+    word of the tree: s[0].eprint compiles std.io's eprint)."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
