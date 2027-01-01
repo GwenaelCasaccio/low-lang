@@ -8905,8 +8905,8 @@ Sans le compilateur Python, cpu-lang se rebâtit depuis sa graine, versionnée d
 informations de débogage), `elfas.s.gz` (elfas.cl avec le `@entry fn _start` que `cpu-lang build`
 lui ajoute) et ce `entry.cl` (le `_start` de `nolibc`, pour rebâtir elfas depuis son source).
 `bootstrap/seed/SOURCES` liste les sources dont elle vient, au format de `sha256sum -c`. Les textes
-sont compressés (gzip sans nom ni date : le même texte, les mêmes octets) : ir.s fait 37,5 Mo en
-x86-64 et 32,8 Mo en aarch64, 3,9 et 2,9 Mo une fois compressés.
+sont compressés (gzip sans nom ni date : le même texte, les mêmes octets) : ir.s fait environ 38 Mo en
+x86-64 et 33 Mo en aarch64, 3,7 et 2,7 Mo une fois compressés.
 
 ```sh
 sh bootstrap/seed/rebuild.sh [DOSSIER]                       # sans Python : sh, gzip, as, cc, cmp
