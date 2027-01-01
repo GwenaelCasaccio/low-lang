@@ -62277,7 +62277,9 @@ fn annotate_match(p: ptr<P>, l: ptr<L>, f: u64, st: u64) {
         set(p, mp, 7, AD_MISSING)
         AD_MISSING = mp
     }
-    if (has_else == 0 && (missing != 0 || !arms_named(p, st, en, prefix))) {
+    // sans else : une variante sans bras, ou (#264) une valeur hors de l'enum, lue en mémoire ou
+    // calculée, ne prendrait aucun bras (enums.check_matches) ; une étiquette d'union en est exemptée
+    if (has_else == 0 && (missing != 0 || !arms_named(p, st, en, prefix) || get(p, en, 5) == NONE)) {
         unsupported("un match sur une enum sans else (une erreur pour sema)")
     }
     if (get(p, en, 5) != NONE && get(p, value, 0) == N_INDEX && get(p, value, 3) != NONE && is_tag(p, get(p, value, 3))) {
