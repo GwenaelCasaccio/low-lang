@@ -232,3 +232,88 @@ fn sys_membarrier(cmd: i32, flags: u32) -> i64 for x86_64 {
 fn sys_membarrier(cmd: i32, flags: u32) -> i64 for aarch64 {
     return syscall(283, cmd, flags, 0)
 }
+
+// --- les processus (std.proc, #947) ----------------------------------------------------------
+const O_CLOEXEC = 524288           // pipe2, openat : fermé par execve
+const SIGCHLD = 17                 // clone : le signal au parent quand l'enfant finit (fork)
+const SIGKILL = 9
+const EINTR = -4                   // un signal a interrompu l'appel : le refaire
+const POLLIN = 1
+const POLLOUT = 4
+const POLLERR = 8
+const POLLHUP = 16
+
+// pipe2 : deux descripteurs dans fds[0] (lecture) et fds[1] (écriture)
+fn sys_pipe2(fds: ptr<i32>, flags: i32) -> i64 for x86_64 {
+    return syscall(293, fds, flags)
+}
+
+fn sys_pipe2(fds: ptr<i32>, flags: i32) -> i64 for aarch64 {
+    return syscall(59, fds, flags)
+}
+
+// dup3 : old recopié sur new (new fermé d'abord) ; flags 0 : new survit à execve
+fn sys_dup3(old: i32, new: i32, flags: i32) -> i64 for x86_64 {
+    return syscall(292, old, new, flags)
+}
+
+fn sys_dup3(old: i32, new: i32, flags: i32) -> i64 for aarch64 {
+    return syscall(24, old, new, flags)
+}
+
+// clone(SIGCHLD) sans pile neuve : fork. 0 dans l'enfant, son numéro dans le parent. (aarch64 n'a
+// pas d'appel fork ; les deux cibles rangent autrement les arguments suivants, tous 0 ici.)
+fn sys_fork() -> i64 for x86_64 {
+    return syscall(56, SIGCHLD, 0, 0, 0, 0)
+}
+
+fn sys_fork() -> i64 for aarch64 {
+    return syscall(220, SIGCHLD, 0, 0, 0, 0)
+}
+
+// execve : ne revient qu'en cas d'échec (-2 : ENOENT, -13 : EACCES) ; argv et envp finis par 0
+fn sys_execve(path: ptr<u8>, argv: ptr<u64>, envp: ptr<u64>) -> i64 for x86_64 {
+    return syscall(59, path, argv, envp)
+}
+
+fn sys_execve(path: ptr<u8>, argv: ptr<u64>, envp: ptr<u64>) -> i64 for aarch64 {
+    return syscall(221, path, argv, envp)
+}
+
+// wait4 : attendre l'enfant pid ; son état dans *status (wstatus du noyau)
+fn sys_wait4(pid: i64, status: ptr<i32>, options: i32) -> i64 for x86_64 {
+    return syscall(61, pid, status, options, 0)
+}
+
+fn sys_wait4(pid: i64, status: ptr<i32>, options: i32) -> i64 for aarch64 {
+    return syscall(260, pid, status, options, 0)
+}
+
+// ppoll sans limite de temps ni masque : fds, n struct pollfd (fd i32, events i16, revents i16)
+fn sys_ppoll(fds: ptr<u64>, n: u64) -> i64 for x86_64 {
+    return syscall(271, fds, n, 0, 0, 8)
+}
+
+fn sys_ppoll(fds: ptr<u64>, n: u64) -> i64 for aarch64 {
+    return syscall(73, fds, n, 0, 0, 8)
+}
+
+// kill : le signal sig au processus pid
+fn sys_kill(pid: i64, sig: i32) -> i64 for x86_64 {
+    return syscall(62, pid, sig)
+}
+
+fn sys_kill(pid: i64, sig: i32) -> i64 for aarch64 {
+    return syscall(129, pid, sig)
+}
+
+// rt_sigaction : act et old, 4 mots (gestionnaire, drapeaux, restorer, masque) ; SIG_IGN = 1
+const SIGPIPE = 13
+
+fn sys_rt_sigaction(sig: i32, act: ?ptr<u64>, old: ?ptr<u64>) -> i64 for x86_64 {
+    return syscall(13, sig, act, old, 8)
+}
+
+fn sys_rt_sigaction(sig: i32, act: ?ptr<u64>, old: ?ptr<u64>) -> i64 for aarch64 {
+    return syscall(134, sig, act, old, 8)
+}

@@ -615,6 +615,45 @@ test "write lines through a buffer, read them back" {
   one. A line longer than the buffer stops the reading with `r.error == READER_TOO_LONG`: a line
   is never cut silently. To read a whole file at once, use `std.file` (`file_map`, `file_read`).
 
+## std.proc: running a program
+
+`std.proc` launches a program and waits for it, without libc: `clone`, `execve`, `wait4` and
+`ppoll` through `std.sys`. `proc_run` is Python's `subprocess.run(capture_output=True)`.
+
+```cl
+import std.proc
+import std.str
+
+test "a shell command, its output and its exit code" {
+    var h: Heap
+    heap_init(&h, 1 << 30)
+    var c: Cmd
+    var env: ?ptr<ptr<u8>> = 0                 // main(argc, argv, envp) gives the real one
+    cmd_init(&c, env)
+    cmd_arg(&c, &h, "sh")                      // no '/': searched in PATH (/bin:/usr/bin without one)
+    cmd_arg(&c, &h, "-c")
+    cmd_arg(&c, &h, "cat; echo done >&2; exit 3")
+    var out: Vec<u8>
+    var err: Vec<u8>
+    vec_init(u8, &out)
+    vec_init(u8, &err)
+    var code: i64 = proc_run(&c, "hello", &out, &err, &h)
+    assert(code == 3)                          // a signal would give minus its number
+    var o: slice<u8> = vec_slice(u8, &out)
+    assert(str_eq(o, "hello"))                 // the input was written, then closed
+    var e: slice<u8> = vec_slice(u8, &err)
+    assert(str_eq(e, "done\n"))
+    cmd_free(&c, &h)
+}
+```
+
+- The output and the errors are read together (`ppoll`): a child that fills one pipe never
+  blocks. A program not found exits with 127, as in a shell.
+- `proc_spawn` and `proc_wait` split the two halves; `io` says which pipes to create
+  (`PROC_PIPE_IN | PROC_PIPE_OUT | PROC_PIPE_ERR`), the others are inherited.
+- Between `clone` and `execve` the child only calls `dup3`, `execve` and `exit_group`: every
+  C string is built before, on your `Heap`.
+
 ## std.json: reading through a schema
 
 `std.json` has a full parser (`json_parse`, which writes the same tape as simdjson), and a reader
@@ -731,6 +770,7 @@ between threads. The simulator counts 3.0 cycles per `xoshiro_next` on Golden Co
 |---|---|
 | `std.sys` | system calls without libc: `sys_read`, `sys_write`, `sys_openat`, `sys_mmap`, `sys_clock_gettime`..., and their constants |
 | `std.file` | `file_map(path)`, `file_read(fd)`: a whole file, without libc |
+| `std.proc` | `proc_run`, `proc_spawn`, `proc_wait`: a program launched and waited for, without libc |
 | `std.str` | small helpers on `slice<u8>`: `str_eq`, `str_find`, `str_hash`, `str_parse_u64`... |
 | `std.int` | `checked_*`, `saturating_*`, `wrapping_*`, `clz`, `ctz`, `rotl`, `rotr`, `bswap` |
 | `std.vec` | `map`, `zip`, `scan` with closures; `add_f32`, `copy_f32`... |
