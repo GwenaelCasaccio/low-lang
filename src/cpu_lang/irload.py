@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import ir, syntax
+from cpu_lang import ir, irdump, syntax
 from cpu_lang.irdump import (
     ALLOC_FIELDS,
     FUNCTION_FIELDS,
@@ -332,6 +332,24 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
             inside = os.path.normpath(base / f.source)
             f.source = inside if Path(inside).is_file() else os.path.normpath((lib or LIB).resolve() / f.source)
     return program
+
+
+# what the compiler found on the way that the IR does not carry (#260): views.fold's folded
+# variables, the live ranges for DWARF, what bounds(check) did with each access, the raw pointer
+# operations. Recomputed from the source, as cpu-lang check does.
+ANALYSES = ("folded", "spans", "segments", "sites", "raw")
+
+
+def through(program: ir.Program, base: Path | None = None) -> ir.Program:
+    """`--via ir` (#260): the program the tools work on taken from its IR text: written, then
+    read back, so that the code, the allocation, the contracts and the globals are the text's; its
+    analyses (ANALYSES) come from `program`, the one compiled from the source, function by function."""
+    back = load(irdump.dump(program, base), base)
+    for f, g in zip(back.functions, program.functions, strict=True):
+        assert f.name == g.name, (f.name, g.name)
+        for name in ANALYSES:
+            setattr(f, name, getattr(g, name))
+    return back
 
 
 def _has(f: ir.IrFunction, fields: tuple[str, ...]) -> bool:

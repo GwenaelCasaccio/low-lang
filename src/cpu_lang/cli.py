@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import enum
 import re
 import shutil
 import subprocess
@@ -25,6 +26,7 @@ from cpu_lang import (
     equivalence,
     expand,
     irdump,
+    irload,
     lexemes,
     mca,
     nolibc,
@@ -84,6 +86,21 @@ SimUarchOpt = Annotated[
 ]
 
 
+class Via(enum.StrEnum):
+    """Where the tools take the program from (#260)."""
+
+    PYTHON = "python"
+    IR = "ir"
+
+
+ViaOpt = Annotated[
+    Via,
+    typer.Option(
+        "--via",
+        help="ir : le programme relu depuis le texte de son IR (cpu-lang ir), ses analyses refaites depuis le "
+        "source ; python : celui que sema donne (défaut)",
+    ),
+]
 OverflowOpt = Annotated[
     bool,
     typer.Option(
@@ -134,8 +151,10 @@ def _load(
     entry: bool = False,
     function: str | None = None,
     bounds_check: bool = False,
+    via: Via = Via.PYTHON,
 ) -> tuple[Program, Uarch]:
-    """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py)."""
+    """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py).
+    `via` ir: the program read back from its IR text (irload.through)."""
     module, machine, ua, chosen = _expanded(
         path, uarch_key, target, overflow_check, entry=entry, bounds_check=bounds_check
     )
@@ -145,6 +164,8 @@ def _load(
     print_diagnostics(err, diags, str(path))
     if any(d.level is Level.ERROR for d in diags):
         raise typer.Exit(1)
+    if via is Via.IR:
+        program = irload.through(program, path.parent.resolve())
     return program, ua
 
 
@@ -211,12 +232,13 @@ def _per_core(
     target: str | None,
     overflow_check: bool,
     function: str | None = None,
+    via: Via = Via.PYTHON,
 ) -> dict[str, Program]:
     """The program each core compiles: one for all, unless the file has variants for some core
     (`schedule dot_best = dot(U = 6) for golden_cove`)."""
     if len(cores) > 1 and file in _WITH_VARIANTS:  # not parsed again: imports would redo the struct layouts
         return {
-            c.key: program if c is ua else _load(file, c.key, target, overflow_check, function=function)[0]
+            c.key: program if c is ua else _load(file, c.key, target, overflow_check, function=function, via=via)[0]
             for c in cores
         }
     return {c.key: program for c in cores}
@@ -249,7 +271,7 @@ def _same_loop(program: Program, fn: IrFunction, k: int) -> tuple[IrFunction, Ir
 
 
 @app.command()
-def check(
+def check(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,
     uarch: UarchOpt = None,
     target: TargetOpt = None,
@@ -258,12 +280,13 @@ def check(
         bool,
         typer.Option("--prove", help="chaque fonction du fichier sous bounds(check) : les accès prouvés, les testés"),
     ] = False,
+    via: ViaOpt = Via.PYTHON,
 ) -> None:
     """Vérifie le programme: noms, registres, ABI, lectures avant écriture."""
     if prove:
         _proofs(file, target)
         return
-    program, _ = _load(file, uarch, target, overflow_check)
+    program, _ = _load(file, uarch, target, overflow_check, via=via)
     loops = sum(len(f.loops()) for f in program.functions)
     console.print(f"[green]✔[/] {file}: {len(program.functions)} fonction(s), {loops} boucle(s)")
     for f in program.functions:
@@ -347,10 +370,11 @@ def asm(  # noqa: PLR0917 - les options de la commande
     ] = False,
     validate: ValidateOpt = False,
     turns: TurnsOpt = optproof.TURNS,
+    via: ViaOpt = Via.PYTHON,
 ) -> None:
     """Génère l'assembleur (x86-64 : syntaxe Intel, GNU as)."""
     with _validation(validate, turns):
-        program, _ = _load(file, uarch, target, overflow_check)
+        program, _ = _load(file, uarch, target, overflow_check, via=via)
     if validate:
         _print_proofs(program)
     if passes:
@@ -778,14 +802,17 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
     ] = Source.AUTO,
     target: SimTargetOpt = None,
     overflow_check: OverflowOpt = False,
+    via: ViaOpt = Via.PYTHON,
 ) -> None:
     """Simule les boucles sur le modèle de microarchitecture et vérifie les @expect.
 
     `--uarch all` : chaque boucle sur chaque microarchitecture de la cible (contrats `@expect(gracemont: ...)`)."""
     every = uarch == "all"
-    program, ua = _load(file, None if every else uarch, target, overflow_check, function=function)
+    program, ua = _load(file, None if every else uarch, target, overflow_check, function=function, via=via)
     cores = for_target(program.target) if every else [ua]
-    programs = _per_core(file, cores, ua, program, target=target, overflow_check=overflow_check, function=function)
+    programs = _per_core(
+        file, cores, ua, program, target=target, overflow_check=overflow_check, function=function, via=via
+    )
     every_core = _with_pinned(program, cores, programs, explicit=uarch is not None)
     if predictor not in predictors.PREDICTORS:
         err.print(f"[bold red]erreur:[/] prédicteur inconnu '{predictor}' ({', '.join(predictors.PREDICTORS)})")
@@ -884,7 +911,7 @@ def sim(  # noqa: PLR0917 - typer maps parameters to CLI options
 
 
 @app.command()
-def advise(
+def advise(  # noqa: PLR0917 - typer maps parameters to CLI options
     file: FileArg,
     uarch: UarchOpt = None,
     apply: Annotated[
@@ -902,6 +929,7 @@ def advise(
         ),
     ] = None,
     yes: Annotated[bool, typer.Option("--oui", help="--apply d'une hypothèse sans demander de confirmation")] = False,
+    via: ViaOpt = Via.PYTHON,
 ) -> None:
     """Propose des réécritures du source, chacune avec son gain simulé, vérifiée sur la machine
     (les tests du fichier, et chaque fonction avec @data comparée avant/après). Rien ne change
@@ -911,7 +939,7 @@ def advise(
     _, ua = _load(file, uarch, None, False)
     with console.status(f"{file.name} : réécritures, simulations, vérifications..."):
         try:
-            found = advise_mod.evaluate(file, ua, kinds=set(only) if only else None)
+            found = advise_mod.evaluate(file, ua, kinds=set(only) if only else None, via=via is Via.IR)
         except advise_mod.AdviseError as e:
             err.print(f"[bold red]erreur:[/] {escape(str(e))}")
             raise typer.Exit(1) from e
@@ -1134,6 +1162,7 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         list[str] | None,
         typer.Option("--data", "-d", help="valeur d'un paramètre pour la mesure, ex. n=65536 (sinon : @data)"),
     ] = None,
+    via: ViaOpt = Via.PYTHON,
 ) -> None:
     """Mesure sur le CPU réel et compare avec le simulateur.
 
@@ -1143,9 +1172,11 @@ def bench(  # noqa: PLR0917 - typer maps parameters to CLI options
         err.print(f"[bold red]erreur:[/] --method attend auto, pmu ou tsc (reçu '{method}')")
         raise typer.Exit(2)
     every = uarch == "all"
-    program, ua = _load(file, None if every else uarch, target, overflow_check, function=function)
+    program, ua = _load(file, None if every else uarch, target, overflow_check, function=function, via=via)
     cores = for_target(program.target) if every else [ua]
-    programs = _per_core(file, cores, ua, program, target=target, overflow_check=overflow_check, function=function)
+    programs = _per_core(
+        file, cores, ua, program, target=target, overflow_check=overflow_check, function=function, via=via
+    )
     if program.target != "x86_64":  # the PMU harness reads x86 counters (rdpmc)
         if method == "pmu":
             err.print(f"[bold red]erreur:[/] --method pmu : x86_64 seulement ({program.target} : tsc, cntvct_el0)")

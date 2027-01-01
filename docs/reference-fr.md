@@ -8413,6 +8413,18 @@ cpu-lang par défaut) ; DWARF (`.file`) et les rapports le relisent ainsi. Sans 
 reste tel qu'écrit. `bootstrap/ir.cl` écrit la meta lui aussi ; un champ qu'il ne sait pas
 encore écrire le fait refuser (code 3), jamais écrire un autre texte.
 
+`--via ir` fait travailler les outils sur ce texte : `cpu-lang sim`, `bench`, `check`, `advise` et
+`asm` prennent le programme tel qu'`irload` le relit depuis le texte de son IR (`irload.through`),
+au lieu de celui que `sema` leur donne (`--via python`, le défaut). `advise` relit ainsi chaque
+version qu'il compile, l'originale et chaque réécriture. Le code, l'allocation, les contrats et les
+globales viennent alors du texte seul. Ce que le format laisse de côté (`irload.ANALYSES` : les
+variables repliées dans les adresses, les durées de vie de DWARF, ce que `bounds(check)` a fait de
+chaque accès, les opérations brutes sur pointeur) est refait depuis le source par la même passe
+avant (`sema`), puis recopié fonction par fonction. Ce que disent les outils ne change pas :
+`sim`, `check` et `asm` écrivent le même texte sur les deux cibles, DWARF compris, et `bench`
+construit la même mesure (les mêmes arguments, tampons et globales). Seuls ses temps mesurés
+varient d'une mesure à l'autre.
+
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
 `./ir FICHIER` écrit l'IR de `cpu-lang ir`, octet pour octet. Pour chaque fonction, comme
 Python : les constantes repliées (`comptime`), le `while` récrit, les durées de vie exactes
