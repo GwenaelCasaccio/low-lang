@@ -675,3 +675,70 @@ def test_a_widening_pointer_cast_is_raw() -> None:
 }
 """
     assert [(line, t) for line, t, _ in _raw(source, "casts")] == [(2, "ptr<u64>(p)")]
+
+
+PT_CAST = """struct Pt {
+    x: u32
+    y: u32
+}
+
+struct Big {
+    a: u64
+    b: u64
+}
+
+@safety(ptr)
+fn pts(a: ptr<u64>, i: u64) -> u32 {
+    var s: ptr<Pt> = ptr<Pt>(a)
+    return s[i].y
+}
+
+@safety(ptr)
+fn bigs(a: ptr<u64>) -> u64 {
+    unsafe {
+        var b: ptr<Big> = ptr<Big>(a)
+        return b[0].b
+    }
+}
+
+test "a ptr<Pt> over u64 words" {
+    var w: [u64; 2]
+    w[0] = 0x0000000700000003
+    w[1] = 0x0000000900000005
+    assert(pts(&w[0], 1) == 9)
+    assert(bigs(&w[0]) == 0x0000000900000005)
+}
+"""
+
+OTHER_PT = """struct Pt {
+    x: u64
+    y: u64
+    z: u64
+}
+
+fn f(p: ptr<Pt>) -> u64 {
+    return p[0].z
+}
+"""
+
+
+def test_a_struct_cast_is_sized_by_its_own_module() -> None:
+    """#930: ptr<Pt>(a), a a ptr<u64>, Pt of 8 bytes: the same size, not raw; ptr<Big>(a), Big of
+    16 bytes: raw. The sizes are the module's, whatever the process laid out before (a Pt of 24
+    bytes compiled in between; a new process knew no struct at all)."""
+    first = _raw(PT_CAST, "pts"), _raw(PT_CAST, "bigs")
+    compile_source(OTHER_PT)
+    assert (_raw(PT_CAST, "pts"), _raw(PT_CAST, "bigs")) == first
+    assert first == ([(14, "s[i].y", False)], [(20, "ptr<Big>(a)", True)])
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_cast_to_a_struct_of_the_same_size_warns_nowhere(tmp_path: Path, target: str) -> None:
+    """#930: under @safety(ptr), ptr<Pt>(a) reads no more than a points to: no warning for it, on
+    both targets, after another Pt was compiled in the same process."""
+    compile_source(OTHER_PT)
+    path = tmp_path / "pts.cl"
+    path.write_text(PT_CAST)
+    outcomes, diags, _ = testing.run(path, target=target)
+    assert [d.message for d in diags if "ptr<Pt>(a)" in d.message] == []
+    assert outcomes and all(o.ok for o in outcomes), outcomes
