@@ -8990,11 +8990,39 @@ copies `@inline` et les appels terminaux, avant `fields.promote`, les fonctions 
 entier, un tableau dans `v`, une opération atomique), `try(sroa(v))` les rapporte. L'IR et
 `--front` écrivent `applied=[...]` comme Python, sans le temps de chaque passe (jamais le même
 deux fois : `cpu-lang ir --front` ne l'écrit plus non plus). ir.cl refuse encore (code 3) les autres
-passes, un `@opt` ailleurs qu'en tête d'une fonction (avant une boucle, un `opt(...) { }`, une copie
-`@inline`), une passe refusée sans `try` (l'erreur de Python n'est pas encore écrite), `var q:
-ptr<S> = &v` et une union dont deux champs servent. `parser.cl` lit déjà `@opt(...)` avant une
-boucle et les blocs `opt(...) { }` (deux marques autour des instructions, comme `parser.py`), et
-rejette comme lui un `@opt` avant une autre instruction.
+passes, une passe refusée sans `try` (l'erreur de Python n'est pas encore écrite) et une union dont
+deux champs servent. `parser.cl` lit `@opt(...)` avant une boucle et les blocs `opt(...) { }` (deux
+marques autour des instructions, comme `parser.py`), et rejette comme lui un `@opt` avant une autre
+instruction.
+
+Les portées à l'intérieur d'une fonction suivent (#261, PR 3) : `@opt(...)` avant une boucle,
+`opt(...) { }`, dans une branche ou un bras, et le `@opt` d'une fonction `@inline` recopié avec son
+corps (refermé après la copie, comme `inline._closed`). ir.cl les prend comme `opt._innermost` :
+les plus intérieures d'abord, la portée détachée du corps pendant ses passes, le reste de la
+fonction, sans marques, servant de `Scope.rest`. `sroa(v)` d'une struct déclarée hors de la portée
+lit ses champs à l'entrée (`var v.a = v[0].a`, à la ligne de la marque) et range ceux écrits à la
+sortie, sauf si la portée finit par `return` ; ses refus : un `break` ou un `continue` qui sort de
+la portée, `v` déclarée dedans et lue dehors, son adresse gardée ou `v` copiée en entier hors de la
+portée (`fields._Flow` sur le reste, `_lent` du module). Une vue `var q: ptr<S> = &v` est `v` elle-
+même (`fields._forwarded`), sur une copie du corps : une passe refusée le rend tel quel.
+
+`licm` et `cse` suivent (#261, PR 4), avec les textes d'`optmotion.py` : ce qu'une boucle calcule
+pareil à chaque tour sorti avant elle (les boucles intérieures d'abord, puis les variables qu'elles
+ont laissées, sorties encore si elles le peuvent), ce qu'un bloc calcule deux fois fait une fois (le
+plus grand calcul d'abord, jusqu'à la boucle ou l'affectation qui le change). Les types viennent
+d'un port de `conditions.Kinds` (un nom déclaré deux fois de deux types est refusé, code 3), les
+lectures de `Motion.reaches` pour une même base. Deux analyses manquent encore à ir.cl et sont
+refusées (code 3) là où Python les consulte : `alias.may_alias` (une écriture et une lecture de deux
+bases) et `effects.function_effects` (un appel dans une boucle ou entre deux calculs qui lisent la
+mémoire).
+
+`inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
+par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
+générique comprises), les appels de la portée, la récursion et la profondeur, avec les messages de
+`opt._inline`, puis recopie les appels par l'inliner de `inline.py` (un état neuf, chaque fonction
+vue sans `@inline`, les copies numérotées après les noms déjà pris ; avec `depth`, les appels des
+copies aussi). `bytes <= n` est refusé (code 3) : la taille assemblée des fonctions ne se mesure pas
+encore dans ir.cl.
 
 `--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
 fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de
