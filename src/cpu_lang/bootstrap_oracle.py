@@ -16,6 +16,9 @@ must be refused by the built compiler too.
 The IR text of each file is also read back (irload, #260), since the Python tools will read it: it
 must give the same text again, or the file counts as a divergence (`irload : ...`).
 
+`--mode front` (#261) compares the tree the lowering gets instead: `cpu-lang ir --front` against
+the built compiler's `--front` (bootstrap/astdump.cl), a set of its own, outside `both`.
+
 `--inject` changes the first output of the built compiler before it is compared: the run must then
 report a divergence (what shows the oracle can fail).
 """
@@ -37,6 +40,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 LIB = Path(__file__).resolve().parent / "lib"
 TARGETS = ("x86_64", "aarch64")
 MODES = ("ir", "asm")
+FRONT = "front"  # `ir --front`: the tree the lowering gets (#261), asked by --mode front only
 JIT_NOTE = "comptime jit : "
 
 
@@ -108,7 +112,8 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
     from cpu_lang.cli import app  # noqa: PLC0415
 
     os.chdir(Path(job.path).parent)
-    res = CliRunner().invoke(app, [job.mode, job.path, "--target", job.target])
+    command = ["ir", job.path, "--front"] if job.mode == FRONT else [job.mode, job.path]
+    res = CliRunner().invoke(app, [*command, "--target", job.target])
     return job, res.exit_code, res.stderr + res.stdout, _reloaded(res.stdout) if job.mode == "ir" else ""
 
 
@@ -123,7 +128,8 @@ def _reloaded(text: str) -> str:
 
 
 def _built(exe: list[str], job: Job) -> tuple[int, str]:
-    args = [*exe, job.path, "--target", job.target, "--lib", str(LIB), *(["--asm"] if job.mode == "asm" else [])]
+    mode = {"asm": ["--asm"], FRONT: ["--front"]}.get(job.mode, [])
+    args = [*exe, job.path, "--target", job.target, "--lib", str(LIB), *mode]
     args += ["--jit-check"] if job.comptime else []
     try:
         got = subprocess.run(args, capture_output=True, check=False, timeout=600, cwd=Path(job.path).parent)
@@ -165,7 +171,7 @@ def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = Fal
 def report(results: list[Result], out: Path | None) -> int:
     """The counts per target and mode, each divergence with the start of its diff; 1 if any."""
     for target in TARGETS:
-        for mode in MODES:
+        for mode in (*MODES, FRONT):
             c = Counter(r.status for r in results if r.job.target == target and r.job.mode == mode)
             if c:
                 print(
@@ -177,7 +183,7 @@ def report(results: list[Result], out: Path | None) -> int:
         print(f"  refus {n} × {why}")
     bad = [r for r in results if r.status == "!"]
     for r in bad:
-        args = f"--target {r.job.target}" + (" --asm" if r.job.mode == "asm" else "")
+        args = f"--target {r.job.target}" + {"asm": " --asm", FRONT: " --front"}.get(r.job.mode, "")
         print(f"DIFFÉRENT {r.job.path} {args} ({r.reason})")
         diff = difflib.unified_diff(r.want.splitlines(), r.got.splitlines(), "python", "ir.cl", lineterm="", n=1)
         for line in list(diff)[:20]:
@@ -201,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         "--count", type=int, default=50, help="fuzz, comptime : le nombre de graines (3, 5 programmes chacune)"
     )
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
-    ap.add_argument("--mode", choices=(*MODES, "both"), default="both")
+    ap.add_argument("--mode", choices=(*MODES, "both", FRONT), default="both", help="front : l'arbre, à part")
     ap.add_argument("--only", nargs="*", help="ces fichiers seulement (corpus)")
     ap.add_argument("--part", default="1/1", help="K/N : un fichier sur N, à partir du K-ième (corpus)")
     ap.add_argument("--out", type=Path, help="y écrire chaque divergence (sources et sorties)")
