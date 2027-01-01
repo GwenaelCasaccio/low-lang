@@ -21,6 +21,7 @@ from cpu_lang.ir import (
     IrNode,
     JumpTable,
     LabelOp,
+    Layout,
     MemOp,
     Program,
     RegOp,
@@ -44,7 +45,7 @@ def same(a: Program, b: Program) -> None:
         assert f.target == g.target
     assert a.globals == b.globals
     assert [g.module for g in a.globals] == [g.module for g in b.globals]
-    assert (a.externs, a.target) == (b.externs, b.target)
+    assert (a.externs, a.target, a.structs) == (b.externs, b.target, b.structs)
     timeless = [[dataclasses.replace(x, seconds=0.0) for x in p.applied] for p in (a, b)]
     assert timeless[0] == timeless[1]  # the time a pass took is left out
 
@@ -88,15 +89,20 @@ def test_the_values_read_back() -> None:
     # where the allocator put its variables (version 6): a range written [start stop]
     f.allocated = {"p": "x19", "v": "v31.4s", "t": "[x29, #48]"}
     f.frame_arrays = (range(48, 112),)
+    f.spans, f.segments = {"p": (0, 9), "t": (2, 5)}, {"p": ((0, 3), (6, 9)), "t": ((2, 5),)}
     g = Global("G", "f64", 2, (1.5, 2), const=False, line=1, module="m")
     applied = (Applied("f", 3, "flatten(it)", True, "it : 2 champ(s)", (), cost=(1.5, 2.0), seconds=0.25),)
-    program = Program([f], [g], ["puts"], "aarch64", applied)
+    # the structs laid out (version 7), by name
+    structs = (Layout("Pair", 16, 8, (("a", "u64", 0), ("b", "f64", 8))), Layout("Unit", 0, 1))
+    program = Program([f], [g], ["puts"], "aarch64", applied, structs)
     text = irdump.dump(program)
-    assert text.startswith("cpu-lang-ir 6\n")
+    assert text.startswith("cpu-lang-ir 8\n")
+    assert 'structs=[(Layout "Pair" 16 8 [["a" "u64" 0] ["b" "f64" 8]]) (Layout "Unit" 0 1)]\ntarget=' in text
     assert ' vs_c=[(Expect "vs_c" "<=" "1.05" 1 uarch="golden_cove")] scaled=["t" [1 2 4]]' in text
     assert "seconds" not in text
     assert ' unsafe=1 trusted="le \\"bloc\\" rendu" borrows=["p"] fused=["for (x in g(n))' in text
-    assert ' allocated=[["p" "x19"] ["v" "v31.4s"] ["t" "[x29, #48]"]] frame_arrays=[[48 112]])' in text
+    assert ' allocated=[["p" "x19"] ["v" "v31.4s"] ["t" "[x29, #48]"]] frame_arrays=[[48 112]]' in text
+    assert ' spans=[["p" [0 9]] ["t" [2 5]]] segments=[["p" [[0 3] [6 9]]] ["t" [[2 5]]]])' in text
     back = irload.load(text)
     same(back, program)
     assert irdump.dump(back) == text
@@ -106,31 +112,38 @@ def test_the_version_is_checked() -> None:
     text = irdump.dump(Program([IrFunction("f", [], 1)]))
     with pytest.raises(irload.IrFormatError, match="ligne 1 : « cpu-lang-ir N » attendu"):
         irload.load(text.removeprefix(irdump.HEADER))
-    with pytest.raises(irload.IrFormatError, match="version 7 inconnue"):
-        irload.load(text.replace("cpu-lang-ir 6", "cpu-lang-ir 7"))
+    with pytest.raises(irload.IrFormatError, match="version 9 inconnue"):
+        irload.load(text.replace("cpu-lang-ir 8", "cpu-lang-ir 9"))
 
 
 def test_older_versions_are_read_without_the_later_fields() -> None:
-    """A text of an older version (1 to 5) still reads; a field of a later version in it is refused."""
+    """A text of an older version (1 to 7) still reads; a field of a later version in it is refused."""
     f = IrFunction("f", [IrInstr("ret", (), 2, "ret")], 1)
-    for old in ("1", "2", "3", "4", "5"):
-        text = irdump.dump(Program([f])).replace("cpu-lang-ir 6", f"cpu-lang-ir {old}")
+    for old in ("1", "2", "3", "4", "5", "6", "7"):
+        text = irdump.dump(Program([f])).replace("cpu-lang-ir 8", f"cpu-lang-ir {old}")
         assert irload.load(text).functions[0].body == f.body
     f.same_as = "ref"
     with pytest.raises(irload.IrFormatError, match="version 1 : des champs de la version 2"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 6", "cpu-lang-ir 1"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 1"))
     f.same_as, f.names = None, {"x": "rax"}
     with pytest.raises(irload.IrFormatError, match="version 2 : des champs de la version 3"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 6", "cpu-lang-ir 2"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 2"))
     f.names, f.unsafe_blocks, f.trusted = {}, ((3, 5),), "why"
     with pytest.raises(irload.IrFormatError, match="version 3 : des champs de la version 4"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 6", "cpu-lang-ir 3"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 3"))
     f.unsafe_blocks, f.trusted, f.fused = (), None, ("for (x in g(n)) : fusionné, aucune frame",)
     with pytest.raises(irload.IrFormatError, match="version 4 : des champs de la version 5"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 6", "cpu-lang-ir 4"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 4"))
     f.fused, f.frame_arrays = (), (range(16, 80),)
     with pytest.raises(irload.IrFormatError, match="version 5 : des champs de la version 6"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 6", "cpu-lang-ir 5"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 5"))
+    laid = Program([IrFunction("g", [], 1)], structs=(Layout("S", 8, 8, (("x", "u64", 0),)),))
+    with pytest.raises(irload.IrFormatError, match="version 6 : une ligne de la version 7"):
+        irload.load(irdump.dump(laid).replace("cpu-lang-ir 8", "cpu-lang-ir 6"))
+    f.frame_arrays, f.spans = (), {}
+    with pytest.raises(irload.IrFormatError, match="version 7 : des champs de la version 8"):
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 7"))
+    f.spans, f.frame_arrays = None, (range(16, 80),)
     with pytest.raises(irload.IrFormatError, match="un range s'écrit"):
         irload.load(irdump.dump(Program([f])).replace("[[16 80]]", "[[16 80 2]]"))
 
@@ -150,7 +163,7 @@ def test_the_meta_fields_are_named() -> None:
         ('(IrFunction "f" 1 body=[] "x")', "un champ sans nom après un champ nommé"),
         ('(IrFunction "f" 1 body=[] body=[])', "champ body donné deux fois"),
         ('(IrFunction "f" 1 [] [] params=[] body=[])', "champ params inconnu ou donné deux fois"),
-        ('(IrFunction "f" 1 body=[] spans=[])', "champ spans inconnu"),
+        ('(IrFunction "f" 1 body=[] folded=[])', "champ folded inconnu"),
         ('(IrFunction "f" "1" body=[])', "'1' pour un <class 'int'>"),
         ('(IrFunction "f" 1 body=[] cold=[1])', "pour un tuple"),
         ('(IrFunction "f" 1 body=[]', "« ) » attendu en fin de ligne"),

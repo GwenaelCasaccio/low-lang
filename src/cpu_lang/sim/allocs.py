@@ -21,10 +21,11 @@ access, or of the allocation."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from cpu_lang import exprs, isa
-from cpu_lang.ir import IrFunction, IrInstr, LabelOp, Program, RegOp
+from cpu_lang import isa, sizes
+from cpu_lang.ir import IrFunction, IrInstr, LabelOp, Layout, Program, RegOp
 from cpu_lang.sim.code import is_indirect_call
 from cpu_lang.sim.interp import (
     MASK,
@@ -112,11 +113,12 @@ def _base(callee: IrFunction | None, name: str) -> tuple[str, str]:
     return name, ""
 
 
-def _size_of(t: str) -> int:
-    if t in exprs.ELEM_SIZE:
-        return exprs.ELEM_SIZE[t]
-    known = exprs.size_and_align(t) if t else None
-    return known[0] if known is not None else 8
+def _size_of(t: str, structs: Mapping[str, Layout]) -> int:
+    """Bytes of an element of type T (alloc<T>), 8 when unknown."""
+    try:
+        return sizes.size(t, structs)
+    except KeyError:
+        return 8
 
 
 def _target(instr: IrInstr) -> str | None:
@@ -143,6 +145,7 @@ def run(program: Program, fn: IrFunction, data: dict[str, int]) -> MemoryRun:
         machine.stack[STACK_TOP + offset] = data[name] & MASK if name in data else None
     args, result = ARGS[target], RESULT[target]
     blocks = _Blocks()
+    structs = sizes.table(program.structs)
     out = MemoryRun()
     draw = _ProfileDraw(1)
     # (code, labels, return pc, observed call: (written name, T, the arguments) or None)
@@ -191,7 +194,7 @@ def run(program: Program, fn: IrFunction, data: dict[str, int]) -> MemoryRun:
                 return False
             return True
         if written in ("alloc", "alloc_or_exit"):
-            n = (arg(1) or 0) * _size_of(t)
+            n = (arg(1) or 0) * _size_of(t, structs)
             returned(blocks.fresh(n, line, arg(0) or 0, big=n > BIG).start)
         elif written == "dealloc":
             free(arg(1), line)
@@ -203,7 +206,7 @@ def run(program: Program, fn: IrFunction, data: dict[str, int]) -> MemoryRun:
                 if b.owner == h and not b.big and not b.sub:
                     b.freed = True
         elif written == "pool_alloc":
-            returned(blocks.fresh(_size_of(t), line, arg(0) or 0).start)
+            returned(blocks.fresh(_size_of(t, structs), line, arg(0) or 0).start)
         elif written == "pool_free":
             free(arg(1), line)
         elif written == "pool_release":
@@ -260,7 +263,7 @@ def run(program: Program, fn: IrFunction, data: dict[str, int]) -> MemoryRun:
                 got = machine.read(RegOp(result)) if machine.known(RegOp(result)) else None
                 if got:
                     arena = values[0] or 0
-                    size = (values[1] or 0) * (_size_of(t) if written == "arena_alloc" else 1)
+                    size = (values[1] or 0) * (_size_of(t, structs) if written == "arena_alloc" else 1)
                     blocks.handed(got, size, where(instrs[pc - 1].line), arena)
             continue
         else:
