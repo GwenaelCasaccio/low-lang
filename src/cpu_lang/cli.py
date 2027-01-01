@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import os
 import re
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from cpu_lang import (
     elfas,
     equivalence,
     expand,
+    ircl,
     irdump,
     lexemes,
     mca,
@@ -93,8 +95,22 @@ OverflowOpt = Annotated[
 ]
 
 
+COMPILERS = ("python", "ircl")
+CompilerOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--compiler",
+        help="python ou ircl (le compilateur auto-hébergé, repli sur Python avec une note s'il refuse) ;"
+        " sinon CPU_LANG_COMPILER, ou python",
+    ),
+]
+
+
 _WITH_VARIANTS: set[Path] = set()  # files loaded by _load that have variants (`fn f() for x86_64`)
 
+
+_IRCL_ASM: dict[Path, str] = {}  # file -> its assembly by ir.cl (--compiler ircl)
+_IRCL_IR: dict[Path, str] = {}  # file -> its IR by ir.cl
 
 _LIBC: dict[Path, tuple[list[str], bool]] = {}  # file -> (its extern fn, a _start added): build's link
 
@@ -134,8 +150,21 @@ def _load(
     entry: bool = False,
     function: str | None = None,
     bounds_check: bool = False,
+    compiler: str | None = None,
+    python_for: str | None = None,
+    asm: bool = False,
+    debug: bool = False,
 ) -> tuple[Program, Uarch]:
-    """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py)."""
+    """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py).
+    `compiler` ircl: the program lowered by ir.cl, else (what it cannot do yet) by Python, told;
+    `asm` (`debug`): its assembly too, in _IRCL_ASM."""
+    if _compiler(compiler) == "ircl":
+        why = _not_for_ircl(overflow_check=overflow_check, bounds_check=bounds_check, function=function)
+        why = why or (f"{python_for}, pas encore" if python_for else None)
+        done = _through_ircl(path, uarch_key, target, entry=entry, asm=asm, debug=debug) if why is None else why
+        if not isinstance(done, str):
+            return done
+        err.print(f"[yellow]note:[/] compilé par Python (ir.cl : {escape(done)})", soft_wrap=True)
     module, machine, ua, chosen = _expanded(
         path, uarch_key, target, overflow_check, entry=entry, bounds_check=bounds_check
     )
@@ -146,6 +175,85 @@ def _load(
     if any(d.level is Level.ERROR for d in diags):
         raise typer.Exit(1)
     return program, ua
+
+
+def _compiler(option: str | None) -> str:
+    name = option or os.environ.get("CPU_LANG_COMPILER") or "python"
+    if name not in COMPILERS:
+        err.print(f"[bold red]erreur:[/] compilateur inconnu '{escape(name)}' ({', '.join(COMPILERS)})")
+        raise typer.Exit(2)
+    return name
+
+
+def _asm_only(validate: bool, passes: bool) -> str | None:
+    """The options of asm that read what @opt did: Python's."""
+    return "--validate" if validate else "--passes" if passes else None
+
+
+def _not_for_ircl(*, overflow_check: bool, bounds_check: bool, function: str | None) -> str | None:
+    """What ir.cl has no option for yet: Python compiles it."""
+    if overflow_check:
+        return "--overflow-check, pas encore"
+    if bounds_check:
+        return "--bounds-check, pas encore"
+    if function is not None:
+        return "-f, pas encore"
+    return None
+
+
+def _through_ircl(
+    path: Path, uarch_key: str | None, target: str | None, *, entry: bool, asm: bool, debug: bool
+) -> tuple[Program, Uarch] | str:
+    """The program by ir.cl (#261), or why Python compiles it: what ir.cl refused, or cannot be
+    asked yet. Its errors are the program's: told, exit code 1. With `asm`, ir.cl's assembly (the
+    same text as codegen's, `--debug`: its .file and .loc) kept in _IRCL_ASM for build and asm."""
+    try:
+        module = parser.parse(path.read_text(), expand=False, base=path.parent, imports=False)
+    except parser.ParseError:
+        return "erreur de syntaxe, dite par Python"
+    machine, ua = _machine(module, uarch_key, target)
+    if ua.avx512:
+        return f"{ua.key} : avx512, pas encore"
+    if variants.has_variants(module):
+        return "des variantes par cible ou par cœur, pas encore"
+    done = ircl.compile_file(path, machine.name)
+    if done.code == ircl.REFUSED:
+        return done.why.removeprefix("ir : ")
+    print_diagnostics(err, done.diags, str(path))
+    if done.code != 0:
+        raise typer.Exit(1)
+    program = done.program
+    names = {f.name for f in program.functions}
+    if entry and "main" in names and not program.externs and not any(f.entry for f in module.functions):
+        return "le _start que build ajoute (nolibc), pas encore"
+    if asm:
+        text = ircl.run(path, machine.name, "--asm", *(["--debug"] if debug else []))
+        if text.returncode != 0:
+            return (text.stderr.strip() or f"--asm : code {text.returncode}").splitlines()[0].removeprefix("ir : ")
+        _IRCL_ASM[path] = text.stdout
+    _IRCL_IR[path] = done.ir
+    _LIBC[path] = (list(program.externs), False)
+    return program, ua
+
+
+def _machine(module: Module, uarch_key: str | None, target: str | None) -> tuple[Target, Uarch]:
+    """The target of the file and its core: --target and --uarch, else its `target` and `uarch` lines."""
+    try:
+        machine = select(module.target, target)
+    except TargetError as e:
+        err.print(f"[bold red]erreur:[/] {escape(str(e))}")
+        raise typer.Exit(2) from e
+    written = module.uarch if module.uarch in UARCHS and UARCHS[module.uarch].isa == machine.name else None
+    key = uarch_key or written or DEFAULTS[machine.name]  # `uarch golden_cove` in a file compiled for aarch64: N2
+    if key not in UARCHS:
+        err.print(f"[bold red]erreur:[/] microarchitecture inconnue '{key}' (disponibles: {', '.join(UARCHS)})")
+        raise typer.Exit(2)
+    ua = UARCHS[key]
+    if ua.isa != machine.name:
+        cores = ", ".join(u.key for u in for_target(machine.name))
+        err.print(f"[bold red]erreur:[/] {ua.name} exécute du {ua.isa}, pas du {machine.name} (cœurs : {cores})")
+        raise typer.Exit(2)
+    return machine, ua
 
 
 def _expanded(
@@ -167,21 +275,7 @@ def _expanded(
     except parser.ParseError as e:
         err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(e.args[0].split(': ', 1)[-1])}")
         raise typer.Exit(2) from e
-    try:
-        machine = select(module.target, target)
-    except TargetError as e:
-        err.print(f"[bold red]erreur:[/] {escape(str(e))}")
-        raise typer.Exit(2) from e
-    written = module.uarch if module.uarch in UARCHS and UARCHS[module.uarch].isa == machine.name else None
-    key = uarch_key or written or DEFAULTS[machine.name]  # `uarch golden_cove` in a file compiled for aarch64: N2
-    if key not in UARCHS:
-        err.print(f"[bold red]erreur:[/] microarchitecture inconnue '{key}' (disponibles: {', '.join(UARCHS)})")
-        raise typer.Exit(2)
-    ua = UARCHS[key]
-    if ua.isa != machine.name:
-        cores = ", ".join(u.key for u in for_target(machine.name))
-        err.print(f"[bold red]erreur:[/] {ua.name} exécute du {ua.isa}, pas du {machine.name} (cœurs : {cores})")
-        raise typer.Exit(2)
+    machine, ua = _machine(module, uarch_key, target)
     if variants.has_variants(module):
         _WITH_VARIANTS.add(path)
     try:  # the variants of this target and core (`fn f() for x86_64`), then comptime and schedules
@@ -347,16 +441,19 @@ def asm(  # noqa: PLR0917 - les options de la commande
     ] = False,
     validate: ValidateOpt = False,
     turns: TurnsOpt = optproof.TURNS,
+    compiler: CompilerOpt = None,
 ) -> None:
     """Génère l'assembleur (x86-64 : syntaxe Intel, GNU as)."""
     with _validation(validate, turns):
-        program, _ = _load(file, uarch, target, overflow_check)
+        program, _ = _load(
+            file, uarch, target, overflow_check, compiler=compiler, python_for=_asm_only(validate, passes), asm=True
+        )
     if validate:
         _print_proofs(program)
     if passes:
         print("\n".join(expand.passes(program)))
         return
-    text = codegen.generate(program, file.name)
+    text = _IRCL_ASM.pop(file, None) or codegen.generate(program, file.name)
     if output is None:
         print(text, end="")
     else:
@@ -416,6 +513,7 @@ def ir_cmd(
     front: Annotated[
         bool, typer.Option("--front", help="à la place : l'arbre que l'abaissement reçoit (le texte de cpu-lang ast)")
     ] = False,
+    compiler: CompilerOpt = None,
 ) -> None:
     """L'IR dont l'assembleur est écrit, une ligne par fonction puis par globale (S-expressions) :
     le format que le compilateur auto-hébergé doit donner octet pour octet (#251)."""
@@ -428,8 +526,9 @@ def ir_cmd(
             raise typer.Exit(1)
         typer.echo(astdump.dump(module), nl=False)
         return
-    program, _ = _load(file, None, target)
-    typer.echo(irdump.dump(program, file.parent.resolve()), nl=False)
+    program, _ = _load(file, None, target, compiler=compiler)
+    written = _IRCL_IR.pop(file, None)  # ir.cl's own text: the format it must give byte for byte
+    typer.echo(written if written is not None else irdump.dump(program, file.parent.resolve()), nl=False)
 
 
 @app.command("subset")
@@ -475,11 +574,12 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
     uarch: UarchOpt = None,
     target: TargetOpt = None,
     overflow_check: OverflowOpt = False,
+    compiler: CompilerOpt = None,
 ) -> None:
     """Assemble le programme : un exécutable s'il a un `main`, sinon un fichier objet (.o) à
     lier avec du C. Avec un `extern fn`, l'exécutable est lié par cc, avec la libc ; sans,
     il est lié seul (-nostdlib -static) et démarre à son @entry (ajouté s'il n'y en a pas)."""
-    program, _ = _load(file, uarch, target, overflow_check, entry=not obj)
+    program, _ = _load(file, uarch, target, overflow_check, entry=not obj, compiler=compiler, asm=True, debug=debug)
     machine = TARGETS[program.target]
     executable = not obj and program.function("main") is not None
     users, added = _LIBC.get(file, ([], False))
@@ -490,7 +590,9 @@ def build(  # noqa: PLR0917 - typer maps parameters to CLI options
         err.print(f"[bold red]erreur:[/] {name} introuvable")
         raise typer.Exit(2)
     out = output or (file.with_suffix("") if executable else file.with_suffix(".o"))
-    text = codegen.generate(program, file.name, debug=str(file.resolve()) if debug else None)
+    text = _IRCL_ASM.pop(file, None) or codegen.generate(
+        program, file.name, debug=str(file.resolve()) if debug else None
+    )
     with tempfile.TemporaryDirectory() as work:
         source, made = Path(work, "prog.s"), Path(work, "prog.o")
         source.write_text(text)
