@@ -6,7 +6,12 @@ compiler's `FILE --target T --lib LIB [--asm]` must print it byte for byte (stde
 refusal (exit code 3, `ir : ...` on stderr) is allowed and counted; a file that Python itself refuses
 is left out. Any other output is a divergence: the exit code is 1.
 
-    python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self] [--part K/N] [--seed S] [--count N]
+    python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self|comptime] [--part K/N] [--seed S] [--count N]
+
+`--set comptime` (#258): random `@comptime` programs (fuzzcomptime), their tables filled by the
+bootstrap's JIT and checked against its interpreter (`--jit-check`: a difference exits with code 4),
+the IR against Python's; a program Python refuses (an element that does not fit, a division by zero)
+must be refused by the built compiler too.
 
 The IR text of each file is also read back (irload, #260), since the Python tools will read it: it
 must give the same text again, or the file counts as a divergence (`irload : ...`).
@@ -32,6 +37,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 LIB = Path(__file__).resolve().parent / "lib"
 TARGETS = ("x86_64", "aarch64")
 MODES = ("ir", "asm")
+JIT_NOTE = "comptime jit : "
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,7 @@ class Job:
     path: str
     target: str
     mode: str
+    comptime: bool = False  # --jit-check, and Python's refusals checked too
 
 
 @dataclass
@@ -82,6 +89,18 @@ def fuzz_programs(out: Path, seed: int, count: int) -> list[Path]:
     return files
 
 
+def comptime_programs(out: Path, seed: int, count: int) -> list[Path]:
+    """fuzzcomptime's programs for seeds seed..seed+count-1, five per seed."""
+    from cpu_lang import fuzzcomptime  # noqa: PLC0415
+
+    files = []
+    for s in range(5 * seed, 5 * (seed + count)):
+        path = out / f"c{s}.cl"
+        path.write_text(fuzzcomptime.program(s))
+        files.append(path)
+    return files
+
+
 def _python(job: Job) -> tuple[Job, int, str, str]:
     """The expected text, and why the IR does not read back ("" when it does)."""
     from typer.testing import CliRunner  # noqa: PLC0415
@@ -105,11 +124,15 @@ def _reloaded(text: str) -> str:
 
 def _built(exe: list[str], job: Job) -> tuple[int, str]:
     args = [*exe, job.path, "--target", job.target, "--lib", str(LIB), *(["--asm"] if job.mode == "asm" else [])]
+    args += ["--jit-check"] if job.comptime else []
     try:
         got = subprocess.run(args, capture_output=True, check=False, timeout=600, cwd=Path(job.path).parent)
     except subprocess.TimeoutExpired:
         return -1, "timeout"
-    return got.returncode, got.stderr.decode(errors="replace") + got.stdout.decode(errors="replace")
+    err = got.stderr.decode(errors="replace")
+    if job.comptime:  # --jit-check's notes: a difference exits with code 4, the others are left out
+        err = "".join(ln for ln in err.splitlines(keepends=True) if not ln.startswith(JIT_NOTE) or "différence" in ln)
+    return got.returncode, err + got.stdout.decode(errors="replace")
 
 
 def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = False) -> list[Result]:
@@ -118,10 +141,14 @@ def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = Fal
         wanted = list(pool.map(_python, jobs))
     results: list[Result] = []
     todo = [(job, text) for job, code, text, why in wanted if code == 0 and not why]
-    results.extend(Result(job, "-") for job, code, _, _ in wanted if code != 0)
+    refused = [(job, text) for job, code, text, _ in wanted if code != 0 and job.comptime]
+    results.extend(Result(job, "-") for job, code, _, _ in wanted if code != 0 and not job.comptime)
     results.extend(Result(job, "!", reason=why) for job, code, _, why in wanted if code == 0 and why)
     with cf.ThreadPoolExecutor(workers) as pool:
         outs = list(pool.map(lambda jt: _built(exe, jt[0]), todo))
+        refusals = list(pool.map(lambda jt: _built(exe, jt[0]), refused))
+    for (job, want), (rc, got) in zip(refused, refusals, strict=True):  # refused by both, or a divergence
+        results.append(Result(job, "-") if rc not in (0, 4) else Result(job, "!", want, got, reason=f"code {rc}"))
     if inject and outs:
         rc, got = outs[0]
         outs[0] = (0, got + "\n")  # one byte more: a divergence the run must report
@@ -168,9 +195,11 @@ def report(results: list[Result], out: Path | None) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m cpu_lang.bootstrap_oracle", description=__doc__.splitlines()[0])
     ap.add_argument("exe", help="le compilateur bâti depuis bootstrap/ir.cl (avec son lanceur, entre guillemets)")
-    ap.add_argument("--set", choices=("corpus", "fuzz", "self"), default="corpus")
+    ap.add_argument("--set", choices=("corpus", "fuzz", "self", "comptime"), default="corpus")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--count", type=int, default=50, help="fuzz : le nombre de graines (3 programmes chacune)")
+    ap.add_argument(
+        "--count", type=int, default=50, help="fuzz, comptime : le nombre de graines (3, 5 programmes chacune)"
+    )
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--mode", choices=(*MODES, "both"), default="both")
     ap.add_argument("--only", nargs="*", help="ces fichiers seulement (corpus)")
@@ -184,13 +213,16 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory() as tmp:
         if a.set == "fuzz":
             files = fuzz_programs(Path(tmp), a.seed, a.count)
+        elif a.set == "comptime":
+            files = comptime_programs(Path(tmp), a.seed, a.count)
+            modes = ("ir",)  # the tables are in the IR; the asm adds nothing to them
         elif a.set == "self":
             files = [ROOT / "bootstrap" / "ir.cl"]
         else:
             files = [Path(f).resolve() for f in a.only] if a.only else corpus()
             k, n = (int(x) for x in a.part.split("/"))
             files = files[k - 1 :: n]
-        jobs = [Job(str(f), t, m) for f in files for t in TARGETS for m in modes]
+        jobs = [Job(str(f), t, m, a.set == "comptime") for f in files for t in TARGETS for m in modes]
         results = compare(exe, jobs, a.jobs, inject=a.inject)
         return report(results, a.out)
 

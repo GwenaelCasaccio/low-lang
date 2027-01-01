@@ -27,6 +27,7 @@ simulateur = [
 "irdump" = ["irdump", "irload", "bootstrap_ir"]
 "irload" = ["irload", "bootstrap_oracle"]
 "bootstrap_oracle" = ["bootstrap_oracle"]
+"fuzzcomptime" = ["bootstrap_ctjit", "bootstrap_oracle"]
 "aarch64" = ["@socle", "std_jit", "json", "harness", "spawn", "tls", "homes", "popcount", "bitfield", "rotations", "boolflags", "for_lanes", "count_lanes", "mulhi", "atomics", "int_reductions", "syscall", "slices", "copies", "mixed_types", "text", "fair_locks", "seqlock", "scope_contracts", "placement", "float_builtins", "select_bitcast", "vector_shifts", "mask_popcount", "negative_zero", "sstack", "memory_contracts", "stack_arrays", "rcu", "rc", "probes", "ref_shadow", "bootstrap_ir", "bootstrap_asm_aarch64"]
 "advise" = ["advise", "reprint", "rules"]
 "advise.rules" = ["rules", "advise"]

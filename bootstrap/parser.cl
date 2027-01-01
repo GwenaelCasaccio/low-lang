@@ -4066,13 +4066,13 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
     if (count == NONE || count == 0) {
         fail(p)
     }
-    var elem: slice<u8> = text_of(p, get(p, g, 3))
-    var mask: u64 = mask_of(p, elem)
-    var into_signed: bool = elem[0] == 'i'
-    var from_signed: u64 = signed_of(p, get(p, f, 4))
+    var ek: u64 = kd_of(p, get(p, g, 3))      // l'élément : un entier ou un bool
+    if (ek == KD_BAD) {
+        fail(p)
+    }
     p[0].steps = MAX_STEPS + STEPS_PER_ELEMENT * count
     var jit: u64 = 0                           // 1 : le JIT calcule les éléments (#258)
-    if (jc_compile_fill(p, f) == 0) {
+    if (jc_compile_fill(p, f, ek) == 0) {
         jit = 1
     } else if (JC_CHECK == 1) {
         jc_note(p, g, "refusée", NONE)
@@ -4081,6 +4081,7 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
     var tail: u64 = NIL
     for (var k: u64 = 0; k < count; k += 1) {
         var v: u64 = 0
+        var neg: u64 = 0
         var done: u64 = 0
         var budget: u64 = p[0].steps
         if (jit == 1) {
@@ -4091,13 +4092,15 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
                 }
             } else if (JC_CHECK == 0) {
                 v = jv
+                neg = jc_negative(jv)
                 p[0].steps = JT_ST[0]
                 done = 1
             } else {                           // --jit-check : l'interpréteur aussi, le même budget
                 var env0: u64 = node(p, N_PAIR, 0, get(p, f, 2), k, 0, 0, 0)
-                v = ev(p, get(p, f, 4), &env0)
+                v = ev(p, get(p, f, 4), ek, &env0)
+                neg = EV_NEG
                 done = 1
-                if (jv != v || JT_ST[0] != p[0].steps) {
+                if (jv != v || jc_negative(jv) != neg || JT_ST[0] != p[0].steps) {
                     jc_note(p, g, "différence à l'élément", k)
                     JC_DIFF = 1
                     jit = 0
@@ -4106,29 +4109,15 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
         }
         if (done == 0) {
             var env: u64 = node(p, N_PAIR, 0, get(p, f, 2), k, 0, 0, 0)
-            v = ev(p, get(p, f, 4), &env)
+            v = ev(p, get(p, f, 4), ek, &env)
+            neg = EV_NEG
             if (jit == 1 && JC_CHECK == 1) {   // la garde, l'interpréteur sans erreur : une différence
                 jc_note(p, g, "différence à l'élément", k)
                 JC_DIFF = 1
                 jit = 0
             }
         }
-        var neg: u64 = 0
-        if (from_signed == 1) {
-            neg = v >> 63
-        }
-        if (neg == 1 && !into_signed) {        // -1 dans un u8 : ne tient pas, une erreur
-            fail(p)
-        }
-        if (into_signed) {                     // le signe étendu depuis les bits de l'élément : la même valeur
-            var top: u64 = (mask >> 1) + 1
-            if (neg == 0 && v >= top) {
-                fail(p)
-            }
-            if (neg == 1 && (v | (mask >> 1)) != 0xFFFFFFFFFFFFFFFF) {
-                fail(p)
-            }
-        } else if ((v & mask) != v) {          // ne tient pas dans l'élément : une erreur
+        if (kd_fits(ek, v, neg) == 0) {        // wrap(elem, v) != v : ne tient pas (-1 dans un u8), une erreur
             fail(p)
         }
         var cell: u64 = node(p, N_IMM, 0, v, neg, 0, 0, 0)
@@ -4145,72 +4134,6 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
     jt_free()
     set(p, g, 5, out)
     return 1
-}
-
-// 1 si la valeur de e est d'un type signé : un appel qui rend un iN, une conversion iN(x)
-fn signed_of(p: ptr<P>, e: u64) -> u64 {
-    var tr: u64 = NONE
-    if (get(p, e, 0) == N_CONVERT) {
-        tr = get(p, e, 2)
-    }
-    if (get(p, e, 0) == N_FNCALL) {
-        var f: u64 = comptime_fn(p, get(p, e, 2))
-        if (f == NIL) {
-            fail(p)
-        }
-        tr = get(p, f, 3)
-    }
-    if (tr == NONE) {
-        return 0
-    }
-    var ts: slice<u8> = text_of(p, tr)
-    if (ts.len > 0 && ts[0] == 'i') {
-        return 1
-    }
-    return 0
-}
-
-// v ramené à son type : les bits de t, le signe étendu pour un iN
-fn wrap_to(p: ptr<P>, t: slice<u8>, v: u64) -> u64 {
-    var mask: u64 = mask_of(p, t)
-    var low: u64 = v & mask
-    if (t[0] == 'i' && mask != 0xFFFFFFFFFFFFFFFF && (low & ((mask >> 1) + 1)) != 0) {
-        return low | (mask ^ 0xFFFFFFFFFFFFFFFF)
-    }
-    return low
-}
-
-// les bits d'un type entier ; les autres, refusés
-fn mask_of(p: ptr<P>, t: slice<u8>) -> u64 {
-    if (word_is(t, "i64")) {
-        return 0xFFFFFFFFFFFFFFFF
-    }
-    if (word_is(t, "i32")) {
-        return 0xFFFFFFFF
-    }
-    if (word_is(t, "i16")) {
-        return 0xFFFF
-    }
-    if (word_is(t, "i8")) {
-        return 0xFF
-    }
-    if (word_is(t, "u64")) {
-        return 0xFFFFFFFFFFFFFFFF
-    }
-    if (word_is(t, "u32")) {
-        return 0xFFFFFFFF
-    }
-    if (word_is(t, "u16")) {
-        return 0xFFFF
-    }
-    if (word_is(t, "u8")) {
-        return 0xFF
-    }
-    if (word_is(t, "bool")) {
-        return 1
-    }
-    fail(p)
-    return 0
 }
 
 // Evaluator.kind d'evaluate.py, pour comparer comme lui (#891) : le type où une expression se
@@ -4342,18 +4265,44 @@ fn kd_compare(p: ptr<P>, c: u64, env: ptr<u64>, jit: u64) -> u64 {
     return 64 + KD_UNTYPED
 }
 
-// v ramené au type k (wrap) : ses bits, le signe étendu pour un iN
+// wrap(kind, v) : v ramené au type k, le signe étendu pour un iN ; EV_NEG, son signe
 fn kd_wrap(k: u64, v: u64) -> u64 {
+    EV_NEG = 0
+    if (k == KD_BOOL) {
+        if (v != 0) {
+            return 1
+        }
+        return 0
+    }
     var w: u64 = k & 255
-    if (k == KD_BOOL || w == 64 || (k & KD_UNTYPED) != 0) {
+    if ((k & KD_UNTYPED) != 0) {
         return v
     }
-    var mask: u64 = (1 << w) - 1
+    var mask: u64 = 0xFFFFFFFFFFFFFFFF
+    if (w < 64) {
+        mask = (1 << w) - 1
+    }
     var low: u64 = v & mask
     if ((k & KD_SIGNED) != 0 && ((low >> (w - 1)) & 1) == 1) {
+        EV_NEG = 1
         return low | (mask ^ 0xFFFFFFFFFFFFFFFF)
     }
     return low
+}
+
+// wrap(k, v) == v pour v un entier de Python (ses bits, son signe) : 1 s'il tient dans k
+fn kd_fits(k: u64, v: u64, neg: u64) -> u64 {
+    if (k == KD_BOOL) {
+        if (neg == 0 && v <= 1) {
+            return 1
+        }
+        return 0
+    }
+    var w: u64 = kd_wrap(k, v)
+    if (w == v && EV_NEG == neg) {
+        return 1
+    }
+    return 0
 }
 
 // le wrap du JIT pour k : NONE s'il n'y a rien à faire
@@ -4400,62 +4349,103 @@ fn slot(p: ptr<P>, env: u64, name: u64) -> u64 {
     return NIL
 }
 
-fn ev(p: ptr<P>, e: u64, env: ptr<u64>) -> u64 {
+// Evaluator.expr : la valeur de e, calculée dans le type want de ce qui la reçoit (ou le sien, s'il
+// est plus large). Un entier de Python : ses 64 bits, et EV_NEG = 1 s'il est négatif (il vaut alors
+// les bits - 2^64) ; les valeurs vont de -2^63 à 2^64 - 1.
+fn ev(p: ptr<P>, e: u64, want: u64, env: ptr<u64>) -> u64 {
     tick(p)
     var kd: u64 = get(p, e, 0)
     if (kd == N_IMM) {
+        EV_NEG = get(p, e, 3)
         return get(p, e, 2)
     }
     if (kd == N_NAME) {
         var s: u64 = slot(p, env[0], get(p, e, 2))
         if (s != NIL) {
+            EV_NEG = 0
             return get(p, s, 3)
         }
         var g: u64 = known(p, get(p, e, 2))   // une constante du fichier
         if (g == NIL) {
             fail(p)
         }
+        EV_NEG = get(p, g, 3)
         return get(p, g, 2)
     }
     if (kd == N_CONVERT) {
-        var cv: u64 = ev(p, get(p, e, 4), env)
-        var ct: slice<u8> = text_of(p, get(p, e, 2))
-        return wrap_to(p, ct, cv)
+        var ck: u64 = kd_of(p, get(p, e, 2))
+        if (ck == KD_BAD) {
+            fail(p)
+        }
+        var ik: u64 = kd_expr(p, get(p, e, 4), env, 0)
+        if (ik == KD_NONE) {
+            ik = ck
+        }
+        var cv: u64 = ev(p, get(p, e, 4), ik, env)
+        return kd_wrap(ck, cv)
     }
     if (kd == N_NOT) {
-        if (ev(p, get(p, e, 4), env) == 0) {
+        var nt: u64 = ev(p, get(p, e, 4), KD_BOOL, env)
+        EV_NEG = 0
+        if (nt == 0) {
             return 1
         }
         return 0
     }
     if (kd == N_BOOLOP) {                      // && et || : paresseux
         var bo: slice<u8> = text_of(p, get(p, e, 2))
-        var l: u64 = ev(p, get(p, e, 4), env)
+        var l: u64 = ev(p, get(p, e, 4), KD_BOOL, env)
+        EV_NEG = 0
         if (bo[0] == '&' && l == 0) {
             return 0
         }
         if (bo[0] == '|' && l != 0) {
             return 1
         }
-        if (ev(p, get(p, e, 5), env) != 0) {
+        var r: u64 = ev(p, get(p, e, 5), KD_BOOL, env)
+        EV_NEG = 0
+        if (r != 0) {
             return 1
         }
         return 0
     }
     if (kd == N_COND || kd == N_BINOP) {
-        var a: u64 = ev(p, get(p, e, 4), env)
-        var b: u64 = ev(p, get(p, e, 5), env)
         var ot: slice<u8> = text_of(p, get(p, e, 2))
-        if (kd == N_COND || kd_is_cmp(ot) == 1) {  // comparés dans leur type ; signé : le bit de signe retourné
-            var ck: u64 = kd_compare(p, e, env, 0)
-            a = kd_wrap(ck, a)
-            b = kd_wrap(ck, b)
-            if ((ck & KD_SIGNED) != 0) {
-                a = a ^ 0x8000000000000000
-                b = b ^ 0x8000000000000000
+        if (kd == N_COND || kd_is_cmp(ot) == 1) {  // Evaluator.compare
+            var mk: u64 = kd_compare(p, e, env, 0)
+            var ca: u64 = ev(p, get(p, e, 4), mk & 511, env)
+            var na: u64 = EV_NEG
+            var cb: u64 = ev(p, get(p, e, 5), mk & 511, env)
+            var nb: u64 = EV_NEG
+            if (mk != KD_BOOL && (mk & KD_UNTYPED) == 0) {   // x == -1, x un u64 : les bits de x
+                ca = kd_wrap(mk, ca)
+                na = EV_NEG
+                cb = kd_wrap(mk, cb)
+                nb = EV_NEG
+            }
+            EV_NEG = 0
+            return kd_test(ot, ca, na, cb, nb)
+        }
+        var k: u64 = kd_expr(p, e, env, 0)     // le type de l'opération : le sien, ou want s'il est plus large
+        if (k == KD_NONE) {
+            k = want
+        }
+        k = kd_wider(k, want)
+        var a: u64 = ev(p, get(p, e, 4), k, env)
+        var oa: u64 = EV_NEG
+        var bk: u64 = k
+        if (word_is(ot, "<<") || word_is(ot, ">>")) {   // le compte d'un décalage, dans son propre type
+            bk = kd_expr(p, get(p, e, 5), env, 0)
+            if (bk == KD_NONE) {
+                bk = k
             }
         }
-        return arith(p, ot, a, b)
+        var b: u64 = ev(p, get(p, e, 5), bk, env)
+        var v: u64 = kd_apply(p, ot, k, a, oa, b, EV_NEG)
+        if (v == NONE && KD_ERR == 1) {
+            fail(p)
+        }
+        return v
     }
     if (kd == N_FNCALL) {
         return run(p, e, env)
@@ -4464,98 +4454,121 @@ fn ev(p: ptr<P>, e: u64, env: ptr<u64>) -> u64 {
     return 0
 }
 
-fn arith(p: ptr<P>, o: slice<u8>, a: u64, b: u64) -> u64 {
-    if (o.len == 2 && o[1] == '=') {           // ==, !=, <=, >=
-        if (o[0] == '=') {
-            if (a == b) {
-                return 1
-            }
-            return 0
-        }
-        if (o[0] == '!') {
-            if (a != b) {
-                return 1
-            }
-            return 0
-        }
-        if (o[0] == '<') {
-            if (a <= b) {
-                return 1
-            }
-            return 0
-        }
-        if (a >= b) {
-            return 1
-        }
-        return 0
+global KD_ERR: u64 = 0                   // kd_apply : 1, l'opération est une erreur (rend NONE)
+
+// a < b et les autres, a et b des entiers de Python (leurs bits et leur signe) : 1 si vraie
+fn kd_test(o: slice<u8>, a: u64, na: u64, b: u64, nb: u64) -> u64 {
+    var same: u64 = 0
+    if (a == b && na == nb) {
+        same = 1
+    }
+    var lt: u64 = 0                            // a < b
+    if (na != nb) {
+        lt = na
+    } else if (a < b) {
+        lt = 1
+    }
+    var le: u64 = lt | same
+    if (word_is(o, "==")) {
+        return same
+    }
+    if (word_is(o, "!=")) {
+        return 1 - same
     }
     if (word_is(o, "<")) {
-        if (a < b) {
-            return 1
-        }
-        return 0
+        return lt
+    }
+    if (word_is(o, "<=")) {
+        return le
     }
     if (word_is(o, ">")) {
-        if (a > b) {
-            return 1
-        }
-        return 0
+        return 1 - le
     }
+    return 1 - lt
+}
+
+// Evaluator.apply : a o b dans le type k (a, b : des entiers de Python, leurs bits et leur signe) ;
+// le résultat ramené à k, EV_NEG son signe. Une erreur : KD_ERR = 1 et NONE.
+fn kd_apply(p: ptr<P>, o: slice<u8>, k: u64, a: u64, na: u64, b: u64, nb: u64) -> u64 {
+    KD_ERR = 0
     if (word_is(o, "<<")) {
-        return a << (b & 63)
+        return kd_wrap(k, a << (b & 63))
     }
-    if (word_is(o, ">>")) {
-        return a >> (b & 63)
-    }
-    if (word_is(o, "min")) {
-        if (a < b) {
-            return a
+    if (word_is(o, ">>")) {                    // wrap(kind, a) >> b : arithmétique pour un iN négatif
+        var wa: u64 = kd_wrap(k, a)
+        if (EV_NEG == 1) {
+            return kd_wrap(k, ((wa ^ 0xFFFFFFFFFFFFFFFF) >> (b & 63)) ^ 0xFFFFFFFFFFFFFFFF)
         }
-        return b
+        return kd_wrap(k, wa >> (b & 63))
     }
-    if (word_is(o, "max")) {
-        if (a > b) {
-            return a
+    if (word_is(o, "min") || word_is(o, "max")) {
+        var ma: u64 = kd_wrap(k, a)
+        var sa: u64 = EV_NEG
+        var mb: u64 = kd_wrap(k, b)
+        var sb: u64 = EV_NEG
+        var take: u64 = kd_test("<", ma, sa, mb, sb)   // min : a si a < b
+        if (o[1] == 'a') {                     // max : a si b < a
+            take = kd_test("<", mb, sb, ma, sa)
         }
-        return b
+        if (take == 1) {
+            return kd_wrap(k, ma)
+        }
+        return kd_wrap(k, mb)
     }
     if (o.len != 1) {
         fail(p)
     }
     if (o[0] == '+') {
-        return a + b
+        return kd_wrap(k, a + b)
     }
     if (o[0] == '-') {
-        return a - b
+        return kd_wrap(k, a - b)
     }
     if (o[0] == '*') {
-        return a * b
+        return kd_wrap(k, a * b)
     }
     if (o[0] == '&') {
-        return a & b
+        return kd_wrap(k, a & b)
     }
     if (o[0] == '|') {
-        return a | b
+        return kd_wrap(k, a | b)
     }
     if (o[0] == '^') {
-        return a ^ b
+        return kd_wrap(k, a ^ b)
     }
-    if (b == 0) {                              // la machine s'arrêterait : une erreur
+    if (o[0] != '/' && o[0] != '%') {
         fail(p)
     }
+    if (b == 0) {                              // division par zéro
+        KD_ERR = 1
+        return NONE
+    }
+    var aa: u64 = a                            // |a| // |b|, puis le signe : vers zéro, comme evaluate.py
+    if (na == 1) {
+        aa = 0 - a
+    }
+    var ab: u64 = b
+    if (nb == 1) {
+        ab = 0 - b
+    }
+    var q: u64 = aa / ab
+    if (o[0] == '/' && (k == 64 + KD_SIGNED || k == 32 + KD_SIGNED)) {   // le quotient tient dans i32, i64
+        var top: u64 = 1 << ((k & 255) - 1)
+        if (q > top || (q == top && na == nb)) {
+            KD_ERR = 1
+            return NONE
+        }
+    }
+    if (na != nb) {
+        q = 0 - q
+    }
     if (o[0] == '/') {
-        var q: u64 = a / b
-        return q
+        return kd_wrap(k, q)
     }
-    if (o[0] == '%') {
-        var r: u64 = a % b
-        return r
-    }
-    fail(p)
-    return 0
+    return kd_wrap(k, a - q * b)
 }
 
-// f(args) : une fonction @comptime du fichier, ses paramètres u64
+// f(args) : une fonction @comptime du fichier, ses paramètres u64 (Evaluator.call)
 fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
     var f: u64 = comptime_fn(p, get(p, call, 2))
     if (f == NIL) {
@@ -4569,7 +4582,7 @@ fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
         if (!word_is(pk, "u64")) {
             fail(p)
         }
-        var av: u64 = ev(p, arg, env)
+        var av: u64 = ev(p, arg, 64, env)
         var cell: u64 = node(p, N_PAIR, 0, get(p, prm, 2), av, 0, 0, 0)
         set(p, cell, 7, inner)
         inner = cell
@@ -4579,16 +4592,21 @@ fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
     if (prm != NIL || arg != NIL) {
         fail(p)
     }
+    var rk: u64 = kd_of(p, get(p, f, 3))
+    if (rk == KD_BAD) {
+        fail(p)
+    }
+    var outer: u64 = EV_RET
+    EV_RET = rk
     if (exec(p, get(p, f, 5), &inner) != 1) {  // sans return : une erreur
         fail(p)
     }
-    var rk: u64 = get(p, f, 3)
-    if (rk == NONE) {
-        fail(p)
-    }
-    var rt: slice<u8> = text_of(p, rk)
-    return wrap_to(p, rt, p[0].returned)
+    EV_RET = outer
+    return kd_wrap(rk, p[0].returned)          // EV_NEG : son signe
 }
+
+global EV_NEG: u64 = 0                   // ev : 1 si la valeur rendue est négative
+global EV_RET: u64 = 64                  // le type rendu par la fonction @comptime qui tourne
 
 fn comptime_fn(p: ptr<P>, name: u64) -> u64 {
     var fs: slice<u64> = vec_slice(u64, &p[0].functions)
@@ -4613,8 +4631,14 @@ fn exec(p: ptr<P>, body: u64, env: ptr<u64>) -> u64 {
     return 0
 }
 
+// une instruction d'un bloc : un pas, puis elle (Evaluator.block)
 fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
     tick(p)
+    return ev_act(p, s, env)
+}
+
+// une instruction sans le pas du bloc : l'init et le pas d'un for aussi (Evaluator.statement)
+fn ev_act(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
     var kd: u64 = get(p, s, 0)
     if (kd == N_MODE || kd == N_OPTMODE) {
         return 0
@@ -4624,7 +4648,7 @@ fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
         if (!word_is(vk, "u64") || get(p, s, 4) == NIL) {  // u64 seulement, écrite tout de suite
             fail(p)
         }
-        var vv: u64 = ev(p, get(p, s, 4), env)
+        var vv: u64 = kd_wrap(64, ev(p, get(p, s, 4), 64, env))
         var cell: u64 = node(p, N_PAIR, 0, get(p, s, 2), vv, 0, 0, 0)
         set(p, cell, 7, env[0])
         env[0] = cell
@@ -4639,19 +4663,33 @@ fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
         if (cell2 == NIL) {
             fail(p)
         }
-        var nv: u64 = ev(p, get(p, s, 5), env)
         var op: slice<u8> = text_of(p, get(p, s, 2))
-        if (op.len > 0) {
-            nv = arith(p, op, get(p, cell2, 3), nv)
+        if (op.len == 0) {
+            set(p, cell2, 3, kd_wrap(64, ev(p, get(p, s, 5), 64, env)))
+            return 0
         }
-        set(p, cell2, 3, nv)
+        tick(p)                                // x op= e : x op e, en u64 (un BinOp et un Name de plus)
+        tick(p)
+        var bk: u64 = 64
+        if (word_is(op, "<<") || word_is(op, ">>")) {
+            bk = kd_expr(p, get(p, s, 5), env, 0)
+            if (bk == KD_NONE) {
+                bk = 64
+            }
+        }
+        var nv: u64 = ev(p, get(p, s, 5), bk, env)
+        var r: u64 = kd_apply(p, op, 64, get(p, cell2, 3), 0, nv, EV_NEG)
+        if (r == NONE && KD_ERR == 1) {
+            fail(p)
+        }
+        set(p, cell2, 3, r)
         return 0
     }
     if (kd == N_RETURN) {
         if (get(p, s, 4) == NIL) {
             fail(p)
         }
-        p[0].returned = ev(p, get(p, s, 4), env)
+        p[0].returned = ev(p, get(p, s, 4), EV_RET, env)
         return 1
     }
     if (kd == N_BREAK) {
@@ -4661,13 +4699,13 @@ fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
         return 3
     }
     if (kd == N_IF) {
-        if (ev(p, get(p, s, 4), env) != 0) {
+        if (ev(p, get(p, s, 4), KD_BOOL, env) != 0) {
             return exec(p, get(p, s, 5), env)
         }
         return exec(p, get(p, s, 6), env)
     }
     if (kd == N_WHILE) {
-        while (ev(p, get(p, s, 4), env) != 0) {
+        while (ev(p, get(p, s, 4), KD_BOOL, env) != 0) {
             var wr: u64 = exec(p, get(p, s, 5), env)
             if (wr == 1) {
                 return 1
@@ -4679,10 +4717,10 @@ fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
         return 0
     }
     if (kd == N_FOR) {                         // for (init; c; pas) { }
-        if (get(p, s, 2) != NIL && step(p, get(p, s, 2), env) != 0) {
+        if (get(p, s, 2) != NIL && ev_act(p, get(p, s, 2), env) != 0) {
             fail(p)
         }
-        while (ev(p, get(p, s, 4), env) != 0) {
+        while (ev(p, get(p, s, 4), KD_BOOL, env) != 0) {
             var fr: u64 = exec(p, get(p, s, 6), env)
             if (fr == 1) {
                 return 1
@@ -4691,7 +4729,7 @@ fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
                 return 0
             }
             if (get(p, s, 5) != NIL) {
-                step(p, get(p, s, 5), env)
+                ev_act(p, get(p, s, 5), env)
             }
         }
         return 0
@@ -4727,7 +4765,7 @@ global JC_DN: u64 = 0
 global JC_BRK: [u64; JC_NLOOPS]          // les boucles ouvertes : leur fin, leur suite
 global JC_CNT: [u64; JC_NLOOPS]
 global JC_NL: u64 = 0
-global JC_RET: u64 = 0                   // le type rendu par la fonction en cours (JT_U64 ... JT_I8)
+global JC_RET: u64 = 64                  // le type rendu par la fonction en cours (kd_of)
 global JC_AT: u64 = 0                    // l'adresse de la table compilée
 
 // l'opération d'un texte d'arith : 0 si arith la refuse
@@ -4790,39 +4828,6 @@ fn jc_opcode(o: slice<u8>) -> u64 {
         return JT_MOD
     }
     return 0
-}
-
-// le type de wrap_to : NONE s'il le refuse
-fn jc_kind(p: ptr<P>, t: u64) -> u64 {
-    if (t == NONE) {
-        return NONE
-    }
-    var ts: slice<u8> = text_of(p, t)
-    if (word_is(ts, "u64") || word_is(ts, "i64")) {
-        return JT_U64
-    }
-    if (word_is(ts, "u32")) {
-        return JT_U32
-    }
-    if (word_is(ts, "u16")) {
-        return JT_U16
-    }
-    if (word_is(ts, "u8")) {
-        return JT_U8
-    }
-    if (word_is(ts, "bool")) {
-        return JT_BOOL
-    }
-    if (word_is(ts, "i32")) {
-        return JT_I32
-    }
-    if (word_is(ts, "i16")) {
-        return JT_I16
-    }
-    if (word_is(ts, "i8")) {
-        return JT_I8
-    }
-    return NONE
 }
 
 fn jc_slot(p: ptr<P>, name: u64) -> u64 {
@@ -4899,15 +4904,59 @@ fn jc_fn_id(f: u64) -> u64 {
     return JC_NF - 1
 }
 
-// e, la valeur dans l'accumulateur (ev)
-fn jc_ev(p: ptr<P>, e: u64) {
+// le signe de la valeur courante, comme ev le donne (EV_NEG) : JC_CLS = 1 si elle est négative dès
+// que son bit 63 l'est (un iN, un littéral négatif), 0 si elle ne l'est jamais, 2 l'un ou l'autre
+// (un littéral positif sous 2^63 : son bit 63 est nul)
+global JC_CLS: u64 = 0
+global JC_TOP: u64 = 0                   // JC_CLS de la table compilée
+
+fn jc_negative(v: u64) -> u64 {
+    if (JC_TOP == 1) {
+        return v >> 63
+    }
+    return 0
+}
+
+fn jc_literal(v: u64, neg: u64) -> u64 {
+    if (neg == 1) {
+        return 1
+    }
+    if ((v >> 63) == 0) {
+        return 2
+    }
+    return 0
+}
+
+fn jc_sign(k: u64) -> u64 {
+    if ((k & KD_SIGNED) != 0) {
+        return 1
+    }
+    return 0
+}
+
+// la valeur courante ramenée au type k (kd_wrap)
+fn jc_wrap(k: u64) {
+    if (k == KD_BOOL) {
+        jt_truth()
+        return
+    }
+    var t: u64 = kd_jt(k)
+    if (t != NONE) {
+        jt_wrap(t)
+    }
+}
+
+// l'expression e, calculée dans le type want (ev) ; JC_CLS, le signe de sa valeur
+fn jc_ev(p: ptr<P>, e: u64, want: u64) {
     if (JC_BAD == 1) {
         return
     }
     jt_tick(1)
+    JC_CLS = 0
     var kd: u64 = get(p, e, 0)
     if (kd == N_IMM) {
         jt_imm(get(p, e, 2))
+        JC_CLS = jc_literal(get(p, e, 2), get(p, e, 3))
         return
     }
     if (kd == N_NAME) {
@@ -4926,29 +4975,38 @@ fn jc_ev(p: ptr<P>, e: u64) {
             return
         }
         jt_imm(get(p, g, 2))
+        JC_CLS = jc_literal(get(p, g, 2), get(p, g, 3))
         return
     }
+    var no_env: u64 = NIL
     if (kd == N_CONVERT) {
-        var ct: u64 = jc_kind(p, get(p, e, 2))
-        if (ct == NONE) {
+        var ck: u64 = kd_of(p, get(p, e, 2))
+        if (ck == KD_BAD) {
             JC_BAD = 1
             return
         }
-        jc_ev(p, get(p, e, 4))
-        jt_wrap(ct)
+        var ik: u64 = kd_expr(p, get(p, e, 4), &no_env, 1)
+        if (ik == KD_NONE) {
+            ik = ck
+        }
+        jc_ev(p, get(p, e, 4), ik)
+        jc_wrap(ck)
+        JC_CLS = jc_sign(ck)
         return
     }
     if (kd == N_NOT) {
-        jc_ev(p, get(p, e, 4))
+        jc_ev(p, get(p, e, 4), KD_BOOL)
         jt_not()
+        JC_CLS = 0
         return
     }
     if (kd == N_BOOLOP) {                      // && et || : paresseux
         var bo: slice<u8> = text_of(p, get(p, e, 2))
-        jc_ev(p, get(p, e, 4))
+        jc_ev(p, get(p, e, 4), KD_BOOL)
         if (bo[0] != '&' && bo[0] != '|') {
-            jc_ev(p, get(p, e, 5))
+            jc_ev(p, get(p, e, 5), KD_BOOL)
             jt_truth()
+            JC_CLS = 0
             return
         }
         var cut: u64 = jt_label_new()
@@ -4958,7 +5016,7 @@ fn jc_ev(p: ptr<P>, e: u64) {
         } else {
             jt_jump_if(cut, 1)
         }
-        jc_ev(p, get(p, e, 5))
+        jc_ev(p, get(p, e, 5), KD_BOOL)
         jt_truth()
         jt_jump(done)
         jt_label(cut)
@@ -4968,6 +5026,7 @@ fn jc_ev(p: ptr<P>, e: u64) {
             jt_imm(1)
         }
         jt_label(done)
+        JC_CLS = 0
         return
     }
     if (kd == N_COND || kd == N_BINOP) {
@@ -4977,33 +5036,22 @@ fn jc_ev(p: ptr<P>, e: u64) {
             JC_BAD = 1
             return
         }
-        var ck: u64 = 64                       // comparés dans leur type, comme ev (#891)
-        var no_env: u64 = NIL
-        if (kd == N_COND || kd_is_cmp(ot) == 1) {
-            ck = kd_compare(p, e, &no_env, 1)
+        if (kd == N_COND || kd_is_cmp(ot) == 1) {  // comparés dans leur type, comme ev (#891)
+            jc_compare(p, e, op)
+            JC_CLS = 0
+            return
         }
-        var wt: u64 = kd_jt(ck)
-        jc_ev(p, get(p, e, 4))
-        if (wt != NONE) {
-            jt_wrap(wt)
-        }
-        if ((ck & KD_SIGNED) != 0) {
-            jt_flip()
-        }
-        jt_push()
-        jc_ev(p, get(p, e, 5))
-        if (wt != NONE) {
-            jt_wrap(wt)
-        }
-        if ((ck & KD_SIGNED) != 0) {
-            jt_flip()
-        }
-        jt_op(op)
+        jc_arith(p, e, op, ot, want)
         return
     }
     if (kd == N_FNCALL) {
         var f: u64 = comptime_fn(p, get(p, e, 2))
-        if (f == NIL || jc_kind(p, get(p, f, 3)) == NONE) {
+        if (f == NIL) {
+            JC_BAD = 1
+            return
+        }
+        var rk: u64 = kd_of(p, get(p, f, 3))
+        if (rk == KD_BAD) {
             JC_BAD = 1
             return
         }
@@ -5016,7 +5064,7 @@ fn jc_ev(p: ptr<P>, e: u64) {
                 JC_BAD = 1
                 return
             }
-            jc_ev(p, arg)
+            jc_ev(p, arg, 64)
             jt_push()
             n += 1
             prm = get(p, prm, 7)
@@ -5027,9 +5075,114 @@ fn jc_ev(p: ptr<P>, e: u64) {
             return
         }
         jt_call(jc_fn_id(f), n)
+        JC_CLS = jc_sign(rk)
         return
     }
     JC_BAD = 1
+}
+
+// Evaluator.compare : les deux côtés ramenés au type de la comparaison, comparés signés s'il l'est ;
+// des littéraux seuls de signes différents : l'interpréteur seul
+fn jc_compare(p: ptr<P>, e: u64, op: u64) {
+    var no_env: u64 = NIL
+    var mk: u64 = kd_compare(p, e, &no_env, 1)
+    var typed: u64 = 1
+    if (mk == KD_BOOL || (mk & KD_UNTYPED) != 0) {
+        typed = 0
+    }
+    jc_ev(p, get(p, e, 4), mk & 511)
+    var la: u64 = JC_CLS
+    if (typed == 1) {
+        jc_wrap(mk)
+        la = jc_sign(mk)
+    }
+    jt_push()
+    jc_ev(p, get(p, e, 5), mk & 511)
+    var lb: u64 = JC_CLS
+    if (typed == 1) {
+        jc_wrap(mk)
+        lb = jc_sign(mk)
+    }
+    if (la == 2) {                             // un littéral positif : le signe de l'autre côté
+        la = lb
+    }
+    if (lb == 2) {
+        lb = la
+    }
+    if (la != lb) {                            // des littéraux de signes différents : l'interpréteur
+        JC_BAD = 1
+        return
+    }
+    if (la == 1) {                             // signée : le bit de signe retourné, des deux côtés
+        jt_flip_pushed()
+        jt_flip()
+    }
+    jt_op(op)
+}
+
+// Evaluator.expr d'une opération : dans son type, ou want s'il est plus large (Evaluator.apply)
+fn jc_arith(p: ptr<P>, e: u64, op: u64, ot: slice<u8>, want: u64) {
+    var no_env: u64 = NIL
+    var k: u64 = kd_expr(p, e, &no_env, 1)
+    if (k == KD_NONE) {
+        k = want
+    }
+    k = kd_wider(k, want)
+    var shift: u64 = 0
+    if (op == JT_SHL || op == JT_SHR) {
+        shift = 1
+    }
+    jc_ev(p, get(p, e, 4), k)
+    var ca: u64 = JC_CLS
+    if (op == JT_SHR || op == JT_MIN || op == JT_MAX) {   // wrap(kind, a) d'abord
+        jc_wrap(k)
+        ca = jc_sign(k)
+    }
+    if ((op == JT_MIN || op == JT_MAX) && ca == 1) {
+        jt_flip()
+    }
+    jt_push()
+    var bk: u64 = k
+    if (shift == 1) {                          // le compte d'un décalage, dans son propre type
+        bk = kd_expr(p, get(p, e, 5), &no_env, 1)
+        if (bk == KD_NONE) {
+            bk = k
+        }
+    }
+    jc_ev(p, get(p, e, 5), bk)
+    var cb: u64 = JC_CLS
+    jc_apply(op, k, ca, cb)
+}
+
+// la valeur courante = (dépilée, signe ca) op (valeur courante, signe cb), dans le type k ; ramenée à k
+fn jc_apply(op: u64, k: u64, ca: u64, cb: u64) {
+    var sk: u64 = jc_sign(k)
+    if (op == JT_MIN || op == JT_MAX) {
+        jc_wrap(k)
+        if (sk == 1) {                         // signés : comparés les bits de signe retournés
+            jt_flip()
+            jt_op(op)
+            jt_flip()
+        } else {
+            jt_op(op)
+        }
+    } else if (op == JT_SHR && sk == 1) {
+        jt_op(JT_SAR)
+    } else if (op == JT_DIV || op == JT_MOD) {
+        var chk: u64 = 0
+        if (op == JT_DIV && (k == 64 + KD_SIGNED || k == 32 + KD_SIGNED)) {
+            chk = k & 255
+        }
+        var rem: u64 = 0
+        if (op == JT_MOD) {
+            rem = 1
+        }
+        jt_divide(rem, ca, cb, chk)
+    } else {
+        jt_op(op)
+    }
+    jc_wrap(k)
+    JC_CLS = sk
 }
 
 fn jc_stmts(p: ptr<P>, s: u64) {
@@ -5059,12 +5212,20 @@ fn jc_loop(brk: u64, cnt: u64) {
     JC_NL += 1
 }
 
-// une instruction (step)
+// une instruction d'un bloc (step) : un pas, puis elle
 fn jc_step(p: ptr<P>, s: u64) {
     if (JC_BAD == 1) {
         return
     }
     jt_tick(1)
+    jc_act(p, s)
+}
+
+// une instruction sans le pas du bloc (ev_act) : l'init et le pas d'un for aussi
+fn jc_act(p: ptr<P>, s: u64) {
+    if (JC_BAD == 1) {
+        return
+    }
     var kd: u64 = get(p, s, 0)
     if (kd == N_MODE || kd == N_OPTMODE) {
         return
@@ -5075,7 +5236,7 @@ fn jc_step(p: ptr<P>, s: u64) {
             JC_BAD = 1
             return
         }
-        jc_ev(p, get(p, s, 4))
+        jc_ev(p, get(p, s, 4), 64)
         var k: u64 = jc_slot(p, get(p, s, 2))
         if (k == NONE) {
             JC_BAD = 1
@@ -5101,18 +5262,27 @@ fn jc_step(p: ptr<P>, s: u64) {
             return
         }
         var ot: slice<u8> = text_of(p, get(p, s, 2))
-        if (ot.len > 0) {
+        if (ot.len > 0) {                      // x op= e : x op e, en u64 (un BinOp et un Name de plus)
             var op: u64 = jc_opcode(ot)
-            if (op == 0) {
+            if (op == 0 || kd_is_cmp(ot) == 1) {
                 JC_BAD = 1
                 return
             }
+            jt_tick(2)
             jt_load(ka)
             jt_push()
-            jc_ev(p, get(p, s, 5))
-            jt_op(op)
+            var bk: u64 = 64
+            var no_env: u64 = NIL
+            if (op == JT_SHL || op == JT_SHR) {
+                bk = kd_expr(p, get(p, s, 5), &no_env, 1)
+                if (bk == KD_NONE) {
+                    bk = 64
+                }
+            }
+            jc_ev(p, get(p, s, 5), bk)
+            jc_apply(op, 64, 0, JC_CLS)
         } else {
-            jc_ev(p, get(p, s, 5))
+            jc_ev(p, get(p, s, 5), 64)
         }
         jt_store(ka)
         return
@@ -5122,8 +5292,8 @@ fn jc_step(p: ptr<P>, s: u64) {
             JC_BAD = 1
             return
         }
-        jc_ev(p, get(p, s, 4))
-        jt_wrap(JC_RET)
+        jc_ev(p, get(p, s, 4), JC_RET)
+        jc_wrap(JC_RET)
         jt_return()
         return
     }
@@ -5140,7 +5310,7 @@ fn jc_step(p: ptr<P>, s: u64) {
     if (kd == N_IF) {
         var other: u64 = jt_label_new()
         var after: u64 = jt_label_new()
-        jc_ev(p, get(p, s, 4))
+        jc_ev(p, get(p, s, 4), KD_BOOL)
         jt_jump_if(other, 0)
         var m: u64 = JC_DN
         jc_stmts(p, get(p, s, 5))
@@ -5160,7 +5330,7 @@ fn jc_step(p: ptr<P>, s: u64) {
             return
         }
         jt_label(head)
-        jc_ev(p, get(p, s, 4))
+        jc_ev(p, get(p, s, 4), KD_BOOL)
         jt_jump_if(out, 0)
         jc_loop(out, head)
         var mw: u64 = JC_DN
@@ -5183,13 +5353,13 @@ fn jc_step(p: ptr<P>, s: u64) {
                 JC_BAD = 1
                 return
             }
-            jc_step(p, init)
+            jc_act(p, init)
         }
         var top: u64 = jt_label_new()
         var cont: u64 = jt_label_new()
         var leave: u64 = jt_label_new()
         jt_label(top)
-        jc_ev(p, get(p, s, 4))
+        jc_ev(p, get(p, s, 4), KD_BOOL)
         jt_jump_if(leave, 0)
         jc_loop(leave, cont)
         var mf: u64 = JC_DN
@@ -5202,7 +5372,7 @@ fn jc_step(p: ptr<P>, s: u64) {
                 JC_BAD = 1
                 return
             }
-            jc_step(p, next_s)
+            jc_act(p, next_s)
             jc_unscope(mf)
         }
         jt_jump(top)
@@ -5230,8 +5400,8 @@ fn jc_function(p: ptr<P>, id: u64) {
         prm = get(p, prm, 7)
     }
     jc_collect(p, get(p, f, 5))
-    JC_RET = jc_kind(p, get(p, f, 3))
-    if (JC_RET == NONE || JC_BAD == 1) {
+    JC_RET = kd_of(p, get(p, f, 3))
+    if (JC_RET == KD_BAD || JC_BAD == 1) {
         JC_BAD = 1
         return
     }
@@ -5243,9 +5413,9 @@ fn jc_function(p: ptr<P>, id: u64) {
     jt_fail()                                  // la fin sans return : run échoue
 }
 
-/// jc_compile_fill(p, f) : le corps de la table f (= |i| e) et les @comptime qu'il appelle,
+/// jc_compile_fill(p, f, ek) : le corps de la table f (= |i| e) et les @comptime qu'il appelle,
 /// compilés pour l'hôte et placés ; 0, ou 1 si le JIT ne sait pas (l'interpréteur seul alors)
-fn jc_compile_fill(p: ptr<P>, f: u64) -> u64 {
+fn jc_compile_fill(p: ptr<P>, f: u64, ek: u64) -> u64 {
     JC_BAD = 0
     JC_NF = 1
     JC_FN[0] = f
@@ -5256,7 +5426,8 @@ fn jc_compile_fill(p: ptr<P>, f: u64) -> u64 {
     jc_add(p, get(p, f, 2))
     jt_function(0, 1, 1)
     jc_define(0)
-    jc_ev(p, get(p, f, 4))
+    jc_ev(p, get(p, f, 4), ek)                 // Evaluator.expr(body, elem)
+    JC_TOP = JC_CLS
     jt_return()
     for (var id: u64 = 1; id < JC_NF; id += 1) {
         if (JC_BAD == 0) {
