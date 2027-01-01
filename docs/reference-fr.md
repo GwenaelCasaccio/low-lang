@@ -8919,6 +8919,41 @@ des `.file` et le comp_dir sont absolus : les étapes et le compilateur Python t
 racine du dépôt, sur le même chemin de source, et restent identiques entre elles ; le binaire dépend
 en revanche de l'emplacement du dépôt (#155).
 
+### La graine (#262)
+
+Sans le compilateur Python, cpu-lang se rebâtit depuis sa graine, versionnée dans le dépôt :
+`bootstrap/seed/CIBLE/` (x86_64, aarch64) tient `ir.s.gz` (ir.cl compilé par lui-même, `--asm`, sans
+informations de débogage), `elfas.s.gz` (elfas.cl avec le `@entry fn _start` que `cpu-lang build`
+lui ajoute) et ce `entry.cl` (le `_start` de `nolibc`, pour rebâtir elfas depuis son source).
+`bootstrap/seed/SOURCES` liste les sources dont elle vient, au format de `sha256sum -c`. Les textes
+sont compressés (gzip sans nom ni date : le même texte, les mêmes octets) : ir.s fait environ 38 Mo en
+x86-64 et 33 Mo en aarch64, 3,7 et 2,7 Mo une fois compressés.
+
+```sh
+sh bootstrap/seed/rebuild.sh [DOSSIER]                       # sans Python : sh, gzip, as, cc, cmp
+uv run python -m cpu_lang.bootstrap_seed --update [--target T] [--verify]
+uv run python -m cpu_lang.bootstrap_seed --status            # code 1 si la graine n'est pas celle des sources
+```
+
+`rebuild.sh` (sh POSIX) travaille pour la machine qui le lance : `as` assemble une seule fois
+elfas.s (elfas0), elfas0 assemble ir.s (ir0), ir0 compile `bootstrap/ir.cl` (ir1 : le compilateur
+des sources, mais compilé comme compile la graine, qui peut dater), ir1 le compile (ir2), ir2 encore
+(ir3) : ir2 et ir3, texte et exécutable, doivent être identiques. Puis elfas se reproduit : ir2
+compile elfas.cl avec `entry.cl`, elfas0 l'assemble (elfas1), elfas1 l'assemble de nouveau (elfas2),
+même objet et même exécutable. cc ne sert qu'à lier (`-nostdlib -static`). Le job CI
+« graine » le lance sur chaque cible, sans Python.
+
+`bootstrap_seed --update` écrit la graine avec ir.cl bâti par Python (`ircl.binary`), `--verify` la
+compare de plus au texte du compilateur Python (quelques minutes par cible). La graine monte à chaque
+release (le workflow de release vérifie `--status`) et dès qu'un changement des sources dépasse ce
+qu'elle compile (une construction qu'elle ne connaît pas encore : le job graine échoue, la PR lance
+`--update`). Entre deux, elle peut dater : le job du point fixe le vérifie avec `--check-seed
+bootstrap/seed/CIBLE`, qui assemble son ir.s (seed_ir), lui fait compiler l'ir.cl courant (seed1),
+puis seed1 le compile à son tour, sans débogage : le texte et l'exécutable doivent être ceux de
+l'étape 2 sans débogage de la chaîne issue de Python. Quelle que soit sa version, la graine mène au même compilateur. Quand elle est celle des
+sources (SOURCES), son ir.s et son elfas.s doivent de plus être les textes de l'étape 1, et seed_ir
+cette étape 2.
+
 L'oracle bit à bit (#254) compare les deux compilateurs : pour chaque fichier, cible (x86-64,
 aarch64) et sortie (`ir`, `asm`), le texte de `cpu-lang ir|asm FICHIER --target T` contre celui de
 `ir FICHIER --target T --lib LIB [--asm]`, sorties d'erreur comprises. Un refus (code 3, `ir : ...`)

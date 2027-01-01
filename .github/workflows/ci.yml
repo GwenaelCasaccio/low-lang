@@ -479,16 +479,41 @@ jobs:
         with:
           name: ir-cl
           path: ir-cl-bin
-      - name: Étape 2 (par l'étape 1), étape 3 (par l'étape 2) ; étape 2 = étape 3 et = cpu-lang asm ; double compilation (Wheeler) des sources du compilateur
+      - name: Étape 2 (par l'étape 1), étape 3 (par l'étape 2) ; étape 2 = étape 3 et = cpu-lang asm ; double compilation (Wheeler) des sources du compilateur ; la graine mène au même compilateur
         run: |
           chmod +x ir-cl-bin/*
-          uv run python -m cpu_lang.bootstrap_fixpoint --target ${{ matrix.target }} --out fixpoint --ddc --stage1 ir-cl-bin/ir-cl-${{ matrix.target }}
+          uv run python -m cpu_lang.bootstrap_fixpoint --target ${{ matrix.target }} --out fixpoint --ddc --stage1 ir-cl-bin/ir-cl-${{ matrix.target }} --check-seed bootstrap/seed/${{ matrix.target }}
       - name: Les étapes, si elles diffèrent
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: fixpoint-${{ matrix.target }}
           path: fixpoint/
+          retention-days: 7
+
+  graine:
+    name: bootstrap · graine ${{ matrix.target }} (sans Python, #262)
+    runs-on: ${{ matrix.runner }}
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-latest
+          - target: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - name: Le compilateur rebâti depuis bootstrap/seed (as une fois, puis elfas ; point fixe ; elfas par lui-même)
+        run: sh bootstrap/seed/rebuild.sh graine
+      - name: Les étapes, si elles diffèrent
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: graine-${{ matrix.target }}
+          path: graine/
           retention-days: 7
 
   demo:

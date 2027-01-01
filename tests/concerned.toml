@@ -44,6 +44,7 @@ simulateur = [
 "bindings" = ["external_iterators", "option"]
 "boolflags" = ["boolflags", "bool_comparisons", "select", "overflow", "rotations", "debug"]
 "bootstrap_fixpoint" = ["bootstrap_fixpoint"]
+"bootstrap_seed" = ["bootstrap_seed", "bootstrap_fixpoint"]
 "bootstrap_bench" = ["bootstrap_bench"]
 "borrows" = ["borrows", "aliasing", "ref"]
 "calibrate" = ["calibrate"]
