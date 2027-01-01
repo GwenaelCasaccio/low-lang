@@ -21,6 +21,8 @@ from cpu_lang import isa, parser
 from cpu_lang.cli import app
 from cpu_lang.target import AARCH64, X86_64
 
+from .conftest import built_ir_cl
+
 ROOT = Path(__file__).parent.parent
 FILES = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir").glob("*.cl"))
 # x86-64: the same files, and its own (instructions written by hand)
@@ -35,10 +37,7 @@ needs_qemu = pytest.mark.skipif(
 
 
 def _build(tmp_path: Path, target: str) -> list[str]:
-    exe = tmp_path / "ir"
-    res = CliRunner().invoke(app, ["build", str(ROOT / "bootstrap" / "ir.cl"), "-o", str(exe), "--target", target])
-    assert res.exit_code == 0, res.output
-    return [*(AARCH64 if target == "aarch64" else X86_64).runner, str(exe)]
+    return [*(AARCH64 if target == "aarch64" else X86_64).runner, str(built_ir_cl(tmp_path, target))]
 
 
 def _want(path: Path, *extra: str) -> str:

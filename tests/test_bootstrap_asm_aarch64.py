@@ -19,6 +19,8 @@ from typer.testing import CliRunner
 from cpu_lang.cli import app
 from cpu_lang.target import X86_64
 
+from .conftest import built_ir_cl
+
 ROOT = Path(__file__).parent.parent
 DATA = ROOT / "tests" / "data" / "bootstrap"
 FILES = sorted(
@@ -32,10 +34,7 @@ needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 @pytest.fixture(scope="module")
 def ir_cl(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
     """ir.cl built once for the host."""
-    exe = tmp_path_factory.mktemp("asm") / "ir"
-    res = CliRunner().invoke(app, ["build", str(ROOT / "bootstrap" / "ir.cl"), "-o", str(exe), "--target", "x86_64"])
-    assert res.exit_code == 0, res.output
-    return [*X86_64.runner, str(exe)]
+    return [*X86_64.runner, str(built_ir_cl(tmp_path_factory.mktemp("asm"), "x86_64"))]
 
 
 def _check(ir_cl: list[str], path: Path) -> None:

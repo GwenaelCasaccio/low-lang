@@ -182,6 +182,8 @@ def test_the_corpus_reads_back(source: Path, target: str) -> None:
     back = irload.load(text, base)
     same(back, program)
     assert irdump.dump(back, base) == text
+    # recomputed, not written: the same globals in the same order (the interpreter's layout)
+    assert [list(f.globals.items()) for f in back.functions] == [list(f.globals.items()) for f in program.functions]
 
 
 @pytest.mark.parametrize("target", TARGETS)
