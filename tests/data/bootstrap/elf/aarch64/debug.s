@@ -1,8 +1,10 @@
 // Debugging info (#860): without .debug_info in the source, gas writes a unit: .debug_info
-// (a subprogram per sized function), .debug_abbrev, .debug_aranges, .debug_str.
+// (a subprogram per sized function), .debug_abbrev, .debug_aranges, .debug_str. A file at the root
+// keeps its whole name (#897).
     .text
     .file 1 "/src/proj/main.cl"
     .file 2 "/src/lib/std/mem.cl"
+    .file 3 "/root.cl"
     .globl f
     .type f, %function
     .p2align 4
@@ -31,6 +33,8 @@ f:
     .type g, %function
 g:
     .loc 2 9
+    ret
+    .loc 3 12
     ret
     .size g, .-g
 
