@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cpu_lang import aarch64, parser, sema, testing
+from cpu_lang import a64emit, parser, sema, testing
 from cpu_lang.cli import _load
 from cpu_lang.ir import IrFunction, Level
 from cpu_lang.target import AARCH64
@@ -31,7 +31,7 @@ def _compiled(source: str) -> dict[str, IrFunction]:
 
 
 def _code(f: IrFunction) -> list[str]:
-    return [x for line in aarch64._text(f.body, None) if (x := line.split("//")[0].strip())]
+    return [x for line in a64emit._text(f.body, None) if (x := line.split("//")[0].strip())]
 
 
 def _lost_reads(lines: list[str]) -> list[str]:
