@@ -10855,7 +10855,7 @@ fn rl_tags(p: ptr<P>, l: ptr<L>, prefix: u64) -> u64 {
 }
 
 // U<slice<T>>, U une union générique d'une variante slice et d'une vide : N_PAIR (préfixe, pleine, vide, slice<T>)
-fn rl_kind(p: ptr<P>, l: ptr<L>, k: u64) -> u64 {
+fn rl_kind_of(p: ptr<P>, l: ptr<L>, k: u64) -> u64 {
     if (k == NONE || k == NIL) {
         return NONE
     }
@@ -10902,6 +10902,30 @@ fn rl_kind(p: ptr<P>, l: ptr<L>, k: u64) -> u64 {
         return node(p, N_PAIR, 0, prefix, get(p, pay, 2), empty, word_ref(p, inner), 0)
     }
     return NONE
+}
+
+global LY_RL: [u64; 256]                    // les Option<slice<T>> que rlslices efface des fonctions (#922)
+global LY_NRL: u64 = 0
+global LY_RLON: u64 = 0                     // 1 : une fonction qui n'est pas générique
+
+fn rl_kind(p: ptr<P>, l: ptr<L>, k: u64) -> u64 {
+    var u: u64 = rl_kind_of(p, l, k)
+    if (u != NONE && LY_RLON == 1) {
+        var seen: u64 = 0
+        for (var j: u64 = 0; j < LY_NRL; j += 1) {
+            if (same_text(p, LY_RL[j], k)) {
+                seen = 1
+            }
+        }
+        if (seen == 0) {
+            if (LY_NRL == 256) {
+                unsupported("structs= : plus de 256 Option<slice<T>>")
+            }
+            LY_RL[LY_NRL] = k
+            LY_NRL += 1
+        }
+    }
+    return u
 }
 
 fn rl_same(p: ptr<P>, a: u64, b: u64) -> bool {
@@ -11344,6 +11368,7 @@ fn rlslices_all(p: ptr<P>, l: ptr<L>) {
         var f: u64 = vget(&l[0].fns, j)
         var touch: u64 = 0
         if (!generic_fn(p, f)) {
+            LY_RLON = 1
             if (rl_kind(p, l, get(p, f, 3)) != NONE || rl_touches(p, l, &rl, get(p, f, 5))) {
                 touch = 1
             }
@@ -11354,6 +11379,7 @@ fn rlslices_all(p: ptr<P>, l: ptr<L>) {
                 }
                 pr = get(p, pr, 7)
             }
+            LY_RLON = 0
         }
         vec_push_or_exit(u64, &tv, &p[0].heap, touch)
         if (touch == 1) {
@@ -23090,7 +23116,7 @@ fn liveness(c: ptr<C>) {
             touch1(c, c[0].declared[v], v, 1)
         }
     }
-    for (var a: u64 = 0; a < c[0].nla && DBG == 1; a += 1) {   // --debug : un tableau jamais lu non plus
+    for (var a: u64 = 0; a < c[0].nla && LIVE == 1; a += 1) {  // --debug, l'IR : un tableau jamais lu non plus
         if (DBG_ADECL[a] != NONE && !vs_has(&seen[0], MAXV - 1 - a)) {
             touch1(c, DBG_ADECL[a], MAXV - 1 - a, 1)
         }
@@ -23211,7 +23237,7 @@ fn liveness(c: ptr<C>) {
         }
         c[0].seg[v] = pieces
     }
-    for (var a: u64 = 0; a < c[0].nla && DBG == 1; a += 1) {   // --debug : les tableaux locaux (dwarf.plan)
+    for (var a: u64 = 0; a < c[0].nla && LIVE == 1; a += 1) {  // --debug, l'IR : les tableaux locaux (dwarf.plan)
         var aopen: u64 = NONE
         var aprev: u64 = 0
         var apieces: u64 = NIL
@@ -36829,7 +36855,7 @@ fn bf_drop(b: ptr<BF>, made: u64, ext: ptr<Vec<u64>>, at: u64, reg: u64) {
         }
     }
     var setter: u64 = bf_instr(b, made)
-    if (DBG == 1 && setter != NIL) {           // sema : ir.spans sans la variable de ce setcc
+    if (LIVE == 1 && setter != NIL) {          // sema : ir.spans sans la variable de ce setcc
         var so: u64 = get(p, setter, 4)
         if (so != NIL && get(p, so, 0) == O_REG) {
             var gn: u64 = node(p, N_PAIR, 0, dw_pos(p, setter), get(p, so, 2), 0, 0, 0)
@@ -39802,10 +39828,46 @@ fn sf_elem_size(p: ptr<P>, w: slice<u8>) -> u64 {
         }
     }
     var st: u64 = struct_named(p, word_ref(p, w))
-    if (st != NONE && SF_EVERY == 0) {         // f.raw (--front) : unsafes._size lit exprs.ELEM_SIZE, vide (#930)
-        return struct_size(p, st)              // des structs du module avant sema.front (un processus neuf)
+    if (st != NONE && SF_EVERY == 0) {
+        return struct_size(p, st)
+    }
+    if (st != NONE) {                          // f.raw (--front) : exprs.struct_sizes, avant enums.resolve (#937)
+        return sf_laid_size(p, st)
     }
     return 0
+}
+
+// exprs.struct_sizes : la taille de la struct st posée avec celles du module, hors unions et avant
+// enums.resolve ; 0 quand sa pose échoue (un champ union ou enum)
+fn sf_laid_size(p: ptr<P>, st: u64) -> u64 {
+    if (get(p, st, 3) == 1) {
+        return 0
+    }
+    for (var fl: u64 = get(p, st, 4); fl != NIL; fl = get(p, fl, 7)) {
+        var k: u64 = get(p, fl, 3)
+        var kt: slice<u8> = text_of(p, k)
+        if (sf_int_size(p, kt) != 0 || word_is(kt, "f32") || word_is(kt, "f64") || word_is(kt, "bool") || kt_starts(p, k, "ptr<")) {
+            continue
+        }
+        var sub: u64 = struct_named(p, k)
+        if (sub != NONE) {
+            if (get(p, sub, 3) == 1) {
+                return 0                       // une union, hors des structs posées : type inconnu
+            }
+            if (sf_laid_size(p, sub) == 0) {
+                unsupported("raw= : une struct tenue par valeur dont la pose échoue (exprs.struct_sizes)")
+            }
+            continue
+        }
+        var ens: slice<u64> = vec_slice(u64, &p[0].enums)
+        for (var e: u64 = 0; e < ens.len; e += 1) {
+            if (same_text(p, get(p, ens[e], 2), k)) {
+                return 0                       // une enum avant enums.resolve : type inconnu
+            }
+        }
+        unsupported("raw= : un champ de struct que exprs.struct_sizes pose, pas encore (tableau, vecteur, fn)")
+    }
+    return struct_size(p, st)
 }
 
 // unsafes._Raw.widened : ptr<U>(q), q un ptr<T>, U plus large que T (ou l'une de taille inconnue)
@@ -44992,9 +45054,105 @@ fn fn_whence(c: ptr<C>, w: ptr<Writer>, f: u64, module: u64, a64: u64) {
     fn_fused(p, w, c[0].fname)                 // version 5 : fused (raw, sites : des analyses, hors du format)
     if (a64 == 0) {
         fn_allocated(c, w)                     // version 6 : allocated
+        fn_live(c, w, f)                       // version 8 : spans, segments
     } else {
         a_allocated(c, w)                      // version 6 : allocated, frame_arrays
     }
+}
+
+// spans=[["a" [0 9]] ...] segments=[["a" [[0 3] [6 9]]] ...] (version 8, sema : ir.spans) : où
+// chaque variable de `variables` est vivante (dwarf.plan), dans leur ordre, un nom une fois ;
+// rien sans durées de vie (un goto, un corps vide)
+fn fn_live(c: ptr<C>, w: ptr<Writer>, f: u64) {
+    var p: ptr<P> = c[0].p
+    if (c[0].nolive == 1 || get(p, c[0].f, 5) == NIL) {
+        DBG_GONE = NIL
+        return
+    }
+    var names: Vec<u64>                        // les noms, dans l'ordre de variables
+    vec_init(u64, &names)
+    var all: Vec<u64>                          // leurs morceaux (NIL : pas dans spans)
+    vec_init(u64, &all)
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 0) == N_PARAM) {
+            live_add(c, &names, &all, get(p, prm, 2))
+        }
+        prm = get(p, prm, 7)
+    }
+    var dv: u64 = DBG_DV[c[0].me]
+    while (dv != NIL) {
+        live_add(c, &names, &all, get(p, dv, 2))
+        dv = get(p, dv, 7)
+    }
+    DBG_GONE = NIL
+    for (var round: u64 = 0; round < 2; round += 1) {
+        if (round == 0) {
+            write_str(w, " spans=[")
+        } else {
+            write_str(w, " segments=[")
+        }
+        var nw: u64 = 0
+        for (var k: u64 = 0; k < names.len; k += 1) {
+            var pieces: u64 = vget(&all, k)
+            if (pieces == NIL) {
+                continue
+            }
+            if (nw > 0) {
+                write_byte(w, ' ')
+            }
+            nw += 1
+            write_byte(w, '[')
+            quoted_ref(p, w, vget(&names, k))
+            write_str(w, " [")
+            if (round == 0) {
+                var last: u64 = pieces
+                while (get(p, last, 7) != NIL) {
+                    last = get(p, last, 7)
+                }
+                write_u64(w, get(p, pieces, 2))
+                write_byte(w, ' ')
+                write_u64(w, get(p, last, 3))
+            } else {
+                var pc: u64 = pieces
+                while (pc != NIL) {
+                    if (pc != pieces) {
+                        write_byte(w, ' ')
+                    }
+                    write_byte(w, '[')
+                    write_u64(w, get(p, pc, 2))
+                    write_byte(w, ' ')
+                    write_u64(w, get(p, pc, 3))
+                    write_byte(w, ']')
+                    pc = get(p, pc, 7)
+                }
+            }
+            write_str(w, "]]")
+        }
+        write_byte(w, ']')
+    }
+}
+
+// fn_live : name et ses morceaux (dw_pieces, DBG_ASEG d'un tableau), s'il n'est pas déjà là
+fn live_add(c: ptr<C>, names: ptr<Vec<u64>>, all: ptr<Vec<u64>>, name: u64) {
+    var p: ptr<P> = c[0].p
+    for (var k: u64 = 0; k < names[0].len; k += 1) {
+        if (same_text(p, vget(names, k), name)) {
+            return
+        }
+    }
+    var pieces: u64 = NIL
+    var v: u64 = vindex(c, name)
+    if (v != NONE) {
+        pieces = dw_pieces(c, v)
+    } else {
+        var ai: u64 = arr_index(c, name)
+        if (ai != NONE) {
+            pieces = DBG_ASEG[ai]
+        }
+    }
+    vec_push_or_exit(u64, names, &p[0].heap, name)
+    vec_push_or_exit(u64, all, &p[0].heap, pieces)
 }
 
 // allocated=[["a" "x8"] ["s" "d31"] ["k" "v31.4s"] ["y" "[x29, #24]"] ["t" "[x29, #48]"]]
@@ -45561,10 +45719,10 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
             m[0].writes[me] = written_by(c, rir)
             return
         }
+        if (LIVE == 1) {
+            dw_raw_spans(c, body)              // sema : live_ranges aussi pour une fonction écrite (ir.spans)
+        }
         if (ASM_MODE == 1) {
-            if (DBG == 1) {
-                dw_raw_spans(c, body)          // sema : live_ranges aussi pour une fonction écrite (ir.spans)
-            }
             x86_asm_function(c, w, rir)
         } else {
             dump_function(c, w, rir)
@@ -45598,12 +45756,12 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (no_ranges(p, c[0].f, body)) {
         c[0].nrf = 1
     }
-    DBG_ARR = DBG                              // --debug : les tableaux locaux aussi, dans les bits du haut
+    DBG_ARR = LIVE                             // --debug, l'IR : les tableaux locaux aussi, dans les bits du haut
     for (var da: u64 = 0; da < 32; da += 1) {
         DBG_ADECL[da] = NONE
     }
-    if (DBG == 1 && c[0].nv + c[0].nla > MAXV) {
-        unsupported("asm --debug : trop de variables et de tableaux locaux")
+    if (LIVE == 1 && c[0].nv + c[0].nla > MAXV) {
+        unsupported("spans : trop de variables et de tableaux locaux")
     }
     visit(c, body)
     DBG_ARR = 0
@@ -66550,6 +66708,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     sched_expects(&p, &ld)                     // comptime._replace_expects : ceux d'un schedule
     strings_all(&p, &ld, km)                   // comptime._literals : les .LstrN
     instantiate_all(&p, &ld, km)
+    ly_note_all(&p, &ld, km)                   // les instances de Python, avant qu'Option ne s'efface (#922)
     pointers_all(&p, &ld)                      // pointers.check : après generics.instantiate, avant unsafes.mark
     annotate_matches(&p, &ld)
     retype_all(&p, &ld)
@@ -66843,6 +67002,10 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             unsupported("asm --debug : plus de FMAX fonctions")
         }
     }
+    LIVE = DBG                                 // les durées de vie des variables : DWARF, l'IR x86-64 (version 8)
+    if (ASM_MODE == 0 && m[0].a64 == 0) {
+        LIVE = 1
+    }
     for (var j: u64 = 0; j < nlow; j += 1) {
         prepare_views(&p, m, j)
     }
@@ -66903,7 +67066,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         ir_flush_or_exit(&w)
         return 0
     }
-    write_str(&w, "cpu-lang-ir 6\n")           // irdump.HEADER : la version du format (#260)
+    write_str(&w, "cpu-lang-ir 8\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
@@ -66922,6 +67085,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         write_str(&w, "]\n")
     }
     opt_write_applied(&p, &w)
+    dump_structs(&p, &w)                       // version 7 : structs= (#922)
     if (m[0].a64 == 1) {
         write_str(&w, "target=\"aarch64\"\n")
     } else {
@@ -66929,6 +67093,457 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     ir_flush_or_exit(&w)
     return 0
+}
+
+// --- version 7 (irdump, #922) : structs=[(Layout nom taille alignement [[champ type décalage] ...]) ...] ---
+// chaque struct et union du programme (exprs.layouts), par nom, les slice__T de slices._laid_out
+// comprises : ce qu'une globale de ce type tient (sizes.py) et ce que DWARF en montre
+
+// slices.in_memory : slice__ puis T, chaque suite de caractères hors de [A-Za-z0-9_] devenue « _ »,
+// les « _ » des deux bords ôtés
+fn ly_mangled(p: ptr<P>, el: u64) -> u64 {
+    var et: slice<u8> = text_of(p, el)
+    var buf: [u8; 256]
+    var n: u64 = 0
+    var run: u64 = 0
+    for (var j: u64 = 0; j < et.len; j += 1) {
+        var cb: u8 = et[j]
+        if (n >= 256) {
+            unsupported("structs= : un type de slice de plus de 256 caractères")
+        }
+        if ((cb >= 'a' && cb <= 'z') || (cb >= 'A' && cb <= 'Z') || (cb >= '0' && cb <= '9') || cb == '_') {
+            buf[n] = cb
+            n += 1
+            run = 0
+        } else if (run == 0) {
+            buf[n] = '_'
+            n += 1
+            run = 1
+        }
+    }
+    var a: u64 = 0
+    while (a < n && buf[a] == '_') {
+        a += 1
+    }
+    var b: u64 = n
+    while (b > a && buf[b - 1] == '_') {
+        b -= 1
+    }
+    var km: u64 = mark(p)
+    put_str(p, "slice__")
+    for (var j: u64 = a; j < b; j += 1) {
+        put_byte(p, buf[j])
+    }
+    return since(p, km)
+}
+
+// le type d'un champ tel que register_structs le voit : slice<T> -> slice__T (slices._laid_out)
+fn ly_kind(p: ptr<P>, fk: u64) -> u64 {
+    var el: u64 = sl_elem(p, fk)
+    if (el == NONE) {
+        return fk
+    }
+    return ly_mangled(p, el)
+}
+
+// l'ordre de Python (sorted) : octet par octet, le plus court d'abord à préfixe égal
+fn ly_less(p: ptr<P>, a: u64, b: u64) -> bool {
+    var x: slice<u8> = text_of(p, a)
+    var y: slice<u8> = text_of(p, b)
+    var n: u64 = x.len
+    if (y.len < n) {
+        n = y.len
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        if (x[j] != y[j]) {
+            return x[j] < y[j]
+        }
+    }
+    return x.len < y.len
+}
+
+// une instance de générique (N_STRUCT e : la générique + 1, hors des bits de niche)
+fn ly_instance(p: ptr<P>, st: u64) -> bool {
+    return (get(p, st, 6) & (0 - 1 - NICHE_BIT - NICHE_BAD)) != 0
+}
+
+// les noms du texte t (suites de [A-Za-z0-9_]) : chaque struct de names qu'il nomme, voulue
+fn ly_mark_text(p: ptr<P>, t: u64, names: ptr<Vec<u64>>, want: ptr<Vec<u64>>) {
+    if (t == NONE || t == NIL) {
+        return
+    }
+    var tx: slice<u8> = text_of(p, t)
+    var a: u64 = 0
+    while (a < tx.len) {
+        var b: u64 = a
+        while (b < tx.len && ((tx[b] >= 'a' && tx[b] <= 'z') || (tx[b] >= 'A' && tx[b] <= 'Z') || (tx[b] >= '0' && tx[b] <= '9') || tx[b] == '_')) {
+            b += 1
+        }
+        if (b > a) {
+            for (var j: u64 = 0; j < names[0].len; j += 1) {
+                var nt: slice<u8> = text_of(p, vget(names, j))
+                if (nt.len == b - a) {
+                    var same: u64 = 1
+                    for (var q: u64 = 0; q < nt.len && same == 1; q += 1) {
+                        if (nt[q] != tx[a + q]) {
+                            same = 0
+                        }
+                    }
+                    if (same == 1) {
+                        vput(want, j, 1)
+                    }
+                }
+            }
+            a = b
+        } else {
+            a += 1
+        }
+    }
+}
+
+// les types qu'un arbre nomme, aux places qu'instantiate_all récrit (generics.instantiate ne fait que
+// les instances que nomment les fonctions, les tests du fichier, les globales et les structs)
+fn ly_mark(p: ptr<P>, e: u64, chain: u64, names: ptr<Vec<u64>>, want: ptr<Vec<u64>>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL || kd == N_PARAM || kd == N_FUNCTION || kd == N_GLOBAL) {
+            ly_mark_text(p, get(p, k, 3), names, want)
+        } else if (kd == N_CONVERT) {
+            ly_mark_text(p, get(p, k, 2), names, want)
+        } else if (kd == N_CLET) {
+            ly_mark_text(p, get(p, k, 5), names, want)
+        } else if (kd == N_NAME) {             // size_of(Maybe<u64>) : déjà récrit en Maybe__u64
+            ly_mark_text(p, get(p, k, 2), names, want)
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            }
+        }
+        if (kd == N_FUNCTION) {
+            rr = (1 << 12) | (1 << 13)         // ses paramètres, son corps
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                ly_mark(p, get(p, k, fd), 0, names, want)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                ly_mark(p, get(p, k, fd), 1, names, want)
+            }
+        }
+        if (kd == N_MATCH) {
+            ly_mark(p, get(p, k, 5), 1, names, want)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// un nom de plus (une struct st, ou la slice__T de l'élément el), s'il n'y est pas déjà
+fn ly_add(p: ptr<P>, names: ptr<Vec<u64>>, sts: ptr<Vec<u64>>, els: ptr<Vec<u64>>, name: u64, st: u64, el: u64) {
+    for (var j: u64 = 0; j < names[0].len; j += 1) {
+        if (same_text(p, vget(names, j), name)) {
+            return
+        }
+    }
+    vec_push_or_exit(u64, names, &p[0].heap, name)
+    vec_push_or_exit(u64, sts, &p[0].heap, st)
+    vec_push_or_exit(u64, els, &p[0].heap, el)
+}
+
+// [champ type décalage]
+fn ly_field(p: ptr<P>, w: ptr<Writer>, name: u64, kind: u64, off: u64, first: u64) {
+    if (first == 0) {
+        write_byte(w, ' ')
+    }
+    write_byte(w, '[')
+    quoted_ref(p, w, name)
+    write_byte(w, ' ')
+    quoted_ref(p, w, kind)
+    write_byte(w, ' ')
+    write_u64(w, off)
+    write_byte(w, ']')
+}
+
+// les champs d'une union (exprs._register_union, ce que DWARF en montre) : sans tag (une niche), son
+// seul champ en 0 ; sinon le tag, les variantes d'un type simple, puis celles tenues par valeur
+fn ly_union_fields(p: ptr<P>, w: ptr<Writer>, st: u64) -> u64 {
+    var f: u64 = get(p, st, 4)
+    if ((get(p, st, 6) & (NICHE_BIT | NICHE_BAD)) != 0) {
+        if (f != NIL) {
+            var ft: slice<u8> = text_of(p, get(p, f, 2))
+            if (word_is(ft, "tag")) {
+                f = get(p, f, 7)
+            }
+        }
+        if (f == NIL) {
+            return 0
+        }
+        ly_field(p, w, get(p, f, 2), ly_kind(p, get(p, f, 3)), 0, 1)
+        return 1
+    }
+    if (f == NIL) {
+        return 0
+    }
+    var n: u64 = 0
+    var off: u64 = 0
+    field_of(p, st, get(p, f, 2), &off)
+    ly_field(p, w, get(p, f, 2), get(p, f, 3), off, 1)
+    n += 1
+    for (var pass: u64 = 0; pass < 2; pass += 1) {   // STRUCTS puis SUBSTRUCTS
+        var vf: u64 = get(p, f, 7)
+        while (vf != NIL) {
+            var vk: u64 = get(p, vf, 3)
+            var has: u64 = 0
+            if (vk != NONE && vk != NIL) {
+                var vt: slice<u8> = text_of(p, vk)
+                if (vt.len > 0) {
+                    has = 1
+                }
+            }
+            if (has == 1) {
+                var byv: u64 = 0
+                if (struct_named(p, vk) != NONE || sl_elem(p, vk) != NONE) {
+                    byv = 1
+                }
+                if (byv == pass) {
+                    off = 0
+                    field_of(p, st, get(p, vf, 2), &off)
+                    ly_field(p, w, get(p, vf, 2), ly_kind(p, vk), off, 0)
+                    n += 1
+                }
+            }
+            vf = get(p, vf, 7)
+        }
+    }
+    return n
+}
+
+// (Layout "S" taille alignement [[champ type décalage] ...]) : les champs dans l'ordre de leurs décalages
+// une niche sans pointeur (exprs._register_union, st.niche) : la taille et l'alignement de sa variante,
+// 16 et 8 pour une slice<T> (slice__T), sinon ceux du scalaire
+fn ly_niche_size(p: ptr<P>, w: ptr<Writer>, st: u64) {
+    var f: u64 = get(p, st, 4)
+    if (f != NIL) {
+        var ft: slice<u8> = text_of(p, get(p, f, 2))
+        if (word_is(ft, "tag")) {
+            f = get(p, f, 7)
+        }
+    }
+    if (f == NIL) {
+        unsupported("structs= : une niche sans variante")
+    }
+    var n: u64 = 16
+    var a: u64 = 8
+    if (sl_elem(p, get(p, f, 3)) == NONE) {
+        n = field_size(p, get(p, f, 3))
+        a = n
+    }
+    write_u64(w, n)
+    write_byte(w, ' ')
+    write_u64(w, a)
+}
+
+fn ly_struct(p: ptr<P>, w: ptr<Writer>, name: u64, st: u64, el: u64) {
+    write_str(w, "(Layout ")
+    quoted_ref(p, w, name)
+    if (st == NONE) {                          // slice__T { ptr: ptr<T>, len: u64 }
+        write_str(w, " 16 8 [[\"ptr\" \"ptr<")
+        var et: slice<u8> = text_of(p, el)
+        for (var j: u64 = 0; j < et.len; j += 1) {
+            if (et[j] == '"' || et[j] == '\\') {
+                write_byte(w, '\\')
+            }
+            write_byte(w, et[j])
+        }
+        write_str(w, ">\" 0] [\"len\" \"u64\" 8]])")
+        return
+    }
+    write_byte(w, ' ')
+    if (get(p, st, 3) == 1 && (get(p, st, 6) & NICHE_BAD) != 0) {
+        ly_niche_size(p, w, st)                // Option<slice<T>>, Option<bool> : la variante seule
+    } else {
+        write_u64(w, struct_size(p, st))
+        write_byte(w, ' ')
+        write_u64(w, struct_align(p, st))
+    }
+    var f: u64 = get(p, st, 4)
+    if (get(p, st, 3) == 1 && (get(p, st, 6) & (NICHE_BIT | NICHE_BAD)) != 0 && f != NIL) {
+        var ft: slice<u8> = text_of(p, get(p, f, 2))
+        if (word_is(ft, "tag")) {
+            f = get(p, f, 7)                   // une niche : son seul champ après le tag
+        }
+    }
+    if (f == NIL) {                            // sans champ : fields à son défaut, omis
+        write_byte(w, ')')
+        return
+    }
+    write_str(w, " [")
+    if (get(p, st, 3) == 1) {
+        ly_union_fields(p, w, st)
+    } else {
+        var n: u64 = 0
+        while (f != NIL) {
+            var off: u64 = 0
+            field_of(p, st, get(p, f, 2), &off)
+            var first: u64 = 0
+            if (n == 0) {
+                first = 1
+            }
+            ly_field(p, w, get(p, f, 2), ly_kind(p, get(p, f, 3)), off, first)
+            n += 1
+            f = get(p, f, 7)
+        }
+    }
+    write_str(w, "])")
+}
+
+global LY_WANT: [u64; 1024]                  // les instances que generics.instantiate ferait (ly_note_all)
+global LY_NWANT: u64 = 0
+
+// juste après instantiate_all, avant que les passes n'effacent les Option et les Result des types :
+// les instances que nomment les fonctions (pas les génériques), les tests du fichier (pas ceux des
+// imports), les globales, puis les champs des structs voulues
+fn ly_note_all(p: ptr<P>, l: ptr<L>, km: u64) {
+    var names: Vec<u64>
+    var sts: Vec<u64>
+    var want: Vec<u64>
+    vec_init(u64, &names)
+    vec_init(u64, &sts)
+    vec_init(u64, &want)
+    for (var j: u64 = l[0].s0[km]; j < l[0].s1[km]; j += 1) {
+        var st: u64 = vget(&l[0].sts, j)
+        if (get(p, st, 5) == NIL) {
+            vec_push_or_exit(u64, &names, &p[0].heap, get(p, st, 2))
+            vec_push_or_exit(u64, &sts, &p[0].heap, st)
+            var inst: u64 = 0
+            if (ly_instance(p, st)) {
+                inst = 1
+            }
+            vec_push_or_exit(u64, &want, &p[0].heap, 1 - inst)
+        }
+    }
+    var fs: slice<u64> = vec_slice(u64, &l[0].fns)
+    for (var j: u64 = 0; j < fs.len; j += 1) {
+        if (!generic_fn(p, fs[j])) {
+            ly_mark(p, fs[j], 0, &names, &want)
+        }
+    }
+    for (var j: u64 = l[0].t0[km]; j < l[0].t1[km]; j += 1) {
+        ly_mark(p, get(p, vget(&l[0].tst, j), 5), 1, &names, &want)
+    }
+    var gs: slice<u64> = vec_slice(u64, &l[0].gls)
+    for (var j: u64 = 0; j < gs.len; j += 1) {
+        ly_mark(p, gs[j], 0, &names, &want)
+    }
+    var had: u64 = l[0].sts.len
+    for (var j: u64 = 0; j < LY_NRL; j += 1) {  // rlslices les a effacées ; Python les instancie avant
+        ly_mark_text(p, inst_kind(p, l, LY_RL[j], 0), &names, &want)
+    }
+    if (l[0].sts.len != had) {
+        unsupported("structs= : une Option<slice<T>> sans instance")
+    }
+    var grew: u64 = 1
+    while (grew == 1) {
+        grew = 0
+        for (var j: u64 = 0; j < names.len; j += 1) {
+            if (vget(&want, j) == 1) {
+                var f: u64 = get(p, vget(&sts, j), 4)
+                while (f != NIL) {
+                    var before: u64 = 0
+                    for (var q: u64 = 0; q < want.len; q += 1) {
+                        before += vget(&want, q)
+                    }
+                    ly_mark_text(p, get(p, f, 3), &names, &want)
+                    var after: u64 = 0
+                    for (var q: u64 = 0; q < want.len; q += 1) {
+                        after += vget(&want, q)
+                    }
+                    if (after != before) {
+                        grew = 1
+                    }
+                    f = get(p, f, 7)
+                }
+            }
+        }
+    }
+    LY_NWANT = 0
+    for (var j: u64 = 0; j < names.len; j += 1) {
+        if (vget(&want, j) == 1 && ly_instance(p, vget(&sts, j))) {
+            if (LY_NWANT == 1024) {
+                unsupported("structs= : plus de 1024 instances")
+            }
+            LY_WANT[LY_NWANT] = vget(&sts, j)
+            LY_NWANT += 1
+        }
+    }
+}
+
+fn ly_wanted(p: ptr<P>, st: u64) -> bool {
+    if (!ly_instance(p, st)) {
+        return 1
+    }
+    for (var j: u64 = 0; j < LY_NWANT; j += 1) {
+        if (LY_WANT[j] == st) {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn dump_structs(p: ptr<P>, w: ptr<Writer>) {
+    var names: Vec<u64>
+    var sts: Vec<u64>
+    var els: Vec<u64>
+    vec_init(u64, &names)
+    vec_init(u64, &sts)
+    vec_init(u64, &els)
+    var ss: slice<u64> = vec_slice(u64, &p[0].structs)
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        if (get(p, ss[j], 5) == NIL && ly_wanted(p, ss[j])) {   // une générique : ses instances seules
+            ly_add(p, &names, &sts, &els, get(p, ss[j], 2), ss[j], NONE)
+        }
+    }
+    var nst: u64 = names.len
+    for (var j: u64 = 0; j < nst; j += 1) {    // slices._laid_out : la slice__T de chaque champ slice<T>
+        var f: u64 = get(p, vget(&sts, j), 4)
+        while (f != NIL) {
+            var el: u64 = sl_elem(p, get(p, f, 3))
+            if (el != NONE) {
+                ly_add(p, &names, &sts, &els, ly_mangled(p, el), NONE, el)
+            }
+            f = get(p, f, 7)
+        }
+    }
+    if (names.len == 0) {
+        return
+    }
+    var order: Vec<u64>
+    vec_init(u64, &order)
+    for (var j: u64 = 0; j < names.len; j += 1) {
+        var at: u64 = order.len
+        vec_push_or_exit(u64, &order, &p[0].heap, j)
+        while (at > 0 && ly_less(p, vget(&names, j), vget(&names, vget(&order, at - 1)))) {
+            vput(&order, at, vget(&order, at - 1))
+            at -= 1
+        }
+        vput(&order, at, j)
+    }
+    write_str(w, "structs=[")
+    for (var j: u64 = 0; j < order.len; j += 1) {
+        var k: u64 = vget(&order, j)
+        if (j > 0) {
+            write_byte(w, ' ')
+        }
+        ly_struct(p, w, vget(&names, k), vget(&sts, k), vget(&els, k))
+    }
+    write_str(w, "]\n")
 }
 
 // --front (cpu-lang ir --front) : le module que l'abaissement reçoit, comme astdump.dump l'écrit :
@@ -68063,6 +68678,7 @@ fn as_data(p: ptr<P>, m: ptr<M>, w: ptr<Writer>) {
 // (chaque fonction, ses paramètres et ses variables, là où l'allocateur les a mis).
 
 global DBG: u64 = 0                            // --debug
+global LIVE: u64 = 0                           // --debug ou l'IR x86-64 : les morceaux des tableaux, les setcc retirés
 global DBG_A64: u64 = 0                        // --debug sur aarch64 : .file et .loc (aarch64.generate)
 global DBG_LAST: u64 = 0                       // aarch64._text : la ligne du dernier .loc
 global DBG_NUM: u64 = 0                        // le numéro .file de la fonction écrite
@@ -69484,12 +70100,12 @@ fn dw_raw_spans(c: ptr<C>, body: u64) {
     if (no_ranges(p, c[0].f, body)) {
         c[0].nrf = 1
     }
-    DBG_ARR = DBG                              // --debug : les tableaux locaux aussi, dans les bits du haut
+    DBG_ARR = LIVE                             // --debug, l'IR : les tableaux locaux aussi, dans les bits du haut
     for (var da: u64 = 0; da < 32; da += 1) {
         DBG_ADECL[da] = NONE
     }
-    if (DBG == 1 && c[0].nv + c[0].nla > MAXV) {
-        unsupported("asm --debug : trop de variables et de tableaux locaux")
+    if (LIVE == 1 && c[0].nv + c[0].nla > MAXV) {
+        unsupported("spans : trop de variables et de tableaux locaux")
     }
     visit(c, body)
     DBG_ARR = 0

@@ -4,13 +4,14 @@ from the text a compiler wrote (Python's or the self-hosted one) instead of from
 The text starts with `cpu-lang-ir N`, the version of the format: 1 (the code), 2 (the code and
 its meta fields, irdump.META_FIELDS, and `applied=`), 3 (and where each function comes from,
 irdump.SOURCE_FIELDS), 4 (and what the safety checks admit, irdump.SAFETY_FIELDS), 5 (and the
-generators copied in, irdump.REPORT_FIELDS) or 6 (and where the allocator put the variables,
-irdump.ALLOC_FIELDS); a later version is refused. Then irdump's
+generators copied in, irdump.REPORT_FIELDS), 6 (and where the allocator put the variables,
+irdump.ALLOC_FIELDS), 7 (and `structs=`) or 8 (and where the variables are live, for DWARF:
+irdump.LIVE_FIELDS); a later version is refused. Then irdump's
 lines: `(IrFunction ...)` a function, `(Global ...)` a global, `externs=[...]`, `applied=[...]`,
-`target="..."`. A value is rebuilt from the type of the field it fills (a
+`structs=[...]`, `target="..."`. A value is rebuilt from the type of the field it fills (a
 `[...]` is a list, a tuple or a dict `[[key value] ...]`, a float is written between quotes, a
 bool `1` or `0`), so that `irdump.dump(load(text)) == text` and the fields irdump writes compare
-equal. The fields it leaves out (live ranges, the simulator's snapshot) keep their defaults:
+equal. The fields it leaves out (folded, raw, sites, the simulator's snapshot) keep their defaults:
 analyses, recomputed by the tools; a function's `target` is the program's, its `globals` those
 of the program that live in memory (the float literals included), in their order.
 """
@@ -27,10 +28,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import ir, irdump, syntax
+from cpu_lang import ir, irdump, sizes, syntax
 from cpu_lang.irdump import (
     ALLOC_FIELDS,
     FUNCTION_FIELDS,
+    LIVE_FIELDS,
     META_FIELDS,
     REPORT_FIELDS,
     SAFETY_FIELDS,
@@ -310,7 +312,7 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
                 raise r.fail(f"une fonction ou une globale attendue, lu {type(item).__name__}")
             continue
         name, eq, rest = line.partition("=")
-        if not eq or name not in ("externs", "applied", "target"):
+        if not eq or name not in ("externs", "applied", "structs", "target"):
             raise IrFormatError(f"ligne {k} : ligne inconnue {line[:40]!r}")
         r = _Reader(rest, k)
         setattr(program, name, _value(r, r.whole(), hints[name]))
@@ -322,11 +324,17 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
         raise IrFormatError(f"version {version} : des champs de la version 4 (unsafe_blocks, unsafe, trusted, borrows)")
     if version in ("1", "2", "3", "4") and any(_has(f, REPORT_FIELDS) for f in program.functions):
         raise IrFormatError(f"version {version} : des champs de la version 5 (fused)")
+    if version in ("1", "2", "3", "4", "5", "6", "7") and any(_has(f, LIVE_FIELDS) for f in program.functions):
+        raise IrFormatError(f"version {version} : des champs de la version 8 (spans, segments)")
     if version in ("1", "2", "3", "4", "5") and any(_has(f, ALLOC_FIELDS) for f in program.functions):
         raise IrFormatError(f"version {version} : des champs de la version 6 (allocated, frame_arrays)")
+    if version in ("1", "2", "3", "4", "5", "6") and program.structs:
+        raise IrFormatError(f"version {version} : une ligne de la version 7 (structs=)")
     symbols = [g for g in program.globals if g.symbol]
+    layouts = sizes.table(program.structs)
     for f in program.functions:
         f.target = program.target
+        f.layouts = layouts  # the structs' sizes (sizes.size), for the interpreter
         f.globals = {g.name: g for g in symbols}  # the program's globals in memory (sema, aarch64.lower)
         if base is not None and f.source is not None:
             inside = os.path.normpath(base / f.source)
@@ -335,9 +343,9 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
 
 
 # what the compiler found on the way that the IR does not carry (#260): views.fold's folded
-# variables, the live ranges for DWARF, what bounds(check) did with each access, the raw pointer
-# operations. Recomputed from the source, as cpu-lang check does.
-ANALYSES = ("folded", "spans", "segments", "sites", "raw")
+# variables, what bounds(check) did with each access, the raw pointer operations. Recomputed from
+# the source, as cpu-lang check does.
+ANALYSES = ("folded", "sites", "raw")
 
 
 def through(program: ir.Program, base: Path | None = None) -> ir.Program:
