@@ -1485,7 +1485,8 @@ fn loc_flush() {
     }
 }
 
-// .file n "dir/nom" : le répertoire et le nom séparés au dernier « / », comme gas (DWARF 3)
+// .file n "dir/nom" : le répertoire et le nom séparés au dernier « / », comme gas (DWARF 3) ; à la
+// racine (« /x.cl »), le nom reste entier, dans le répertoire 0
 fn dir_file(at: u64, end: u64) {
     var e: u64 = word_end(at, end)
     var n: u64 = el_number(at, e)
@@ -1509,10 +1510,10 @@ fn dir_file(at: u64, end: u64) {
     }
     var dir: u64 = 0
     var name: u64 = a
+    if (slash == a) {                          // « /x.cl » : le nom entier, sans répertoire (gas)
+        slash = EL_NONE
+    }
     if (slash != EL_NONE) {
-        if (slash == a) {
-            el_fail(".file : à la racine")
-        }
         name = slash + 1
         for (var d: u64 = 1; d <= DR_N; d += 1) {
             if (DR_LEN[d] == slash - a) {
