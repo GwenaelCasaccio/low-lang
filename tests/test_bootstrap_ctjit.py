@@ -80,7 +80,8 @@ def test_the_jit_fills_the_tables_as_the_interpreter(tmp_path: Path, target: str
     (division by a negative constant, >> of a negative iN, narrow wrapping, min/max, bool); refused.cl: a name read
     where its declaration may not have run (the interpreter alone); err_*.cl: a division by zero,
     no return, more steps than the budget, a break outside a loop: the guard fires at the element
-    the interpreter stops at, and its error is the one written."""
+    the interpreter stops at, and its error is the one written. Then fuzzcomptime's programs, with
+    the same build (20 under qemu: each one is slow there)."""
     runner = _build(tmp_path, target)
     for name, checks in CHECKS.items():
         path = DATA / name
@@ -96,6 +97,7 @@ def test_the_jit_fills_the_tables_as_the_interpreter(tmp_path: Path, target: str
             assert plain.returncode == 0, (name, plain.stderr)
             want = astdump.dump(parser.parse(path.read_text(), expand=False, imports=False))
             assert plain.stdout.decode() == want, name
+    _random_programs(runner, tmp_path, 20 if target == "aarch64" else 60)
 
 
 def _python_tree(text: str) -> str | None:
@@ -105,15 +107,12 @@ def _python_tree(text: str) -> str | None:
         return None
 
 
-@needs_cc
-@pytest.mark.parametrize("target", ["x86_64", pytest.param("aarch64", marks=needs_qemu)])
-def test_random_comptime_programs_fill_as_python(tmp_path: Path, target: str) -> None:
+def _random_programs(runner: list[str], tmp_path: Path, count: int) -> None:
     """fuzzcomptime's programs (the CI oracle runs more, through ir.cl): the JIT, checked against the
     interpreter (--jit-check), gives Python's tables; a program Python refuses (an element that does
     not fit, a division by zero) is refused too."""
-    runner = _build(tmp_path, target)
     refused = 0
-    for seed in range(60):
+    for seed in range(count):
         text = fuzzcomptime.program(seed)
         path = tmp_path / f"c{seed}.cl"
         path.write_text(text)
@@ -126,4 +125,4 @@ def test_random_comptime_programs_fill_as_python(tmp_path: Path, target: str) ->
         else:
             assert got.returncode == 0, (seed, got.stderr)
             assert got.stdout.decode() == want, seed
-    assert refused < 20
+    assert refused < count // 3
