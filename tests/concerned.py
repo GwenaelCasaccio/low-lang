@@ -64,6 +64,8 @@ def concerned(changed: list[str]) -> Choice:
                 choice.tests.add(p.name)
         elif path in {"tests/concerned.py", "tests/concerned.toml"}:
             choice.tests.add("test_concerned.py")
+        elif path in {"tests/durations.json", "tests/durations.py"}:  # the weights of --part
+            choice.tests.add("test_parts.py")
         elif path in EVERYTHING:
             choice.whole = path
         elif p.suffix in {".cl", ".profile"}:  # json.profile: the weights of std.json (pgo.py)
