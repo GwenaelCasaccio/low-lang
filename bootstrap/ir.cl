@@ -50138,10 +50138,10 @@ fn mo_reaches(p: ptr<P>, st: u64, ld: u64) -> bool {
             whole = 1                          // "[]" à cheval sur la jonction des deux champs
         }
     }
-    var si: u64 = get(p, st, 4)
-    var li: u64 = get(p, ld, 4)
+    var sidx: u64 = get(p, st, 4)
+    var lidx: u64 = get(p, ld, 4)
     var apart: u64 = 0
-    if (get(p, si, 0) == N_IMM && get(p, li, 0) == N_IMM && !mo_same(p, si, li)) {
+    if (get(p, sidx, 0) == N_IMM && get(p, lidx, 0) == N_IMM && !mo_same(p, sidx, lidx)) {
         apart = 1
     }
     if (apart == 1 && whole == 0) {
