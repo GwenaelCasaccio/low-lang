@@ -48,8 +48,13 @@ def host() -> Target:
 
 def sources() -> list[Path]:
     """elfas.cl, elf.cl and the std modules they reach through their imports."""
+    return reached(BOOTSTRAP / "elfas.cl")
+
+
+def reached(start: Path) -> list[Path]:
+    """start and the modules it reaches through its imports (bootstrap/ first, then the std)."""
     seen: list[Path] = []
-    todo = [BOOTSTRAP / "elfas.cl"]
+    todo = [start]
     while todo:
         path = todo.pop()
         if path in seen:

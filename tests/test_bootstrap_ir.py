@@ -377,6 +377,31 @@ def test_what_it_cannot_lower_is_refused(tmp_path: Path, x86_ir: list[str]) -> N
     assert got.stdout == b""
 
 
+# a 256-bit vector live across a callee's vzeroupper (directly, or through a function that calls
+# it): Python spills it, ir.cl does not keep vectors in memory yet, so it refuses (#919)
+YMM_CALLEE = "fn double(p: ptr<f32>) {\n    var v: f32x8 = p[0]\n    p[0] = v + v\n}\n"
+YMM_ACROSS = {
+    "direct": "double(p)",
+    "through": "through(p)",
+}
+
+
+@needs_cc
+@pytest.mark.parametrize("call", YMM_ACROSS, ids=list(YMM_ACROSS))
+def test_a_wide_vector_across_a_vzeroupper_is_refused(tmp_path: Path, x86_ir: list[str], call: str) -> None:
+    path = tmp_path / "ymm.cl"
+    path.write_text(
+        YMM_CALLEE
+        + "fn through(p: ptr<f32>) {\n    double(p)\n}\n"
+        + "fn sum(p: ptr<f32>, q: ptr<f32>) -> f32 {\n    var acc: f32x8 = q[0]\n"
+        + f"    {YMM_ACROSS[call]}\n    acc = acc + q[0]\n    return hsum(acc)\n}}\n"
+    )
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[-400:]
+    assert got.stderr.startswith(b"ir : "), got.stderr
+    assert got.stdout == b""
+
+
 @needs_cc
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="/dev/full absent")
 @pytest.mark.parametrize("extra", [[], ["--asm"], ["--asm", "--target", "aarch64"]], ids=["ir", "asm", "a64"])

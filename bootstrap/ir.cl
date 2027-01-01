@@ -440,6 +440,7 @@ struct C {
 }
 
 const POOL_BITS = 0xFC7          // rax rcx rdx rsi rdi r8 r9 r10 r11
+const UPPER_W = 1 << 62          // dans ce qu'une fonction écrit : vzeroupper (calls.UPPER_HALVES)
 
 fn fn_index(m: ptr<M>, p: ptr<P>, name: u64) -> u64 {
     if (m[0].x[0].vias != NIL) {
@@ -23743,7 +23744,7 @@ fn crossed(c: ptr<C>, v: u64) -> u64 {
     var out: u64 = 0
     if (c[0].nolive == 1) {                    // vivante partout : à travers chaque appel
         if (calling_now(c)) {
-            return c[0].clobbered | (1 << 63)
+            return lost_for(c, v, c[0].clobbered) | (1 << 63)
         }
         return 0
     }
@@ -23751,8 +23752,18 @@ fn crossed(c: ptr<C>, v: u64) -> u64 {
     for (var j: u64 = 0; j < s.len; j += 2) {
         var at: u64 = s[j]
         if (pv_has(&c[0].came, at, v) && pv_has(&c[0].goes, at, v)) {
-            out = out | call_writes(c, s[j + 1]) | (1 << 63)   // le bit 63 : elle en traverse un
+            out = out | lost_for(c, v, call_writes(c, s[j + 1])) | (1 << 63)   // le bit 63 : elle en traverse un
         }
+    }
+    return out
+}
+
+// les registres où v ne survit pas à un appel qui écrit w (exprs : lost) : un vecteur de plus de
+// 128 bits les perd tous si l'appelé fait vzeroupper (UPPER_W, calls.lost_wide)
+fn lost_for(c: ptr<C>, v: u64, w: u64) -> u64 {
+    var out: u64 = w & (UPPER_W ^ 0xFFFFFFFFFFFFFFFF)
+    if ((w & UPPER_W) != 0 && c[0].m[0].a64 == 0 && vec_bits(c[0].p, c[0].vkind[v]) > 128) {
+        out = out | (0xFFFF << XR)
     }
     return out
 }
@@ -25318,10 +25329,11 @@ fn cold_saves(c: ptr<C>, end0: u64) -> u64 {
             if (r >= 64) {
                 continue
             }
-            if (r >= NREG && (writes & (1 << r)) != 0 && across == 1 && !vs_has(&assigned[0], v) && (c[0].vflt[v] == 0 || r >= XR + 16)) {
+            var lost: u64 = lost_for(c, v, writes)   // un vecteur large : vzeroupper le perd (halves)
+            if (r >= NREG && (lost & (1 << r)) != 0 && across == 1 && !vs_has(&assigned[0], v) && (c[0].vflt[v] == 0 || r >= XR + 16)) {
                 unsupported("une sauvegarde @cold d'un registre vecteur plus large qu'un flottant")
             }
-            if ((writes & (1 << r)) != 0 && across == 1 && !vs_has(&assigned[0], v)) {
+            if ((lost & (1 << r)) != 0 && across == 1 && !vs_has(&assigned[0], v)) {
                 var at2: u64 = nvs                 // (vecteur après, le nom du registre) : sorted
                 while (at2 > 0 && save_less(r, c[0].vreg[vs[at2 - 1]])) {
                     vs[at2] = vs[at2 - 1]
@@ -50610,6 +50622,8 @@ fn written_in(c: ptr<C>, head: u64, pushed: ptr<u64>, popped: ptr<u64>) -> u64 {
                 out = out | (1 << R_DX)
             } else if (mnemonic_is(p, k, "syscall")) {   // implicit_writes : rax, rcx, r11
                 out = out | (1 << R_AX) | (1 << R_CX) | (1 << 11)
+            } else if (mnemonic_is(p, k, "vzeroupper")) {   // les moitiés hautes des ymm (UPPER_HALVES)
+                out = out | UPPER_W
             } else if (o != NIL && get(p, o, 0) == O_REG) {
                 var r: u64 = 1 << get(p, o, 2)
                 if (mnemonic_is(p, k, "push")) {
