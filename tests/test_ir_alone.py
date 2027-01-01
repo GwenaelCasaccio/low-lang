@@ -2,10 +2,10 @@
 refused at import, irload then codegen give the assembly of the direct path, with --debug too (DWARF
 reads the live ranges of the text, version 8).
 
-What is refused grows with #260's last steps: the parser everywhere (nothing compiles here), sema and
-exprs on x86-64 (the types in valuetypes, the sizes in sizes); sema on aarch64 (5c, aarch64.py lowers
-and emits) comes next. The tools that work on the IR (codegen, dwarf, the simulator, bench, values,
-the harness) import no part of the compiler."""
+Refused on both targets: the parser (nothing compiles here), sema and exprs (the types in valuetypes,
+the sizes in sizes; aarch64's emission in a64emit, apart from its lowering). The tools that work on the
+IR (codegen, a64emit, dwarf, the simulator, bench, values, the harness) import no part of the
+compiler."""
 
 from __future__ import annotations
 
@@ -19,9 +19,9 @@ import pytest
 from cpu_lang import cli, codegen, irdump
 
 ROOT = Path(__file__).parent.parent
-REFUSED = {"x86_64": ("cpu_lang.parser", "cpu_lang.sema", "cpu_lang.exprs"), "aarch64": ("cpu_lang.parser",)}
 COMPILER = ("cpu_lang.parser", "cpu_lang.sema", "cpu_lang.exprs")
-TOOLS = ("codegen", "dwarf", "bench", "benchrun", "values", "harness", "irload", "sizes", "valuetypes")
+REFUSED = {"x86_64": COMPILER, "aarch64": COMPILER}
+TOOLS = ("codegen", "a64emit", "dwarf", "bench", "benchrun", "values", "harness", "irload", "sizes", "valuetypes")
 
 # in a fresh process: the modules of REFUSED raise on import; the IR text read back, then emitted
 ALONE = """
@@ -114,15 +114,16 @@ def test_structs_unions_and_tls_need_no_compiler(tmp_path: Path, target: str, de
 
 
 @pytest.mark.parametrize("debug", [False, True])
-def test_a_program_with_struct_tables(tmp_path: Path, debug: bool) -> None:
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_program_with_struct_tables(tmp_path: Path, target: str, debug: bool) -> None:
     """luavm: `global TABS: [Tab; TABLES]`, where the IR read back alone failed (KeyError: 'Tab')."""
     path = (ROOT / "examples" / "luavm.cl").resolve()
-    text, want = _direct(path, "x86_64", debug)
-    assert _alone(text, path, "x86_64", tmp_path, debug) == want
+    text, want = _direct(path, target, debug)
+    assert _alone(text, path, target, tmp_path, debug) == want
 
 
 def test_the_tools_import_no_compiler() -> None:
-    """codegen, dwarf, every module of the simulator, bench, values and the harness: none of them
+    """codegen, a64emit, dwarf, every module of the simulator, bench, values and the harness: none of them
     imports the parser, sema or exprs (the harness compiles its engine, importing them then)."""
     sim = sorted(p.stem for p in (ROOT / "src" / "cpu_lang" / "sim").glob("*.py") if p.stem != "__init__")
     names = [f"cpu_lang.{m}" for m in TOOLS] + [f"cpu_lang.sim.{m}" for m in sim]
