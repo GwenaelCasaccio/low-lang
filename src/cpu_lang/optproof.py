@@ -3,7 +3,8 @@
     cpu-lang asm prog.cl --validate          cpu-lang test prog.cl --validate
 
 The function as it was before the pass and as it is after it are both run on symbols: every parameter,
-every byte of memory is unknown. Then z3 looks for values that tell the two apart:
+every byte of memory is unknown. Then the prover (smtterm, smtblast, smtsat) looks for values that tell
+the two apart:
 
 - a result, or a byte written to memory that outlives the call;
 - a trap (a failed bounds check) on one side only;
@@ -19,7 +20,8 @@ What the proof covers:
   more are left out. A bug that appears only at a later turn is not seen.
 - Floating-point operations are symbols too: proved means the same operations on the same operands.
 - The calls to functions of the program are followed; an extern is a symbol that may change the memory
-  it can reach.
+  it can reach. Two calls of an extern leave the same memory when their operands are written the same:
+  written otherwise (k and (k & 1) | (k & ~1)), the pass is not checked.
 - Accesses stay in their object, as in C: a local, a global, a `noalias` parameter are memories of
   their own, everything else is one memory where any two pointers may meet.
 
@@ -27,11 +29,11 @@ What it does not know (an atomic, an instruction written by hand) makes it say s
 the statements, not at the instructions made from them (#140).
 
 The same answer on every machine (#931): the budgets are counted, never timed (statements followed,
-z3 resource units), and the text of a proof holds no time (Applied.seconds does, the command prints it).
+conflicts of the SAT solver), and the text of a proof holds no time (Applied.seconds does, the command prints it).
 CPU_LANG_PROOF_TRACE names a file where each proof appends what it followed and asked: the oracle of
 the port to ir.cl.
 
-z3 is an optional dependency: `uv sync --extra preuve`."""
+No dependency: the prover is written here, to be ported to ir.cl; z3 only checks it, in the tests."""
 
 from __future__ import annotations
 
@@ -43,6 +45,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from cpu_lang import smtops as smt
+from cpu_lang import smtterm as t
 from cpu_lang import syntax as s
 from cpu_lang.exprs import ELEM_SIZE, STRUCTS, field_at, type_of
 
@@ -52,8 +56,8 @@ if TYPE_CHECKING:
 TURNS = 3
 MOST_TURNS = 100  # of a loop that decides nothing on the inputs: a constant count
 # The budgets are counted, never timed: the same answer on every machine, whatever its load.
-QUESTION_RLIMIT = 50_000_000  # z3 resource units for each question (a few seconds)
-PATH_RLIMIT = 2_000_000  # to see that a path is impossible (about 0.1 s); not seen: it is followed
+QUESTION_CONFLICTS = 100_000  # for each question
+PATH_CONFLICTS = 2_000  # to see that a path is impossible; not seen: it is followed
 BUDGET_STATEMENTS = 10_000  # for a pass, all its paths, both functions
 TRACE = "CPU_LANG_PROOF_TRACE"  # a file: each proof appends what it followed and asked (ir.cl's oracle)
 MAX_PATHS = 150
@@ -108,19 +112,10 @@ def wanted() -> bool:
     return _current is not None
 
 
-def available() -> bool:
-    try:
-        import z3  # type: ignore[import-untyped]  # noqa: F401, PLC0415
-    except ImportError:
-        return False
-    return True
-
-
 def check(scope: Scope, before: Body, after: Body) -> Proof:
     """The function with `before` in the scope, against the same with `after`."""
-    import z3  # noqa: PLC0415
-
     assert _current is not None
+    t.reset()
     turns = _current.turns
     _current.statements = 0
     _current.trace = [f"preuve {scope.f.name} ligne {scope.line}"]
@@ -128,11 +123,11 @@ def check(scope: Scope, before: Body, after: Body) -> Proof:
     new = dataclasses.replace(scope.f, body=scope.placed(after))
     try:
         try:
-            holds, said = _by_paths(z3, scope, old, new, turns)
+            holds, said = _by_paths(scope, old, new, turns)
         except _TooManyPathsError:
             _note("tous les chemins à la fois")
-            holds, said = _against(z3, scope, _Run(scope.module, turns), old, new)
-    except (UnknownFormError, z3.Z3Exception) as e:
+            holds, said = _against(scope, _Run(scope.module, turns), old, new)
+    except (UnknownFormError, smt.SortError) as e:
         holds, said = None, str(e)
     if holds:
         said = f"prouvée pour toutes les entrées, jusqu'à {turns} tours par boucle"
@@ -156,7 +151,7 @@ def _flush() -> None:
         _current.trace = []
 
 
-def _by_paths(z3: Any, scope: Scope, old: s.Function, new: s.Function, turns: int) -> tuple[bool | None, str]:
+def _by_paths(scope: Scope, old: s.Function, new: s.Function, turns: int) -> tuple[bool | None, str]:
     """Each way through `old` on its own, `new` run under the conditions of that way: no path meets
     another, the formulas stay short."""
     todo: list[list[bool]] = [[]]
@@ -171,7 +166,7 @@ def _by_paths(z3: Any, scope: Scope, old: s.Function, new: s.Function, turns: in
             return None, f"pas de conclusion en {BUDGET_STATEMENTS} instructions suivies"
         _note(f"chemin {''.join('1' if c else '0' for c in choices) or '-'}")
         a = _Run(scope.module, turns, choices)
-        holds, said = _against(z3, scope, a, old, new)
+        holds, said = _against(scope, a, old, new)
         if not holds:
             return holds, said
         followed += not a.abandoned
@@ -179,7 +174,7 @@ def _by_paths(z3: Any, scope: Scope, old: s.Function, new: s.Function, turns: in
     return (True, "") if followed else (None, NEVER)
 
 
-def _against(z3: Any, scope: Scope, a: _Run, old: s.Function, new: s.Function) -> tuple[bool | None, str]:
+def _against(scope: Scope, a: _Run, old: s.Function, new: s.Function) -> tuple[bool | None, str]:
     was = a.function(old)
     if a.abandoned:
         return True, ""
@@ -188,109 +183,94 @@ def _against(z3: Any, scope: Scope, a: _Run, old: s.Function, new: s.Function) -
         b.solver.add(*a.path)
         now = b.function(new)
         with contextlib.suppress(_MoreTurnsError):
-            return _compare(z3, scope.f, a, b, was, now)
+            return _compare(scope.f, a, b, was, now)
     return None, f"après la passe, une boucle fait plus de {2 * a.turns} tours"
 
 
 # --- the question -----------------------------------------------------------------------------------
 
 
-def _compare(z3: Any, f: s.Function, a: _Run, b: _Run, was: list[Any], now: list[Any]) -> tuple[bool | None, str]:  # noqa: PLR0917
+def _compare(f: s.Function, a: _Run, b: _Run, was: list[Any], now: list[Any]) -> tuple[bool | None, str]:
     differs: list[tuple[str, Any]] = []
     for k, (x, y) in enumerate(zip(was, now, strict=True)):
         if not x.eq(y):
-            differs.append((f"le résultat{f' {k + 1}' if len(was) > 1 else ''}", z3.And(z3.Not(a.trapped), x != y)))
+            differs.append((f"le résultat{f' {k + 1}' if len(was) > 1 else ''}", smt.and_(smt.not_(a.trapped), x != y)))
     if not a.trapped.eq(b.trapped):
         differs.append(("un arrêt du programme", a.trapped != b.trapped))
-    at = z3.BitVec("adresse", 64)
+    at = smt.bv("adresse", 64)
     for region in sorted({*a.memory, *b.memory}):
         if region.startswith("local "):
             continue  # gone with the call
         x, y = a.content(region), b.content(region)
         if not x.eq(y):
             where = f" de {region}" if region else ""
-            differs.append((f"la mémoire{where}", z3.And(z3.Not(a.trapped), z3.Select(x, at) != z3.Select(y, at))))
+            other = smt.select(x, at) != smt.select(y, at)
+            differs.append((f"la mémoire{where}", smt.and_(smt.not_(a.trapped), other)))
     known: dict[tuple[str, int, int], list[Any]] = {}
     for r, where_, n, g in a.reads:
         known.setdefault((r, where_.get_id(), n), []).append(g)
     for r, where_, n, g in b.reads:
         if any(g.eq(h) for h in known.get((r, where_.get_id(), n), ())):
             continue
-        same = [z3.And(h, where_ == at_) for q, at_, m, h in a.reads if q == r and m >= n]
-        differs.append(("une lecture que la fonction ne faisait pas", z3.And(g, z3.Not(z3.Or(same)))))
-    solver = z3.Solver()
-    solver.set("rlimit", QUESTION_RLIMIT)
-    solver.add(*(z3.Not(g) for g in a.beyond), *a.assumed, *a.path)
-    if a.beyond and _asked(z3, solver, "des entrées dans les tours suivis") != z3.sat:
+        same = [smt.and_(h, where_ == at_) for q, at_, m, h in a.reads if q == r and m >= n]
+        differs.append(("une lecture que la fonction ne faisait pas", smt.and_(g, smt.not_(smt.or_(same)))))
+    solver = smt.Solver(QUESTION_CONFLICTS)
+    solver.add(*(smt.not_(g) for g in a.beyond), *a.assumed, *a.path)
+    if a.beyond and _asked(solver, "des entrées dans les tours suivis") != smt.SAT:
         return None, NEVER
     if b.beyond:
         solver.push()
-        solver.add(z3.Or(b.beyond))
-        answer = _asked(z3, solver, "plus de tours après la passe")
+        solver.add(smt.or_(b.beyond))
+        answer = _asked(solver, "plus de tours après la passe")
         solver.pop()
-        if answer != z3.unsat:
+        if answer != smt.UNSAT:
             raise _MoreTurnsError
     for what, question in differs:
         solver.push()
         solver.add(question)
-        answer = _asked(z3, solver, what)
-        if answer == z3.sat:
-            return False, f"{what} change{_example(z3, _smallest(z3, solver, f), f)}"
-        if answer == z3.unknown:
-            return None, f"z3 ne conclut pas sur {what}"
+        answer = _asked(solver, what)
+        if answer == smt.SAT:
+            return False, f"{what} change{_example(_smallest(solver, f), f)}"
+        if answer == smt.UNKNOWN:
+            return None, f"{solver.reason} : {what}"
         solver.pop()
     return True, ""
 
 
-def _asked(z3: Any, solver: Any, what: str, *assumed: Any) -> Any:
+def _asked(solver: Any, what: str, *assumed: Any) -> Any:
     answer = solver.check(*assumed)
     _note(f"question {what} : {answer}")
     return answer
 
 
-def _shown(z3: Any, f: s.Function) -> list[tuple[s.Param, Any]]:
+def _shown(f: s.Function) -> list[tuple[s.Param, Any]]:
     """The parameters a counterexample gives, each with its symbol."""
     shown = []
     for p in f.params:
         bits = _bits(p.kind)
         if type_of(p.kind) is not None and bits is not None and bits <= 64:
-            shown.append((p, z3.BitVec(p.name, bits)))
+            shown.append((p, smt.bv(p.name, bits)))
     return shown
 
 
-def _smallest(z3: Any, solver: Any, f: s.Function) -> Any:
+def _smallest(solver: Any, f: s.Function) -> Any:
     """The smallest model: the parameters in their order, each bit from the highest made 0 when it can be.
-    The same values whatever the solver that finds them (a solver unsure of a bit stops there)."""
-    solver.push()
-    for _, v in _shown(z3, f):
-        for k in reversed(range(v.size())):
-            bit = z3.Extract(k, k, v)
-            answer = solver.check(bit == 0)
-            if answer == z3.unknown:
-                break
-            solver.add(bit == (0 if answer == z3.sat else 1))
-        else:
-            continue
-        break
-    answer = solver.check()
-    assert answer == z3.sat, answer  # each bit kept a model
-    model = solver.model()
-    solver.pop()
-    return model
+    The same values whatever the solver that finds them."""
+    return solver.smallest([v for _, v in _shown(f)])
 
 
-def _example(z3: Any, model: Any, f: s.Function) -> str:
+def _example(model: Any, f: s.Function) -> str:
     said = []
-    for p, symbol in _shown(z3, f):
+    for p, symbol in _shown(f):
         bits = symbol.size()
-        v = model.eval(symbol, model_completion=True)
+        v = model.eval(symbol)
         if p.kind in ("f32", "f64"):
-            raw = v.as_long().to_bytes(bits // 8, "little")
+            raw = v.to_bytes(bits // 8, "little")
             said.append(f"{p.name} = {struct.unpack('<f' if bits == 32 else '<d', raw)[0]!r}")
         elif p.kind.startswith("ptr"):
-            said.append(f"{p.name} = {v.as_long():#x}")
+            said.append(f"{p.name} = {v:#x}")
         else:
-            said.append(f"{p.name} = {v.as_signed_long() if _signed(p.kind) else v.as_long()}")
+            said.append(f"{p.name} = {v - (1 << bits) if _signed(p.kind) and v >> (bits - 1) else v}")
     return f" avec {', '.join(said)}" if said else ""
 
 
@@ -383,9 +363,6 @@ class _Run:
 
     def __init__(self, module: s.Module, turns: int, choices: list[bool] | None = None) -> None:
         """`choices`: follow one path, these first, then the first way open; None: all of them."""
-        import z3  # noqa: PLC0415
-
-        self.z3 = z3
         self.turns = turns
         self.functions = {f.name: f for f in module.functions}
         self.globals = {g.name: g for g in module.globals}
@@ -396,11 +373,10 @@ class _Run:
         self.reads: list[tuple[str, Any, int, Any]] = []  # region, address, bytes, condition
         self.beyond: list[Any] = []  # a loop wanted more turns
         self.assumed: list[Any] = []
-        self.now: Any = z3.BoolVal(True)
-        self.trapped: Any = z3.BoolVal(False)
+        self.now: Any = smt.boolval(True)
+        self.trapped: Any = smt.boolval(False)
         self.known: dict[int, bool] = {}  # a condition: whether an input makes it true
-        self.solver = z3.Solver()
-        self.solver.set("rlimit", PATH_RLIMIT)
+        self.solver = smt.Solver(PATH_CONFLICTS)
         self.choices = choices
         self.chosen: list[bool] = []  # where both ways were open
         self.path: list[Any] = []  # the conditions of the path
@@ -424,9 +400,9 @@ class _Run:
             if bits is None:
                 raise self.stop(f"le paramètre {p.name}: {p.kind}")
             name = f"@{p.name}" if (p.noalias or p.mut) and _address(p.kind) else p.name
-            value = self.z3.BitVec(name, bits)
+            value = smt.bv(name, bits)
             if p.kind == "bool":
-                self.assumed.append(self.z3.ULE(value, 1))
+                self.assumed.append(smt.ule(value, 1))
             given.append(value)
         return self.run(f, given)
 
@@ -439,7 +415,7 @@ class _Run:
             raise self.stop(f"plus de {MAX_DEPTH} appels imbriqués ({f.name})")
         self.block(f.body, frame)
         self.depth -= 1
-        if not self.z3.is_false(self.now):  # the end of a function without result
+        if not smt.is_false(self.now):  # the end of a function without result
             if results:
                 raise self.stop(f"{f.name} se termine sans return")
             frame.left.append(self.state(frame))
@@ -456,100 +432,95 @@ class _Run:
     # --- helpers
 
     def simple(self, e: Any) -> Any:
-        return self.z3.simplify(e)
+        return e
 
     def state(self, frame: _Frame, returned: list[Any] | None = None) -> _State:
         return _State(self.now, dict(frame.values), dict(self.memory), returned or [])
 
     def leave_to(self, waiting: list[_State], frame: _Frame) -> None:
         """This path goes on from somewhere else."""
-        if not self.z3.is_false(self.now):
+        if not smt.is_false(self.now):
             waiting.append(self.state(frame))
-        self.now = self.z3.BoolVal(False)
+        self.now = smt.boolval(False)
 
     def join(self, paths: list[_State], frame: _Frame) -> list[Any]:
         """Go on from where these paths meet (never two at once); what they return."""
-        z3 = self.z3
-        paths = [p for p in paths if not z3.is_false(p.now)]
+        paths = [p for p in paths if not smt.is_false(p.now)]
         if not paths:
-            self.now = z3.BoolVal(False)
-            return [z3.BitVecVal(0, _bits(k) or 64) for k in self.returned_kinds(frame.f)]
+            self.now = smt.boolval(False)
+            return [smt.bvval(0, _bits(k) or 64) for k in self.returned_kinds(frame.f)]
         *others, last = paths
         values, memory, returned, now = dict(last.values), dict(last.memory), list(last.returned), last.now
         for p in reversed(others):
             for name, v in p.values.items():
                 old = values.get(name)
-                values[name] = v if old is None or old.size() != v.size() or v.eq(old) else z3.If(p.now, v, old)
+                values[name] = v if old is None or old.size() != v.size() or v.eq(old) else smt.ite(p.now, v, old)
             for region in {*p.memory, *memory}:
                 mine, its = p.memory.get(region) or self.start(region), memory.get(region) or self.start(region)
                 memory[region] = mine if mine is its else _Memory(test=p.now, before=mine, other=its)
-            returned = [v if v.eq(w) else z3.If(p.now, v, w) for v, w in zip(p.returned, returned, strict=True)]
-            now = z3.Or(p.now, now)
+            returned = [v if v.eq(w) else smt.ite(p.now, v, w) for v, w in zip(p.returned, returned, strict=True)]
+            now = smt.or_(p.now, now)
         frame.values, self.memory, self.now = values, memory, self.simple(now)
         return returned
 
     def possible(self, c: Any) -> Any:
         """c, or False when no input makes it true: the paths that cannot be are not followed."""
         c = self.simple(c)
-        if self.z3.is_true(c) or self.z3.is_false(c):
+        if smt.is_true(c) or smt.is_false(c):
             return c
         if c.get_id() not in self.known:
             answer = self.solver.check(c)
             _note(f"possible : {answer}")
-            self.known[c.get_id()] = answer != self.z3.unsat
+            self.known[c.get_id()] = answer != smt.UNSAT
             self.kept.append(c)
-        return c if self.known[c.get_id()] else self.z3.BoolVal(False)
+        return c if self.known[c.get_id()] else smt.boolval(False)
 
     def split(self, test: Any) -> tuple[Any, Any]:
         """The conditions of the two ways from here."""
-        z3 = self.z3
-        yes, no = self.possible(z3.And(self.now, test)), self.possible(z3.And(self.now, z3.Not(test)))
-        forked = not z3.is_false(yes) and not z3.is_false(no)
+        yes, no = self.possible(smt.and_(self.now, test)), self.possible(smt.and_(self.now, smt.not_(test)))
+        forked = not smt.is_false(yes) and not smt.is_false(no)
         self.forks += forked
-        if self.choices is None or z3.is_false(self.now):
+        if self.choices is None or smt.is_false(self.now):
             return yes, no
         if forked:
             k = len(self.chosen)
             self.chosen.append(self.choices[k] if k < len(self.choices) else True)
-            taken = test if self.chosen[k] else self.simple(z3.Not(test))
+            taken = test if self.chosen[k] else self.simple(smt.not_(test))
             self.path.append(taken)
             self.solver.add(taken)
             self.known.clear()
-            yes, no = (self.now, z3.BoolVal(False)) if self.chosen[k] else (z3.BoolVal(False), self.now)
+            yes, no = (self.now, smt.boolval(False)) if self.chosen[k] else (smt.boolval(False), self.now)
             return yes, no
-        return (yes, self.now) if z3.is_false(yes) else (self.now, no)
+        return (yes, self.now) if smt.is_false(yes) else (self.now, no)
 
     def symbol(self, name: str, *args: Any, bits: int) -> Any:
         """An operation left unknown: the same operands give the same result."""
-        z3 = self.z3
         if not args:
-            return z3.BitVec(name, bits)
-        return z3.Function(name, *(a.sort() for a in args), z3.BitVecSort(bits))(*args)
+            return smt.bv(name, bits)
+        return smt.app(name, args, bits)
 
     def resize(self, v: Any, bits: int, *, signed: bool) -> Any:
         have = v.size()
         if bits < have:
-            return self.z3.Extract(bits - 1, 0, v)
+            return smt.extract(bits - 1, 0, v)
         if bits > have:
-            return self.z3.SignExt(bits - have, v) if signed else self.z3.ZeroExt(bits - have, v)
+            return smt.sext(bits - have, v) if signed else smt.zext(bits - have, v)
         return v
 
     def truth(self, c: Any) -> Any:
-        return self.z3.If(c, self.z3.BitVecVal(1, 8), self.z3.BitVecVal(0, 8))
+        return smt.ite(c, smt.bvval(1, 8), smt.bvval(0, 8))
 
     # --- memory
 
     def start(self, region: str) -> _Memory:
-        z3 = self.z3
         if region not in self.first:
-            self.first[region] = _Memory(z3.Array(f"mémoire {region}", z3.BitVecSort(64), z3.BitVecSort(8)))
+            self.first[region] = _Memory(smt.memory(f"mémoire {region}"))
         return self.first[region]
 
     def content(self, region: str) -> Any:
         return self.array(self.memory.get(region) or self.start(region))
 
     def array(self, m: _Memory) -> Any:
-        z3 = self.z3
         todo = [m]
         while todo:  # the oldest first: a long function is a long chain
             m = todo[-1]
@@ -562,12 +533,12 @@ class _Run:
                 todo += missing
             elif m.other is not None:
                 a, b = m.before.array, m.other.array
-                m.array = a if a.eq(b) else z3.If(m.test, a, b)
+                m.array = a if a.eq(b) else smt.ite(m.test, a, b)
             else:
                 m.array = m.before.array
                 for k in range(m.value.size() // 8):
-                    cell = self.simple(z3.Extract(8 * k + 7, 8 * k, m.value))
-                    m.array = z3.Store(m.array, self.simple(m.at + k), cell)
+                    cell = self.simple(smt.extract(8 * k + 7, 8 * k, m.value))
+                    m.array = smt.store(m.array, self.simple(m.at + k), cell)
         return m.array
 
     def fetch(self, m: _Memory, at: Any, size: int) -> Any:
@@ -579,53 +550,50 @@ class _Run:
         return self.loaded[key]
 
     def found(self, m: _Memory, at: Any, size: int) -> Any:
-        z3 = self.z3
         while m.value is not None:
             away = self.simple(at - m.at)
-            if not z3.is_bv_value(away):
+            if not smt.is_value(away):
                 break
-            k, written = away.as_signed_long(), m.value.size() // 8
+            k, written = smt.signed_value(away), m.value.size() // 8
             if k >= 0 and k + size <= written:
-                return self.simple(z3.Extract(8 * (k + size) - 1, 8 * k, m.value))
+                return self.simple(smt.extract(8 * (k + size) - 1, 8 * k, m.value))
             if k < written and k + size > 0:
                 break  # a part of it
             assert m.before is not None
             m = m.before
         if m.other is not None and m.before is not None:
             a, b = self.fetch(m.before, at, size), self.fetch(m.other, at, size)
-            return a if a.eq(b) else self.simple(z3.If(m.test, a, b))
+            return a if a.eq(b) else self.simple(smt.ite(m.test, a, b))
         memory = self.array(m)
-        cells = [z3.Select(memory, self.simple(at + k)) for k in reversed(range(size))]
-        return z3.Concat(*cells) if size > 1 else cells[0]
+        cells = [smt.select(memory, self.simple(at + k)) for k in reversed(range(size))]
+        return smt.concat(*cells) if size > 1 else cells[0]
 
     def objects(self, value: Any) -> dict[str, Any]:
         """The objects whose address value is made from, not those it was read from."""
-        z3 = self.z3
         found: dict[str, Any] = {}
         seen: set[int] = set()
-        todo = [value]
+        todo = [value.k]
         while todo:
             e = todo.pop()
-            if e.get_id() in seen:
+            if e in seen:
                 continue
-            seen.add(e.get_id())
-            if z3.is_const(e) and e.decl().kind() == z3.Z3_OP_UNINTERPRETED:
-                if (name := str(e.decl().name())).startswith("@"):
-                    found[name[1:]] = e
-            elif e.decl().kind() not in (z3.Z3_OP_SELECT, z3.Z3_OP_UNINTERPRETED):
-                todo += e.children() if e.decl().kind() != z3.Z3_OP_ITE else e.children()[1:]
+            seen.add(e)
+            if t.op(e) == t.VAR:
+                if t.name(e).startswith("@"):
+                    found[t.name(e)[1:]] = smt.Term(e)
+            elif t.op(e) not in (t.SELECT, t.APP):
+                todo += t.args(e)[1:] if t.op(e) == t.ITE else t.args(e)
         return found
 
     def region(self, address: Any) -> tuple[str, Any]:
         """The memory an address is in, and where: from the symbol of an object (`@...`) it is made from."""
-        z3 = self.z3
         found = self.objects(address)
         if not found:
             return HEAP, address
         if len(found) > 1:
             raise self.stop(f"un pointeur vers {' ou '.join(sorted(found))}")
         ((name, base),) = found.items()
-        return name, self.simple(z3.substitute(address, (base, z3.BitVecVal(0, 64))))
+        return name, smt.substitute(address, base, smt.bvval(0, 64))
 
     def load(self, address: Any, size: int) -> Any:
         region, at = self.region(address)
@@ -635,7 +603,6 @@ class _Run:
 
     def store(self, address: Any, value: Any, *, only: list[Any] | None = None) -> None:
         """value, a whole number of bytes; `only`: for each byte, whether it is written."""
-        z3 = self.z3
         region, at = self.region(address)
         if not region.startswith("local ") and any(n.startswith("local ") for n in self.objects(value)):
             raise self.stop("l'adresse d'une variable locale est gardée en mémoire")
@@ -643,10 +610,10 @@ class _Run:
         if only is not None:
             old = self.fetch(memory, at, value.size() // 8)
             cells = [
-                z3.If(c, z3.Extract(8 * k + 7, 8 * k, value), z3.Extract(8 * k + 7, 8 * k, old))
+                smt.ite(c, smt.extract(8 * k + 7, 8 * k, value), smt.extract(8 * k + 7, 8 * k, old))
                 for k, c in enumerate(only)
             ]
-            value = z3.Concat(*reversed(cells))
+            value = smt.concat(*reversed(cells))
         self.memory[region] = _Memory(before=memory, at=at, value=self.simple(value))
 
     def place(self, e: s.Index, frame: _Frame) -> tuple[Any, str]:
@@ -654,7 +621,7 @@ class _Run:
         if e.base in frame.values:
             kind, base = frame.kinds[e.base], frame.values[e.base]
         elif e.base in self.globals:
-            kind, base = f"ptr<{self.globals[e.base].kind}>", self.z3.BitVec(f"@{e.base}", 64)
+            kind, base = f"ptr<{self.globals[e.base].kind}>", smt.bv(f"@{e.base}", 64)
         else:
             raise self.stop(f"{e.base} n'est pas une variable connue")
         elem = _element(kind)
@@ -734,20 +701,19 @@ class _Run:
         return self.resize(v, bits, signed=_signed(kind)) if _integer(want) or _address(want) else v
 
     def computed(self, e: s.Expr, kind: str, frame: _Frame) -> Any:
-        z3 = self.z3
         bits = _bits(kind)
         if bits is None:
             raise self.stop(f"{e} : {kind}")
         whole = _integer(kind) or _address(kind)
         match e:
             case s.Imm(v) if whole:
-                return z3.BitVecVal(v, bits)
+                return smt.bvval(v, bits)
             case s.Imm(v) | s.FloatLit(v):
                 return self.literal(float(v), kind, bits)
             case s.Name(n):
                 if n not in frame.values:
                     if n in self.globals:
-                        return z3.BitVec(f"@{n}", 64)
+                        return smt.bv(f"@{n}", 64)
                     raise self.stop(f"{n} n'est pas une variable connue")
                 if whole:
                     return self.resize(frame.values[n], bits, signed=_signed(frame.kinds[n]))
@@ -758,9 +724,9 @@ class _Run:
                 held = self.read(e, frame, kind)
                 return self.resize(held, bits, signed=_signed(self.kind(e, frame) or "")) if whole else held
             case s.AddrOf(symbol):
-                return z3.BitVec(f"@{symbol}", 64)
+                return smt.bv(f"@{symbol}", 64)
             case s.StrLit(text):
-                return z3.BitVec(f"@{text!r}", 64)
+                return smt.bv(f"@{text!r}", 64)
             case s.Ref(target=s.Index() as at):
                 return self.address(at, frame)
             case s.Ref(target=s.Name(n)) if n in frame.regions:
@@ -780,9 +746,9 @@ class _Run:
             case s.Masked(value=s.Index() as at, mask=mask):
                 return self.masked(self.read(at, frame, kind), self.lanes(mask, at, frame))
             case s.BinOp(op="select", lhs=s.BinOp() as test, rhs=s.BinOp(lhs=x, rhs=y)):
-                return z3.If(self.compared(test, frame), self.value(x, kind, frame), self.value(y, kind, frame))
+                return smt.ite(self.compared(test, frame), self.value(x, kind, frame), self.value(y, kind, frame))
             case s.BinOp(op="keep", lhs=s.BinOp() as test, rhs=x):
-                return z3.If(self.compared(test, frame), self.value(x, kind, frame), z3.BitVecVal(0, bits))
+                return smt.ite(self.compared(test, frame), self.value(x, kind, frame), smt.bvval(0, bits))
             case s.BinOp(op=op) if op in s.COMPARISONS and whole:
                 return self.resize(self.truth(self.compared(e, frame)), bits, signed=False)
             case s.BinOp(op=op, lhs=lhs, rhs=rhs) if not whole:
@@ -803,17 +769,17 @@ class _Run:
         if elem not in ("f32", "f64"):
             if v != 0:
                 raise self.stop(f"le littéral {v} pour {kind}")
-            return self.z3.BitVecVal(0, bits)
+            return smt.bvval(0, bits)
         one = struct.pack("<f" if elem == "f32" else "<d", v)
-        return self.z3.BitVecVal(int.from_bytes(one * (bits // 8 // len(one)), "little"), bits)
+        return smt.bvval(int.from_bytes(one * (bits // 8 // len(one)), "little"), bits)
 
     def shifted(self, op: str, kind: str, a: Any, count: Any) -> Any:
         if op == "<<":
             return a << count
-        return a >> count if _signed(kind) else self.z3.LShR(a, count)
+        return a >> count if _signed(kind) else smt.lshr(a, count)
 
     def applied(self, op: str, kind: str, a: Any, b: Any) -> Any:
-        z3, signed = self.z3, _signed(kind)
+        signed = _signed(kind)
         match op:
             case "+":
                 return a + b
@@ -830,18 +796,18 @@ class _Run:
             case "<<" | ">>":
                 return self.shifted(op, kind, a, b & 63)
             case "/" | "%":
-                stops = z3.And(self.now, b == 0)
-                self.trapped = self.simple(z3.Or(self.trapped, stops))
-                self.now = self.simple(z3.And(self.now, b != 0))
+                stops = smt.and_(self.now, b == 0)
+                self.trapped = self.simple(smt.or_(self.trapped, stops))
+                self.now = self.simple(smt.and_(self.now, b != 0))
                 if op == "/":
-                    return a / b if signed else z3.UDiv(a, b)
-                return z3.SRem(a, b) if signed else z3.URem(a, b)
+                    return a / b if signed else smt.udiv(a, b)
+                return smt.srem(a, b) if signed else smt.urem(a, b)
             case "min" | "max":
-                less = a < b if signed else z3.ULT(a, b)
-                return z3.If(less, a, b) if op == "min" else z3.If(less, b, a)
+                less = a < b if signed else smt.ult(a, b)
+                return smt.ite(less, a, b) if op == "min" else smt.ite(less, b, a)
             case "mulhi":
                 wide = self.resize(a, 128, signed=signed) * self.resize(b, 128, signed=signed)
-                return z3.Extract(127, 64, wide)
+                return smt.extract(127, 64, wide)
         raise self.stop(f"l'opération {op}")
 
     def convert(self, to: str, arg: s.Expr, frame: _Frame) -> Any:
@@ -859,54 +825,49 @@ class _Run:
 
     def lanes(self, mask: str, at: s.Index, frame: _Frame) -> list[Any]:
         """For each byte of a vector, whether its lane is on: the top bit of the lane of the mask."""
-        z3 = self.z3
         held = frame.values[mask]
         t = type_of(frame.kinds[mask])
         size = ELEM_SIZE.get((t.elem if t is not None else None) or "", 0)
         if not size:
             raise self.stop(f"le masque de {at}")
         return [
-            z3.Extract(8 * size * (k // size + 1) - 1, 8 * size * (k // size + 1) - 1, held) == 1
+            smt.extract(8 * size * (k // size + 1) - 1, 8 * size * (k // size + 1) - 1, held) == 1
             for k in range(held.size() // 8)
         ]
 
     def masked(self, v: Any, on: list[Any]) -> Any:
-        z3 = self.z3
-        cells = [z3.If(c, z3.Extract(8 * k + 7, 8 * k, v), z3.BitVecVal(0, 8)) for k, c in enumerate(on)]
-        return z3.Concat(*reversed(cells))
+        cells = [smt.ite(c, smt.extract(8 * k + 7, 8 * k, v), smt.bvval(0, 8)) for k, c in enumerate(on)]
+        return smt.concat(*reversed(cells))
 
     def compared(self, c: s.BinOp | s.Cond, frame: _Frame) -> Any:
-        z3 = self.z3
         kinds = [k for k in (self.kind(c.lhs, frame), self.kind(c.rhs, frame)) if k is not None]
         negative = any(isinstance(e, s.Imm) and e.value < 0 for e in (c.lhs, c.rhs))
         kind = _wider(kinds[0], kinds[-1]) if kinds else "i64" if negative else "u64"
         a, b = self.value(c.lhs, kind, frame), self.value(c.rhs, kind, frame)
         if not (_integer(kind) or _address(kind)):
-            test = z3.Function(f"{c.op}:{kind}", a.sort(), b.sort(), z3.BoolSort())
-            return test(a, b)
+            return smt.app(f"{c.op}:{kind}", (a, b), t.BOOL)
         if c.op in ("==", "!="):
             return a == b if c.op == "==" else a != b
         if _signed(kind) or (isinstance(c, s.Cond) and c.signed):
             return {"<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[c.op]
-        return {"<": z3.ULT, "<=": z3.ULE, ">": z3.UGT, ">=": z3.UGE}[c.op](a, b)
+        return {"<": smt.ult, "<=": smt.ule, ">": smt.ugt, ">=": smt.uge}[c.op](a, b)
 
     def cond(self, c: s.CondExpr, frame: _Frame) -> Any:
         """The test; what its right side does (a read) happens only when it is reached."""
-        z3 = self.z3
         match c:
             case s.Cond():
                 return self.simple(self.compared(c, frame))
             case s.Not(inner):
-                return self.simple(z3.Not(self.cond(inner, frame)))
+                return self.simple(smt.not_(self.cond(inner, frame)))
             case s.BoolOp(op, lhs, rhs):
                 left = self.cond(lhs, frame)
                 entered = self.now
-                self.now = reached = self.simple(z3.And(entered, left if op == "&&" else z3.Not(left)))
+                self.now = reached = self.simple(smt.and_(entered, left if op == "&&" else smt.not_(left)))
                 right = self.cond(rhs, frame)
                 if self.now is not reached:
                     raise self.stop(f"`{c}` peut arrêter le programme")
                 self.now = entered
-                return self.simple(z3.And(left, right) if op == "&&" else z3.Or(left, right))
+                return self.simple(smt.and_(left, right) if op == "&&" else smt.or_(left, right))
         raise self.stop(f"le test {c}")
 
     # --- calls
@@ -923,13 +884,11 @@ class _Run:
         """An extern: it may read and write the memory of the pointers it is given, and the shared one."""
         if results:
             raise self.stop(f"`{e}` : le résultat d'une fonction externe")
-        z3 = self.z3
         args = [self.value(a, self.kind(a, frame) or "u64", frame) for a in e.args]
         reached = {HEAP} | {self.region(a)[0] for a in args if a.size() == 64}
         before = [self.content(r) for r in sorted(reached)]
         for r in sorted(reached):
-            made = z3.Function(f"{e.fn} écrit {r}", *(x.sort() for x in (*args, *before)), before[0].sort())
-            self.memory[r] = _Memory(made(*args, *before))
+            self.memory[r] = _Memory(smt.app_memory(f"{e.fn} écrit {r}", (*args, *before)))
         return []
 
     # --- statements
@@ -942,7 +901,7 @@ class _Run:
                 if came:
                     self.join([*came, self.state(frame)], frame)
                 continue
-            if self.z3.is_false(self.now):
+            if smt.is_false(self.now):
                 continue
             self.line = getattr(st, "line", 0) or self.line
             self.count += 1
@@ -953,7 +912,6 @@ class _Run:
             self.statement(st, frame)
 
     def statement(self, st: s.Stmt, frame: _Frame) -> None:
-        z3 = self.z3
         match st:
             case s.OptMode() | s.Expect():
                 pass
@@ -989,8 +947,8 @@ class _Run:
                     raise self.stop(f"un saut en arrière, jmp {label}")
                 self.leave_to(frame.labels.setdefault(label, []), frame)
             case s.Instr(mnemonic="ud2" | "brk"):
-                self.trapped = self.simple(z3.Or(self.trapped, self.now))
-                self.now = z3.BoolVal(False)
+                self.trapped = self.simple(smt.or_(self.trapped, self.now))
+                self.now = smt.boolval(False)
             case s.OverflowMode(mode=mode) if mode != "check":
                 pass
             case s.OverflowMode():
@@ -1006,7 +964,7 @@ class _Run:
             if st.name not in frame.regions:
                 self.locals += 1
                 frame.regions[st.name] = f"local {self.locals} {st.name}"
-                frame.values[st.name] = self.z3.BitVec(f"@{frame.regions[st.name]}", 64)
+                frame.values[st.name] = smt.bv(f"@{frame.regions[st.name]}", 64)
                 frame.kinds[st.name] = st.kind
             if st.init is not None:
                 raise self.stop(f"`{st}`")
@@ -1022,7 +980,7 @@ class _Run:
             value = self.value(st.init, st.kind, frame)
             frame.values[st.name] = self.simple(value)
         elif old is None:
-            frame.values[st.name] = self.z3.BitVec(f"{st.name} sans valeur", bits)
+            frame.values[st.name] = smt.bv(f"{st.name} sans valeur", bits)
 
     def assign(self, st: s.Assign, frame: _Frame) -> None:
         match st.target:
@@ -1079,18 +1037,17 @@ class _Run:
                 new = self.call(value, frame, len(kinds))
             else:
                 new = [self.simple(self.value(e, k, frame)) for e, k in zip(items, kinds, strict=True)]
-        if not self.z3.is_false(self.now):
+        if not smt.is_false(self.now):
             frame.left.append(self.state(frame, new))
-        self.now = self.z3.BoolVal(False)
+        self.now = smt.boolval(False)
 
     def match(self, value: s.Expr, arms: tuple[s.Arm, ...], frame: _Frame) -> None:
-        z3 = self.z3
         kind = self.kind(value, frame) or "u64"
         v = self.value(value, kind, frame)
         start = self.state(frame)
         rest, ends = start.now, []
         for arm in arms:
-            hit = z3.Or([v == self.value(x, kind, frame) for x in arm.values]) if arm.values else z3.BoolVal(True)
+            hit = smt.or_([v == self.value(x, kind, frame) for x in arm.values]) if arm.values else smt.boolval(True)
             self.back(start, frame)
             self.now = rest
             self.now, rest = self.split(hit)
@@ -1102,7 +1059,6 @@ class _Run:
 
     def loop(self, c: s.CondExpr, body: Body, latch: Body, frame: _Frame) -> None:
         """do { body; latch } while (c), `turns` times at most."""
-        z3 = self.z3
         frame.broken.append([])
         open_turns = 0  # those whose test could go both ways
         for _ in range(MOST_TURNS):
@@ -1114,7 +1070,7 @@ class _Run:
             frame.passed = set(passed)  # the labels of the body, ahead again at the next turn
             self.block(latch, frame)
             frame.passed = set(passed)
-            if z3.is_false(self.now):
+            if smt.is_false(self.now):
                 break
             more, done = self.split(self.cond(c, frame))
             open_turns += self.forks > forks
@@ -1124,10 +1080,10 @@ class _Run:
             self.now = more
             if open_turns >= self.turns:
                 break
-            if z3.is_false(self.now):
+            if smt.is_false(self.now):
                 break
-        if not z3.is_false(self.now):
+        if not smt.is_false(self.now):
             self.beyond.append(self.now)
             self.abandoned = self.choices is not None
-            self.now = z3.BoolVal(False)
+            self.now = smt.boolval(False)
         self.join(frame.broken.pop(), frame)

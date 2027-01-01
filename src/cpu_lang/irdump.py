@@ -16,8 +16,13 @@ notes of its assembly). `raw` and `sites` (the raw pointer operations, what boun
 each access) stay out: analyses, recomputed from the source by `cpu-lang check`. Version 6 adds
 where the allocator put each variable: `allocated` (variable -> register, `[rsp + 8]` or
 `[x29, #16]` in the frame) and `frame_arrays` (aarch64: the offsets from x29 of its local arrays, a
-range written [start stop]). `globals` is recomputed by irload; `spans` and `segments` (the live
-ranges for DWARF) stay out: only the compiler reads them.
+range written [start stop]). Version 7 adds the program's `structs=[(Layout name size align
+[[field type offset] ...]) ...]`, by name: every struct and union laid out, what a global of its
+type takes and what DWARF shows of it (#922). `globals` is recomputed by irload. Version 8 adds, next
+to `allocated`, the live ranges DWARF gives the debugger (x86-64): `spans` (variable -> [first last],
+in statement positions) and `segments` (variable -> its runs [[start end] ...], holes where its
+register serves another), for the function's `variables` only, in their order; absent when they
+are not known (a goto) and on aarch64.
 
 What the assembler is written from: for each function, its name, line, parameters, frame,
 instructions (labels and loops in place), jump tables; then the globals and the externs. An
@@ -37,7 +42,7 @@ from cpu_lang import astdump
 from cpu_lang.ir import IrFunction, Program
 from cpu_lang.modules import LIB
 
-VERSION = 6
+VERSION = 8
 HEADER = f"cpu-lang-ir {VERSION}\n"
 
 # the fields of a function that its code depends on, in this order
@@ -57,8 +62,9 @@ SAFETY_FIELDS = ("unsafe_blocks", "unsafe", "trusted", "borrows")
 # version 5: the generators copied into it (its assembly's comments); raw and sites are analyses,
 # recomputed from the source (cpu-lang check)
 REPORT_FIELDS = ("fused",)
-# version 6: where the allocator put its variables
-ALLOC_FIELDS = ("allocated", "frame_arrays")
+# version 6: where the allocator put its variables; version 8: where they are live (DWARF)
+LIVE_FIELDS = ("spans", "segments")
+ALLOC_FIELDS = ("allocated", "frame_arrays", *LIVE_FIELDS)
 FUNCTION_FIELDS = CODE_FIELDS + META_FIELDS + SOURCE_FIELDS + SAFETY_FIELDS + REPORT_FIELDS + ALLOC_FIELDS
 
 
@@ -105,7 +111,7 @@ def function(f: IrFunction, base: Path | None = None) -> str:
 
 def dump(program: Program, base: Path | None = None) -> str:
     """The version line, one function a line, then one global a line, then `externs=[...]`,
-    `applied=[...]` and `target=...`. `base`: the compiled file's folder (`source` is written
+    `applied=[...]`, `structs=[...]` and `target=...`. `base`: the compiled file's folder (`source` is written
     from it)."""
     lines = [function(f, base) for f in program.functions]
     lines += [node(g) for g in program.globals]
@@ -113,5 +119,7 @@ def dump(program: Program, base: Path | None = None) -> str:
         lines.append(f"externs={node(program.externs)}")
     if program.applied:  # the time a pass took: measured, not the same twice
         lines.append(f"applied={node(tuple(dataclasses.replace(a, seconds=0.0) for a in program.applied))}")
+    if program.structs:  # version 7: the structs laid out, by name (#922)
+        lines.append(f"structs={node(program.structs)}")
     lines.append(f"target={node(program.target)}")
     return HEADER + "".join(f"{x}\n" for x in lines)

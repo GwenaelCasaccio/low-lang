@@ -23,12 +23,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import benchrun, codegen, values
+from cpu_lang import benchrun, codegen, sizes, values
 from cpu_lang.ir import IrFunction, IrInstr, IrLoop, MemOp, Program, RegOp
 from cpu_lang.registers import any_reg_info, reg_info
 from cpu_lang.sim import LoopReport, analyze_loop, interp, mpmd
 from cpu_lang.target import TARGETS
 from cpu_lang.uarch.model import Uarch
+from cpu_lang.valuetypes import TYPES
 
 SYSV_INT_ARGS = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
 PARANOID = Path("/proc/sys/kernel/perf_event_paranoid")
@@ -517,10 +518,8 @@ def _float_params(fn: IrFunction) -> list[str]:
 def _float_args(fn: IrFunction) -> list[int]:
     """The bits of the eight float arguments (xmm0-7 / v0-v7), passed by the harness as doubles:
     an f64 whole, an f32 in the low 32 bits (what the callee reads). @data(x = 2000): 2000.0."""
-    from cpu_lang.exprs import type_of  # noqa: PLC0415
-
     kinds = {name: kind for name, kind, _, param in fn.variables if param}
-    vectors = [n for n, k in kinds.items() if (t := type_of(k)) is not None and t.cls.value == "vec" and not t.scalar]
+    vectors = [n for n, k in kinds.items() if (t := TYPES.get(k)) is not None and t.cls.value == "vec" and not t.scalar]
     if vectors:
         raise BenchError(f"{fn.name}: le paramètre '{vectors[0]}' est un vecteur, non géré par le harnais")
     names = _float_params(fn)
@@ -538,11 +537,9 @@ def _float_args(fn: IrFunction) -> list[int]:
 
 def _globals_asm(fn: IrFunction) -> str:
     """cl_globals(table): (address, bytes) of each global, local symbols of kernel.s."""
-    from cpu_lang.exprs import ELEM_SIZE  # noqa: PLC0415
-
     lines = ["", "    .text", "    .globl cl_globals", "cl_globals:"]
     for k, g in enumerate(fn.globals.values()):
-        size = len(g.text.encode()) + 1 if g.text is not None else ELEM_SIZE[g.kind] * (g.count or 1)
+        size = len(g.text.encode()) + 1 if g.text is not None else sizes.size(g.kind, fn.layouts) * (g.count or 1)
         if fn.target == "aarch64":
             parts = [f"    mov x10, #{size & 0xFFFF}"]  # mov, then movk: no literal pool
             parts += [f"    movk x10, #{size >> s & 0xFFFF}, lsl #{s}" for s in (16, 32, 48) if size >> s & 0xFFFF]
@@ -885,7 +882,7 @@ def _same_values(fn: IrFunction, built: list[Whole], pinned: list[str]) -> None:
     kinds = {n: fn.pointees.get(n, "") if fn.data.get(f"{n}.compare", 1) else "" for n in fn.params}
     buffers = [(name, kinds[name], len(content)) for name, content, _ in _harness_args(fn)[2]]
     ret = fn.ret if fn.data.get("compare", 1) else None
-    found = [values.difference(ret, buffers, outputs[0], theirs) for theirs in outputs[1:]]
+    found = [values.difference(ret, buffers, outputs[0], theirs, fn.layouts) for theirs in outputs[1:]]
     if all(found):
         raise ValuesDifferError(f"{found[0]}")
 
