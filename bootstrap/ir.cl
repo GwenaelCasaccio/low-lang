@@ -14911,7 +14911,8 @@ fn vw_decl(p: ptr<P>, f: u64, body: u64, k: u64, a64: u64, als: ptr<u64>) {
     }
     var v: [u64; 5]
     if (fd_view(p, f, body, k, &v[0])) {       // une vue que views.fold n'a pas prise (ses usages)
-        if (a64 == 1 && v[2] == NONE && v[4] == 0 && !th_has(p, body, N_INSTR) && !th_has(p, body, N_LABEL) && !th_has(p, body, N_GOTO)) {
+        // views._candidates : une @hot veut son registre, pas une vue (une variable gardée)
+        if (a64 == 1 && v[2] == NONE && v[4] == 0 && !is_hot(p, f, get(p, k, 2)) && !th_has(p, body, N_INSTR) && !th_has(p, body, N_LABEL) && !th_has(p, body, N_GOTO)) {
             als[0] = node(p, N_PAIR, 0, get(p, k, 2), v[0], als[0], get(p, k, 3), 0)   // views.aliases : d -> (root, type de d)
         }
         return
@@ -44880,6 +44881,158 @@ fn fn_whence(c: ptr<C>, w: ptr<Writer>, f: u64, module: u64, a64: u64) {
     }
     fn_safety(p, w, f)
     fn_fused(p, w, c[0].fname)                 // version 5 : fused (raw, sites : des analyses, hors du format)
+    if (a64 == 0) {
+        fn_allocated(c, w)                     // version 6 : allocated
+    } else {
+        a_allocated(c, w)                      // version 6 : allocated, frame_arrays
+    }
+}
+
+// allocated=[["a" "x8"] ["s" "d31"] ["k" "v31.4s"] ["y" "[x29, #24]"] ["t" "[x29, #48]"]]
+// (aarch64.lower : homes, _view, _lanes, puis array_at) : les variables dans l'ordre où declare
+// les place, puis les tableaux locaux ; frame_arrays=[[48 112]] : leurs octets depuis x29
+fn a_allocated(c: ptr<C>, w: ptr<Writer>) {
+    var p: ptr<P> = c[0].p
+    var n: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vglob[v] != NONE || (c[0].vreg[v] == NONE && c[0].slot[v] == NONE)) {
+            continue
+        }
+        n = alloc_open(p, w, c[0].vname[v], n)
+        var r: u64 = c[0].vreg[v]
+        if (r == NONE) {
+            a_frame_text(w, a_slot(c, c[0].slot[v]))
+        } else if (c[0].vflt[v] >= 128) {
+            var lk: u64 = a_any_lk(p, c[0].vkind[v])
+            write_byte(w, '"')
+            write_str(w, a64_reg(r, lk))
+            write_str(w, a64_lanes(lk))
+            write_byte(w, '"')
+        } else if (c[0].vflt[v] == 32) {
+            quoted_str(w, a64_reg(r, 33))
+        } else if (c[0].vflt[v] != 0) {
+            quoted_str(w, a64_reg(r, 65))
+        } else {
+            quoted_str(w, a64_reg(r, 64))
+        }
+        write_byte(w, ']')
+    }
+    n = a_alias_homes(c, w, c[0].m[0].x[0].alias[c[0].me], n)
+    for (var la: u64 = 0; la < c[0].nla; la += 1) {
+        n = alloc_open(p, w, c[0].lname[la], n)
+        a_frame_text(w, c[0].lat[la])
+        write_byte(w, ']')
+    }
+    if (n > 0) {
+        write_byte(w, ']')
+    }
+    if (c[0].nla > 0) {
+        write_str(w, " frame_arrays=[")
+        for (var la: u64 = 0; la < c[0].nla; la += 1) {
+            if (la > 0) {
+                write_byte(w, ' ')
+            }
+            write_byte(w, '[')
+            write_u64(w, c[0].lat[la])
+            write_byte(w, ' ')
+            write_u64(w, c[0].lat[la] + c[0].lesz[la] * c[0].lcount[la])
+            write_byte(w, ']')
+        }
+        write_byte(w, ']')
+    }
+}
+
+// views.aliases : un alias a la place de sa racine (homes[name] = homes[root]), après les
+// déclarations, dans l'ordre de la fonction (la liste est à l'envers : la fin d'abord)
+fn a_alias_homes(c: ptr<C>, w: ptr<Writer>, a: u64, n: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (a == NIL) {
+        return n
+    }
+    var m: u64 = a_alias_homes(c, w, get(p, a, 4), n)
+    var r: u64 = vindex(c, get(p, a, 3))       // une racine alias elle-même : la sienne (views.aliases)
+    if (r == NONE || c[0].vflt[r] != 0 || (c[0].vreg[r] == NONE && c[0].slot[r] == NONE)) {
+        unsupported("allocated : un alias (views.aliases) dont la racine n'a pas de place entière")
+    }
+    m = alloc_open(p, w, get(p, a, 2), m)
+    if (c[0].vreg[r] == NONE) {
+        a_frame_text(w, a_slot(c, c[0].slot[r]))
+    } else {
+        quoted_str(w, a64_reg(c[0].vreg[r], 64))
+    }
+    write_byte(w, ']')
+    return m
+}
+
+fn a_frame_text(w: ptr<Writer>, at: u64) {
+    write_str(w, "\"[x29, #")
+    write_u64(w, at)
+    write_str(w, "]\"")
+}
+
+fn alloc_open(p: ptr<P>, w: ptr<Writer>, name: u64, n: u64) -> u64 {
+    if (n == 0) {
+        write_str(w, " allocated=[")
+    } else {
+        write_byte(w, ' ')
+    }
+    write_byte(w, '[')
+    quoted_ref(p, w, name)
+    write_byte(w, ' ')
+    return n + 1
+}
+
+// allocated=[["a" "rdi"] ... ["x" "[rsp + 8] (pile)"]] (x86-64, sema : alloc.registers puis
+// alloc.spills) : les paramètres restés dans leur registre d'arrivée, puis les autres variables
+// dans l'ordre des déclarations (exprs.allocate : auto), puis celles en mémoire, les paramètres
+// de pile en dernier. Une variable épinglée (var i: eax) n'y est pas.
+fn fn_allocated(c: ptr<C>, w: ptr<Writer>) {
+    var n: u64 = 0
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 1 && c[0].vmoved[v] == 0 && c[0].vreg[v] != NONE && c[0].valias[v] == 0) {
+            n = alloc_entry(c, w, v, n)
+        }
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vreg[v] != NONE && c[0].valias[v] == 0) {
+            n = alloc_entry(c, w, v, n)
+        }
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == NONE && c[0].slot[v] != NONE && c[0].vglob[v] == NONE && !stk_param(c, v)) {
+            n = alloc_entry(c, w, v, n)
+        }
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == NONE && c[0].vparam[v] == 1 && stk_param(c, v)) {
+            n = alloc_entry(c, w, v, n)
+        }
+    }
+    if (n > 0) {
+        write_byte(w, ']')
+    }
+}
+
+fn alloc_entry(c: ptr<C>, w: ptr<Writer>, v: u64, n: u64) -> u64 {
+    alloc_open(c[0].p, w, c[0].vname[v], n)
+    if (c[0].vreg[v] == NONE) {
+        var d: u64 = c[0].slot[v]
+        write_str(w, "\"[rsp")                   // str(spill_slot) sans sa taille, puis « (pile) »
+        if ((d >> 63) == 1) {
+            write_str(w, " - ")
+            write_u64(w, 0 - d)
+        } else if (d != 0) {
+            write_str(w, " + ")
+            write_u64(w, d)
+        }
+        write_str(w, "] (pile)\"")
+    } else if (c[0].vflt[v] >= 128) {
+        quoted_reg(w, c[0].vreg[v], c[0].vflt[v])
+    } else {
+        quoted_str(w, reg64(c[0].vreg[v]))
+    }
+    write_byte(w, ']')
+    return n + 1
 }
 
 // fused=["..."] : les notes de la fonction (asm_note : générateurs fondus, machines, spawn)
@@ -65396,7 +65549,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         ir_flush_or_exit(&w)
         return 0
     }
-    write_str(&w, "cpu-lang-ir 5\n")           // irdump.HEADER : la version du format (#260)
+    write_str(&w, "cpu-lang-ir 6\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
