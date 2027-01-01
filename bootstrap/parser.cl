@@ -99,7 +99,7 @@ const N_GENFOR = 66     // a variable, c appel, d corps
 const N_YIELD = 67      // c valeur
 const N_BIND = 69       // while (var x = f(a)) : a nom, c appel
 const N_MASKED = 70     // masked(a[i], on) : c lieu, a masque
-const N_OPTPASS = 71    // a nom, c arguments (N_NAME ou N_OPTPASS)
+const N_OPTPASS = 71    // a nom, c arguments (N_NAME ou N_OPTPASS), d limites (N_PAIR a nom, b op, c valeur)
 const N_OPTMODE = 72    // c passes
 const N_ADDROF = 220     // l'adresse d'un symbole (comptime : AddrOf) : a son nom ; lea [rip + nom], adrp + :lo12:
 const N_SSTACK = 73     // sstack { } : c corps, d ligne de sa fin
@@ -3678,10 +3678,24 @@ fn opt_pass(p: ptr<P>) -> u64 {
         variable = 0
     }
     var args: u64 = NIL
+    var limits: u64 = NIL
     if (accept(p, "(")) {
         while (1 == 1) {
-            if (kind(p) == T_NAME && cmp_op_at(p, p[0].at + 1)) {
-                fail(p)                        // inline(f, depth <= 3) : les limites, pas encore
+            if (kind(p) == T_NAME && cmp_op_at(p, p[0].at + 1)) {   // inline(f, depth <= 3) : une limite
+                var lname: u64 = source_ref(p, p[0].at, p[0].at + 1)
+                next(p)
+                var lop: u64 = source_ref(p, p[0].at, p[0].at + 1)
+                next(p)
+                if (kind(p) != T_INT) {
+                    fail(p)
+                }
+                var lim: u64 = node(p, N_PAIR, 0, lname, lop, int_value(p), 0, 0)
+                next(p)
+                limits = append(p, limits, lim)
+                if (!accept(p, ",")) {
+                    break
+                }
+                continue
             }
             var inner: u64 = opt_pass(p)
             if (variable && get(p, inner, 4) == NIL) {   // sroa(v) : v sous son nom dans le bloc (k__2)
@@ -3694,7 +3708,7 @@ fn opt_pass(p: ptr<P>) -> u64 {
         }
         expect(p, ")")
     }
-    return node(p, N_OPTPASS, 0, name, 0, args, 0, 0)
+    return node(p, N_OPTPASS, 0, name, 0, args, limits, 0)
 }
 
 fn cmp_op_at(p: ptr<P>, k: u64) -> bool {

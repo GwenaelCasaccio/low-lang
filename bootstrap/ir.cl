@@ -48675,17 +48675,21 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
 
 // --- @opt(...) (opt.py, #261) : les passes écrites, dans leur ordre, après inline.py et les appels
 // terminaux, avant fields.promote. Le parseur ne les prend qu'en tête d'une fonction : la portée est
-// tout son corps. Portée ici : sroa ; les autres passes, pas encore (un refus).
+// tout son corps. Portée ici : sroa, inline (opt_inline) ; les autres passes, pas encore (un refus).
 
 global OPT_ERR: u64 = 0                        // le refus d'une passe (OptError), son texte ; 0 : aucun
 global OPT_APPLIED: u64 = 0                    // --front : les Applied écrits (N_PAIR a adresse, b longueur)
 global OPT_NAMES: u64 = 0                      // Scope.names : les noms de la fonction (N_NAME, liste)
+global IL_OPT: u64 = 0                         // opt._inline : 1 + l'indice de la fonction de la portée ; 0 : inline.py
+global IL_ALL: u64 = 0                         // opt._inline, depth écrit : opt._asked sur le corps de chaque fonction
+global IL_NF: u64 = 0                          // opt._inline : by_name, les fonctions 0..IL_NF (sans les closures)
 
-// une passe en texte, str(s.OptPass) : sroa(v), try(sroa(v))
+// une passe en texte, str(s.OptPass) : sroa(v), try(sroa(v)), inline(f, depth <= 3)
 fn opt_put_pass(p: ptr<P>, k: u64) {
     put_ref(p, get(p, k, 2))
     var a: u64 = get(p, k, 4)
-    if (a == NIL) {
+    var lim: u64 = get(p, k, 5)
+    if (a == NIL && lim == NIL) {
         return
     }
     put_byte(p, '(')
@@ -48696,7 +48700,18 @@ fn opt_put_pass(p: ptr<P>, k: u64) {
             put_ref(p, get(p, a, 2))
         }
         a = get(p, a, 7)
-        if (a != NIL) {
+        if (a != NIL || lim != NIL) {
+            put_str(p, ", ")
+        }
+    }
+    while (lim != NIL) {
+        put_ref(p, get(p, lim, 2))
+        put_byte(p, ' ')
+        put_ref(p, get(p, lim, 3))
+        put_byte(p, ' ')
+        put_number(p, get(p, lim, 4))
+        lim = get(p, lim, 7)
+        if (lim != NIL) {
             put_str(p, ", ")
         }
     }
@@ -49272,7 +49287,8 @@ fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
         opt_visit_fn(p, m, nf, j, marks, &order)
     }
     for (var oi: u64 = 0; oi < order.len; oi += 1) {
-        var f: u64 = m[0].fnode[vget(&order, oi)]
+        var jo: u64 = vget(&order, oi)
+        var f: u64 = m[0].fnode[jo]
         var mk: u64 = get(p, f, 5)
         if (mk == NIL || get(p, mk, 0) != N_OPTMODE) {
             continue
@@ -49294,12 +49310,17 @@ fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
                 one = ta
             }
             var on: slice<u8> = text_of(p, get(p, one, 2))
-            if (!word_is(on, "sroa")) {
-                unsupported("@opt : une passe autre que sroa, pas encore")
+            if (!word_is(on, "sroa") && !word_is(on, "inline")) {
+                unsupported("@opt : une passe autre que sroa et inline, pas encore")
             }
             OPT_ERR = 0
             var effect: u64 = 0
-            var after: u64 = opt_sroa(p, f, one, inside, &effect)
+            var after: u64 = NIL
+            if (word_is(on, "inline")) {
+                after = opt_inline(p, m, jo, nf, one, inside, &effect)
+            } else {
+                after = opt_sroa(p, f, one, inside, &effect)
+            }
             if (OPT_ERR != 0) {
                 if (attempt == 0) {
                     unsupported("@opt : une passe refusée, son erreur (opt.py) pas encore écrite")
@@ -49550,8 +49571,22 @@ fn il_has(p: ptr<P>, e: u64, chain: u64, kind: u64) -> bool {
     return 0
 }
 
-// _wanted : la fonction à copier à cet appel, ou NONE
-fn il_wanted(p: ptr<P>, m: ptr<M>, call: u64) -> u64 {
+// l'appel call (dans la fonction c) demande-t-il une copie de la fonction j : inline f(x), ou @inline
+// sans noinline ; pour opt._inline, inline=False partout, et opt._asked marque les appels typés des
+// copies (sauf tail, noinline) quand depth est écrit (ceux de la portée le sont déjà, opt_calls)
+fn il_asks(p: ptr<P>, m: ptr<M>, c: u64, call: u64, j: u64, typed: bool) -> bool {
+    var md: u64 = il_mode(p, call)
+    if (IL_OPT != 0) {
+        if (md == 1) {
+            return 1
+        }
+        return typed && IL_ALL == 1 && c + 1 != IL_OPT && md == 0 && j < IL_NF
+    }
+    return md == 1 || ((il_flags(p, m[0].fnode[j]) & F_INLINE) != 0 && md != 2)
+}
+
+// _wanted : la fonction à copier à cet appel (dans la fonction c), ou NONE
+fn il_wanted(p: ptr<P>, m: ptr<M>, c: u64, call: u64) -> u64 {
     var j: u64 = il_index(p, m, get(p, call, 2))
     var md: u64 = il_mode(p, call)
     if (j == NONE) {
@@ -49560,9 +49595,8 @@ fn il_wanted(p: ptr<P>, m: ptr<M>, call: u64) -> u64 {
         }
         return NONE
     }
-    var f: u64 = m[0].fnode[j]
-    if (md == 1 || ((il_flags(p, f) & F_INLINE) != 0 && md != 2)) {
-        if (il_has(p, get(p, f, 5), 1, N_ATOMIC + 1000)) {
+    if (il_asks(p, m, c, call, j, 1)) {
+        if (il_has(p, get(p, m[0].fnode[j], 5), 1, N_ATOMIC + 1000)) {
             unsupported("inline d'une fonction à tableaux sur la pile (une erreur pour inline.py)")
         }
         return j
@@ -50603,7 +50637,7 @@ fn il_statement(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, k: u64) -> u64 {
         var o0: u64 = get(p, k, 4)
         if (word_is(mn, "call") && o0 != NIL && get(p, o0, 0) == N_NAME) {
             var rj: u64 = il_index(p, m, get(p, o0, 2))
-            if (rj != NONE && (il_mode(p, k) == 1 || ((il_flags(p, m[0].fnode[rj]) & F_INLINE) != 0 && il_mode(p, k) != 2))) {
+            if (rj != NONE && il_asks(p, m, c, k, rj, 0)) {
                 return il_raw_copy(p, m, st, c, rj)
             }
         }
@@ -50611,7 +50645,7 @@ fn il_statement(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, k: u64) -> u64 {
     var call: u64 = call_of(p, k)
     var j: u64 = NONE
     if (call != NIL) {
-        j = il_wanted(p, m, call)
+        j = il_wanted(p, m, c, call)
     }
     if (j != NONE) {
         if (kd == N_VARDECL) {
@@ -50680,35 +50714,35 @@ fn il_statement(p: ptr<P>, m: ptr<M>, st: ptr<IS>, c: u64, k: u64) -> u64 {
         }
         return n
     }
-    if (il_inline_call_inside(p, m, k)) {
+    if (il_inline_call_inside(p, m, c, k)) {
         unsupported("@inline : un appel copié dans une autre place de l'instruction (pas encore)")
     }
     return copy_node(p, k)
 }
 
 // un appel à copier ailleurs que là où _statement le prend (argument, condition)
-fn il_inline_call_inside(p: ptr<P>, m: ptr<M>, k: u64) -> bool {
+fn il_inline_call_inside(p: ptr<P>, m: ptr<M>, c: u64, k: u64) -> bool {
     var kd: u64 = get(p, k, 0)
     var rr: u64 = il_roles(kd)
     if (rr == NONE) {
         return 0
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
-        if (((rr >> fd) & 1) != 0 && il_calls_wanted(p, m, get(p, k, fd))) {
+        if (((rr >> fd) & 1) != 0 && il_calls_wanted(p, m, c, get(p, k, fd))) {
             return 1
         }
     }
     return 0
 }
 
-fn il_calls_wanted(p: ptr<P>, m: ptr<M>, e: u64) -> bool {
+fn il_calls_wanted(p: ptr<P>, m: ptr<M>, c: u64, e: u64) -> bool {
     if (e == NIL || e == NONE) {
         return 0
     }
     var kd: u64 = get(p, e, 0)
     if (kd == N_FNCALL) {
         var j: u64 = il_index(p, m, get(p, e, 2))
-        if (j != NONE && (il_mode(p, e) == 1 || ((il_flags(p, m[0].fnode[j]) & F_INLINE) != 0 && il_mode(p, e) != 2))) {
+        if (j != NONE && il_asks(p, m, c, e, j, 1)) {
             return 1
         }
     }
@@ -50717,13 +50751,13 @@ fn il_calls_wanted(p: ptr<P>, m: ptr<M>, e: u64) -> bool {
         return 0
     }
     for (var fd: u64 = 2; fd < 7; fd += 1) {
-        if (((rr >> fd) & 1) != 0 && il_calls_wanted(p, m, get(p, e, fd))) {
+        if (((rr >> fd) & 1) != 0 && il_calls_wanted(p, m, c, get(p, e, fd))) {
             return 1
         }
         if (((rr >> (fd + 8)) & 1) != 0) {
             var x: u64 = get(p, e, fd)
             while (x != NIL) {
-                if (il_calls_wanted(p, m, x)) {
+                if (il_calls_wanted(p, m, c, x)) {
                     return 1
                 }
                 x = get(p, x, 7)
@@ -51083,6 +51117,332 @@ fn il_count_inline_calls(p: ptr<P>, e: u64, chain: u64) -> u64 {
         k = get(p, k, 7)
     }
     return n
+}
+
+// --- @opt(inline(f, depth <= 3)) (opt._inline, #261) : après copies_all, avec un état IS neuf -------
+//
+// Les appels à f de la portée remplacés par des copies de son corps (ceux de ses copies aussi si depth
+// est écrit), par le même inliner que inline.py (il_block), chaque fonction vue inline=False. bytes
+// (la taille assemblée des fonctions copiées) : refusé, pas encore.
+
+struct OF {
+    m: ptr<M>
+    deep: u64               // la limite depth, NONE : non écrite
+    path: ptr<u64>          // follow : les fonctions suivies (leurs indices)
+    cnt: ptr<u64>           // copies : les copies de chaque fonction
+    order: ptr<u64>         // l'ordre du Counter : chacune à sa première copie
+    norder: u64
+    longest: u64            // len(longest)
+}
+
+// opt._calls : les appels que inline peut recopier (pas noinline), dans l'ordre de optscope.nodes (une
+// boucle : son corps, sa condition, son latch) ; ceux des fonctions du programme (0..IL_NF), leurs
+// indices dans out ; marking : ceux des fonctions de sel écrits inline f(x), tail gardé (opt._asked)
+fn opt_calls(p: ptr<P>, m: ptr<M>, e: u64, chain: u64, sel: ptr<u8>, out: ptr<Vec<u64>>, marking: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL && il_mode(p, k) != 2) {
+            var j: u64 = il_index(p, m, get(p, k, 2))
+            if (j != NONE && j < IL_NF) {
+                if (marking == 0) {
+                    vec_push_or_exit(u64, out, &p[0].heap, j)
+                } else if (sel[j] == 1 && il_mode(p, k) == 0) {
+                    set(p, k, 3, word_ref(p, "inline"))
+                }
+            }
+        }
+        if (kd == N_LOOP) {
+            opt_calls(p, m, get(p, k, 5), 1, sel, out, marking)
+            opt_calls(p, m, get(p, k, 4), 0, sel, out, marking)
+            opt_calls(p, m, get(p, k, 6), 1, sel, out, marking)
+        } else {
+            var rr: u64 = il_roles(kd)
+            if (rr == NONE) {
+                if (kd != N_LABEL && kd != N_PARAM && kd != N_CLET && kd != N_GOTO) {
+                    refuse_kind(p, "@opt(inline) : un nœud que la portée ne parcourt pas encore", kd)
+                }
+                rr = 0
+            }
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0) {
+                    opt_calls(p, m, get(p, k, fd), 0, sel, out, marking)
+                } else if (((rr >> (fd + 8)) & 1) != 0) {
+                    opt_calls(p, m, get(p, k, fd), 1, sel, out, marking)
+                }
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// follow : les noms du chemin path[0..n], joints par →
+fn opt_put_path(p: ptr<P>, of: ptr<OF>, n: u64) {
+    for (var q: u64 = 0; q < n; q += 1) {
+        if (q > 0) {
+            put_str(p, " → ")
+        }
+        put_ref(p, get(p, of[0].m[0].fnode[of[0].path[q]], 2))
+    }
+}
+
+// opt._inline, follow : la fonction j au bout du chemin path[0..plen] ; 1 au refus (OPT_ERR)
+fn opt_follow(p: ptr<P>, of: ptr<OF>, j: u64, plen: u64) -> bool {
+    for (var q: u64 = 0; q < plen; q += 1) {
+        if (of[0].path[q] == j) {
+            var m0: u64 = mark(p)
+            opt_put_path(p, of, plen)
+            put_str(p, " → ")
+            put_ref(p, get(p, of[0].m[0].fnode[j], 2))
+            put_str(p, " : récursif, son corps ne se recopie pas sans fin")
+            OPT_ERR = since(p, m0)
+            return 1
+        }
+    }
+    of[0].path[plen] = j
+    var n: u64 = plen + 1
+    if (n > of[0].longest) {
+        of[0].longest = n
+    }
+    if (of[0].deep != NONE && n > of[0].deep) {
+        var m1: u64 = mark(p)
+        opt_put_path(p, of, n)
+        put_str(p, " : profondeur ")
+        put_number(p, n)
+        put_str(p, ", la limite est ")
+        put_number(p, of[0].deep)
+        OPT_ERR = since(p, m1)
+        return 1
+    }
+    if (of[0].cnt[j] == 0) {
+        of[0].order[of[0].norder] = j
+        of[0].norder += 1
+    }
+    of[0].cnt[j] += 1
+    if (of[0].deep != NONE) {
+        var calls: Vec<u64>
+        vec_init(u64, &calls)
+        var none: u8 = 0
+        opt_calls(p, of[0].m, get(p, of[0].m[0].fnode[j], 5), 1, &none, &calls, 0)
+        for (var q: u64 = 0; q < calls.len; q += 1) {
+            if (opt_follow(p, of, vget(&calls, q), n)) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+// max des k de Scope.names écrits .k (re.findall(r"\.(\d+)(?=\.|$)", n)) : les copies déjà nommées
+fn opt_copies_taken(p: ptr<P>) -> u64 {
+    var most: u64 = 0
+    for (var k: u64 = OPT_NAMES; k != NIL; k = get(p, k, 7)) {
+        var s: slice<u8> = text_of(p, get(p, k, 2))
+        var i: u64 = 0
+        while (i < s.len && s[i] != '.') {
+            i += 1
+        }
+        while (i < s.len) {                    // s[i] : un point
+            var j: u64 = i + 1
+            var v: u64 = 0
+            while (j < s.len && s[j] >= '0' && s[j] <= '9') {
+                v = v * 10 + u64(s[j]) - 48
+                j += 1
+            }
+            if (j > i + 1 && (j == s.len || s[j] == '.') && v > most) {
+                most = v
+            }
+            i = j
+            while (i < s.len && s[i] != '.') {
+                i += 1
+            }
+        }
+    }
+    return most
+}
+
+// la fonction j a-t-elle pour nom n, ou est-elle une instance du générique n (instance="n(T = u32)")
+fn opt_named_fn(p: ptr<P>, m: ptr<M>, j: u64, n: u64) -> bool {
+    if (same_text(p, get(p, m[0].fnode[j], 2), n)) {
+        return 1
+    }
+    var shown: u64 = m[0].x[0].finst[j]
+    if (shown == NONE) {
+        return 0
+    }
+    var st: slice<u8> = text_of(p, shown)
+    var e: u64 = 0
+    while (e < st.len && st[e] != '(') {
+        e += 1
+    }
+    var nt: slice<u8> = text_of(p, n)
+    return word_is(st[0..e], nt)
+}
+
+// opt._inline, la portée étant tout le corps de la fonction jf ; NIL et OPT_ERR au refus
+fn opt_inline(p: ptr<P>, m: ptr<M>, jf: u64, nf: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
+    IL_NF = nf
+    var args: u64 = get(p, ps, 4)
+    var bad: bool = 0
+    if (args == NIL) {
+        bad = 1
+    }
+    for (var a: u64 = args; a != NIL; a = get(p, a, 7)) {
+        if (get(p, a, 0) != N_OPTPASS || get(p, a, 4) != NIL || get(p, a, 5) != NIL) {
+            bad = 1
+        }
+    }
+    var deep: u64 = NONE
+    var bytes: u64 = NONE
+    for (var l: u64 = get(p, ps, 5); l != NIL; l = get(p, l, 7)) {
+        var ln: slice<u8> = text_of(p, get(p, l, 2))
+        var lo: slice<u8> = text_of(p, get(p, l, 3))
+        if (!word_is(lo, "<=")) {
+            bad = 1
+        } else if (word_is(ln, "depth")) {
+            if (deep != NONE) {
+                bad = 1                        // le dict de Python n'en garde qu'une : refusé
+            }
+            deep = get(p, l, 4)
+        } else if (word_is(ln, "bytes")) {
+            if (bytes != NONE) {
+                bad = 1
+            }
+            bytes = get(p, l, 4)
+        } else {
+            bad = 1
+        }
+    }
+    if (bad) {
+        var m0: u64 = mark(p)
+        put_str(p, "inline(f, depth <= 3, bytes <= 512) : des fonctions, puis les limites, écrites avec <=")
+        OPT_ERR = since(p, m0)
+        return NIL
+    }
+    var sel: ptr<u8> = alloc_or_exit(u8, &p[0].heap, nf + 1)
+    for (var j: u64 = 0; j <= nf; j += 1) {
+        sel[j] = 0
+    }
+    for (var a: u64 = args; a != NIL; a = get(p, a, 7)) {
+        var n: u64 = get(p, a, 2)
+        var found: bool = 0
+        for (var j: u64 = 0; j < nf; j += 1) {
+            if (opt_named_fn(p, m, j, n)) {
+                sel[j] = 1                     // un générique : chacune de ses instances
+                found = 1
+            }
+        }
+        if (!found) {
+            var outside: bool = 0
+            for (var x: u64 = m[0].n; x < m[0].ne; x += 1) {
+                if (same_text(p, get(p, m[0].fnode[x], 2), n)) {
+                    if (x == m[0].sysg || x == m[0].cloneg) {
+                        unsupported("@opt(inline) : un extern ajouté par le compilateur (syscall, cl_clone3)")
+                    }
+                    outside = 1
+                }
+            }
+            var m1: u64 = mark(p)
+            put_ref(p, n)
+            if (outside) {
+                put_str(p, " : fonction externe, sans corps à recopier")
+            } else {
+                put_str(p, " : pas une fonction du programme")
+            }
+            OPT_ERR = since(p, m1)
+            return NIL
+        }
+    }
+    var calls: Vec<u64>
+    vec_init(u64, &calls)
+    opt_calls(p, m, body, 1, sel, &calls, 0)
+    var ofv: OF
+    ofv.m = m
+    ofv.deep = deep
+    ofv.path = alloc_or_exit(u64, &p[0].heap, nf + 1)
+    ofv.cnt = alloc_or_exit(u64, &p[0].heap, nf + 1)
+    ofv.order = alloc_or_exit(u64, &p[0].heap, nf + 1)
+    ofv.norder = 0
+    ofv.longest = 0
+    for (var j: u64 = 0; j <= nf; j += 1) {
+        ofv.cnt[j] = 0
+    }
+    var roots: u64 = 0
+    for (var q: u64 = 0; q < calls.len; q += 1) {
+        if (sel[vget(&calls, q)] == 1) {
+            roots += 1
+        }
+    }
+    if (roots == 0) {
+        var m2: u64 = mark(p)
+        put_str(p, "aucun appel à ")
+        for (var a: u64 = args; a != NIL; a = get(p, a, 7)) {
+            put_ref(p, get(p, a, 2))
+            if (get(p, a, 7) != NIL) {
+                put_str(p, ", ")
+            }
+        }
+        put_str(p, " dans la portée")
+        OPT_ERR = since(p, m2)
+        return NIL
+    }
+    for (var q: u64 = 0; q < calls.len; q += 1) {
+        if (sel[vget(&calls, q)] == 1 && opt_follow(p, &ofv, vget(&calls, q), 0)) {
+            return NIL
+        }
+    }
+    if (bytes != NONE) {
+        unsupported("@opt(inline(f, bytes <= n)) : la taille du code assemblé, pas encore")
+    }
+    var m3: u64 = mark(p)
+    for (var q: u64 = 0; q < ofv.norder; q += 1) {
+        var oj: u64 = ofv.order[q]
+        if (q > 0) {
+            put_str(p, ", ")
+        }
+        put_ref(p, get(p, m[0].fnode[oj], 2))
+        put_str(p, " recopiée ")
+        put_number(p, ofv.cnt[oj])
+        put_str(p, " fois")
+    }
+    put_str(p, ", profondeur ")
+    put_number(p, ofv.longest)
+    effect[0] = since(p, m3)
+    var marked: Vec<u64>
+    vec_init(u64, &marked)
+    opt_calls(p, m, body, 1, sel, &marked, 1)  // opt._asked(body, chosen)
+    var sts: IS                                // inline._State neuf : copies_all est passé
+    var isbuf: [u64; 12288]                    // 3 * FMAX
+    sts.done = &isbuf[0]
+    sts.active = &isbuf[FMAX]
+    sts.copies = &isbuf[2 * FMAX]
+    for (var j: u64 = 0; j < FMAX; j += 1) {
+        sts.done[j] = NONE
+        sts.active[j] = 0
+        sts.copies[j] = 0
+    }
+    sts.copies[jf] = opt_copies_taken(p)
+    IL_OPT = jf + 1
+    IL_ALL = 0
+    if (deep != NONE) {
+        IL_ALL = 1
+    }
+    var kept: ptr<u64> = alloc_or_exit(u64, &p[0].heap, nf + 1)
+    for (var q: u64 = 0; q < ofv.norder; q += 1) {  // l'inliner touche aux corps qu'il copie : les
+        var oj: u64 = ofv.order[q]                   // fonctions gardent les leurs (Python : immuables)
+        kept[q] = get(p, m[0].fnode[oj], 5)
+        set(p, m[0].fnode[oj], 5, il_copy(p, kept[q], 1))
+    }
+    var out: u64 = il_block(p, m, &sts, jf, body)
+    for (var q: u64 = 0; q < ofv.norder; q += 1) {
+        set(p, m[0].fnode[ofv.order[q]], 5, kept[q])
+    }
+    IL_OPT = 0
+    IL_ALL = 0
+    return out
 }
 
 // un extern : ses paramètres et son résultat ; un appel écrit tous les caller-saved

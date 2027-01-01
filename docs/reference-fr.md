@@ -8910,6 +8910,14 @@ ptr<S> = &v` et une union dont deux champs servent. `parser.cl` lit déjà `@opt
 boucle et les blocs `opt(...) { }` (deux marques autour des instructions, comme `parser.py`), et
 rejette comme lui un `@opt` avant une autre instruction.
 
+`inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
+par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
+générique comprises), les appels de la portée, la récursion et la profondeur, avec les messages de
+`opt._inline`, puis recopie les appels par l'inliner de `inline.py` (un état neuf, chaque fonction
+vue sans `@inline`, les copies numérotées après les noms déjà pris ; avec `depth`, les appels des
+copies aussi). `bytes <= n` est refusé (code 3) : la taille assemblée des fonctions ne se mesure pas
+encore dans ir.cl.
+
 `--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
 fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de
 Python, après la note `compilé par Python (ir.cl : --front, pour l'oracle seulement)`.

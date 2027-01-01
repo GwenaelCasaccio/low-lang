@@ -209,7 +209,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     eight registers); loop_expects.cl:
     a loop's @expect kept when slices.rewrite or the inliner copy it; opt_sroa.cl: @opt(sroa(v)) on
     functions taken callees first, a try(sroa(w)) refused and reported, applied=[...] written after
-    the externs."""
+    the externs; opt_inline.cl: @opt(inline(f)) one level or down to depth, its copies numbered
+    after the names already taken, recursion and depth refused under try."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -382,6 +383,7 @@ FRONT_FILES = [
             "overflow_check.cl",
             "std/niches.cl",
             "opt_sroa.cl",
+            "opt_inline.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -398,7 +400,7 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     not), instance= and numbers= of a generic's instance, niche= (enums._with_niche), by_value=
     (structvars), a match's enum, total and missing (enums.py); generics.cl, array_fields.cl and
     std/niches.cl have them. opt_sroa.cl: the body after @opt(sroa(v)), applied=[...] without the
-    seconds a pass took."""
+    seconds a pass took; opt_inline.cl: the copies of @opt(inline(f, depth <= 3)), its refusals."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(
