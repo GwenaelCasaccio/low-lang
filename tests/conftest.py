@@ -58,13 +58,13 @@ def built_ir_cl(folder: Path, target: str) -> Path:
 
 def part_of(items: list[str], part: int, parts: int, durations: dict[str, float] | None = None) -> set[str]:
     """The tests of one part out of `parts` (CI), the same on every machine whatever the order it
-    found the tests in. Without durations: one in `parts`, in the order of their names. With them:
-    the longest first, each into the lightest part so far, so that the parts last about as long; a
-    test not measured yet weighs the mean of the others."""
+    found the tests in. Without durations: one in `parts`, in the order of their names. With them
+    (tests/durations.py): the longest first, each into the lightest part so far, so that the parts
+    last about as long; a test not named weighs "*", the mean of the short ones."""
     if not durations:
         return set(sorted(items)[part - 1 :: parts])
-    mean = sum(durations.values()) / len(durations)
-    weight = {name: durations.get(name, mean) for name in items}
+    rest = durations.get("*", 0.0)
+    weight = {name: durations.get(name, rest) for name in items}
     loads, chosen = [0.0] * parts, set()
     for name in sorted(weight, key=lambda n: (-weight[n], n)):
         lightest = loads.index(min(loads))

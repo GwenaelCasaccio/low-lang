@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .conftest import part_of
+from .durations import squeeze
 
 
 def test_the_parts_cover_every_test_once() -> None:
@@ -18,9 +19,13 @@ def test_the_order_of_collection_does_not_matter() -> None:
 
 
 def test_the_durations_balance_the_parts() -> None:
-    durations = {"a": 10.0, "b": 6.0, "c": 5.0, "d": 4.0, "e": 1.0}
-    names = [*durations, "new"]  # "new": not measured, it weighs the mean (5.2)
+    durations = {"*": 5.2, "a": 10.0, "b": 6.0, "c": 5.0, "d": 4.0, "e": 1.0}
+    names = ["a", "b", "c", "d", "e", "new"]  # "new": not named, it weighs "*"
     parts = [part_of(names, k, 2, durations) for k in (1, 2)]
     assert sorted(n for p in parts for n in p) == sorted(names)
     assert parts == [{"a", "c", "e"}, {"b", "new", "d"}]  # 16 s and 15.2 s
     assert part_of(names[::-1], 1, 2, durations) == parts[0]
+
+
+def test_the_durations_keep_the_long_tests_and_the_mean_of_the_others() -> None:
+    assert squeeze({"a": 0.5, "b": 1.5, "c": 30.04}) == {"*": 1.0, "c": 30.0}
