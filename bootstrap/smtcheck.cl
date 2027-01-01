@@ -16,17 +16,32 @@
 //   appm NOM N A... | substitute T OLD NEW | rebuild T N A... | show T PROFONDEUR | reset
 //   eval T NV (X V)... NB (M AT V)... NC (NOM N A... V)...
 //
+// Puis les solveurs de src/cpu_lang/smtblast.py (P3), numérotés dans l'ordre où ils sont faits, et
+// leurs modèles de même :
+//
+//   solver BUDGET | sadd S N T... | spush S | spop S | check S N A... | model S
+//   smallest S N X... | meval M T
+//
+// check écrit `= réponse conflits raison` (la raison en hexadécimal), model et smallest
+// `= numéro valeurs` (les valeurs comme eval les lit, dans l'ordre des dict de Python).
+//
 // La sortie : `= résultat` ou `! message` par appel ; à chaque reset et à la fin, les lignes
 // de la table : `t numéro op largeur nombre [arguments] nom`.
 
 import std.file
 import std.io
 import smt
+import smtsat
+import smtblast
 
 global OUT: [u8; 1048576]
 global LN: [u8; 16777216]            // la ligne en cours
 global LEN: u64 = 0
 global LP: u64 = 0                   // sa position
+global SOLV: [u64; 65536]            // les solveurs du script : leur numéro dans smtblast.cl
+global NSOLV: u64 = 0
+global MODS: [u64; 1048576]          // les modèles du script : dans la réserve de smtblast.cl
+global NMODS: u64 = 0
 
 fn skip_spaces() {
     while (LP < LEN && LN[LP] == ' ') {
@@ -275,6 +290,231 @@ fn build_call(op: slice<u8>) -> u64 {
     return 0
 }
 
+fn write_hex_byte(w: ptr<Writer>, c: u64) {
+    var digits: slice<u8> = "0123456789abcdef"
+    write_byte(w, digits[(c >> 4) & 15])
+    write_byte(w, digits[c & 15])
+}
+
+fn write_hex_text(w: ptr<Writer>, s: slice<u8>) {
+    if (s.len == 0) {
+        write_byte(w, '-')
+        return
+    }
+    for (var k: u64 = 0; k < s.len; k += 1) {
+        write_hex_byte(w, u64(s[k]))
+    }
+}
+
+// un enregistrement de la réserve des modèles : sa taille
+fn rec_size(k: u64) -> u64 {
+    if (SB_VP[k] == 0) {
+        return 3
+    }
+    if (SB_VP[k] == 1) {
+        return 4
+    }
+    return 4 + SB_VP[k + 2]
+}
+
+// la même clé (la même sorte, les mêmes mots sauf la valeur)
+fn rec_same_key(a: u64, b: u64) -> u64 {
+    var n: u64 = rec_size(a)
+    if (SB_VP[a] != SB_VP[b] || rec_size(b) != n) {
+        return 0
+    }
+    for (var j: u64 = 1; j + 1 < n; j += 1) {
+        if (SB_VP[a + j] != SB_VP[b + j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// les clés d'une sorte du modèle v, comme un dict de Python : à la place de leur première
+// écriture, avec leur dernière valeur ; d'abord leur nombre
+fn write_kind(w: ptr<Writer>, v: u64, kind: u64) {
+    var end: u64 = SB_VS[v] + SB_VN[v]
+    for (var pass: u64 = 0; pass < 2; pass += 1) {
+        var count: u64 = 0
+        var k: u64 = SB_VS[v]
+        while (k < end) {
+            var first: u64 = 1
+            var j: u64 = SB_VS[v]
+            while (j < k && first == 1) {
+                if (rec_same_key(j, k) == 1) {
+                    first = 0
+                }
+                j += rec_size(j)
+            }
+            if (SB_VP[k] == kind && first == 1) {
+                count += 1
+                if (pass == 1) {
+                    var last: u64 = k
+                    var i: u64 = k
+                    while (i < end) {
+                        if (rec_same_key(i, k) == 1) {
+                            last = i
+                        }
+                        i += rec_size(i)
+                    }
+                    var n: u64 = rec_size(k)
+                    write_byte(w, ' ')
+                    if (kind == 2) {
+                        write_hex_text(w, sm_name_text(SB_VP[k + 1]))
+                        for (var a: u64 = 2; a + 1 < n; a += 1) {
+                            write_byte(w, ' ')
+                            write_u64(w, SB_VP[k + a])
+                        }
+                    } else {
+                        for (var a: u64 = 1; a + 1 < n; a += 1) {
+                            if (a > 1) {
+                                write_byte(w, ' ')
+                            }
+                            write_u64(w, SB_VP[k + a])
+                        }
+                    }
+                    write_byte(w, ' ')
+                    write_u64(w, SB_VP[last + n - 1])
+                }
+            }
+            k += rec_size(k)
+        }
+        if (pass == 0) {
+            write_byte(w, ' ')
+            write_u64(w, count)
+        }
+    }
+}
+
+fn write_model(w: ptr<Writer>, m: u64) {
+    write_u64(w, m)
+    var v: u64 = MODS[m]
+    write_kind(w, v, 0)
+    write_kind(w, v, 1)
+    write_kind(w, v, 2)
+}
+
+// la raison de la dernière réponse du solveur s, en hexadécimal
+fn write_reason(w: ptr<Writer>, s: u64) {
+    if (SB_RKIND[s] == 0) {
+        write_byte(w, '-')
+        return
+    }
+    if (SB_RKIND[s] == 1) {
+        write_hex_text(w, "pas de conclusion en ")
+        var d: [u8; 24]
+        var n: u64 = 0
+        var x: u64 = SB_BUDGET[s]
+        while (n == 0 || x > 0) {
+            var q: u64 = x / 10
+            d[n] = u8(x - 10 * q + 48)
+            n += 1
+            x = q
+        }
+        while (n > 0) {
+            n -= 1
+            write_hex_byte(w, u64(d[n]))
+        }
+        write_hex_text(w, " conflits")
+        return
+    }
+    write_hex_text(w, "deux appels de ")
+    var name: slice<u8> = sm_name_text(SB_RNAME[s])
+    for (var k: u64 = 0; k < name.len; k += 1) {
+        if (name[k] == ' ') {
+            break
+        }
+        write_hex_byte(w, u64(name[k]))
+    }
+    write_hex_text(w, " aux opérandes écrits autrement")
+}
+
+fn new_model(v: u64) -> u64 {
+    var m: u64 = NMODS
+    MODS[m] = v
+    NMODS += 1
+    return m
+}
+
+// un appel des solveurs : 1 s'il en est un (sa ligne écrite, sauf erreur)
+fn solver_call(w: ptr<Writer>, op: slice<u8>) -> u64 {
+    if (same_text(op, "solver") == 1) {
+        var s: u64 = sb_new(next_number())
+        if (SM_ERR == 0) {
+            SOLV[NSOLV] = s
+            write_str(w, "= ")
+            write_u64(w, NSOLV)
+            write_byte(w, '\n')
+            NSOLV += 1
+        }
+        return 1
+    }
+    if (same_text(op, "meval") == 1) {
+        var m: u64 = next_number()
+        var r: u64 = sb_eval(next_number(), MODS[m])
+        if (SM_ERR == 0) {
+            write_str(w, "= ")
+            write_u64(w, r)
+            write_byte(w, '\n')
+        }
+        return 1
+    }
+    if (same_text(op, "sadd") == 0 && same_text(op, "spush") == 0 && same_text(op, "spop") == 0 && same_text(op, "check") == 0 && same_text(op, "model") == 0 && same_text(op, "smallest") == 0) {
+        return 0
+    }
+    var s: u64 = SOLV[next_number()]
+    if (same_text(op, "model") == 1) {
+        write_str(w, "= ")
+        write_model(w, new_model(SB_MODEL[s]))
+        write_byte(w, '\n')
+        return 1
+    }
+    if (same_text(op, "spush") == 1 || same_text(op, "spop") == 1) {
+        if (same_text(op, "spush") == 1) {
+            sb_push(s)
+        } else {
+            sb_pop(s)
+        }
+        write_str(w, "= 0\n")
+        return 1
+    }
+    var n: u64 = next_number()
+    var st: u64 = next_items(n)
+    if (same_text(op, "sadd") == 1) {
+        for (var k: u64 = 0; k < n; k += 1) {
+            sb_add(s, SM_STK[st + k])
+        }
+        write_str(w, "= 0\n")
+        return 1
+    }
+    if (same_text(op, "smallest") == 1) {
+        var v: u64 = sb_smallest(s, st, n)
+        if (SM_ERR == 0) {
+            write_str(w, "= ")
+            write_model(w, new_model(v))
+            write_byte(w, '\n')
+        }
+        return 1
+    }
+    var answer: u64 = sb_check(s, st, n)
+    if (SM_ERR == 0) {
+        write_str(w, "= ")
+        if (answer == ST_SAT) {
+            write_str(w, "sat ")
+        } else if (answer == ST_UNSAT) {
+            write_str(w, "unsat ")
+        } else {
+            write_str(w, "unknown ")
+        }
+        write_u64(w, SB_CONFL[s])
+        write_byte(w, ' ')
+        write_reason(w, s)
+        write_byte(w, '\n')
+    }
+    return 1
+}
+
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (argc < 2) {
         eprint("smtcheck : un script\n")
@@ -288,6 +528,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var text: slice<u8> = slice(src, u64(n))
     var w: Writer
     writer_init(&w, 1, OUT[..])
+    sb_reset()
     var skipping: u64 = 0
     var at: u64 = 0
     while (at < text.len) {
@@ -307,6 +548,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         if (same_text(op, "reset") == 1) {
             dump_table(&w)
             sm_reset()
+            sb_reset()
             skipping = 0
         } else if (op.len > 0 && skipping == 0) {
             var r: u64 = 0
@@ -315,6 +557,14 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                 write_str(&w, "= ")
                 sm_show(&w, t, next_number())
                 write_byte(&w, '\n')
+            } else if (solver_call(&w, op) == 1) {
+                if (SM_ERR != 0) {
+                    write_str(&w, "! ")
+                    write_str(&w, sm_message())
+                    write_byte(&w, '\n')
+                    sm_clear()
+                    skipping = 1
+                }
             } else {
                 if (same_text(op, "eval") == 1) {
                     r = evaluate_call()

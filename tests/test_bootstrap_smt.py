@@ -4,7 +4,10 @@ rewriting and the same values as src/cpu_lang/smtterm.py.
 The oracle is a script of the calls optproof makes to smtterm (recorded while it proves passes of
 @opt), replayed by Python and by bootstrap/smtcheck.cl: the results and the tables, byte for byte.
 Random scripts add what the corpus does not build. smt.cl refuses the widths beyond 64 bits (P7):
-Python replays them with the same refusal."""
+Python replays them with the same refusal.
+
+P3: the solvers of smtblast.py (bootstrap/smtblast.cl, smtsat.cl) are in the script too: the same
+answers, conflicts, reasons and models (a dict's order included)."""
 
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+from cpu_lang import smtblast
 from cpu_lang import smtterm as t
 from cpu_lang.cli import app
 from cpu_lang.target import X86_64
@@ -116,6 +120,42 @@ def recorded(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
 
     for name in LINES:
         monkeypatch.setattr(t, name, wrapped(name, getattr(t, name)))
+
+    # the solvers (P3): numbered as they are made, their models too
+    numbers: dict[int, int] = {}
+    counts = {"solver": 0, "model": 0}
+    made: list[object] = []  # keeps the solvers and models alive: their id() stays theirs
+
+    def entered(line: Callable[..., str], real: Callable[..., Any], tag: str = "") -> Callable[..., Any]:
+        def call(self: Any, *args: Any) -> Any:
+            top = depth[0] == 0
+            if top:
+                lines.append(line(self, *args))
+            depth[0] += 1
+            try:
+                result = real(self, *args)
+            finally:
+                depth[0] -= 1
+            if tag == "solver" or (tag == "model" and top):
+                x = self if tag == "solver" else result
+                made.append(x)
+                numbers[id(x)] = counts[tag]
+                counts[tag] += 1
+            return result
+
+        return call
+
+    solver = smtblast.Solver
+    monkeypatch.setattr(solver, "__init__", entered(lambda s, b: f"solver {b}", solver.__init__, "solver"))
+    monkeypatch.setattr(solver, "add", entered(lambda s, *x: f"sadd {numbers[id(s)]} {_rows(x)}", solver.add))
+    monkeypatch.setattr(solver, "push", entered(lambda s: f"spush {numbers[id(s)]}", solver.push))
+    monkeypatch.setattr(solver, "pop", entered(lambda s: f"spop {numbers[id(s)]}", solver.pop))
+    monkeypatch.setattr(solver, "check", entered(lambda s, *x: f"check {numbers[id(s)]} {_rows(x)}", solver.check))
+    monkeypatch.setattr(solver, "model", entered(lambda s: f"model {numbers[id(s)]}", solver.model, "model"))
+    smallest = entered(lambda s, x: f"smallest {numbers[id(s)]} {_rows(x)}", solver.smallest, "model")
+    monkeypatch.setattr(solver, "smallest", smallest)
+    model = smtblast.Model
+    monkeypatch.setattr(model, "eval", entered(lambda m, x: f"meval {numbers[id(m)]} {x}", model.eval))
     yield lines
     monkeypatch.undo()
 
@@ -135,6 +175,10 @@ def _table() -> list[str]:
         name = f" {tb.name[k]}" if tb.name[k] else ""
         out.append(f"t {k} {tb.op[k]} {tb.width[k]} {tb.num[k]} [{args}]{name}")
     return out
+
+
+SOLVERS: list[smtblast.Solver] = []  # those of the script replayed, in their order
+MODELS: list[smtblast.Model] = []
 
 
 def _call(op: str, words: list[str]) -> str:
@@ -188,6 +232,27 @@ def _call(op: str, words: list[str]) -> str:
             return str(t.evaluate(x, values))
         case "show":
             return t.show(n(), n())
+        case "solver":
+            SOLVERS.append(smtblast.Solver(n()))
+            return str(len(SOLVERS) - 1)
+        case "sadd" | "spush" | "spop":
+            solver = SOLVERS[n()]
+            if op == "sadd":
+                solver.add(*items())
+            else:
+                (solver.push if op == "spush" else solver.pop)()
+            return "0"
+        case "check":
+            solver = SOLVERS[n()]
+            answer = solver.check(*items())
+            return f"{answer} {solver.conflicts} {_hex(solver.reason)}"
+        case "model" | "smallest":
+            solver = SOLVERS[n()]
+            MODELS.append(solver.model() if op == "model" else solver.smallest(items()))
+            return f"{len(MODELS) - 1} {_values(MODELS[-1].values)}"
+        case "meval":
+            model = MODELS[n()]
+            return str(model.eval(n()))
     binary: dict[str, Callable[[int, int], int]] = {
         "eq": t.eq,
         "ne": t.ne,
@@ -203,6 +268,11 @@ def _call(op: str, words: list[str]) -> str:
     return str(binary[op](n(), n()))
 
 
+def _run(line: str) -> str:
+    op, *words = line.split()
+    return _call(op, words)
+
+
 def replay(script: str, monkeypatch: pytest.MonkeyPatch, *, keep: bool = False) -> str:
     """What smtcheck writes for the script, done by smtterm.py (the widths beyond 64 bits refused)."""
     real = t._row
@@ -214,6 +284,8 @@ def replay(script: str, monkeypatch: pytest.MonkeyPatch, *, keep: bool = False) 
 
     monkeypatch.setattr(t, "_row", row)
     t.reset()
+    SOLVERS.clear()
+    MODELS.clear()
     out: list[str] = []
     skipping = False
     for line in script.splitlines():
@@ -324,13 +396,14 @@ def _random_call(r: random.Random, rows: dict[int, list[int]], truths: list[int]
     return f"add 3 {a} {b} {a}"
 
 
-def _random_script(r: random.Random, count: int, monkeypatch: pytest.MonkeyPatch) -> str:
+def _random_script(r: random.Random, count: int, monkeypatch: pytest.MonkeyPatch, *, questions: bool = False) -> str:
     """Random calls, each on terms already made (replayed as it is written: the rows are Python's);
-    then evaluations and forms of some of them. Stops at the first error."""
+    then evaluations and forms of some of them (not for questions). Stops at the first error."""
     rows: dict[int, list[int]] = {}
     truths: list[int] = []
     memories: list[int] = []
-    lines = [f"var {_hex(f'v{k}')} {r.choice(WIDTHS)}" for k in range(4)] + [f"memory {_hex('m')}"]
+    widths = WIDTHS[:4] if questions else WIDTHS  # the circuits of 64-bit divisions: slow in Python
+    lines = [f"var {_hex(f'v{k}')} {r.choice(widths)}" for k in range(4)] + [f"memory {_hex('m')}"]
     replay("\n".join(lines), monkeypatch, keep=True)
     for k in range(len(lines)):
         w = t.width(k)
@@ -341,6 +414,11 @@ def _random_script(r: random.Random, count: int, monkeypatch: pytest.MonkeyPatch
         try:
             made = int(_call(line.split()[0], line.split()[1:]))
         except t.SortError:
+            if questions:  # the questions want no error: the call taken back, the rows it made too
+                lines.pop()
+                monkeypatch.undo()
+                replay("\n".join(lines), monkeypatch, keep=True)
+                continue
             break
         width = t.width(made)
         if width == t.BOOL:
@@ -352,7 +430,7 @@ def _random_script(r: random.Random, count: int, monkeypatch: pytest.MonkeyPatch
         else:
             break
     variables = [x for x in range(len(t.table.op)) if t.op(x) == t.VAR]
-    for x in [*r.sample(truths, min(3, len(truths))), *(r.choice(v) for v in rows.values() if v)]:
+    for x in [] if questions else [*r.sample(truths, min(3, len(truths))), *(r.choice(v) for v in rows.values() if v)]:
         values = [f"{y} {r.randrange(1 << t.width(y))}" for y in variables]
         reads = [f"{m} {r.randrange(1 << 64)} {r.randrange(256)}" for m in memories[:2]]
         lines.append(" ".join(["eval", str(x), str(len(values)), *values, str(len(reads)), *reads, "0"]))
@@ -367,6 +445,102 @@ def test_random_scripts(smtcheck: Callable[[str], str], monkeypatch: pytest.Monk
         r = random.Random(seed)
         script = "".join(_random_script(r, 60, monkeypatch) + "reset\n" for _ in range(25))
         _same(script, smtcheck, monkeypatch)
+
+
+# --- random questions (P3) -------------------------------------------------------------------------
+
+
+def _random_questions(r: random.Random, count: int, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Random terms (as _random_script), a factoring (x * y = c, 1 < x, 1 < y: conflicts for the CDCL),
+    then two solvers asked in turn: their variables made between each other's. Stops at the first
+    error, as the replay does."""
+    script = _random_script(r, count, monkeypatch, questions=True)
+    lines = script.splitlines()
+    if "\n! " in "\n" + replay(script, monkeypatch, keep=True):  # an error: the rest skipped
+        monkeypatch.undo()
+        return script
+
+    def emit(line: str) -> str:
+        lines.append(line)
+        return _run(line)
+
+    try:
+        truths = [x for x in range(len(t.table.op)) if t.width(x) == t.BOOL and t.op(x) != t.CONST]
+        w = r.choice([6, 8, 12, 16])
+        x, y = int(emit(f"var {_hex('fx')} {w}")), int(emit(f"var {_hex('fy')} {w}"))
+        one = int(emit(f"const 1 {w}"))
+        c = r.choice([r.randrange(2, 1 << (w // 2)) * r.randrange(2, 1 << (w // 2)), r.randrange(1 << w)])
+        product = int(emit(f"mul {x} {y}"))
+        factoring = [
+            int(emit(f"eq {product} {emit(f'const {c} {w}')}")),
+            int(emit(f"compare {t.ULT} {one} {x}")),
+            int(emit(f"compare {t.ULT} {one} {y}")),
+        ]
+        variables = [v for v in range(len(t.table.op)) if t.op(v) == t.VAR]
+        solvers = [int(emit(f"solver {r.choice([2, 30, 1000])}")) for _ in range(2)]
+        for s in solvers:
+            asked = [*r.sample(truths, min(len(truths), r.randrange(4))), *r.sample(factoring, r.randrange(4))]
+            emit(f"sadd {s} {_rows(asked)}")
+        for _ in range(3):
+            s = r.choice(solvers)
+            emit(f"spush {s}")
+            emit(f"sadd {s} {_rows(r.sample(truths, min(len(truths), 1)))}")
+            answer = emit(f"check {s} {_rows(r.sample(factoring + truths, 2))}").split()[0]
+            if answer == "sat":
+                m = emit(f"model {s}").split()[0]
+                for v in r.sample(variables, min(3, len(variables))):
+                    emit(f"meval {m} {v}")
+            emit(f"spop {s}")
+            answer = emit(f"check {s} 0").split()[0]
+            if answer == "sat":
+                shown = r.sample(variables, min(4, len(variables)))
+                m = emit(f"smallest {s} {_rows(shown)}").split()[0]
+                emit(f"meval {m} {r.choice(factoring)}")
+    except t.SortError:
+        pass
+    monkeypatch.undo()
+    return "\n".join(lines) + "\n"
+
+
+def test_random_questions(smtcheck: Callable[[str], str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """60 scripts of questions: the same answers, conflicts, reasons and models."""
+    for seed in range(60):
+        _same(_random_questions(random.Random(seed), 30, monkeypatch), smtcheck, monkeypatch)
+
+
+def _random_cnf(r: random.Random, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A random 3-SAT near its threshold (4.26 clauses a variable), of 1-bit variables: hundreds of
+    conflicts, restarts, the activities rescaled; sometimes a budget it runs out of."""
+    replay("", monkeypatch, keep=True)
+    lines: list[str] = []
+
+    def emit(line: str) -> str:
+        lines.append(line)
+        return _run(line).split()[0]
+
+    n = r.choice([40, 60, 80, 100])
+    one = emit("const 1 1")
+    bits = [emit(f"var {_hex(f'p{k}')} 1") for k in range(n)]
+    pos = [emit(f"eq {x} {one}") for x in bits]
+    neg = [emit(f"not {x}") for x in pos]
+    clauses = [
+        emit("or 3 " + " ".join(r.choice((pos, neg))[v] for v in r.sample(range(n), 3))) for _ in range(n * 426 // 100)
+    ]
+    s = emit(f"solver {r.choice([50, 300, 100000])}")
+    emit(f"sadd {s} {_rows(clauses)}")
+    if emit(f"check {s} 0") == "sat":
+        emit(f"model {s}")
+    emit(f"check {s} 2 {pos[0]} {neg[1]}")
+    if emit(f"check {s} 0") == "sat":
+        emit(f"smallest {s} {_rows(bits[:8])}")
+    monkeypatch.undo()
+    return "\n".join(lines) + "\n"
+
+
+def test_random_cnf(smtcheck: Callable[[str], str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """12 random 3-SAT: the same conflicts, one by one, as smtsat.py."""
+    for seed in range(12):
+        _same(_random_cnf(random.Random(seed), monkeypatch), smtcheck, monkeypatch)
 
 
 # --- the corpus: what optproof builds ----------------------------------------------------------------
