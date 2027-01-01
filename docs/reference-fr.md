@@ -2980,11 +2980,12 @@ $ cpu-lang asm gemm.cl --validate -o gemm.s
 
 Après chaque passe, la fonction d'avant et celle d'après sont exécutées sur des symboles : paramètres et mémoire
 quelconques. z3 cherche alors des valeurs qui les distinguent : un résultat, un octet écrit, un arrêt du
-programme, ou une lecture que la fonction ne faisait pas. S'il en trouve, c'est une erreur, avec ces
-valeurs :
+programme, ou une lecture que la fonction ne faisait pas. S'il en trouve, c'est une erreur, avec les plus
+petites de ces valeurs (chaque paramètre dans l'ordre, ses bits de poids fort à 0 tant que c'est possible) :
+les mêmes quel que soit le solveur qui les trouve.
 
 ```
-@opt(if_convert) : la passe change le programme : le résultat change avec a = 0xffffffffffffffe8, b = 0x0, n = 3, k = 0
+@opt(if_convert) : la passe change le programme : le résultat change avec a = 0x0, b = 0x0, n = 3, k = 0
 ```
 
 La même option existe pour `cpu-lang test`. Ce que la preuve ne couvre pas :
@@ -2994,8 +2995,14 @@ La même option existe pour `cpu-lang test`. Ce que la preuve ne couvre pas :
 - **L'arithmétique flottante** : prouvé veut dire les mêmes opérations sur les mêmes opérandes.
 - **Le passage à l'assembleur** : la preuve porte sur les instructions du source.
 - **Ce qu'elle ne sait pas suivre** (opérations atomiques, instructions écrites à la main,
-  `overflow(check)`) ou ne conclut pas en 30 s : la passe est marquée `?`, non vérifiée, avec la raison. Ce
-  n'est pas une erreur.
+  `overflow(check)`) ou ne conclut pas dans son budget : la passe est marquée `?`, non vérifiée, avec la
+  raison. Ce n'est pas une erreur.
+
+La réponse est la même sur toute machine (#931) : les budgets sont comptés, pas chronométrés (10 000
+instructions suivies par passe, tous chemins compris ; une quantité de travail de z3 par question), et le
+texte d'une preuve ne contient pas de durée : la commande l'affiche à part, entre parenthèses. La variable
+`CPU_LANG_PROOF_TRACE` nomme un fichier où chaque preuve ajoute ce qu'elle a suivi et demandé (les chemins,
+les questions et leurs réponses, le verdict) : l'oracle du portage dans ir.cl.
 
 z3 est une dépendance facultative : `uv sync --extra preuve`. Une compilation ordinaire ne valide rien.
 
@@ -8363,7 +8370,7 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 
 Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
 écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
-l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 4`), une fonction par
+l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 6`), une fonction par
 ligne, puis une globale par ligne, puis `externs=[...]`, `applied=[...]` (les passes de `@opt`,
 sans leur durée) et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
 leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
@@ -8377,7 +8384,16 @@ paramètres pointeurs, `entry_regs` : le registre d'arrivée d'un paramètre pla
 ligne, paramètre ou non : ce que le débogueur montre ; sur aarch64 les paramètres seuls), et
 `names`, le registre de chacune qui en a un (x86-64). En version 4, ce que les vérifications de
 sûreté admettent : `unsafe_blocks` (les lignes de chaque `unsafe { }`), `unsafe` (`@unsafe fn`),
-`trusted` (le texte de `@trusted`) et `borrows` (ses paramètres `mut`). Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
+`trusted` (le texte de `@trusted`) et `borrows` (ses paramètres `mut`). En version 5, `fused` : les
+générateurs recopiés dans ses boucles et ses machines à états (les notes de son assembleur). Ses
+opérations brutes sur pointeur (`raw`) et ce que `bounds(check)` a fait de chaque accès (`sites`)
+n'y sont pas : ce sont des analyses, que `cpu-lang check` refait depuis le source, comme les durées
+de vie. En version 6, où l'allocateur a mis ses variables : `allocated` (variable → registre, ou sa
+case : `[rsp + 8] (pile)` sur x86-64, `[x29, #24]` sur aarch64, ses tableaux locaux compris ;
+ce que `cpu-lang check` affiche et ce que le simulateur lit pour les spills) et `frame_arrays`
+(aarch64 : les octets de chaque tableau local depuis x29, un intervalle écrit `[début fin]`). Les
+durées de vie par variable (`spans`, `segments`) n'y sont pas : seul le compilateur les lit, pour
+DWARF. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (durées de vie, état
 du simulateur) n'en font pas partie : les outils les recalculent. Aucun chemin de la machine n'y figure : le texte est
 le même partout. `source` est donc relatif : `std/sys.cl` pour un module de la bibliothèque
 (depuis son dossier), `mods/couleurs.cl` pour un module de l'utilisateur (depuis le dossier du
@@ -8392,15 +8408,30 @@ Ce texte est aussi le format d'échange des outils Python (#260) : `irload.load(
 relue selon le type du champ qu'elle remplit (un flottant s'écrit entre guillemets, un dict
 `[[clé valeur] ...]`) : `irdump.dump(irload.load(t)) == t`, et les champs écrits sont égaux à ceux
 du programme de départ ; les autres (les analyses) gardent leur valeur par défaut, la cible d'une
-fonction est celle du programme. La première ligne porte la version : elle monte quand un champ
+fonction est celle du programme et ses `globals` (ce que l'interpréteur du simulateur place en
+mémoire, dans cet ordre) les globales du programme qui vivent en mémoire, les constantes
+flottantes (`.LC0`...) comprises : la même règle sur les deux cibles, que le compilateur suit
+aussi. La première ligne porte la version : elle monte quand un champ
 est ajouté, retiré ou écrit autrement. `irload` lit les versions 1 (le code seul), 2 (le code et
-sa meta) 3 (et `source`, `variables`, `names`) et 4 (et `unsafe_blocks`, `unsafe`, `trusted`,
-`borrows`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
+sa meta), 3 (et `source`, `variables`, `names`), 4 (et `unsafe_blocks`, `unsafe`, `trusted`,
+`borrows`), 5 (et `fused`) et 6 (et `allocated`, `frame_arrays`) et refuse une version plus récente, comme une ligne mal formée (`IrFormatError`, avec la
 ligne et la colonne). `irload.load(texte, dossier)` rend à `source` son chemin, cherché comme
 l'import : dans le dossier du fichier compilé d'abord, puis dans la bibliothèque (`lib=`, celle de
 cpu-lang par défaut) ; DWARF (`.file`) et les rapports le relisent ainsi. Sans dossier, `source`
 reste tel qu'écrit. `bootstrap/ir.cl` écrit la meta lui aussi ; un champ qu'il ne sait pas
 encore écrire le fait refuser (code 3), jamais écrire un autre texte.
+
+`--via ir` fait travailler les outils sur ce texte : `cpu-lang sim`, `bench`, `check`, `advise` et
+`asm` prennent le programme tel qu'`irload` le relit depuis le texte de son IR (`irload.through`),
+au lieu de celui que `sema` leur donne (`--via python`, le défaut). `advise` relit ainsi chaque
+version qu'il compile, l'originale et chaque réécriture. Le code, l'allocation, les contrats et les
+globales viennent alors du texte seul. Ce que le format laisse de côté (`irload.ANALYSES` : les
+variables repliées dans les adresses, les durées de vie de DWARF, ce que `bounds(check)` a fait de
+chaque accès, les opérations brutes sur pointeur) est refait depuis le source par la même passe
+avant (`sema`), puis recopié fonction par fonction. Ce que disent les outils ne change pas :
+`sim`, `check` et `asm` écrivent le même texte sur les deux cibles, DWARF compris, et `bench`
+construit la même mesure (les mêmes arguments, tampons et globales). Seuls ses temps mesurés
+varient d'une mesure à l'autre.
 
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
 `./ir FICHIER` écrit l'IR de `cpu-lang ir`, octet pour octet. Pour chaque fonction, comme
@@ -9223,7 +9254,9 @@ note: compilé par Python (ir.cl : --overflow-check, pas encore)
 Vont à Python : ce qu'ir.cl refuse (code 3), `--overflow-check`, `--bounds-check`, `-f`, un cœur
 avx512, les variantes par cible ou par cœur (`fn f() for x86_64`), `asm --passes` et `--validate`,
 et le `_start` que build ajoute à un programme sans libc (nolibc.py). Les erreurs du programme
-sont celles qu'ir.cl écrit (code 1).
+sont celles qu'ir.cl écrit (code 1). `asm --compiler ircl --via ir` est admis et ne change rien : le programme
+d'ir.cl est déjà relu depuis le texte de son IR ; s'il revient à Python, `--via ir` s'applique à
+celui-ci.
 
 ## Développement
 
