@@ -4076,6 +4076,9 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
     EV_G = g
     EV_FN = get(p, g, 2)                       // le cadre de |i| : la table, sa ligne (evaluate.fill)
     EV_LINE = get(p, f, 1)
+    EV_MD = 0
+    EV_BASE = 0
+    EV_CHK = 0
     var jit: u64 = 0                           // 1 : le JIT calcule les éléments (#258)
     if (jc_compile_fill(p, f, ek) == 0) {
         jit = 1
@@ -4637,6 +4640,61 @@ fn kd_test(o: slice<u8>, a: u64, na: u64, b: u64, nb: u64) -> u64 {
     return 1 - lt
 }
 
+// 1 si a o b (+, -, *), le résultat exact d'entiers de Python, tient dans k : calculé sur 128 bits
+// (hi, lo) en complément à deux, puis ramené à un entier de 64 bits et son signe s'il y tient
+fn kd_exact(o: u64, k: u64, a: u64, na: u64, b: u64, nb: u64) -> u64 {
+    var ha: u64 = 0
+    if (na == 1) {
+        ha = 0xFFFFFFFFFFFFFFFF
+    }
+    var hb: u64 = 0
+    if (nb == 1) {
+        hb = 0xFFFFFFFFFFFFFFFF
+    }
+    var lo: u64 = 0
+    var hi: u64 = 0
+    if (o == '+') {
+        lo = a + b
+        hi = ha + hb
+        if (lo < a) {
+            hi += 1
+        }
+    } else if (o == '-') {
+        lo = a - b
+        hi = ha - hb
+        if (a < b) {
+            hi -= 1
+        }
+    } else {                                   // |a| * |b|, puis le signe
+        var ma: u64 = a
+        if (na == 1) {
+            ma = 0 - a
+        }
+        var mb: u64 = b
+        if (nb == 1) {
+            mb = 0 - b
+        }
+        if (ma != 0 && mb > 0xFFFFFFFFFFFFFFFF / ma) {
+            return 0
+        }
+        lo = ma * mb
+        if (na != nb && lo != 0) {
+            hi = 0xFFFFFFFFFFFFFFFF
+            lo = 0 - lo
+        }
+    }
+    var neg: u64 = 0
+    if (hi == 0xFFFFFFFFFFFFFFFF) {
+        if ((lo >> 63) == 0) {
+            return 0
+        }
+        neg = 1
+    } else if (hi != 0) {
+        return 0
+    }
+    return kd_fits(k, lo, neg)
+}
+
 // Evaluator.apply : a o b dans le type k (a, b : des entiers de Python, leurs bits et leur signe) ;
 // le résultat ramené à k, EV_NEG son signe. Une erreur : KD_ERR (son genre) et NONE.
 fn kd_apply(p: ptr<P>, o: slice<u8>, k: u64, a: u64, na: u64, b: u64, nb: u64) -> u64 {
@@ -4667,6 +4725,12 @@ fn kd_apply(p: ptr<P>, o: slice<u8>, k: u64, a: u64, na: u64, b: u64, nb: u64) -
     }
     if (o.len != 1) {
         fail(p)
+    }
+    if (EV_CHK == 1 && (o[0] == '+' || o[0] == '-' || o[0] == '*')) {
+        if (kd_exact(u64(o[0]), k, a, na, b, nb) == 0) {   // sous overflow(check) : out != exact
+            KD_ERR = 3
+            return NONE
+        }
     }
     if (o[0] == '+') {
         return kd_wrap(k, a + b)
@@ -4749,6 +4813,10 @@ fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
     var outer: u64 = EV_RET
     var ofn: u64 = EV_FN                       // le cadre de l'appelant, rendu au retour
     var oline: u64 = EV_LINE
+    var obase: u64 = EV_BASE                   // un cadre neuf : wrap
+    var ochk: u64 = EV_CHK
+    EV_BASE = EV_MD
+    EV_CHK = 0
     var args: u64 = inner
     EV_RET = rk
     EV_FN = get(p, f, 2)
@@ -4766,6 +4834,9 @@ fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
     EV_RET = outer
     EV_FN = ofn
     EV_LINE = oline
+    EV_MD = EV_BASE
+    EV_BASE = obase
+    EV_CHK = ochk
     return kd_wrap(rk, p[0].returned)          // EV_NEG : son signe
 }
 
@@ -4783,16 +4854,69 @@ fn comptime_fn(p: ptr<P>, name: u64) -> u64 {
 }
 
 // les instructions : 0 à la suite, 1 return (sa valeur dans returned), 2 break, 3 continue
+// (Evaluator.block : ses modes, une copie de ceux du bloc qui l'entoure ; à sa fin, le mode de
+// celui-ci revient, pas après un return, un break ou un continue)
 fn exec(p: ptr<P>, body: u64, env: ptr<u64>) -> u64 {
+    var depth: u64 = EV_MD
     var s: u64 = body
     while (s != NIL) {
         var r: u64 = step(p, s, env)
         if (r != 0) {
+            EV_MD = depth
             return r
         }
         s = get(p, s, 7)
     }
+    EV_MD = depth
+    EV_CHK = ev_mode()
     return 0
+}
+
+// overflow(check) { } : les modes ouverts, du cadre qui tourne (depuis EV_BASE) et de ceux qui
+// l'ont appelé ; EV_CHK, 1 si le dernier est check (frame.kinds["overflow(check)"])
+const EV_NMODES = 4096
+global EV_MODES: [u64; EV_NMODES]
+global EV_MD: u64 = 0
+global EV_BASE: u64 = 0
+global EV_CHK: u64 = 0
+
+fn ev_mode() -> u64 {
+    if (EV_MD > EV_BASE) {
+        return EV_MODES[EV_MD - 1]
+    }
+    return 0
+}
+
+// 1 si s ouvre overflow(check)
+fn ev_checks(p: ptr<P>, s: u64) -> u64 {
+    var what: slice<u8> = text_of(p, get(p, s, 2))
+    var mode: slice<u8> = text_of(p, get(p, s, 3))
+    if (word_is(what, "OverflowMode") && word_is(mode, "check")) {
+        return 1
+    }
+    return 0
+}
+
+// OverflowMode : un mode de plus, ou (end) le dernier retiré
+fn ev_mode_act(p: ptr<P>, s: u64) {
+    var what: slice<u8> = text_of(p, get(p, s, 2))
+    if (!word_is(what, "OverflowMode")) {
+        return
+    }
+    var mode: slice<u8> = text_of(p, get(p, s, 3))
+    if (word_is(mode, "end")) {
+        if (EV_MD == EV_BASE) {
+            fail(p)
+        }
+        EV_MD -= 1
+    } else {
+        if (EV_MD == EV_NMODES) {
+            fail(p)
+        }
+        EV_MODES[EV_MD] = ev_checks(p, s)
+        EV_MD += 1
+    }
+    EV_CHK = ev_mode()
 }
 
 // une instruction d'un bloc : un pas, puis elle (Evaluator.block)
@@ -4807,7 +4931,11 @@ fn step(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
 // une instruction sans le pas du bloc : l'init et le pas d'un for aussi (Evaluator.statement)
 fn ev_act(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
     var kd: u64 = get(p, s, 0)
-    if (kd == N_MODE || kd == N_OPTMODE) {
+    if (kd == N_MODE) {
+        ev_mode_act(p, s)
+        return 0
+    }
+    if (kd == N_OPTMODE) {
         return 0
     }
     if (kd == N_VARDECL) {
@@ -4882,6 +5010,7 @@ fn ev_act(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
             if (wr == 2) {
                 return 0
             }
+            EV_CHK = ev_mode()                 // après un continue aussi
             EV_LINE = wline
         }
         return 0
@@ -4899,6 +5028,7 @@ fn ev_act(p: ptr<P>, s: u64, env: ptr<u64>) -> u64 {
             if (fr == 2) {
                 return 0
             }
+            EV_CHK = ev_mode()
             if (get(p, s, 5) != NIL) {         // le pas, à la ligne de la dernière instruction
                 ev_act(p, get(p, s, 5), env)
             }
@@ -5399,6 +5529,10 @@ fn jc_act(p: ptr<P>, s: u64) {
         return
     }
     var kd: u64 = get(p, s, 0)
+    if (kd == N_MODE && ev_checks(p, s) == 1) {   // overflow(check) : l'interpréteur seul (#905)
+        JC_BAD = 1
+        return
+    }
     if (kd == N_MODE || kd == N_OPTMODE) {
         return
     }

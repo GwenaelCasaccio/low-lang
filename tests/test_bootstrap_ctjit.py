@@ -57,6 +57,7 @@ CHECKS = {
         "B : identique, éléments : 4",
     ],
     "refused.cl": ["T : refusée", "U : identique, éléments : 3"],
+    "overflow.cl": ["T : refusée", "S : refusée", "H : refusée"],
     "err_div.cl": ["T : garde à l'élément 5"],
     "err_noret.cl": ["T : garde à l'élément 3"],
     "err_steps.cl": ["T : garde à l'élément 0"],
@@ -68,6 +69,11 @@ CHECKS = {
     "err_elem.cl": [],
     "err_args.cl": ["T : garde à l'élément 0"],
     "err_table.cl": ["T : garde à l'élément 2"],
+    "err_over_mul.cl": ["T : refusée"],
+    "err_over_i8.cl": ["T : refusée"],
+    "err_over_neg.cl": ["T : refusée"],
+    "err_over_break.cl": ["T : refusée"],
+    "err_over_call.cl": ["T : refusée"],
 }
 
 # the error of each err_*.cl, as `cpu-lang ast` writes it after the path: evaluate.py's message
@@ -83,6 +89,15 @@ ERRORS = {
     "err_elem.cl": "6:1: erreur: 'T': élément 2 : 300 ne tient pas dans u8 (u8(...) le tronque)",
     "err_args.cl": "8:1: erreur: 'T': f(-1, 0) : se termine sans return",
     "err_table.cl": "2:1: erreur: 'T': T, à la compilation : division par zéro (ligne 2)",
+    "err_over_mul.cl": "10:1: erreur: 'T': f, à la compilation : 2 * 9223372036854775808 déborde d'un u64, "
+    "sous overflow(check) (ligne 6)",
+    "err_over_i8.cl": "8:1: erreur: 'T': f, à la compilation : 3 * 50 déborde d'un i8, sous overflow(check) (ligne 5)",
+    "err_over_neg.cl": "10:1: erreur: 'T': f, à la compilation : 10 - 12 déborde d'un u64, "
+    "sous overflow(check) (ligne 6)",
+    "err_over_break.cl": "13:1: erreur: 'T': f, à la compilation : 0 - 1 déborde d'un u64, "
+    "sous overflow(check) (ligne 10)",
+    "err_over_call.cl": "13:1: erreur: 'T': g, à la compilation : 2 + 18446744073709551614 déborde d'un u64, "
+    "sous overflow(check) (ligne 5)",
 }
 
 
@@ -108,7 +123,9 @@ def test_the_jit_fills_the_tables_as_the_interpreter(tmp_path: Path, target: str
     """tables.cl: loops with break and continue, recursion, narrow and signed results, signed
     comparisons, && and ||, a constant of the file, a table without a call; signed.cl: comparisons
     in the type of their sides, as evaluate.py (#891); arith.cl: arithmetic in evaluate.py's types
-    (division by a negative constant, >> of a negative iN, narrow wrapping, min/max, bool); refused.cl: a name read
+    (division by a negative constant, >> of a negative iN, narrow wrapping, min/max, bool); overflow.cl:
+    overflow(check) blocks, nested wrap, @overflow(check), a callee's own frame (the JIT refuses them,
+    the interpreter checks the exact result, #905); refused.cl: a name read
     where its declaration may not have run (the interpreter alone); err_*.cl: a division by zero,
     no return, more steps than the budget, a break outside a loop…: the guard fires at the element
     the interpreter stops at, and its error is evaluate.py's, word for word (ERRORS). Then fuzzcomptime's programs, with

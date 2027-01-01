@@ -9085,7 +9085,14 @@ la compilation : négative dès que son bit 63 l'est pour un `iN` ou un littéra
   est une erreur (`jt_divide`, une garde) ;
 - `>>` d'un `iN` négatif est arithmétique (`JT_SAR`), `min` et `max` comparent dans leur type ;
 - `i8(i8(a) * i8(3))` déborde dans `i8`, `bool(2)` vaut 1 ;
-- un élément qui ne tient pas dans le type de la table (`wrap(elem, v) != v`) est une erreur.
+- un élément qui ne tient pas dans le type de la table (`wrap(elem, v) != v`) est une erreur ;
+- sous `overflow(check)` (un bloc ou `@overflow(check)`), `+ - *` dont le résultat exact ne tient
+  pas dans le type est une erreur (`2 * 9223372036854775808 déborde d'un u64, sous overflow(check)`).
+  L'interpréteur calcule ce résultat sur 128 bits (`kd_exact`) ; ses modes suivent
+  `Evaluator.block` (`ev_mode_act`) : chaque appel repart en `wrap`, la fin d'un bloc rend le mode
+  du bloc qui l'entoure, mais pas un `break` (le contrôle reste jusqu'au mode suivant, comme dans
+  `evaluate.py`). Le JIT refuse une fonction qui contient `overflow(check)` : la table passe par
+  l'interpréteur.
 
 Les erreurs sont celles de `evaluate.py`, mot pour mot (#905), précédées de `FICHIER:L:1: erreur:
 'T': `, `L` la ligne de la table `T`. Une erreur d'`Evaluator.stop` nomme la fonction qui tourne (la
