@@ -116,7 +116,7 @@ _LIBC: dict[Path, tuple[list[str], bool]] = {}  # file -> (its extern fn, a _sta
 
 
 ValidateOpt = Annotated[
-    bool, typer.Option("--validate", help="prouve avec z3 que chaque passe de @opt(...) garde les mêmes résultats")
+    bool, typer.Option("--validate", help="prouve que chaque passe de @opt(...) garde les mêmes résultats")
 ]
 TurnsOpt = Annotated[int, typer.Option("--turns", min=1, max=16, help="--validate : tours suivis par boucle")]
 
@@ -124,9 +124,6 @@ TurnsOpt = Annotated[int, typer.Option("--turns", min=1, max=16, help="--validat
 def _validation(wanted: bool, turns: int) -> contextlib.AbstractContextManager[None]:
     if not wanted:
         return contextlib.nullcontext()
-    if not optproof.available():
-        err.print("[bold red]erreur:[/] --validate a besoin de z3 : uv sync --extra preuve (ou pip install z3-solver)")
-        raise typer.Exit(2)
     return optproof.validated(turns)
 
 
