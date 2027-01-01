@@ -43252,9 +43252,20 @@ fn is_ret(p: ptr<P>, n: u64) -> bool {
 }
 
 // what = 0 : add rsp avant chaque ret ; 1 : les pop, dans l'ordre inverse
+// x (une liste) au bout de la liste out..last, sans la reparcourir (append le fait : O(n²), #946)
+fn tail_push(p: ptr<P>, out: ptr<u64>, last: ptr<u64>, x: u64) {
+    if (out[0] == NIL) {
+        out[0] = x
+    } else {
+        set(p, last[0], 7, x)
+    }
+    last[0] = last_of(p, x)
+}
+
 fn before_rets(c: ptr<C>, head: u64, what: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var out: u64 = NIL
+    var last: u64 = NIL
     var k: u64 = head
     while (k != NIL) {
         var nxt: u64 = get(p, k, 7)
@@ -43263,18 +43274,18 @@ fn before_rets(c: ptr<C>, head: u64, what: u64) -> u64 {
             set(p, k, 4, before_rets(c, get(p, k, 4), what))
         } else if (is_ret(p, k) || is_tail(p, k)) {
             if (what == 0) {
-                out = append(p, out, frame_instr(c, "add"))
+                tail_push(p, &out, &last, frame_instr(c, "add"))
             } else {
                 var j: u64 = 6
                 while (j > 0) {
                     j -= 1
                     if ((c[0].saved & (1 << callee_reg(j))) != 0) {
-                        out = append(p, out, save_instr(c, "pop", callee_reg(j)))
+                        tail_push(p, &out, &last, save_instr(c, "pop", callee_reg(j)))
                     }
                 }
             }
         }
-        out = append(p, out, k)
+        tail_push(p, &out, &last, k)
         k = nxt
     }
     return out
@@ -58476,6 +58487,10 @@ struct L {
     t1: [u64; 64]
     nm: u64
     stack: [u64; 64]        // ceux en cours de lecture : un import circulaire
+    pkon: u64               // 1 pendant pointers_all : les corps ne changent pas, la table de pk_declared vaut
+    pkf: u64                // la fonction dont pkk/pkv tiennent les déclarations, + 1 (0 : aucune)
+    pkk: Vec<u64>           // une table ouverte : le nom (texte) de chaque déclaration de son corps, NONE libre
+    pkv: Vec<u64>           // son type (la dernière déclaration rencontrée, comme pk_decl)
     ns: u64
     sps: Vec<u64>           // les spawns récrits (threads.rewrite : module.spawns) : N_PAIR a fonction, b stack, c ligne
     core: u64               // le cœur de la machine (variant_bit : 4 golden_cove, 8 gracemont, 16 neoverse_n2)
@@ -61049,9 +61064,97 @@ fn pk_decl(p: ptr<P>, e: u64, t: u64, chain: u64, found: ptr<u64>) {
     }
 }
 
-fn pk_name_kind(p: ptr<P>, f: u64, t: u64) -> u64 {
-    var found: u64 = NONE
-    pk_decl(p, get(p, f, 5), t, 1, &found)
+// FNV-1a du texte r (les tables de noms : #946)
+fn text_hash(p: ptr<P>, r: u64) -> u64 {
+    var s: slice<u8> = text_of(p, r)
+    var h: u64 = 14695981039346656037
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        h = h ^ s[j]
+        h = h * 1099511628211
+    }
+    return h
+}
+
+// la case de t dans la table ouverte keys (une puissance de 2) : la sienne, ou la libre où l'écrire
+fn name_slot(p: ptr<P>, keys: ptr<Vec<u64>>, t: u64) -> u64 {
+    var ks: slice<u64> = vec_slice(u64, keys)
+    var mask: u64 = ks.len - 1
+    var k: u64 = text_hash(p, t) & mask
+    while (ks[k] != NONE && !((ks[k] & 0xFFFFFF) == (t & 0xFFFFFF) && same_text(p, ks[k], t))) {
+        k = (k + 1) & mask
+    }
+    return k
+}
+
+// les déclarations du corps e (pk_decl : les mêmes nœuds, dans le même ordre), comptées (n) ou
+// écrites dans la table (fill : la dernière rencontrée gagne)
+fn pk_decls(p: ptr<P>, l: ptr<L>, e: u64, chain: u64, fill: u64, n: ptr<u64>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            n[0] += 1
+            if (fill != 0) {
+                var s: u64 = name_slot(p, &l[0].pkk, get(p, k, 2))
+                vput(&l[0].pkk, s, get(p, k, 2))
+                vput(&l[0].pkv, s, get(p, k, 3))
+            }
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+            if (kd == N_FOREACH || kd == N_CFOR) {
+                rr = (1 << 4) | (1 << 5) | (1 << 14)
+            } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
+                rr = 1 << 12
+            }
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                pk_decls(p, l, get(p, k, fd), 0, fill, n)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                pk_decls(p, l, get(p, k, fd), 1, fill, n)
+            }
+        }
+        if (kd == N_MATCH) {
+            pk_decls(p, l, get(p, k, 5), 1, fill, n)
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// pk_decl sur tout le corps de f, par une table faite une fois par fonction : pointers.check ne
+// change pas les corps, et demande le type de chaque nom qu'il lit (O(corps × noms) sinon, #946)
+fn pk_declared(p: ptr<P>, l: ptr<L>, f: u64, t: u64) -> u64 {
+    if (l[0].pkon == 0) {                  // ailleurs (safety) : les corps ont pu changer
+        var found: u64 = NONE
+        pk_decl(p, get(p, f, 5), t, 1, &found)
+        return found
+    }
+    if (l[0].pkf != f + 1) {
+        var n: u64 = 0
+        pk_decls(p, l, get(p, f, 5), 1, 0, &n)
+        var cap: u64 = 16
+        while (cap < 2 * n) {
+            cap = cap * 2
+        }
+        l[0].pkk.len = 0
+        l[0].pkv.len = 0
+        for (var j: u64 = 0; j < cap; j += 1) {
+            vec_push_or_exit(u64, &l[0].pkk, &p[0].heap, NONE)
+            vec_push_or_exit(u64, &l[0].pkv, &p[0].heap, NONE)
+        }
+        pk_decls(p, l, get(p, f, 5), 1, 1, &n)
+        l[0].pkf = f + 1
+    }
+    return vget(&l[0].pkv, name_slot(p, &l[0].pkk, t))
+}
+
+fn pk_name_kind(p: ptr<P>, l: ptr<L>, f: u64, t: u64) -> u64 {
+    var found: u64 = pk_declared(p, l, f, t)
     if (found != NONE) {
         return found
     }
@@ -61193,17 +61296,17 @@ fn pk_kind(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> u64 {
         if (dot < nt.len) {
             var part: slice<u8> = nt[dot + 1..nt.len]
             if (word_is(part, "ptr")) {        // slices.split : a.ptr, a une slice<T> : ptr<T>
-                var el: u64 = pk_slice_elem(p, pk_name_kind(p, f, word_ref(p, nt[0..dot])))
+                var el: u64 = pk_slice_elem(p, pk_name_kind(p, l, f, word_ref(p, nt[0..dot])))
                 if (el != NONE) {
                     return pk_ptr_of(p, el)
                 }
             }
-            if (pk_name_kind(p, f, get(p, e, 2)) == NONE) {   // v.data, v une struct locale : son chemin
+            if (pk_name_kind(p, l, f, get(p, e, 2)) == NONE) {   // v.data, v une struct locale : son chemin
                 var first: u64 = 0
                 while (first < nt.len && nt[first] != '.') {
                     first += 1
                 }
-                var kind: u64 = pk_name_kind(p, f, word_ref(p, nt[0..first]))
+                var kind: u64 = pk_name_kind(p, l, f, word_ref(p, nt[0..first]))
                 var at: u64 = first + 1
                 while (at <= nt.len) {
                     var end: u64 = at
@@ -61216,7 +61319,7 @@ fn pk_kind(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> u64 {
                 return kind
             }
         }
-        return pk_name_kind(p, f, get(p, e, 2))
+        return pk_name_kind(p, l, f, get(p, e, 2))
     }
     if (kd == N_INDEX) {
         var bn: u64 = node(p, N_NAME, 0, get(p, e, 2), 0, 0, 0, 0)
@@ -61471,7 +61574,7 @@ fn pk_call(p: ptr<P>, l: ptr<L>, f: u64, c: u64, line: u64) {
         nargs += 1
         a0 = get(p, a0, 7)
     }
-    var fk: u64 = pk_name_kind(p, f, get(p, c, 2))
+    var fk: u64 = pk_name_kind(p, l, f, get(p, c, 2))
     if (fk != NONE) {                          // par une variable : fn(ptr<A>, u64) -> u64
         pk_call_through(p, l, f, c, fk, line)
         return
@@ -61653,7 +61756,7 @@ fn pk_arith(p: ptr<P>, l: ptr<L>, f: u64, e: u64, line: u64, chain: u64) {
             var left: u64 = pk_pointee(p, l, f, get(p, k, 4))
             var right: u64 = pk_pointee(p, l, f, get(p, k, 5))
             if (left != NONE || right != NONE) {
-                pk_arith_error(p, f, k, left, right, ln)
+                pk_arith_error(p, l, f, k, left, right, ln)
             }
         }
         if (chain == 0) {
@@ -61664,7 +61767,7 @@ fn pk_arith(p: ptr<P>, l: ptr<L>, f: u64, e: u64, line: u64, chain: u64) {
 }
 
 // pointers._Checker.message
-fn pk_arith_error(p: ptr<P>, f: u64, e: u64, left: u64, right: u64, line: u64) {
+fn pk_arith_error(p: ptr<P>, l: ptr<L>, f: u64, e: u64, left: u64, right: u64, line: u64) {
     var plus: bool = op_is(p, e, "+")
     var q: u64 = get(p, e, 4)
     var by: u64 = get(p, e, 5)
@@ -61702,7 +61805,7 @@ fn pk_arith_error(p: ptr<P>, f: u64, e: u64, left: u64, right: u64, line: u64) {
         var indexed: bool = 0
         if (is_kind(p, q, N_NAME)) {
             var qt: slice<u8> = text_of(p, get(p, q, 2))
-            indexed = pk_name_kind(p, f, get(p, q, 2)) != NONE
+            indexed = pk_name_kind(p, l, f, get(p, q, 2)) != NONE
             if (qt.len > 4 && qt[qt.len - 4] == '.' && qt[qt.len - 3] == 'p' && qt[qt.len - 2] == 't' && qt[qt.len - 1] == 'r') {
                 indexed = 1
             }
@@ -61752,6 +61855,8 @@ fn pk_arith_error(p: ptr<P>, f: u64, e: u64, left: u64, right: u64, line: u64) {
 // pointers.check : chaque fonction (pas les génériques, remplacées par leurs instances chez Python),
 // l'arithmétique puis les pointeurs donnés
 fn pointers_all(p: ptr<P>, l: ptr<L>) {
+    l[0].pkf = 0
+    l[0].pkon = 1
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
         var f: u64 = vget(&l[0].fns, j)
         if (generic_fn(p, f)) {
@@ -61760,6 +61865,7 @@ fn pointers_all(p: ptr<P>, l: ptr<L>) {
         pk_arith(p, l, f, get(p, f, 5), get(p, f, 1), 1)
         pk_given_walk(p, l, f, get(p, f, 5), get(p, f, 1), 1)
     }
+    l[0].pkon = 0
 }
 
 // enums._Checker.match, avant que les types soient remplacés : le match sur une variable de type
@@ -66262,6 +66368,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     vec_init(u64, &ld.fns)
+    vec_init(u64, &ld.pkk)
+    vec_init(u64, &ld.pkv)
     ld.vias = NIL
     vec_init(u64, &ld.fmod)
     vec_init(u64, &ld.gls)
