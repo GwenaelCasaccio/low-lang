@@ -3,14 +3,16 @@ from the text a compiler wrote (Python's or the self-hosted one) instead of from
 
 The text starts with `cpu-lang-ir N`, the version of the format: 1 (the code), 2 (the code and
 its meta fields, irdump.META_FIELDS, and `applied=`), 3 (and where each function comes from,
-irdump.SOURCE_FIELDS) or 4 (and what the safety checks admit, irdump.SAFETY_FIELDS); a later
-version is refused. Then irdump's
+irdump.SOURCE_FIELDS), 4 (and what the safety checks admit, irdump.SAFETY_FIELDS), 5 (and the
+generators copied in, irdump.REPORT_FIELDS) or 6 (and where the allocator put the variables,
+irdump.ALLOC_FIELDS); a later version is refused. Then irdump's
 lines: `(IrFunction ...)` a function, `(Global ...)` a global, `externs=[...]`, `applied=[...]`,
 `target="..."`. A value is rebuilt from the type of the field it fills (a
 `[...]` is a list, a tuple or a dict `[[key value] ...]`, a float is written between quotes, a
 bool `1` or `0`), so that `irdump.dump(load(text)) == text` and the fields irdump writes compare
 equal. The fields it leaves out (live ranges, the simulator's snapshot) keep their defaults:
-analyses, recomputed by the tools; a function's `target` is the program's.
+analyses, recomputed by the tools; a function's `target` is the program's, its `globals` those
+of the program that live in memory (the float literals included), in their order.
 """
 
 from __future__ import annotations
@@ -25,8 +27,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cpu_lang import ir, syntax
-from cpu_lang.irdump import FUNCTION_FIELDS, META_FIELDS, SAFETY_FIELDS, SOURCE_FIELDS, VERSION
+from cpu_lang import ir, irdump, syntax
+from cpu_lang.irdump import (
+    ALLOC_FIELDS,
+    FUNCTION_FIELDS,
+    META_FIELDS,
+    REPORT_FIELDS,
+    SAFETY_FIELDS,
+    SOURCE_FIELDS,
+    VERSION,
+)
 from cpu_lang.modules import LIB
 
 
@@ -225,6 +235,10 @@ def _value(r: _Reader, v: Any, tp: Any) -> Any:
             return tuple(_value(r, x, a) for x, a in zip(v, args, strict=True))
         items = [_value(r, x, args[0]) for x in v]
         return origin(items)
+    if tp is range:
+        if not (isinstance(v, list) and len(v) == 2 and all(isinstance(x, int) for x in v)):
+            raise r.fail("un range s'écrit [début fin]")
+        return range(v[0], v[1])
     if tp is bool:
         if v not in (0, 1) or isinstance(v, str):
             raise r.fail(f"booléen attendu, lu {v!r}")
@@ -306,12 +320,36 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
         raise IrFormatError(f"version {version} : des champs de la version 3 (source, variables, names)")
     if version in ("1", "2", "3") and any(_has(f, SAFETY_FIELDS) for f in program.functions):
         raise IrFormatError(f"version {version} : des champs de la version 4 (unsafe_blocks, unsafe, trusted, borrows)")
+    if version in ("1", "2", "3", "4") and any(_has(f, REPORT_FIELDS) for f in program.functions):
+        raise IrFormatError(f"version {version} : des champs de la version 5 (fused)")
+    if version in ("1", "2", "3", "4", "5") and any(_has(f, ALLOC_FIELDS) for f in program.functions):
+        raise IrFormatError(f"version {version} : des champs de la version 6 (allocated, frame_arrays)")
+    symbols = [g for g in program.globals if g.symbol]
     for f in program.functions:
         f.target = program.target
+        f.globals = {g.name: g for g in symbols}  # the program's globals in memory (sema, aarch64.lower)
         if base is not None and f.source is not None:
             inside = os.path.normpath(base / f.source)
             f.source = inside if Path(inside).is_file() else os.path.normpath((lib or LIB).resolve() / f.source)
     return program
+
+
+# what the compiler found on the way that the IR does not carry (#260): views.fold's folded
+# variables, the live ranges for DWARF, what bounds(check) did with each access, the raw pointer
+# operations. Recomputed from the source, as cpu-lang check does.
+ANALYSES = ("folded", "spans", "segments", "sites", "raw")
+
+
+def through(program: ir.Program, base: Path | None = None) -> ir.Program:
+    """`--via ir` (#260): the program the tools work on taken from its IR text: written, then
+    read back, so that the code, the allocation, the contracts and the globals are the text's; its
+    analyses (ANALYSES) come from `program`, the one compiled from the source, function by function."""
+    back = load(irdump.dump(program, base), base)
+    for f, g in zip(back.functions, program.functions, strict=True):
+        assert f.name == g.name, (f.name, g.name)
+        for name in ANALYSES:
+            setattr(f, name, getattr(g, name))
+    return back
 
 
 def _has(f: ir.IrFunction, fields: tuple[str, ...]) -> bool:

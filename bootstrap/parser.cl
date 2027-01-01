@@ -101,6 +101,7 @@ const N_BIND = 69       // while (var x = f(a)) : a nom, c appel
 const N_MASKED = 70     // masked(a[i], on) : c lieu, a masque
 const N_OPTPASS = 71    // a nom, c arguments (N_NAME ou N_OPTPASS)
 const N_OPTMODE = 72    // c passes
+const N_ADDROF = 220     // l'adresse d'un symbole (comptime : AddrOf) : a son nom ; lea [rip + nom], adrp + :lo12:
 const N_SSTACK = 73     // sstack { } : c corps, d ligne de sa fin
 const N_FILL = 74       // = |i| f(i) : a indice, c corps (une table remplie à la fin du fichier)
 const N_TRY = 75        // f(x)? : c appel (la valeur d'un Option, ou None rendu)

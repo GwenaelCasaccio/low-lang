@@ -27,7 +27,8 @@ def _fake(tmp_path: Path, body: str) -> str:
         "args = sys.argv[1:]\n"
         "path, target = args[0], args[args.index('--target') + 1]\n"
         "mode = 'asm' if '--asm' in sys.argv else 'ir'\n"
-        "res = CliRunner().invoke(app, [mode, path, '--target', target])\n"
+        "front = ['--front'] if '--front' in sys.argv else []\n"
+        "res = CliRunner().invoke(app, [mode, path, '--target', target, *front])\n"
         "out = res.stderr + res.stdout\n" + body
     )
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
@@ -56,6 +57,17 @@ def test_another_text_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     assert _run(fake, "--mode", "asm", "--out", str(out)) == 1
     assert "DIFFÉRENT" in capsys.readouterr().out
     assert any(out.glob("*.cl.txt"))
+
+
+def test_the_front_set_compares_the_tree(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """--mode front: `--front` against `cpu-lang ir --front`, not part of `both`."""
+    assert _run(_fake(tmp_path, "sys.stdout.write(out)\n"), "--mode", "front") == 0
+    text = capsys.readouterr().out
+    assert "front x86_64 : identiques 1, différents 0" in text
+    assert "ir x86_64" not in text
+    body = "sys.stdout.write(out.replace('Loop', 'Lop') if '--front' in sys.argv else out)\n"
+    assert _run(_fake(tmp_path, body), "--mode", "front") == 1
+    assert _run(_fake(tmp_path, body)) == 0
 
 
 def test_a_refusal_is_counted_not_failed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -43,6 +43,7 @@ from cpu_lang import (
     dataflow,
     effects,
     exprs,
+    irload,
     parser,
     reprint,
     rules,
@@ -51,10 +52,10 @@ from cpu_lang import (
     variants,
 )
 from cpu_lang import syntax as s
-from cpu_lang.ir import IrFunction, LabelOp, Level, Program
+from cpu_lang.ir import Diagnostic, IrFunction, LabelOp, Level, Program
 from cpu_lang.sim import analyze_loop, layout
 from cpu_lang.sim.analysis import spill_accesses
-from cpu_lang.target import TARGETS, select
+from cpu_lang.target import TARGETS, Target, select
 from cpu_lang.uarch import Uarch
 
 SIMULATED = 200
@@ -2039,10 +2040,21 @@ def _applied(text: str, path: Path, ua: Uarch, function: str) -> dict[str, str]:
         module = parser.parse(text, expand=False, base=path.parent)
         machine = select(module.target, None)
         module, _ = parser.select_variants(module, variants.Machine(machine.name, ua.key))
-        program, _ = sema.analyze(parser.expand_module(module), avx512=ua.avx512, target=machine)
+        program, _ = _analyzed(module, ua, machine, path)
     except parser.ParseError:
         return {}
     return {a.what: a.effect for a in program.applied if a.done and a.function == function}
+
+
+def _analyzed(
+    module: s.Module, ua: Uarch, machine: Target, path: Path, keep: frozenset[str] = frozenset()
+) -> tuple[Program, list[Diagnostic]]:
+    """A version of the file compiled: by sema, or read back from its IR text under `--via ir`
+    (_VIA, #260; an error stays sema's)."""
+    program, diags = sema.analyze(parser.expand_module(module), avx512=ua.avx512, target=machine, keep=keep)
+    if _VIA and not any(d.level is Level.ERROR for d in diags):
+        program = irload.through(program, path.parent.resolve())
+    return program, diags
 
 
 def _computations(e: object, kinds: dict[str, str]) -> list[s.Expr]:
@@ -2912,7 +2924,7 @@ def _compile(
     machine = select(module.target, None)
     module, _ = parser.select_variants(module, variants.Machine(machine.name, ua.key))
     keep = frozenset(functions or ())
-    program, diags = sema.analyze(parser.expand_module(module), avx512=ua.avx512, target=machine, keep=keep)
+    program, diags = _analyzed(module, ua, machine, path, keep)
     errors = [d for d in diags if d.level is Level.ERROR]
     if errors:
         raise AdviseError(f"ligne {errors[0].line} : {errors[0].message}")
@@ -3320,8 +3332,11 @@ def divisions(module: s.Module, lines: list[str]) -> Iterator[Rewrite]:
                 yield Rewrite("division", title, f.name, text, explanation=True)
 
 
-def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Advice]:
-    """Every rewrite found in the file, compiled, simulated and checked; best gain first."""
+def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None, via: bool = False) -> list[Advice]:
+    """Every rewrite found in the file, compiled, simulated and checked; best gain first. `via`:
+    each version read back from its IR text (`--via ir`, #260)."""
+    global _VIA  # noqa: PLW0603 (read by the forked workers, like _JOB)
+    _VIA = via
     text = path.read_text()
     lines = text.splitlines()
     original = _compile(text, path, ua, None)
@@ -3382,6 +3397,7 @@ def evaluate(path: Path, ua: Uarch, *, kinds: set[str] | None = None) -> list[Ad
     return out
 
 
+_VIA = False  # --via ir: every version compiled is read back from its IR text (_analyzed)
 type _Job = tuple[list[Rewrite], Path, Uarch, Compiled, list[tuple[str, bool]] | str | None]
 _JOB: _Job | None = None
 
