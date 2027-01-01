@@ -465,7 +465,7 @@ def test_the_opt_forms_not_ported_yet_are_refused(tmp_path: Path, x86_ir: list[s
     """A scope inside a function (@opt before a loop, opt(...) { }), another pass than sroa, a pass
     refused without try (the error of opt.py is not written yet): code 3."""
     head = "struct S {\n    a: u64\n}\n"
-    attr = {"licm": "@opt(licm)\n", "error": "@opt(sroa(n))\n"}.get(form, "")
+    attr = {"licm": "@opt(try(licm))\n", "error": "@opt(sroa(n))\n"}.get(form, "")
     inner = OPT_LATER[form] or "    v.a = n\n"
     path = tmp_path / "opt.cl"
     path.write_text(f"{head}{attr}fn f(n: u64) -> u64 {{\n    var v: S\n    v.a = 0\n{inner}    return v.a\n}}\n")
