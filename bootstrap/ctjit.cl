@@ -27,7 +27,8 @@ global JT_FULL: u64 = 0                  // 1 : le texte a débordé, le code ne
 global JT_A64: u64 = 0                   // l'émetteur : 0 x86-64, 1 aarch64
 global JT_LABEL: u64 = 0
 global JT_PEND: u64 = 0                  // des pas comptés, pas encore retirés du budget
-global JT_ST: [u64; 8]                   // budget, erreur, sp de l'entrée, limite de pile, fonction
+global JT_CUR: u64 = 0                   // la fonction en cours d'écriture (jt_function)
+global JT_ST: [u64; 8]                   // budget, erreur, sp de l'entrée, limite de pile, fonction, appels
 global JT_CODE: u64 = 0                  // la zone placée, sa taille
 global JT_SIZE: u64 = 0
 global JT_TEXT: u64 = 0                  // la section .text du dernier assemblage
@@ -660,6 +661,7 @@ fn jt_fname(f: u64) {
 /// variables 0 .. nparams - 1, nvars variables en tout ; la garde de pile
 fn jt_function(f: u64, nparams: u64, nvars: u64) {
     JT_PEND = 0
+    JT_CUR = f
     jt_fname(f)
     jt_s(":\n")
     var room: u64 = (8 * nvars + 15) & (0 - 16)
@@ -673,6 +675,13 @@ fn jt_function(f: u64, nparams: u64, nvars: u64) {
         }
         jt_line("cmp rsp, qword ptr [r14+24]")
         jt_line("jb .Ljt_fail")
+        if (f != 0) {                          // un appel de plus : 150 au plus (evaluate.MAX_DEPTH)
+            jt_line("mov rax, qword ptr [r14+40]")
+            jt_line("add rax, 1")
+            jt_line("mov qword ptr [r14+40], rax")
+            jt_line("cmp rax, 150")
+            jt_line("ja .Ljt_fail")
+        }
         for (var k: u64 = 0; k < nparams; k += 1) {
             jt_s("    mov rax, qword ptr [rbp+")
             jt_dec(16 + 8 * (nparams - 1 - k))
@@ -692,6 +701,13 @@ fn jt_function(f: u64, nparams: u64, nvars: u64) {
     jt_line("ldr x10, [x27, #24]")
     jt_line("cmp x9, x10")
     jt_line("b.lo .Ljt_fail")
+    if (f != 0) {
+        jt_line("ldr x9, [x27, #40]")
+        jt_line("add x9, x9, #1")
+        jt_line("str x9, [x27, #40]")
+        jt_line("cmp x9, #150")
+        jt_line("b.hi .Ljt_fail")
+    }
     for (var k: u64 = 0; k < nparams; k += 1) {
         jt_s("    ldr x0, [x29, #")
         jt_dec(16 + 16 * (nparams - 1 - k))
@@ -704,10 +720,20 @@ fn jt_function(f: u64, nparams: u64, nvars: u64) {
 fn jt_return() {
     jt_flush()
     if (JT_A64 == 0) {
+        if (JT_CUR != 0) {
+            jt_line("mov rcx, qword ptr [r14+40]")
+            jt_line("sub rcx, 1")
+            jt_line("mov qword ptr [r14+40], rcx")
+        }
         jt_line("mov rsp, rbp")
         jt_line("pop rbp")
         jt_line("ret")
     } else {
+        if (JT_CUR != 0) {
+            jt_line("ldr x9, [x27, #40]")
+            jt_line("sub x9, x9, #1")
+            jt_line("str x9, [x27, #40]")
+        }
         jt_line("mov sp, x29")
         jt_line("ldp x29, x30, [sp], #16")
         jt_line("ret")
@@ -846,6 +872,7 @@ fn jt_run(at: u64, arg: u64, budget: u64) -> u64 {
     JT_ST[0] = budget
     JT_ST[1] = 0
     JT_ST[4] = at
+    JT_ST[5] = 0                               // les appels imbriqués (jt_function)
     var e: u64 = elfas_symbol("jt_entry")
     unsafe { var code: ptr<u8> = ptr<u8>(JT_CODE + elfas_symbol_value(e)) }
     return jit_call2(code, u64(&JT_ST[0]), arg)
