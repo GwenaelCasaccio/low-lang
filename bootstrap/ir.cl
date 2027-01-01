@@ -26494,6 +26494,11 @@ fn release(c: ptr<C>, r: u64) {
     if (c[0].short == 1) {
         return
     }
+    give_back(c, r)
+}
+
+// release, même après un manque de registre : ce qu'un `finally` de exprs rend toujours
+fn give_back(c: ptr<C>, r: u64) {
     var keep: u64 = (1 << r) ^ 0xFFFFFFFFFFFFFFFF
     c[0].temps = c[0].temps & keep
     c[0].lent = c[0].lent & keep
@@ -34079,9 +34084,12 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
         if (is_kind(p, ub, N_NAME)) {
             dop = reg_op(p, reg_of(c, ub), 64)
         } else if (is_kind(p, ub, N_IMM) || (is_kind(p, ub, I_MEM) && get(p, ub, 6) != NONE)) {
-            tmp = temp(c)                      // une constante négative, un élément étroit : dans un temporaire
-            gen_int(c, ub, tmp)
-            dop = reg_op(p, tmp, 64)
+            var dt: u64 = temp(c)              // une constante négative, un élément étroit : dans un temporaire
+            if (c[0].short == 0) {
+                tmp = dt
+            }
+            gen_int(c, ub, dt)
+            dop = reg_op(p, dt, 64)
         } else if (is_kind(p, ub, I_MEM)) {    // div qword [p + i*8], dword en 32 bits
             dop = operand(c, ub)
             if (c[0].w32 == 1) {
@@ -34123,11 +34131,11 @@ fn lower_divide_in(c: ptr<C>, st: u64, target: u64, op: u64, a: u64, b: u64) -> 
     if (c[0].short == 0) {
         finish_reg(c, target, result, norm)
     }
-    if (tmp != NONE) {
-        release(c, tmp)
+    if (tmp != NONE) {                         // même à court de registres : exprs.divide les rend (finally)
+        give_back(c, tmp)
     }
     if (tmp2 != NONE) {
-        release(c, tmp2)
+        give_back(c, tmp2)
     }
     c[0].temps = c[0].temps & (busy ^ 0xFFFFFFFFFFFFFFFF)
     return c[0].out
@@ -34174,7 +34182,9 @@ fn finish_reg(c: ptr<C>, target: u64, src: u64, norm: u64) {
 fn divide_signed_by_constant(c: ptr<C>, quotient: u64, a: u64, dv: u64, dneg: u64, tmp: ptr<u64>, tmp2: ptr<u64>, norm: ptr<u64>) -> u64 {
     var p: ptr<P> = c[0].p
     var n: u64 = temp(c)
-    tmp[0] = n
+    if (c[0].short == 0) {
+        tmp[0] = n                             // rendu même si la division échoue (finally, #933)
+    }
     gen_int(c, a, n)                           // étendu à 64 bits avec son signe
     if (c[0].short == 1) {
         return R_AX
@@ -34303,7 +34313,9 @@ fn divide_by_constant(c: ptr<C>, quotient: u64, a: u64, d: u64, tmp: ptr<u64>) -
         n = reg_of(c, a)                       // mul le lit, rien ne l'écrit
     } else {
         n = temp(c)
-        tmp[0] = n
+        if (c[0].short == 0) {
+            tmp[0] = n
+        }
         gen_int(c, a, n)
     }
     if (c[0].short == 1) {
