@@ -57,11 +57,60 @@ CHECKS = {
         "B : identique, éléments : 4",
     ],
     "refused.cl": ["T : refusée", "U : identique, éléments : 3"],
+    "overflow.cl": ["T : refusée", "S : refusée", "H : refusée"],
+    "depth.cl": ["T : identique, éléments : 4"],
     "err_div.cl": ["T : garde à l'élément 5"],
     "err_noret.cl": ["T : garde à l'élément 3"],
     "err_steps.cl": ["T : garde à l'élément 0"],
     "err_break.cl": ["T : garde à l'élément 2"],
+    "err_continue.cl": ["T : garde à l'élément 1"],
+    "err_line.cl": ["T : garde à l'élément 0"],
+    "err_caller.cl": ["T : garde à l'élément 3"],
+    "err_quot.cl": ["T : garde à l'élément 1"],
+    "err_elem.cl": [],
+    "err_args.cl": ["T : garde à l'élément 0"],
+    "err_table.cl": ["T : garde à l'élément 2"],
+    "err_over_mul.cl": ["T : refusée"],
+    "err_over_i8.cl": ["T : refusée"],
+    "err_over_neg.cl": ["T : refusée"],
+    "err_over_break.cl": ["T : refusée"],
+    "err_over_call.cl": ["T : refusée"],
+    "err_depth.cl": ["T : garde à l'élément 3"],
 }
+
+# the error of each err_*.cl, as `cpu-lang ast` writes it after the path: evaluate.py's message
+ERRORS = {
+    "err_div.cl": "6:1: erreur: 'T': d, à la compilation : division par zéro (ligne 4)",
+    "err_noret.cl": "8:1: erreur: 'T': f(3) : se termine sans return",
+    "err_steps.cl": "10:1: erreur: 'T': spin, à la compilation : plus de 2002000 pas (ligne 5)",
+    "err_break.cl": "9:1: erreur: 'T': f(2) : break hors d'une boucle",
+    "err_continue.cl": "9:1: erreur: 'T': f(1) : continue hors d'une boucle",
+    "err_line.cl": "12:1: erreur: 'T': f, à la compilation : division par zéro (ligne 7)",
+    "err_caller.cl": "14:1: erreur: 'T': f, à la compilation : division par zéro (ligne 11)",
+    "err_quot.cl": "6:1: erreur: 'T': q, à la compilation : -9223372036854775808 / -1 ne tient pas dans i64 (ligne 4)",
+    "err_elem.cl": "6:1: erreur: 'T': élément 2 : 300 ne tient pas dans u8 (u8(...) le tronque)",
+    "err_args.cl": "8:1: erreur: 'T': f(-1, 0) : se termine sans return",
+    "err_table.cl": "2:1: erreur: 'T': T, à la compilation : division par zéro (ligne 2)",
+    "err_over_mul.cl": "10:1: erreur: 'T': f, à la compilation : 2 * 9223372036854775808 déborde d'un u64, "
+    "sous overflow(check) (ligne 6)",
+    "err_over_i8.cl": "8:1: erreur: 'T': f, à la compilation : 3 * 50 déborde d'un i8, sous overflow(check) (ligne 5)",
+    "err_over_neg.cl": "10:1: erreur: 'T': f, à la compilation : 10 - 12 déborde d'un u64, "
+    "sous overflow(check) (ligne 6)",
+    "err_over_break.cl": "13:1: erreur: 'T': f, à la compilation : 0 - 1 déborde d'un u64, "
+    "sous overflow(check) (ligne 10)",
+    "err_over_call.cl": "13:1: erreur: 'T': g, à la compilation : 2 + 18446744073709551614 déborde d'un u64, "
+    "sous overflow(check) (ligne 5)",
+    "err_depth.cl": "9:1: erreur: 'T': g(30) : plus de 150 appels imbriqués à la compilation",
+}
+
+
+@pytest.mark.parametrize("name", [n for n in ERRORS if n != "err_steps.cl"])  # 2 million steps: slow
+def test_python_gives_the_errors_written(name: str) -> None:
+    """ERRORS are evaluate.py's messages, the ones the bootstrap parser must write (#905)."""
+    path = DATA / name
+    with pytest.raises(parser.ParseError) as e:
+        parser.parse(path.read_text(), expand=False, imports=False)
+    assert f"{e.value.line}:{e.value.column}: erreur: {e.value.message}" == ERRORS[name]
 
 
 def _build(tmp_path: Path, target: str) -> list[str]:
@@ -77,10 +126,13 @@ def test_the_jit_fills_the_tables_as_the_interpreter(tmp_path: Path, target: str
     """tables.cl: loops with break and continue, recursion, narrow and signed results, signed
     comparisons, && and ||, a constant of the file, a table without a call; signed.cl: comparisons
     in the type of their sides, as evaluate.py (#891); arith.cl: arithmetic in evaluate.py's types
-    (division by a negative constant, >> of a negative iN, narrow wrapping, min/max, bool); refused.cl: a name read
+    (division by a negative constant, >> of a negative iN, narrow wrapping, min/max, bool); overflow.cl:
+    overflow(check) blocks, nested wrap, @overflow(check), a callee's own frame (the JIT refuses them,
+    the interpreter checks the exact result, #905); depth.cl: 150 nested calls, the most evaluate.py
+    allows; refused.cl: a name read
     where its declaration may not have run (the interpreter alone); err_*.cl: a division by zero,
-    no return, more steps than the budget, a break outside a loop: the guard fires at the element
-    the interpreter stops at, and its error is the one written. Then fuzzcomptime's programs, with
+    no return, more steps than the budget, a break outside a loop…: the guard fires at the element
+    the interpreter stops at, and its error is evaluate.py's, word for word (ERRORS). Then fuzzcomptime's programs, with
     the same build (20 under qemu: each one is slow there)."""
     runner = _build(tmp_path, target)
     for name, checks in CHECKS.items():
@@ -93,6 +145,9 @@ def test_the_jit_fills_the_tables_as_the_interpreter(tmp_path: Path, target: str
         notes = [line for line in lines if line.startswith("comptime jit : ")]
         assert [n.removeprefix("comptime jit : ").rstrip("\n") for n in notes] == checks, name
         assert "".join(line for line in lines if line not in notes) == plain.stderr.decode(), name
+        if name in ERRORS:  # evaluate.py's message, the JIT's guard or not
+            assert plain.returncode == 1, (name, plain.stderr)
+            assert plain.stdout.decode() == f"{path}:{ERRORS[name]}\n", name
         if not name.startswith("err_"):
             assert plain.returncode == 0, (name, plain.stderr)
             want = astdump.dump(parser.parse(path.read_text(), expand=False, imports=False))
