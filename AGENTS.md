@@ -29,6 +29,7 @@ uv run ruff check src tests && uv run ruff format src tests
 uv run mypy src tests                      # strict; the tests are type-checked too
 uv run pytest tests/test_x.py -q           # the tests of what you changed
 uv run pytest --concerned origin/master -n 4 -m "not serial" -q   # all tests concerned by the diff
+CPU_LANG_COMPILER=ircl uv run pytest tests/test_x.py -q   # the same tests compiled by ir.cl (#261)
 uv run cpu-lang test FILE.cl [--target aarch64]   # run a file's `test "..."` blocks
 uv run cpu-lang asm|sim|bench|expand FILE.cl [-f FN] [--uarch golden_cove|gracemont|all]
 ```

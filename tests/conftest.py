@@ -4,11 +4,13 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from cpu_lang import parser, sema
+from cpu_lang import ircl, parser, sema
 from cpu_lang.ir import Diagnostic, Level, Program
 
 from .concerned import changed_files, concerned
@@ -21,8 +23,18 @@ DURATIONS = Path(__file__).parent / "durations.json"  # seconds per test on a CI
 os.environ.setdefault("CPU_LANG_CACHE", tempfile.mkdtemp(prefix="cpu-lang-cache-"))
 
 
+# the compiler of compile_source (#261): python, or ircl (bootstrap/ir.cl, its IR read back by irload)
+COMPILER = os.environ.get("CPU_LANG_COMPILER", "python")
+COMPILERS = ("python", "ircl")
+
+
 def compile_source(source: str, *, avx512: bool = False, base: Path | None = None) -> tuple[Program, list[Diagnostic]]:
     """`base`: the folder of its imports (`import dot` in examples/expr.cl)."""
+    if COMPILER == "ircl":
+        if avx512:  # ir.cl has no option for it yet: refused, counted as such
+            ircl.TALLY.refused += 1
+            return Program([]), [Diagnostic(Level.ERROR, 0, "ir.cl : avx512 (pas encore)")]
+        return ircl.compile_source(source, base=base)
     return sema.analyze(parser.parse(source, base=base), avx512=avx512)
 
 
@@ -76,6 +88,12 @@ def part_of(items: list[str], part: int, parts: int, durations: dict[str, float]
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--part", metavar="K/N", help="only the K-th of N parts of the tests (1/6 ... 6/6)")
+    parser.addoption(
+        "--ircl-counts",
+        metavar="FILE",
+        type=Path,
+        help="CPU_LANG_COMPILER=ircl: what ir.cl did with the programs, the tests still on the Python compiler (JSON)",
+    )
     parser.addoption("--store-durations", metavar="FILE", type=Path, help="writes the seconds of each test (JSON)")
     parser.addoption(
         "--concerned",
@@ -107,9 +125,15 @@ def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool 
     return True if choice.whole is None and collection_path.name not in choice.tests else None
 
 
-# last: the parts are made of what -m and -k kept
+# last: the parts are made of what -m and -k kept. CPU_LANG_COMPILER=ircl: the tests of the Python
+# compiler itself (python_only) are skipped
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if COMPILER == "ircl":
+        skip = pytest.mark.skip(reason="python_only : un test du compilateur Python (CPU_LANG_COMPILER=ircl)")
+        for item in items:
+            if item.get_closest_marker("python_only") is not None:
+                item.add_marker(skip)
     asked = config.getoption("--part")
     if not asked:
         return
@@ -133,6 +157,49 @@ _worker = False  # a worker of -n: its controller reports (the lines would come 
 def pytest_configure(config: pytest.Config) -> None:
     global _worker  # noqa: PLW0603 - one session per process
     _worker = hasattr(config, "workerinput")
+    if COMPILER not in COMPILERS:
+        raise pytest.UsageError(f"CPU_LANG_COMPILER={COMPILER} : {' ou '.join(COMPILERS)}")
+    if COMPILER == "ircl":
+        sema.analyze = _counted(sema.analyze)
+
+
+# CPU_LANG_COMPILER=ircl: the tests that still reach the Python compiler (sema.analyze), directly or
+# through a command; what is left to migrate (#261)
+_python_users: set[str] = set()
+_current: list[str] = [""]
+_counts: dict[str, int] = {"lowered": 0, "refused": 0, "rejected": 0}
+_users: set[str] = set()  # the controller's union of its workers'
+
+
+def _counted(analyze: Callable[..., Any]) -> Callable[..., Any]:
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        _python_users.add(_current[0])
+        return analyze(*args, **kwargs)
+
+    return counted
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    _current[0] = item.nodeid
+
+
+def _ircl_counts() -> dict[str, Any]:
+    return {
+        "lowered": ircl.TALLY.lowered,
+        "refused": ircl.TALLY.refused,
+        "rejected": ircl.TALLY.rejected,
+        "python_users": sorted(_python_users - {""}),
+    }
+
+
+def pytest_testnodedown(node: Any, error: object) -> None:
+    """pytest-xdist: a worker's counts, added up by the controller."""
+    got = getattr(node, "workeroutput", {}).get("ircl")
+    if got is not None:
+        done = json.loads(got)
+        for k in _counts:
+            _counts[k] += done[k]
+        _users.update(done["python_users"])
 
 
 def pytest_runtest_logstart(nodeid: str) -> None:
@@ -158,3 +225,21 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     out = session.config.getoption("--store-durations")
     if out is not None and not _worker:
         out.write_text(json.dumps({k: round(v, 2) for k, v in sorted(_seconds.items())}, indent=0) + "\n")
+    if COMPILER != "ircl":
+        return
+    mine = _ircl_counts()
+    if _worker:
+        session.config.workeroutput["ircl"] = json.dumps(mine)  # type: ignore[attr-defined]
+        return
+    for k in _counts:
+        _counts[k] += mine[k]
+    _users.update(mine["python_users"])
+    line = (
+        f"ir.cl : {_counts['lowered']} programmes abaissés, {_counts['refused']} refusés, "
+        f"{_counts['rejected']} en erreur ; {len(_users)} test(s) appellent encore le compilateur Python"
+    )
+    total = {**_counts, "line": line, "python_users": sorted(_users)}
+    print(f"\n{line}", file=sys.stderr)
+    counts = session.config.getoption("--ircl-counts")
+    if counts is not None:
+        counts.write_text(json.dumps(total, indent=1) + "\n")

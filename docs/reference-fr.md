@@ -9175,6 +9175,32 @@ gros fichiers réels, l'écart est bien plus grand : 557 000 instructions par le
 2,6 millions pour ir.cl lui-même. Presque tout ce coût vient de l'allocation de registres, qui
 reparcourt le corps de la fonction pour chaque paire de variables (`copy_of`).
 
+### Les tests par ir.cl (#261)
+
+La suite de tests passe peu à peu du compilateur Python à ir.cl. `CPU_LANG_COMPILER` choisit celui
+de `compile_source` et `compile_ok` (`tests/conftest.py`) : `python` par défaut, ou `ircl`. Avec
+`ircl`, le source passe par ir.cl, et `irload` relit son IR en `Program` (le format de `cpu-lang
+ir`, #260). Ce qu'ir.cl refuse (code 3) ou rejette (code 1) revient en diagnostics d'erreur : les
+lignes qu'il écrit (`FICHIER:L: erreur: …`, ses avertissements aussi), ou sinon une seule,
+`ir.cl : <son refus>`. Un test d'erreur vérifie donc d'abord le refus ; le texte suivra quand les
+messages de sema.py seront portés. Les tests du compilateur Python lui-même portent la marque
+`python_only` : ils sont sautés sous `ircl`.
+
+`cpu_lang/ircl.py` fournit ir.cl comme `elfas.py` fournit l'assembleur. Il est bâti une fois par
+Python et gardé dans le cache (`ircl-<machine>-<clé>`, la clé étant le hash d'ir.cl et de ce qu'il
+importe). `CPU_LANG_IR_CL` nomme le dossier de binaires déjà bâtis (`ir-cl-x86_64`,
+`ir-cl-aarch64`, ceux du job ir-cl de la CI).
+
+```sh
+CPU_LANG_COMPILER=ircl uv run pytest tests/test_calls.py --ircl-counts comptes.json
+```
+
+À la fin, `ir.cl : N programmes abaissés, R refusés, E en erreur ; T test(s) appellent encore le
+compilateur Python`. T compte les tests qui passent encore par `sema.analyze`, directement ou par
+une commande : c'est ce qui reste à migrer. `--ircl-counts` écrit ces comptes en JSON, avec la
+liste de ces tests. Le job « tests sous ir.cl » de la CI lance toute la suite ainsi, en six parts.
+Il ne bloque pas : il mesure la migration et publie ses comptes dans le résumé du run.
+
 ## Développement
 
 ```sh
