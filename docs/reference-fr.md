@@ -8495,16 +8495,17 @@ avant (`sema`), puis recopié fonction par fonction. Ce que disent les outils ne
 construit la même mesure (les mêmes arguments, tampons et globales). Seuls ses temps mesurés
 varient d'une mesure à l'autre.
 
-Le texte suffit au chemin du code : dans un processus qui ne tient que lui, l'analyseur syntaxique
-refusé à l'import (et `sema` sur x86-64), `irload` puis `codegen` redonnent l'assembleur du
-chemin direct, les structs, unions et `tls var` compris, avec `--debug` aussi : les durées de vie
-de DWARF viennent du texte (`tests/test_ir_alone.py`). `exprs` y est refusé aussi sur x86-64 : les
-outils qui travaillent sur l'IR (`codegen`, `dwarf`, le simulateur, `bench`, `values`, le harnais)
-n'importent rien du compilateur. Les types des valeurs (`Type`, `TYPES`) sont dans le module feuille
-`valuetypes.py`, les tailles des structs dans `sizes.py`, lues du programme (`IrFunction.layouts`,
-la table de `structs=`) ; le harnais n'importe le front qu'au moment de compiler son moteur. Reste
-`sema` sur aarch64, la dernière marche de #260. `check`,
-`advise`, le TUI, `explore` et `calibrate` gardent le front Python jusqu'à #263.
+Le texte suffit au chemin du code : dans un processus qui ne tient que lui, l'analyseur syntaxique,
+`sema` et `exprs` refusés à l'import, `irload` puis `codegen` redonnent l'assembleur du chemin
+direct sur les deux cibles, les structs, unions et `tls var` compris, avec `--debug` aussi : les
+durées de vie de DWARF viennent du texte (`tests/test_ir_alone.py`). Les outils qui travaillent sur
+l'IR (`codegen`, `a64emit`, `dwarf`, le simulateur, `bench`, `values`, le harnais) n'importent rien
+du compilateur. Les types des valeurs (`Type`, `TYPES`) sont dans le module feuille `valuetypes.py`,
+les tailles des structs dans `sizes.py`, lues du programme (`IrFunction.layouts`, la table de
+`structs=`) ; le harnais n'importe le front qu'au moment de compiler son moteur. L'émission aarch64
+(`a64emit.py`, l'ancien `aarch64.generate`, que `aarch64` réexporte) est à part de l'abaissement. Le
+périmètre de #260 est ce chemin du code : `check`, `advise`, le TUI, `explore` et `calibrate` gardent
+le front Python jusqu'à #263.
 
 `bootstrap/ir.cl` est cette analyse en cpu-lang 0 (elle importe `bootstrap/parser.cl`) :
 `./ir FICHIER` écrit l'IR de `cpu-lang ir`, octet pour octet. Pour chaque fonction, comme
@@ -8942,6 +8943,41 @@ des `.file` et le comp_dir sont absolus : les étapes et le compilateur Python t
 racine du dépôt, sur le même chemin de source, et restent identiques entre elles ; le binaire dépend
 en revanche de l'emplacement du dépôt (#155).
 
+### La graine (#262)
+
+Sans le compilateur Python, cpu-lang se rebâtit depuis sa graine, versionnée dans le dépôt :
+`bootstrap/seed/CIBLE/` (x86_64, aarch64) tient `ir.s.gz` (ir.cl compilé par lui-même, `--asm`, sans
+informations de débogage), `elfas.s.gz` (elfas.cl avec le `@entry fn _start` que `cpu-lang build`
+lui ajoute) et ce `entry.cl` (le `_start` de `nolibc`, pour rebâtir elfas depuis son source).
+`bootstrap/seed/SOURCES` liste les sources dont elle vient, au format de `sha256sum -c`. Les textes
+sont compressés (gzip sans nom ni date : le même texte, les mêmes octets) : ir.s fait environ 38 Mo en
+x86-64 et 33 Mo en aarch64, 3,7 et 2,7 Mo une fois compressés.
+
+```sh
+sh bootstrap/seed/rebuild.sh [DOSSIER]                       # sans Python : sh, gzip, as, cc, cmp
+uv run python -m cpu_lang.bootstrap_seed --update [--target T] [--verify]
+uv run python -m cpu_lang.bootstrap_seed --status            # code 1 si la graine n'est pas celle des sources
+```
+
+`rebuild.sh` (sh POSIX) travaille pour la machine qui le lance : `as` assemble une seule fois
+elfas.s (elfas0), elfas0 assemble ir.s (ir0), ir0 compile `bootstrap/ir.cl` (ir1 : le compilateur
+des sources, mais compilé comme compile la graine, qui peut dater), ir1 le compile (ir2), ir2 encore
+(ir3) : ir2 et ir3, texte et exécutable, doivent être identiques. Puis elfas se reproduit : ir2
+compile elfas.cl avec `entry.cl`, elfas0 l'assemble (elfas1), elfas1 l'assemble de nouveau (elfas2),
+même objet et même exécutable. cc ne sert qu'à lier (`-nostdlib -static`). Le job CI
+« graine » le lance sur chaque cible, sans Python.
+
+`bootstrap_seed --update` écrit la graine avec ir.cl bâti par Python (`ircl.binary`), `--verify` la
+compare de plus au texte du compilateur Python (quelques minutes par cible). La graine monte à chaque
+release (le workflow de release vérifie `--status`) et dès qu'un changement des sources dépasse ce
+qu'elle compile (une construction qu'elle ne connaît pas encore : le job graine échoue, la PR lance
+`--update`). Entre deux, elle peut dater : le job du point fixe le vérifie avec `--check-seed
+bootstrap/seed/CIBLE`, qui assemble son ir.s (seed_ir), lui fait compiler l'ir.cl courant (seed1),
+puis seed1 le compile à son tour, sans débogage : le texte et l'exécutable doivent être ceux de
+l'étape 2 sans débogage de la chaîne issue de Python. Quelle que soit sa version, la graine mène au même compilateur. Quand elle est celle des
+sources (SOURCES), son ir.s et son elfas.s doivent de plus être les textes de l'étape 1, et seed_ir
+cette étape 2.
+
 L'oracle bit à bit (#254) compare les deux compilateurs : pour chaque fichier, cible (x86-64,
 aarch64) et sortie (`ir`, `asm`), le texte de `cpu-lang ir|asm FICHIER --target T` contre celui de
 `ir FICHIER --target T --lib LIB [--asm]`, sorties d'erreur comprises. Un refus (code 3, `ir : ...`)
@@ -8967,9 +9003,50 @@ notent : `raw=` (`unsafes.mark`, chaque opération de pointeur brute, admise ou 
 `numbers=` d'une instance générique, `niche=` (`enums._with_niche`), `by_value=` (structvars),
 l'enum d'un `match`, son total et ses variantes sans bras, les enums, les tests, `target=`, `uarch=`
 et les externes que le compilateur fournit (`syscall`). Environ trois fichiers sur cinq du corpus
-donnent alors le même arbre. Une exception : `unsafes._size` ne connaît pas encore les structs du
-module (`exprs.ELEM_SIZE` n'est rempli qu'après, #930). `ir.cl` suit donc pour `raw=` un processus
-neuf, où `ptr<S>(p)` compte comme une opération brute.
+donnent alors le même arbre. Pour `raw=`, `unsafes._size` lit les tailles de `exprs.struct_sizes`
+(#930, #937) : les structs du module posées avant `enums.resolve`, hors génériques et unions ;
+`ir.cl` les suit (`sf_laid_size`) : une struct tenant une union ou une enum reste de taille
+inconnue, un champ que ce port ne pose pas encore (tableau, vecteur) est refusé (code 3).
+
+`@opt(...)` sur une fonction passe par `ir.cl` comme par `opt.run` (#261, PR 1 de 8) : après les
+copies `@inline` et les appels terminaux, avant `fields.promote`, les fonctions appelées d'abord.
+`sroa(v)` est portée avec ses refus (l'adresse de `v` donnée à un appel ou gardée, `v` copiée en
+entier, un tableau dans `v`, une opération atomique), `try(sroa(v))` les rapporte. L'IR et
+`--front` écrivent `applied=[...]` comme Python, sans le temps de chaque passe (jamais le même
+deux fois : `cpu-lang ir --front` ne l'écrit plus non plus). ir.cl refuse encore (code 3) les autres
+passes, une passe refusée sans `try` (l'erreur de Python n'est pas encore écrite) et une union dont
+deux champs servent. `parser.cl` lit `@opt(...)` avant une boucle et les blocs `opt(...) { }` (deux
+marques autour des instructions, comme `parser.py`), et rejette comme lui un `@opt` avant une autre
+instruction.
+
+Les portées à l'intérieur d'une fonction suivent (#261, PR 3) : `@opt(...)` avant une boucle,
+`opt(...) { }`, dans une branche ou un bras, et le `@opt` d'une fonction `@inline` recopié avec son
+corps (refermé après la copie, comme `inline._closed`). ir.cl les prend comme `opt._innermost` :
+les plus intérieures d'abord, la portée détachée du corps pendant ses passes, le reste de la
+fonction, sans marques, servant de `Scope.rest`. `sroa(v)` d'une struct déclarée hors de la portée
+lit ses champs à l'entrée (`var v.a = v[0].a`, à la ligne de la marque) et range ceux écrits à la
+sortie, sauf si la portée finit par `return` ; ses refus : un `break` ou un `continue` qui sort de
+la portée, `v` déclarée dedans et lue dehors, son adresse gardée ou `v` copiée en entier hors de la
+portée (`fields._Flow` sur le reste, `_lent` du module). Une vue `var q: ptr<S> = &v` est `v` elle-
+même (`fields._forwarded`), sur une copie du corps : une passe refusée le rend tel quel.
+
+`licm` et `cse` suivent (#261, PR 4), avec les textes d'`optmotion.py` : ce qu'une boucle calcule
+pareil à chaque tour sorti avant elle (les boucles intérieures d'abord, puis les variables qu'elles
+ont laissées, sorties encore si elles le peuvent), ce qu'un bloc calcule deux fois fait une fois (le
+plus grand calcul d'abord, jusqu'à la boucle ou l'affectation qui le change). Les types viennent
+d'un port de `conditions.Kinds` (un nom déclaré deux fois de deux types est refusé, code 3), les
+lectures de `Motion.reaches` pour une même base. Deux analyses manquent encore à ir.cl et sont
+refusées (code 3) là où Python les consulte : `alias.may_alias` (une écriture et une lecture de deux
+bases) et `effects.function_effects` (un appel dans une boucle ou entre deux calculs qui lisent la
+mémoire).
+
+`inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
+par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
+générique comprises), les appels de la portée, la récursion et la profondeur, avec les messages de
+`opt._inline`, puis recopie les appels par l'inliner de `inline.py` (un état neuf, chaque fonction
+vue sans `@inline`, les copies numérotées après les noms déjà pris ; avec `depth`, les appels des
+copies aussi). `bytes <= n` est refusé (code 3) : la taille assemblée des fonctions ne se mesure pas
+encore dans ir.cl.
 
 `--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
 fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de
@@ -9279,6 +9356,16 @@ gros fichiers réels, l'écart est bien plus grand : 557 000 instructions par le
 2,6 millions pour ir.cl lui-même. Presque tout ce coût vient de l'allocation de registres, qui
 reparcourt le corps de la fonction pour chaque paire de variables (`copy_of`).
 
+Après #879 (#946) : environ 25 600 instructions par lexème sur la rampe (pente 1,06), mais encore
+935 000 par lexème pour ir.cl. Le profil (perf, `--call-graph lbr`) en donne trois causes :
+pointers.check, qui relisait tout le corps pour chaque nom qu'il type (28 %) ; les comparaisons de
+noms, qui lisaient les deux textes même de longueurs différentes ; et `append`, qui reparcourait une
+liste jusqu'au bout à chaque ajout. La table des déclarations par fonction (`pk_declared`), la
+longueur comparée d'abord dans `same_text` et une queue gardée (`tail_push`) ramènent ir.cl à
+493 milliards d'instructions (797 avant), parse.cl à 27 (50) et std.json à 2,0 (2,3), avec la même
+sortie. Restent les recherches linéaires par nom (`global_named`, `fn_index`, `pk_sig`, `vindex` :
+environ 30 % sur parse.cl).
+
 ### Les tests par ir.cl (#261)
 
 La suite de tests passe peu à peu du compilateur Python à ir.cl. `CPU_LANG_COMPILER` choisit celui
@@ -9302,8 +9389,11 @@ CPU_LANG_COMPILER=ircl uv run pytest tests/test_calls.py --ircl-counts comptes.j
 À la fin, `ir.cl : N programmes abaissés, R refusés, E en erreur ; T test(s) appellent encore le
 compilateur Python`. T compte les tests qui passent encore par `sema.analyze`, directement ou par
 une commande : c'est ce qui reste à migrer. `--ircl-counts` écrit ces comptes en JSON, avec la
-liste de ces tests. Le job « tests sous ir.cl » de la CI lance toute la suite ainsi, en six parts.
-Il ne bloque pas : il mesure la migration et publie ses comptes dans le résumé du run.
+liste de ces tests et `reasons` : les refus et les erreurs groupés par cause, la première ligne de
+ce qu'a dit ir.cl sans le fichier, les noms cités (`'x'`, `` `x` ``, « x ») devenus X et les nombres
+devenus N (`ircl.reason`), du plus fréquent au plus rare. Le job « tests sous ir.cl » de la CI lance
+toute la suite ainsi, en six parts. Il ne bloque pas : il mesure la migration et publie ses comptes
+dans le résumé du run, avec les dix causes les plus fréquentes de chaque part.
 
 `build`, `asm` et `ir` prennent aussi `--compiler python|ircl` (sinon `CPU_LANG_COMPILER`, sinon
 `python`). Avec `ircl`, le texte est celui d'ir.cl : `ir.cl --asm` (avec `--debug` pour build) pour
