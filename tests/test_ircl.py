@@ -4,6 +4,8 @@ into the Program that irload reads from its IR, the same as Python's."""
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -12,7 +14,7 @@ from typer.testing import CliRunner, Result
 from cpu_lang import elfas, ircl, irdump, parser, sema
 from cpu_lang.cli import app
 from cpu_lang.ir import Level
-from cpu_lang.target import select
+from cpu_lang.target import TARGETS, select
 
 needs_ircl = pytest.mark.skipif(not ircl.ready(), reason="ir.cl ni donné (CPU_LANG_IR_CL) ni dans le cache")
 
@@ -201,3 +203,25 @@ def test_an_unknown_compiler_is_a_usage_error(tmp_path: Path) -> None:
     got = _cli("asm", str(path), "--compiler", "gcc")
     assert got.exit_code == 2
     assert "compilateur inconnu 'gcc'" in got.output
+
+
+@needs_ircl
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_an_executable_without_libc_through_ir_cl_is_python_s(tmp_path: Path, target: str) -> None:
+    """build without --obj, no extern fn: the @entry _start of nolibc.py, written by the CLI and read
+    by ir.cl after the rest (--entry), gives the same executable as Python's."""
+    if shutil.which(TARGETS[target].compiler) is None:
+        pytest.skip(f"{TARGETS[target].compiler} absent")
+    path = tmp_path / "f.cl"
+    path.write_text(SOURCE)
+    made = []
+    for compiler in ("python", "ircl"):
+        out = tmp_path / compiler
+        got = _cli("build", str(path), "-o", str(out), "--target", target, "--compiler", compiler)
+        assert got.exit_code == 0, got.output
+        assert "note:" not in got.output
+        assert "_start ajouté" in " ".join(got.output.split())
+        made.append(out.read_bytes())
+    assert made[0] == made[1]
+    if target == elfas.host().name:
+        assert subprocess.run([str(tmp_path / "ircl")], check=False).returncode == 90

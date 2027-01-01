@@ -228,15 +228,33 @@ def _through_ircl(
         raise typer.Exit(1)
     program = done.program
     names = {f.name for f in program.functions}
-    if entry and "main" in names and not program.externs and not any(f.entry for f in module.functions):
-        return "le _start que build ajoute (nolibc), pas encore"
-    if asm:
-        text = ircl.run(path, machine.name, *checks, "--asm", *(["--debug"] if debug else []))
-        if text.returncode != 0:
-            return (text.stderr.strip() or f"--asm : code {text.returncode}").splitlines()[0].removeprefix("ir : ")
-        _IRCL_ASM[path] = text.stdout
+    main = next((f for f in module.functions if f.name == "main"), None)
+    added = entry and "main" in names and not program.externs and not any(f.entry for f in module.functions)
+    if added and main is None:
+        return "un main importé et le _start que build ajoute, pas encore"
+    with tempfile.TemporaryDirectory(prefix="cpu-lang-entry-") as work:
+        extra = list(checks)
+        if added:  # nolibc.needs_entry: its @entry _start, written here, read by ir.cl after the rest
+            assert main is not None
+            try:
+                start = nolibc.entry_source(main, machine.name)
+            except nolibc.EntryError as e:
+                err.print(f"[bold]{path}:[/] [bold red]erreur:[/] {escape(str(e))}")
+                raise typer.Exit(2) from e
+            written = Path(work, "entry.cl")
+            written.write_text(start)
+            extra += ["--entry", str(written)]
+            done = ircl.compile_file(path, machine.name, *extra)
+            if done.code != 0:
+                return done.why.removeprefix("ir : ")
+            program = done.program
+        if asm:
+            text = ircl.run(path, machine.name, *extra, "--asm", *(["--debug"] if debug else []))
+            if text.returncode != 0:
+                return (text.stderr.strip() or f"--asm : code {text.returncode}").splitlines()[0].removeprefix("ir : ")
+            _IRCL_ASM[path] = text.stdout
     _IRCL_IR[path] = done.ir
-    _LIBC[path] = (list(program.externs), False)
+    _LIBC[path] = (list(program.externs), added)
     return program, ua
 
 

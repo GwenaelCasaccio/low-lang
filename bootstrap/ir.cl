@@ -59215,6 +59215,97 @@ fn checked_from_start(p: ptr<P>, what: slice<u8>) {
     }
 }
 
+// ce que parse_more remet à neuf dans P : les listes du module atteint, gardées pour --entry
+struct Kept {
+    functions: Vec<u64>
+    globals: Vec<u64>
+    structs: Vec<u64>
+    enums: Vec<u64>
+    externs: Vec<u64>
+    tests: Vec<u64>
+    imports: Vec<u64>
+    interfaces: Vec<u64>
+    schedules: Vec<u64>
+    impls: Vec<u64>
+}
+
+fn vec_copied(p: ptr<P>, from: ptr<Vec<u64>>, to: ptr<Vec<u64>>) {
+    vec_init(u64, to)
+    for (var j: u64 = 0; j < from[0].len; j += 1) {
+        vec_push_or_exit(u64, to, &p[0].heap, vget(from, j))
+    }
+}
+
+fn kept_swap(p: ptr<P>, k: ptr<Kept>, back: u64) {
+    if (back == 0) {
+        vec_copied(p, &p[0].functions, &k[0].functions)
+        vec_copied(p, &p[0].globals, &k[0].globals)
+        vec_copied(p, &p[0].structs, &k[0].structs)
+        vec_copied(p, &p[0].enums, &k[0].enums)
+        vec_copied(p, &p[0].externs, &k[0].externs)
+        vec_copied(p, &p[0].tests, &k[0].tests)
+        vec_copied(p, &p[0].imports, &k[0].imports)
+        vec_copied(p, &p[0].interfaces, &k[0].interfaces)
+        vec_copied(p, &p[0].schedules, &k[0].schedules)
+        vec_copied(p, &p[0].impls, &k[0].impls)
+        return
+    }
+    vec_copied(p, &k[0].functions, &p[0].functions)
+    vec_copied(p, &k[0].globals, &p[0].globals)
+    vec_copied(p, &k[0].structs, &p[0].structs)
+    vec_copied(p, &k[0].enums, &p[0].enums)
+    vec_copied(p, &k[0].externs, &p[0].externs)
+    vec_copied(p, &k[0].tests, &p[0].tests)
+    vec_copied(p, &k[0].imports, &p[0].imports)
+    vec_copied(p, &k[0].interfaces, &p[0].interfaces)
+    vec_copied(p, &k[0].schedules, &p[0].schedules)
+    vec_copied(p, &k[0].impls, &p[0].impls)
+}
+
+// --entry FICHIER : le @entry fn _start que cpu-lang build ajoute à un programme sans libc
+// (nolibc.entry_source, écrit par la CLI). cli._expanded le lit à part, après expand_module, et
+// l'ajoute au bout des fonctions : ici après les atteintes, avant les closures recopiées du bout
+// (que rien n'abaisse) ; ses lignes sont celles de son texte, sa source le fichier compilé
+fn nolibc_entry(p: ptr<P>, fmods: ptr<Vec<u64>>, file: ptr<u8>) {
+    var (src: ptr<u8>, n: i64) = file_map(file)
+    if (n < 0) {
+        unsupported("--entry : lecture impossible")
+    }
+    var k: Kept
+    kept_swap(p, &k, 0)
+    var fl: u64 = 0
+    while (file[fl] != 0) {
+        fl += 1
+    }
+    parse_more(p, slice(file, fl), slice(src, u64(n)))
+    var added: Vec<u64>
+    vec_copied(p, &p[0].functions, &added)
+    kept_swap(p, &k, 1)
+    var total: u64 = p[0].functions.len
+    var at: u64 = total                        // avant les closures du bout
+    while (at > 0 && (il_flags(p, vget(&p[0].functions, at - 1)) & F_CLOSURE) != 0) {
+        at -= 1
+    }
+    var fs: Vec<u64>
+    var ms: Vec<u64>
+    vec_init(u64, &fs)
+    vec_init(u64, &ms)
+    for (var j: u64 = 0; j < total + added.len; j += 1) {
+        if (j < at) {
+            vec_push_or_exit(u64, &fs, &p[0].heap, vget(&p[0].functions, j))
+            vec_push_or_exit(u64, &ms, &p[0].heap, vget(fmods, j))
+        } else if (j < at + added.len) {
+            vec_push_or_exit(u64, &fs, &p[0].heap, vget(&added, j - at))
+            vec_push_or_exit(u64, &ms, &p[0].heap, NONE)
+        } else {
+            vec_push_or_exit(u64, &fs, &p[0].heap, vget(&p[0].functions, j - added.len))
+            vec_push_or_exit(u64, &ms, &p[0].heap, vget(fmods, j - added.len))
+        }
+    }
+    vec_copied(p, &fs, &p[0].functions)
+    vec_copied(p, &ms, fmods)
+}
+
 fn gather_module(p: ptr<P>, l: ptr<L>, path: u64) -> u64 {
     for (var j: u64 = 0; j < p[0].schedules.len && l[0].ns != 0; j += 1) {
         var isc: u64 = vget(&p[0].schedules, j)  // d'un import : sur une générique seulement (std.reduce)
@@ -65212,6 +65303,14 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             }
         }
     }
+    for (var ke: u64 = 2; ke + 1 < u64(argc); ke += 1) {
+        if (arg_is(argv[ke], "--entry")) {
+            nolibc_entry(&p, &fmods, argv[ke + 1])
+            p.path = slice(name, len)          // parse_more les a pris : l'arbre du fichier reste le sien
+            p.src = slice(src, u64(n))
+            p.tk = main_tk
+        }
+    }
     var gs: slice<u64> = vec_slice(u64, &p.globals)
     for (var g: u64 = 0; g < gs.len; g += 1) {
         check_global(&p, gs[g])
@@ -65335,6 +65434,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             // lu par jc_args, avant le parse (#258)
         } else if (arg_is(argv[k], "--overflow-check") || arg_is(argv[k], "--bounds-check")) {
             // lus par checked_from_start, après le parse du fichier
+        } else if (arg_is(argv[k], "--entry") && k + 1 < na) {
+            k += 1                             // lu par nolibc_entry
         } else {
             debug = 1
         }
