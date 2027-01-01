@@ -5,7 +5,11 @@ is added, removed or written differently; irload reads back every version up to 
 Version 2 adds, after the code, what the tools check and simulate it with (the meta fields):
 the function's contracts (vs_c, scaling, scopes, memory, same_as, core) and the simulator's
 inputs (@data, the pointees of its pointer parameters, the registers its parameters arrive in);
-and the program's `applied=[...]` (the passes of @opt, their time left out).
+and the program's `applied=[...]` (the passes of @opt, their time left out). Version 3 adds
+where the function comes from: `source` (the file of an imported function, relative: `std/...`
+from the library's folder, another one from the compiled file's folder, `../` when outside it),
+`variables` (its parameters and declarations, for the debugger) and `names` (variable ->
+register).
 
 What the assembler is written from: for each function, its name, line, parameters, frame,
 instructions (labels and loops in place), jump tables; then the globals and the externs. An
@@ -17,12 +21,15 @@ default skipped and the ones after it named, a dict `[[key value] ...]`). The fi
 from __future__ import annotations
 
 import dataclasses
+import os
+from pathlib import Path
 from typing import Any
 
 from cpu_lang import astdump
 from cpu_lang.ir import IrFunction, Program
+from cpu_lang.modules import LIB
 
-VERSION = 2
+VERSION = 3
 HEADER = f"cpu-lang-ir {VERSION}\n"
 
 # the fields of a function that its code depends on, in this order
@@ -35,7 +42,21 @@ META_FIELDS = (
     "vs_c", "scaling", "scaled", "scopes", "memory", "same_as", "core",
     "data", "contents", "elems", "pointees", "entry_regs", "aligns",
 )  # fmt: skip
-FUNCTION_FIELDS = CODE_FIELDS + META_FIELDS
+# version 3: where it comes from
+SOURCE_FIELDS = ("source", "variables", "names")
+FUNCTION_FIELDS = CODE_FIELDS + META_FIELDS + SOURCE_FIELDS
+
+
+def relative(source: str, base: Path | None) -> str:
+    """The file of an imported function as the text writes it: `std/sys.cl` under the library,
+    else from `base` (the compiled file's folder, the current one by default); one already
+    relative (read back by irload) as it is."""
+    if not Path(source).is_absolute():
+        return source
+    lib = LIB.resolve()
+    if Path(source).is_relative_to(lib):
+        return os.path.relpath(source, lib)
+    return os.path.relpath(source, base if base is not None else Path.cwd())
 
 
 def node(x: Any) -> str:
@@ -47,9 +68,9 @@ def node(x: Any) -> str:
     return astdump.node(x)
 
 
-def function(f: IrFunction) -> str:
+def function(f: IrFunction, base: Path | None = None) -> str:
     """`(IrFunction field ...)`: a field at its default skipped, the ones after it named (the meta
-    fields always)."""
+    fields always); `source` relative (see `relative`)."""
     defaults = IrFunction(name="", body=[], line=0)
     parts = ["IrFunction"]
     named = False
@@ -59,14 +80,17 @@ def function(f: IrFunction) -> str:
         if name not in ("name", "body", "line") and v == getattr(defaults, name):
             named = True
             continue
+        if name == "source":
+            v = relative(v, base)
         parts.append(f"{name}={node(v)}" if named else node(v))
     return "(" + " ".join(parts) + ")"
 
 
-def dump(program: Program) -> str:
+def dump(program: Program, base: Path | None = None) -> str:
     """The version line, one function a line, then one global a line, then `externs=[...]`,
-    `applied=[...]` and `target=...`."""
-    lines = [function(f) for f in program.functions]
+    `applied=[...]` and `target=...`. `base`: the compiled file's folder (`source` is written
+    from it)."""
+    lines = [function(f, base) for f in program.functions]
     lines += [node(g) for g in program.globals]
     if program.externs:
         lines.append(f"externs={node(program.externs)}")

@@ -429,7 +429,7 @@ def ir_cmd(
         typer.echo(astdump.dump(module), nl=False)
         return
     program, _ = _load(file, None, target)
-    typer.echo(irdump.dump(program), nl=False)
+    typer.echo(irdump.dump(program, file.parent.resolve()), nl=False)
 
 
 @app.command("subset")

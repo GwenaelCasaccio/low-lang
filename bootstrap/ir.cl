@@ -40025,6 +40025,7 @@ global NRC: u64 = 0
 global IVK: u64 = 0                            // le type du vecteur entier en cours (lower_ivec), pour ses constantes
 global MODS: [u64; 64]                         // les chemins des modules lus (l.path)
 global NMODS: u64 = 0
+global MOD_ALIASES: u64 = 0                     // NIL : (alias, chemin) de chaque import m as a
 global WSRC: [u64; 512]                        // le fichier d'un avertissement d'une fonction importée (Diagnostic.file) ; 0 : le fichier compilé
 global CT_FN: u64 = 0xFFFFFFFFFFFFFFFF          // comptime_all : la fonction décidée, pour le refus (NONE)
 global BL_FN: u64 = 0                          // bool_all : la fonction vérifiée, pour le refus
@@ -44574,10 +44575,26 @@ fn mod_source(p: ptr<P>, name: u64) -> u64 {
     var tail: u64 = module_file(p, word_ref(p, "/"), name)
     var ts: slice<u8> = text_of(p, tail)
     var found: u64 = 0
+    var ma: u64 = MOD_ALIASES                  // import m as a : module="a", le fichier de m
+    while (ma != NIL) {
+        if (same_text(p, get(p, ma, 2), name)) {
+            if (found != 0 && !same_text(p, found, get(p, ma, 3))) {
+                unsupported("un alias de module pour deux fichiers (source)")
+            }
+            found = get(p, ma, 3)
+        }
+        ma = get(p, ma, 7)
+    }
     for (var j: u64 = 0; j < NMODS; j += 1) {
         var ps: slice<u8> = text_of(p, MODS[j])
-        if (ps.len >= ts.len && bytes_same(ps[ps.len - ts.len..ps.len], ts)) {
-            if (found != 0) {
+        var whole: u64 = 0                     // mods/m.cl : le fichier lu depuis le dossier courant
+        if (ps.len + 1 == ts.len) {
+            if (bytes_same(ps, ts[1..ts.len])) {
+                whole = 1
+            }
+        }
+        if ((ps.len >= ts.len && bytes_same(ps[ps.len - ts.len..ps.len], ts)) || whole == 1) {
+            if (found != 0 && !same_text(p, found, MODS[j])) {
                 unsupported("deux modules du même nom (le fichier d'un avertissement)")
             }
             found = MODS[j]
@@ -44587,6 +44604,280 @@ fn mod_source(p: ptr<P>, name: u64) -> u64 {
         unsupported("le fichier d'un module importé introuvable (un avertissement)")
     }
     return found
+}
+
+// --- source (#260, version 3) : le fichier d'une fonction importée, relatif ---
+
+global SRC_LIB: u64 = 0                         // --lib, absolu (dw_absolute) ; 0 sans
+global SRC_BASE: u64 = 0                        // le dossier du fichier compilé, absolu
+global SRC_READY: u64 = 0                       // 1 : SRC_LIB et SRC_BASE rendus absolus
+
+// O_NOFOLLOW : 0x20000 sur x86-64, 0x8000 sur aarch64 ; l'autre bit y est O_LARGEFILE, sans effet
+// (un nombre pour les deux cibles : une fonction par cible est hors de cpu-lang 0)
+const SRC_NOFOLLOW = 163840
+
+// un « .. » après un nom : Python le résout après les liens, dw_absolute le retire du texte
+fn src_climbs(t: slice<u8>) -> u64 {
+    var named: u64 = 0
+    var k: u64 = 0
+    while (k < t.len) {
+        var b0: u64 = k
+        while (k < t.len && t[k] != '/') {
+            k += 1
+        }
+        var n: u64 = k - b0
+        if (n == 2 && t[b0] == '.' && t[b0 + 1] == '.') {
+            if (named == 1) {
+                return 1
+            }
+        } else if (n > 0 && !(n == 1 && t[b0] == '.')) {
+            named = 1
+        }
+        k += 1
+    }
+    return 0
+}
+
+// main : les dossiers dont source part (irdump.relative : la bibliothèque, puis celui du fichier),
+// rendus absolus à la première source écrite
+fn src_roots(p: ptr<P>, lib: u64, base: u64) {
+    SRC_LIB = lib
+    SRC_BASE = base
+    SRC_READY = 0
+}
+
+fn src_absolute(p: ptr<P>) {
+    if (SRC_READY == 1) {
+        return
+    }
+    SRC_READY = 1
+    if (DBG_CWD == 0) {
+        DBG_CWD = dw_cwd(p)
+    }
+    if (SRC_LIB == NONE) {
+        SRC_LIB = 0
+    } else {
+        var lt: slice<u8> = text_of(p, SRC_LIB)
+        if (src_climbs(lt) == 1) {
+            unsupported("source : un « .. » après un dossier dans --lib (les liens)")
+        }
+        SRC_LIB = dw_absolute(p, SRC_LIB)
+    }
+    var bt: slice<u8> = text_of(p, SRC_BASE)
+    if (src_climbs(bt) == 1) {
+        unsupported("source : un « .. » après un dossier dans le chemin du fichier (les liens)")
+    }
+    SRC_BASE = dw_absolute(p, SRC_BASE)
+}
+
+// le reste de abs sous root (root/...), NONE s'il n'y est pas
+fn src_under(p: ptr<P>, abs: u64, root: u64) -> u64 {
+    var a: slice<u8> = text_of(p, abs)
+    var r: slice<u8> = text_of(p, root)
+    var n: u64 = r.len
+    if (n > 0 && r[n - 1] == '/') {
+        n -= 1                                 // la racine : /
+    }
+    if (a.len <= n + 1 || !bytes_same(a[0..n], r[0..n]) || a[n] != '/') {
+        return NONE
+    }
+    return text_ref((abs >> 24) + n + 1, a.len - n - 1)
+}
+
+// Python résout les liens (path.resolve) : un dossier ou un fichier lien sous la racine, refusé
+fn src_no_link(p: ptr<P>, root: u64, rest: u64) {
+    var rt: slice<u8> = text_of(p, rest)
+    for (var k: u64 = 0; k <= rt.len; k += 1) {
+        if (k == rt.len || rt[k] == '/') {
+            var m: u64 = mark(p)
+            put_ref(p, root)
+            put_byte(p, '/')
+            put_str(p, rt[0..k])
+            var whole: u64 = since(p, m)
+            var buf: [u8; 4096]
+            c_path(p, whole, &buf[0])
+            var fd: i64 = sys_openat(AT_FDCWD, &buf[0], O_RDONLY | SRC_NOFOLLOW, 0)
+            if (fd >= 0) {
+                sys_close(i32(fd))
+            } else if (fd == -40) {            // ELOOP
+                unsupported("source : un module atteint par un lien symbolique")
+            }
+        }
+    }
+}
+
+// irdump.relative : std/... sous la bibliothèque, sinon depuis le dossier du fichier compilé
+fn src_relative(p: ptr<P>, path: u64) -> u64 {
+    var pt: slice<u8> = text_of(p, path)
+    if (src_climbs(pt) == 1) {
+        unsupported("source : un « .. » après un dossier (les liens)")
+    }
+    src_absolute(p)
+    var abs: u64 = dw_absolute(p, path)
+    var rest: u64 = NONE
+    var root: u64 = 0
+    if (SRC_LIB != 0) {
+        rest = src_under(p, abs, SRC_LIB)
+        root = SRC_LIB
+    }
+    if (rest == NONE) {
+        rest = src_under(p, abs, SRC_BASE)
+        root = SRC_BASE
+    }
+    if (rest == NONE) {
+        unsupported("source : un module hors du dossier du fichier et de la bibliothèque")
+    }
+    src_no_link(p, root, rest)
+    return rest
+}
+
+// source="std/sys.cl" : une fonction importée (sema : ir.source = f.source)
+fn fn_source(p: ptr<P>, w: ptr<Writer>, module: u64) {
+    var src: u64 = mod_source(p, module)
+    if (src == 0) {
+        return
+    }
+    write_str(w, " source=")
+    quoted_ref(p, w, src_relative(p, src))
+}
+
+// variables=[["a" "u64" 3 1] ...] : les paramètres puis les déclarations écrites (avant views.fold) ;
+// aarch64 : les paramètres seulement
+fn fn_variables(c: ptr<C>, w: ptr<Writer>, f: u64, me: u64, a64: u64) {
+    var p: ptr<P> = c[0].p
+    var nw: u64 = 0
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 0) == N_PARAM) {
+            src_variable(p, w, get(p, prm, 2), get(p, prm, 3), get(p, prm, 1), 1, nw)
+            nw += 1
+        }
+        prm = get(p, prm, 7)
+    }
+    if (a64 == 0) {
+        var dv: u64 = DBG_DV[me]
+        while (dv != NIL) {
+            var kind: u64 = get(p, dv, 3)
+            var la: u64 = arr_index(c, get(p, dv, 2))
+            if (la != NONE && vindex(c, get(p, dv, 2)) == NONE) {
+                kind = c[0].lkind[la]          // [u64; N] : le nombre écrit (comptime.constants)
+            }
+            src_variable(p, w, get(p, dv, 2), kind, get(p, dv, 1), 0, nw)
+            nw += 1
+            dv = get(p, dv, 7)
+        }
+    }
+    if (nw > 0) {
+        write_byte(w, ']')
+    }
+}
+
+fn src_variable(p: ptr<P>, w: ptr<Writer>, name: u64, kind: u64, line: u64, param: u64, nw: u64) {
+    if (nw == 0) {
+        write_str(w, " variables=[")
+    } else {
+        write_byte(w, ' ')
+    }
+    write_byte(w, '[')
+    quoted_ref(p, w, name)
+    write_byte(w, ' ')
+    quoted_ref(p, w, kind)
+    write_byte(w, ' ')
+    write_u64(w, line)
+    write_byte(w, ' ')
+    write_u64(w, param)
+    write_byte(w, ']')
+}
+
+// names=[["a" "rdi"] ...] (x86-64) : le registre de chaque variable qui en a un, dans l'ordre des
+// variables (sema._Fn.bind) ; un nom déclaré deux fois, une fois
+fn fn_names(c: ptr<C>, w: ptr<Writer>, f: u64) {
+    var p: ptr<P> = c[0].p
+    var nw: u64 = 0
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 0) == N_PARAM) {
+            nw = src_name(c, w, get(p, prm, 2), get(p, prm, 3), nw, f, NIL)
+        }
+        prm = get(p, prm, 7)
+    }
+    var dv: u64 = DBG_DL[c[0].me]
+    while (dv != NIL) {
+        nw = src_name(c, w, get(p, dv, 2), get(p, dv, 3), nw, f, dv)
+        dv = get(p, dv, 7)
+    }
+    if (nw > 0) {
+        write_byte(w, ']')
+    }
+}
+
+// name : déjà écrit (un paramètre, une déclaration avant until) ?
+fn src_named_before(p: ptr<P>, f: u64, name: u64, until: u64) -> u64 {
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 0) == N_PARAM && same_text(p, get(p, prm, 2), name)) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    var dv: u64 = DBG_DV_HEAD
+    while (dv != NIL && dv != until) {
+        if (same_text(p, get(p, dv, 2), name)) {
+            return 1
+        }
+        dv = get(p, dv, 7)
+    }
+    return 0
+}
+
+fn src_name(c: ptr<C>, w: ptr<Writer>, name: u64, kind: u64, nw: u64, f: u64, dv: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (dv != NIL) {
+        DBG_DV_HEAD = DBG_DL[c[0].me]
+        if (src_named_before(p, f, name, dv) == 1) {
+            return nw
+        }
+    }
+    var v: u64 = vindex(c, name)
+    if (v == NONE || c[0].vreg[v] == NONE) {
+        return nw
+    }
+    if (nw == 0) {
+        write_str(w, " names=[")
+    } else {
+        write_byte(w, ' ')
+    }
+    write_byte(w, '[')
+    quoted_ref(p, w, name)
+    write_byte(w, ' ')
+    if (c[0].valias[v] != 0) {                 // var i: eax : le registre écrit (reg_info, en minuscules)
+        var kt: slice<u8> = text_of(p, kind)
+        write_byte(w, '"')
+        for (var k: u64 = 0; k < kt.len; k += 1) {
+            var b: u8 = kt[k]
+            if (b >= 'A' && b <= 'Z') {
+                b = b + 32
+            }
+            write_byte(w, b)
+        }
+        write_byte(w, '"')
+    } else if (c[0].vflt[v] >= 128) {         // un vecteur : xmm, ymm, zmm
+        quoted_reg(w, c[0].vreg[v], c[0].vflt[v])
+    } else {
+        quoted_str(w, reg64(c[0].vreg[v]))
+    }
+    write_byte(w, ']')
+    return nw + 1
+}
+
+// version 3 : source, variables, names
+fn fn_whence(c: ptr<C>, w: ptr<Writer>, f: u64, module: u64, a64: u64) {
+    var p: ptr<P> = c[0].p
+    fn_source(p, w, module)
+    fn_variables(c, w, f, c[0].me, a64)
+    if (a64 == 0) {
+        fn_names(c, w, f)
+    }
 }
 
 // les avertissements de la fonction, gardés dans le module (aarch64 : chacun une fois par fonction)
@@ -45368,6 +45659,7 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
     if (ne > 0) {
         write_byte(w, ']')
     }
+    fn_whence(c, w, f, m[0].fmod[me], 0)
     write_str(w, ")\n")
 }
 
@@ -56217,6 +56509,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
     if (ne > 0) {
         write_byte(w, ']')
     }
+    fn_whence(c, w, f, c[0].m[0].fmod[c[0].me], 1)
     write_str(w, ")\n")
 }
 
@@ -64309,6 +64602,9 @@ fn nsp_module(p: ptr<P>, l: ptr<L>, c: u64, alias: u64, name: u64) -> u64 {
     var k: u64 = l[0].nm
     l[0].nm += 1
     l[0].path[k] = l[0].path[c]
+    var ma: u64 = node(p, N_PAIR, 0, alias, l[0].path[c], 0, 0, 0)
+    set(p, ma, 7, MOD_ALIASES)
+    MOD_ALIASES = ma
     var none: Vec<u64>
     vec_init(u64, &none)
     l[0].t0[k] = l[0].tst.len
@@ -64660,6 +64956,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     var main_tk: slice<u64> = p.tk
+    src_roots(&p, ld.lib, dir_of(&p, word_ref(&p, slice(name, len))))
     var km: u64 = gather_module(&p, &ld, word_ref(&p, slice(name, len)))
     merged_view(&p, &ld, km)                   // le fichier et ses imports, pas le dernier module lu
     p.path = slice(name, len)                  // les erreurs des passes : celles du fichier
@@ -65019,7 +65316,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         ir_flush_or_exit(&w)
         return 0
     }
-    write_str(&w, "cpu-lang-ir 2\n")           // irdump.HEADER : la version du format (#260)
+    write_str(&w, "cpu-lang-ir 3\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
@@ -66013,6 +66310,8 @@ global DBG_CWD: u64 = 0                        // Path.cwd() : le comp_dir de l'
 global DBG_FILES: u64 = 0                      // NIL : N_PAIR a chemin, b numéro (.file), dans l'ordre
 global DBG_NF: u64 = 0
 global DBG_FNS: u64 = 0                        // NIL : N_PAIR par fonction écrite (dw_record)
+global DBG_DV_HEAD: u64 = 0                     // fn_names : la liste DBG_DV parcourue
+global DBG_DL: [u64; 4096]                     // les mêmes dans l'ordre de l'abaissement (fn_names)
 global DBG_DV: [u64; 4096]                     // par fonction (FMAX) : ses déclarations écrites (avant views.fold)
 global DBG_GONE: u64 = 0                       // boolflags.reuse : les setcc retirés (N_PAIR a pos, b registre)
 global DBG_TYPES: u64 = 0                      // _Types.labels : N_PAIR a type, b numéro ; NIL
@@ -66173,7 +66472,9 @@ fn dw_write_files(p: ptr<P>, w: ptr<Writer>, quoted: u64) {
 
 // --- les déclarations écrites (sema : ir.variables, avant views.fold) ---
 
-fn dw_collect(p: ptr<P>, head: u64, out: u64) -> u64 {
+// lowered : 1 dans l'ordre de l'abaissement (sema._lower_if : un if @cold abaisse son else avant son
+// corps, ce qui fait l'ordre de fn.names), 0 dans l'ordre écrit (exprs.walk : ir.variables)
+fn dw_collect(p: ptr<P>, head: u64, out: u64, lowered: u64) -> u64 {
     var list: u64 = out
     var k: u64 = head
     while (k != NIL && k != NONE) {
@@ -66182,13 +66483,16 @@ fn dw_collect(p: ptr<P>, head: u64, out: u64) -> u64 {
             var nd: u64 = node(p, N_PAIR, get(p, k, 1), get(p, k, 2), get(p, k, 3), 0, 0, 0)
             set(p, nd, 7, NIL)
             list = append(p, list, nd)
+        } else if (kd == N_IF && lowered == 1 && get(p, k, 3) == 1) {
+            list = dw_collect(p, get(p, k, 6), list, lowered)
+            list = dw_collect(p, get(p, k, 5), list, lowered)
         } else if (kd == N_IF || kd == N_LOOP) {
-            list = dw_collect(p, get(p, k, 5), list)
-            list = dw_collect(p, get(p, k, 6), list)
+            list = dw_collect(p, get(p, k, 5), list, lowered)
+            list = dw_collect(p, get(p, k, 6), list, lowered)
         } else if (kd == N_MATCH) {
             var am: u64 = get(p, k, 5)
             while (am != NIL) {
-                list = dw_collect(p, get(p, am, 5), list)
+                list = dw_collect(p, get(p, am, 5), list, lowered)
                 am = get(p, am, 7)
             }
         }
@@ -66199,9 +66503,8 @@ fn dw_collect(p: ptr<P>, head: u64, out: u64) -> u64 {
 
 // sema.lower_function(written_f) : les déclarations de la fonction j avant views.fold
 fn dw_declared(p: ptr<P>, m: ptr<M>, j: u64) {
-    if (DBG == 1) {
-        DBG_DV[j] = dw_collect(p, get(p, m[0].fnode[j], 5), NIL)
-    }
+    DBG_DV[j] = dw_collect(p, get(p, m[0].fnode[j], 5), NIL, 0)  // --debug et ir.variables (#260)
+    DBG_DL[j] = dw_collect(p, get(p, m[0].fnode[j], 5), NIL, 1)  // ir.names
 }
 
 // --- .cfi (codegen._Cfi) ---
