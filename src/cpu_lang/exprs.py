@@ -257,6 +257,30 @@ def _register_union(st: s.Struct, names: set[str]) -> list[tuple[int, str]]:
     return errors + _check_layout(st)
 
 
+def struct_sizes(structs: list[s.Struct]) -> dict[str, int]:
+    """The size of each struct laid out alone (register_structs), the registries left as they
+    were: for a pass before sema.front, whatever the process compiled before (#930). A struct
+    whose layout fails (a field of a type not known yet) is left out: its size is unknown."""
+    saved = (
+        ELEM_SIZE.copy(), STRUCTS.copy(), SUBSTRUCTS.copy(), STRUCT_ALIGN.copy(), UNIONS.copy(), SHOWN.copy(),
+        FRAMES.copy(), NICHES.copy(),
+    )  # fmt: skip
+    try:
+        failed = {line for line, _ in register_structs(structs)}
+        return {st.name: ELEM_SIZE[st.name] for st in structs if st.line not in failed and st.name in ELEM_SIZE}
+    finally:
+        for registry in (ELEM_SIZE, STRUCTS, SUBSTRUCTS, STRUCT_ALIGN, UNIONS, SHOWN, FRAMES, NICHES):
+            registry.clear()
+        ELEM_SIZE.update(saved[0])
+        STRUCTS.update(saved[1])
+        SUBSTRUCTS.update(saved[2])
+        STRUCT_ALIGN.update(saved[3])
+        UNIONS.update(saved[4])
+        SHOWN.update(saved[5])
+        FRAMES.update(saved[6])
+        NICHES.update(saved[7])
+
+
 def size_and_align(kind: str) -> tuple[int, int] | None:
     """Bytes and alignment of a type, as C lays it out (a struct: register_structs)."""
     if kind in STRUCTS:

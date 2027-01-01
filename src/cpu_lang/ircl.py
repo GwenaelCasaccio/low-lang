@@ -138,10 +138,10 @@ class Compiled:
     ir: str = ""  # its text, as written
 
 
-def compile_file(path: Path, target: str | None = None) -> Compiled:
+def compile_file(path: Path, target: str | None = None, *extra: str) -> Compiled:
     """path through ir.cl (its imports beside it): the Program irload reads from its IR, or an empty
     one and the error diagnostics (its refusal, or the program's errors)."""
-    done = run(path, target)
+    done = run(path, target, *extra)
     diags = diagnostics(done.stderr, path)
     why = (done.stderr.strip() or done.stdout.strip() or f"code {done.returncode}").splitlines()[0]
     if done.returncode == 0:

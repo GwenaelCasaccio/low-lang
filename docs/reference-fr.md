@@ -2979,7 +2979,7 @@ $ cpu-lang asm gemm.cl --validate -o gemm.s
 ```
 
 Après chaque passe, la fonction d'avant et celle d'après sont exécutées sur des symboles : paramètres et mémoire
-quelconques. z3 cherche alors des valeurs qui les distinguent : un résultat, un octet écrit, un arrêt du
+quelconques. Le prouveur cherche alors des valeurs qui les distinguent : un résultat, un octet écrit, un arrêt du
 programme, ou une lecture que la fonction ne faisait pas. S'il en trouve, c'est une erreur, avec les plus
 petites de ces valeurs (chaque paramètre dans l'ordre, ses bits de poids fort à 0 tant que c'est possible) :
 les mêmes quel que soit le solveur qui les trouve.
@@ -2993,18 +2993,25 @@ La même option existe pour `cpu-lang test`. Ce que la preuve ne couvre pas :
 - **Les tours au-delà de la borne**, 3 par boucle, réglable par `--turns`. Une boucle au nombre de tours
   constant est suivie en entier, jusqu'à 100 tours, si rien dans son corps ne dépend des données.
 - **L'arithmétique flottante** : prouvé veut dire les mêmes opérations sur les mêmes opérandes.
+- **Deux appels d'une même fonction externe aux opérandes écrits autrement** (`ext(p, k)` puis
+  `ext(p, (k & 1) | (k & ~1))`) : la mémoire qu'ils laissent n'est la même que pour des opérandes écrits
+  pareil. La passe est non vérifiée : « deux appels de ext aux opérandes écrits autrement ».
 - **Le passage à l'assembleur** : la preuve porte sur les instructions du source.
 - **Ce qu'elle ne sait pas suivre** (opérations atomiques, instructions écrites à la main,
   `overflow(check)`) ou ne conclut pas dans son budget : la passe est marquée `?`, non vérifiée, avec la
   raison. Ce n'est pas une erreur.
 
 La réponse est la même sur toute machine (#931) : les budgets sont comptés, pas chronométrés (10 000
-instructions suivies par passe, tous chemins compris ; une quantité de travail de z3 par question), et le
+instructions suivies par passe, tous chemins compris ; 100 000 conflits du solveur par question), et le
 texte d'une preuve ne contient pas de durée : la commande l'affiche à part, entre parenthèses. La variable
 `CPU_LANG_PROOF_TRACE` nomme un fichier où chaque preuve ajoute ce qu'elle a suivi et demandé (les chemins,
 les questions et leurs réponses, le verdict) : l'oracle du portage dans ir.cl.
 
-z3 est une dépendance facultative : `uv sync --extra preuve`. Une compilation ordinaire ne valide rien.
+Le prouveur est écrit en Python, sans dépendance, pour être porté dans ir.cl (#931) : des termes
+réécrits à la construction (sommes linéaires, lectures à travers les écritures, octets recollés), une
+évaluation sur les valeurs du dernier modèle, puis un passage aux bits (chaque question n'emporte que les
+portes dont elle dépend, les lectures d'une même mémoire reliées deux à deux) et un solveur CDCL. z3 ne
+sert plus qu'aux tests, qui lui reposent les questions. Une compilation ordinaire ne valide rien.
 
 #### Chercher les passes : `explore --opt`
 
@@ -8912,9 +8919,14 @@ atteintes (`module=` et `source=` pour une fonction importée), puis `externs=[.
 bibliothèque `bootstrap/astdump.cl` que `parse.cl` emploie aussi. Un nœud qu'elle ne sait pas écrire
 est un refus (code 3). C'est l'oracle des récritures de l'arbre, celles de `@opt` d'abord (#261) :
 `bootstrap_oracle --mode front` le compare à Python, à part du mode `both`. Au départ (#261, PR 0),
-un fichier sur cinq du corpus donne le même arbre. Les différences restantes sont surtout les champs
-que les passes de Python ajoutent aux fonctions (`raw=` des opérations de pointeur brutes,
-`instance=`, `by_value=`).
+un fichier sur cinq du corpus donnait le même arbre. L'arbre porte maintenant aussi ce que les passes
+notent : `raw=` (`unsafes.mark`, chaque opération de pointeur brute, admise ou non), `instance=` et
+`numbers=` d'une instance générique, `niche=` (`enums._with_niche`), `by_value=` (structvars),
+l'enum d'un `match`, son total et ses variantes sans bras, les enums, les tests, `target=`, `uarch=`
+et les externes que le compilateur fournit (`syscall`). Environ trois fichiers sur cinq du corpus
+donnent alors le même arbre. Une exception : `unsafes._size` ne connaît pas encore les structs du
+module (`exprs.ELEM_SIZE` n'est rempli qu'après, #930). `ir.cl` suit donc pour `raw=` un processus
+neuf, où `ptr<S>(p)` compte comme une opération brute.
 
 `--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
 fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de
@@ -9256,15 +9268,22 @@ l'assembleur, son IR pour `cpu-lang ir`, identiques à ceux de Python octet pour
 ne sait pas encore faire est compilé par Python, précédé d'une note qui dit pourquoi :
 
 ```
-note: compilé par Python (ir.cl : --overflow-check, pas encore)
+note: compilé par Python (ir.cl : des variantes par cible ou par cœur, pas encore)
 ```
 
-Vont à Python : ce qu'ir.cl refuse (code 3), `--overflow-check`, `--bounds-check`, `-f`, un cœur
-avx512, les variantes par cible ou par cœur (`fn f() for x86_64`), `asm --passes` et `--validate`,
-et le `_start` que build ajoute à un programme sans libc (nolibc.py). Les erreurs du programme
-sont celles qu'ir.cl écrit (code 1). `asm --compiler ircl --via ir` est admis et ne change rien : le programme
-d'ir.cl est déjà relu depuis le texte de son IR ; s'il revient à Python, `--via ir` s'applique à
-celui-ci.
+`--overflow-check` est passé à ir.cl. ir.cl l'applique comme Python (`parser.checked`) : chaque
+fonction du fichier est dans ce mode dès son début, après ses constantes comptime, et son
+`X.profile` n'est pas lu. ir.cl prend de même `--bounds-check` (`parser.bounded`, ce que lit
+`check --prove`), mais il refuse encore bounds(check). Vont à Python : ce qu'ir.cl refuse (code 3), un cœur
+avx512, les variantes par cible ou par cœur (`fn f() for x86_64`), `asm --passes` et `--validate`.
+Les erreurs du programme sont celles qu'ir.cl écrit (code 1). `asm --compiler ircl --via ir` est admis et ne change
+rien : le programme d'ir.cl est déjà relu depuis le texte de son IR ; s'il revient à Python, `--via ir`
+s'applique à celui-ci.
+
+Le `_start` que build ajoute à un programme sans libc reste écrit par Python
+(`nolibc.entry_source`), dans un fichier que la CLI donne à ir.cl par `--entry FICHIER`. ir.cl
+le lit après tout le reste, comme `cli._expanded` l'ajoute après `expand_module` : ses fonctions
+viennent après celles que le programme atteint, avec les lignes de ce texte.
 
 ## Développement
 
@@ -9302,7 +9321,9 @@ src/cpu_lang/
   evaluate.py                              # les fonctions @comptime, exécutées à la compilation
   comptime.py                              # constantes, répétitions, planifications (schedule), réductions sum
   explore.py                               # comparaison de planifications
-  optproof.py                              # validation des passes @opt par z3 (--validate)
+  optproof.py                              # validation des passes @opt (--validate)
+  smtterm.py  smtblast.py  smtsat.py       # son prouveur : termes, bits, CDCL
+  smtops.py                                # les termes avec les opérateurs de Python
   report.py      cli.py                    # rendu terminal (Rich), CLI (Typer)
   tui.py                                   # vue interactive (Textual)
 ```
