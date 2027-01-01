@@ -9052,7 +9052,8 @@ les appels de fonctions `@comptime` à paramètres `u64`. Le texte (une machine 
 Les gardes reprennent les erreurs de l'interpréteur : le budget de pas (le même compte, un pas
 par expression et par instruction, retiré d'un registre, `r15` / `x28`, à chaque tronçon sans
 branchement), la division par zéro, une fin de fonction sans `return`, un `break` hors d'une
-boucle, et 2 Mio de pile au plus. Une garde qui part rend la main tout de suite. L'élément se
+boucle, 150 appels imbriqués au plus (`evaluate.MAX_DEPTH`, compté dans `JT_ST[5]` ; l'interpréteur
+compte les siens dans `EV_DEPTH`), et 2 Mio de pile au plus. Une garde qui part rend la main tout de suite. L'élément se
 rejoue alors dans l'interpréteur, qui écrit l'erreur exacte. Une forme que l'interpréteur
 refuserait, ou un nom lu là où sa déclaration n'a peut-être pas tourné, et la table entière
 passe par l'interpréteur seul.

@@ -4079,6 +4079,7 @@ fn fill_table(p: ptr<P>, g: u64) -> u64 {
     EV_MD = 0
     EV_BASE = 0
     EV_CHK = 0
+    EV_DEPTH = 0
     var jit: u64 = 0                           // 1 : le JIT calcule les éléments (#258)
     if (jc_compile_fill(p, f, ek) == 0) {
         jit = 1
@@ -4355,6 +4356,8 @@ global EV_G: u64 = 0                     // la table qui se remplit
 global EV_FN: u64 = 0                    // la fonction qui tourne : son nom (la table pour |i| …)
 global EV_LINE: u64 = 0                  // la ligne de son instruction en cours (frame.line)
 global EV_LIMIT: u64 = 0                 // le budget de la table, en pas
+global EV_DEPTH: u64 = 0                 // les appels imbriqués (Evaluator.depth)
+const MAX_DEPTH = 150
 
 fn ev_open(p: ptr<P>, w: ptr<Writer>) {
     write_str(w, p[0].path)
@@ -4813,11 +4816,15 @@ fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
     var outer: u64 = EV_RET
     var ofn: u64 = EV_FN                       // le cadre de l'appelant, rendu au retour
     var oline: u64 = EV_LINE
+    var args: u64 = inner
+    EV_DEPTH += 1                              // 150 appels imbriqués au plus (MAX_DEPTH)
+    if (EV_DEPTH > MAX_DEPTH) {
+        ev_call_fail(p, f, args, "plus de 150 appels imbriqués à la compilation")
+    }
     var obase: u64 = EV_BASE                   // un cadre neuf : wrap
     var ochk: u64 = EV_CHK
     EV_BASE = EV_MD
     EV_CHK = 0
-    var args: u64 = inner
     EV_RET = rk
     EV_FN = get(p, f, 2)
     EV_LINE = get(p, f, 1)
@@ -4837,6 +4844,7 @@ fn run(p: ptr<P>, call: u64, env: ptr<u64>) -> u64 {
     EV_MD = EV_BASE
     EV_BASE = obase
     EV_CHK = ochk
+    EV_DEPTH -= 1
     return kd_wrap(rk, p[0].returned)          // EV_NEG : son signe
 }
 

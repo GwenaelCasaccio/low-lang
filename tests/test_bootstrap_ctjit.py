@@ -58,6 +58,7 @@ CHECKS = {
     ],
     "refused.cl": ["T : refusée", "U : identique, éléments : 3"],
     "overflow.cl": ["T : refusée", "S : refusée", "H : refusée"],
+    "depth.cl": ["T : identique, éléments : 4"],
     "err_div.cl": ["T : garde à l'élément 5"],
     "err_noret.cl": ["T : garde à l'élément 3"],
     "err_steps.cl": ["T : garde à l'élément 0"],
@@ -74,6 +75,7 @@ CHECKS = {
     "err_over_neg.cl": ["T : refusée"],
     "err_over_break.cl": ["T : refusée"],
     "err_over_call.cl": ["T : refusée"],
+    "err_depth.cl": ["T : garde à l'élément 3"],
 }
 
 # the error of each err_*.cl, as `cpu-lang ast` writes it after the path: evaluate.py's message
@@ -98,6 +100,7 @@ ERRORS = {
     "sous overflow(check) (ligne 10)",
     "err_over_call.cl": "13:1: erreur: 'T': g, à la compilation : 2 + 18446744073709551614 déborde d'un u64, "
     "sous overflow(check) (ligne 5)",
+    "err_depth.cl": "9:1: erreur: 'T': g(30) : plus de 150 appels imbriqués à la compilation",
 }
 
 
@@ -125,7 +128,8 @@ def test_the_jit_fills_the_tables_as_the_interpreter(tmp_path: Path, target: str
     in the type of their sides, as evaluate.py (#891); arith.cl: arithmetic in evaluate.py's types
     (division by a negative constant, >> of a negative iN, narrow wrapping, min/max, bool); overflow.cl:
     overflow(check) blocks, nested wrap, @overflow(check), a callee's own frame (the JIT refuses them,
-    the interpreter checks the exact result, #905); refused.cl: a name read
+    the interpreter checks the exact result, #905); depth.cl: 150 nested calls, the most evaluate.py
+    allows; refused.cl: a name read
     where its declaration may not have run (the interpreter alone); err_*.cl: a division by zero,
     no return, more steps than the budget, a break outside a loop…: the guard fires at the element
     the interpreter stops at, and its error is evaluate.py's, word for word (ERRORS). Then fuzzcomptime's programs, with
