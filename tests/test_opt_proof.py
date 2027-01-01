@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -152,6 +153,42 @@ def test_a_wrong_pass_is_found(
     assert ", n = " in errors[0]
 
 
+def test_the_values_are_the_smallest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The counterexample does not depend on the solver: each parameter in its order, its bits from the
+    highest made 0 when they can be (#931)."""
+    broken(monkeypatch, "licm", _another_product)
+    _, errors = proofs(SUM % ("", "@opt(licm)", "t ^= a[i] + k * k"))
+    said = "le résultat change avec a = 0x0, b = 0x0, n = 3, k = 1"
+    assert errors == [f"@opt(licm) : la passe change le programme : {said}"]
+
+
+def test_a_proof_holds_no_time() -> None:
+    """The same text on every machine: the time is in Applied.seconds, the command prints it (#931)."""
+    source = SUM % ("", "@opt(licm)", "t ^= a[i] + k * k")
+    first, _ = proofs(source)
+    again, _ = proofs(source)
+    assert first == again == ["prouvée pour toutes les entrées, jusqu'à 3 tours par boucle"]
+
+
+def test_the_budget_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(optproof, "BUDGET_STATEMENTS", 0)
+    said, errors = proofs(SUM % ("", "@opt(licm)", "t ^= a[i] + k * k"))
+    assert not errors
+    assert said == ["non vérifiée : pas de conclusion en 0 instructions suivies"]
+
+
+def test_the_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What each proof followed and asked, appended to a file: the oracle of ir.cl (#931)."""
+    trace = tmp_path / "trace.txt"
+    monkeypatch.setenv(optproof.TRACE, str(trace))
+    proofs(SUM % ("", "@opt(licm)", "t ^= a[i] + k * k"))
+    lines = trace.read_text().splitlines()
+    assert lines[0] == "preuve f ligne 4"
+    assert lines[1] == "chemin -"
+    assert "possible : sat" in lines and "question une lecture que la fonction ne faisait pas : unsat" in lines
+    assert lines[-1] == "verdict True : prouvée pour toutes les entrées, jusqu'à 3 tours par boucle"
+
+
 def test_a_read_moved_past_a_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """What the alias test of licm prevents: a[k] read once, when b may be the same memory."""
 
@@ -199,6 +236,7 @@ def test_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     options = ["asm", str(path), "--validate", "--turns", "2"]
     result = CliRunner().invoke(app, options)
     assert result.exit_code == 0 and "jusqu'à 2 tours par boucle" in result.output.replace("\n", " ")
+    assert re.search(r"\(\d+ ms\)", result.output)  # the time, printed by the command only
     broken(monkeypatch, "licm", _another_product)
     result = CliRunner().invoke(app, options)
     assert result.exit_code == 1 and "la passe change le programme" in result.output.replace("\n", " ")
