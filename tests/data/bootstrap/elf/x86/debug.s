@@ -1,9 +1,11 @@
 # Debugging info (#860): .file / .loc -> .debug_line, .cfi_* -> .eh_frame, .uleb128 data.
+# A file at the root keeps its whole name (#897).
     .intel_syntax noprefix
     .text
     .file 1 "/src/proj/main.cl"
     .file 2 "/src/lib/std/mem.cl"
     .file 3 "/src/proj/util.cl"
+    .file 4 "/root.cl"
     .globl f
     .type f, @function
     .p2align 4
@@ -64,6 +66,8 @@ h:
     .cfi_startproc
     .cfi_def_cfa_offset 16
     .loc 3 9
+    ret
+    .loc 4 12
     ret
     .cfi_endproc
 
