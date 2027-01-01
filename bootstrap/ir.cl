@@ -33071,6 +33071,7 @@ fn lower_store(c: ptr<C>, target: u64, op: u64, value: u64) {
             set(p, dst, 4, 1)                  // qword : une constante n'a pas de taille
         }
         emit2(c, m, dst, operand(c, val))
+        x_trap_on(c, op)                       // overflow(check) : jc/jo après add [m], x (#925)
         return
     }
     var tmp2: u64 = temp(c)
