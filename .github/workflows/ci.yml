@@ -96,15 +96,15 @@ jobs:
           uv run cpu-lang test examples/pct.cl --target aarch64
 
   tests:
-    name: tests, part ${{ matrix.part }} sur 4
+    name: tests, part ${{ matrix.part }} sur 6
     runs-on: ubuntu-latest
-    needs: elfas
+    needs: [elfas, ir-cl]  # ir.cl du job ir-cl : les tests bootstrap ne le rebâtissent plus par worker
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
-    timeout-minutes: 30
+    timeout-minutes: 45  # filet : une part dure ~10 min, pytest est interrompu à 40
     strategy:
       fail-fast: false  # une part en échec ne cache pas les autres
       matrix:
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3, 4, 5, 6]  # parts équilibrées par tests/durations.json (tests/durations.py)
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -113,12 +113,31 @@ jobs:
           path: elfas-bin
       - name: elfas de cette machine (CPU_LANG_ELFAS)
         run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ir-cl
+          path: ir-cl-bin
+      - name: ir.cl de ce commit pour les tests (CPU_LANG_IR_CL, tests/conftest.py)
+        run: chmod +x ir-cl-bin/* && echo "CPU_LANG_IR_CL=$PWD/ir-cl-bin" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - name: gdb, valgrind, compilateur croisé aarch64 et qemu (tests du débogage, de --memcheck, d'aarch64)
         run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends gdb valgrind gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
-      - name: Tests (dont les exécutables compilés et lancés), un sur quatre
-        run: uv run pytest -n auto -m 'not serial' -q -p no:cacheprovider --part ${{ matrix.part }}/4
+      # ÉCHEC <test> s'écrit dès l'échec, EN COURS à l'arrêt <test> si pytest est interrompu (SIGINT à
+      # 40 min, avant le timeout du job) : un job tué nomme quand même ses tests (tests/conftest.py)
+      - name: Tests (dont les exécutables compilés et lancés), une part sur six
+        run: >-
+          timeout -s INT -k 2m 40m
+          uv run pytest -n auto -m 'not serial' -q -p no:cacheprovider --part ${{ matrix.part }}/6
+          --store-durations durations-${{ matrix.part }}.json
+      - name: Les durées des tests (de quoi rafraîchir tests/durations.json)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: durations-${{ matrix.part }}
+          path: durations-${{ matrix.part }}.json
+          if-no-files-found: ignore
+          retention-days: 7
 
   fuzz:
     name: fuzz, graines ${{ matrix.seed }}${{ github.run_number }} à +299 (compilé contre l'évaluation Python)
@@ -336,6 +355,7 @@ jobs:
           - {set: corpus, part: 3/3}
           - {set: fuzz, part: 1/1}
           - {set: self, part: 1/1}
+          - {set: comptime, part: 1/1}  # les tables @comptime : JIT contre interpréteur contre Python (#258)
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
