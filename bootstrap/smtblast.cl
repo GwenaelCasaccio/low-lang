@@ -18,14 +18,14 @@ import smt
 import smtsat
 
 const SB_NV = 2097152                   // variables de tous les circuits
-const SB_NP = 16777216                  // les mots de littéraux
-const SB_NO = 1048576                   // les mots des termes (out) : table de hachage
-const SB_NG = 4194304                   // les portes : table de hachage
+const SB_NP = 4194304                   // les mots de littéraux
+const SB_NO = 262144                    // les mots des termes (out) : table de hachage
+const SB_NG = 1048576                   // les portes : table de hachage
 const SB_NS = 4096                      // solveurs
-const SB_NE = 262144                   // groupes, lectures, variables, listes
-const SB_NLP = 1048576
-const SB_NVP = 4194304                 // la réserve des modèles
-const SB_NVAL = 262144
+const SB_NE = 65536                    // groupes, lectures, variables, listes
+const SB_NLP = 262144
+const SB_NVP = 1048576                 // la réserve des modèles
+const SB_NVAL = 65536
 
 // --- les variables des circuits ---------------------------------------------------------------
 

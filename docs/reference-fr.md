@@ -3033,6 +3033,27 @@ des questions (une factorisation `x * y = c` pour que le CDCL ait des conflits, 
 interrogés tour à tour). Une table pleine est une erreur (« trop de clauses »), jamais une autre
 réponse.
 
+Puis l'exécution symbolique (#931, P4) : `bootstrap/optproof.cl` est optproof.py ligne à ligne, sur
+les nœuds du parseur de `bootstrap/parser.cl` : chaque chemin de l'ancienne fonction seul, la nouvelle
+sous ses conditions, les mêmes termes dans le même ordre que Python, donc les mêmes questions, les mêmes
+réponses et le même contre-exemple. P4 suit les scalaires : `var`, `=`, `if`, `match`, `return`, les
+appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (la mémoire, les
+boucles, les étiquettes, les flottants, les vecteurs, les externes) arrête ir.cl (code 3, « ir :
+--validate : une boucle (pas encore) »), jamais un autre verdict. `bootstrap/proofcheck.cl` prouve f
+contre f avec le corps de g, deux fonctions d'un fichier, et écrit la trace de la preuve (celle de
+`CPU_LANG_PROOF_TRACE`) ; `tests/test_bootstrap_proof.py` la compare octet pour octet à celle de Python,
+sur des paires écrites et des paires tirées au hasard.
+
+Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
+adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio
+du code, et ir.cl en porte déjà environ 1 Gio (les tables de l'assembleur, `bootstrap/elf.cl`). Les
+tailles de smt.cl, smtsat.cl et smtblast.cl sont le quart de celles de P3, sauf deux que les tests de
+boucles remplissent (les littéraux des clauses du CDCL, 8 388 608, et les variables de tous les
+circuits, 2 097 152) : 437 Mio en tout. Les scripts de `tests/test_opt_proof.py` et des tests de boucles
+n'en remplissent aucune. Les grandes tables d'optproof.cl (les paires de ses dict, la trace, les réponses connues) sont
+projetées (mmap) à la première preuve : une compilation sans `--validate` ne les touche pas. Une table
+pleine reste une erreur, « trop de … », et ir.cl s'arrête.
+
 #### Chercher les passes : `explore --opt`
 
 ```

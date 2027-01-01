@@ -1,0 +1,339 @@
+"""bootstrap/optproof.cl against src/cpu_lang/optproof.py (#931, P4): the proof of two functions of a
+file, f with its body against f with the body of g, as if a pass had turned one into the other.
+
+bootstrap/proofcheck.cl writes the trace of the proof (the one CPU_LANG_PROOF_TRACE names), up to its
+verdict; `python_trace` asks optproof.check the same question. The two traces are the same, byte for
+byte: the same paths, the same questions and answers, the same verdict and counterexample. What
+optproof.cl does not follow yet (memory, loops, labels, floats, vectors, externs) stops it, code 3:
+Python then says "not checked" (None), never another verdict."""
+
+from __future__ import annotations
+
+import os
+import random
+import subprocess
+import types
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
+
+import pytest
+from typer.testing import CliRunner
+
+from cpu_lang import optproof, parser
+from cpu_lang.cli import app
+from cpu_lang.optscope import Scope
+from cpu_lang.target import X86_64
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def python_trace(source: str, f: str, g: str, tmp: Path, turns: int = optproof.TURNS) -> tuple[str, bool | None]:
+    """The trace optproof.check writes for f against f with the body of g; its verdict."""
+    module = parser.parse(source, expand=False, imports=False)
+    functions = {fn.name: fn for fn in module.functions}
+    old, new = functions[f], functions[g]
+    scope = cast(Scope, types.SimpleNamespace(module=module, f=old, line=old.line, placed=lambda body: body))
+    trace = tmp / "trace.txt"
+    trace.unlink(missing_ok=True)
+    before = os.environ.get(optproof.TRACE)
+    os.environ[optproof.TRACE] = str(trace)
+    try:
+        with optproof.validated(turns):
+            proof = optproof.check(scope, old.body, new.body)
+    finally:
+        if before is None:
+            del os.environ[optproof.TRACE]
+        else:
+            os.environ[optproof.TRACE] = before
+    return trace.read_text(encoding="utf-8"), proof.holds
+
+
+@pytest.fixture(scope="module")
+def proofcheck(tmp_path_factory: pytest.TempPathFactory) -> Callable[[Path, str, str], tuple[int, str]]:
+    exe = tmp_path_factory.mktemp("proof") / "proofcheck"
+    res = CliRunner().invoke(app, ["build", str(ROOT / "bootstrap" / "proofcheck.cl"), "-o", str(exe)])
+    assert res.exit_code == 0, res.output
+
+    def run(path: Path, f: str, g: str) -> tuple[int, str]:
+        got = subprocess.run([*X86_64.runner, str(exe), str(path), f, g], capture_output=True, check=False, timeout=120)
+        assert got.returncode in (0, 3), got.stderr[:300]
+        return got.returncode, got.stdout.decode()
+
+    return run
+
+
+def _first_difference(want: str, got: str) -> str:
+    for k, (a, b) in enumerate(zip(want.splitlines(), got.splitlines(), strict=False)):
+        if a != b:
+            return f"line {k + 1}: Python {a!r}, optproof.cl {b!r}"
+    return f"lengths {len(want.splitlines())} and {len(got.splitlines())}"
+
+
+def _same(source: str, tmp: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]) -> int:
+    """optproof.cl's trace is Python's, or it stops (3) where Python does not conclude. Its code."""
+    path = tmp / "pair.cl"
+    path.write_text(source)
+    want, holds = python_trace(source, "f", "g", tmp)
+    code, got = proofcheck(path, "f", "g")
+    if code == 3:
+        assert holds is None, f"optproof.cl stops, Python says {holds}:\n{want}"
+    else:
+        assert want == got, _first_difference(want, got)
+    return code
+
+
+PAIRS = [
+    # the same function: proved
+    """
+fn f(a: u64, b: u64) -> u64 {
+    return a + b
+}
+fn g(a: u64, b: u64) -> u64 {
+    return b + a
+}
+""",
+    # a result that changes: the smallest counterexample
+    """
+fn f(a: u64, b: i32) -> u64 {
+    var t: u64 = a * 3
+    if (b < -2) {
+        t = t - 1
+    }
+    return t
+}
+fn g(a: u64, b: i32) -> u64 {
+    var t: u64 = a * 3
+    if (b <= -2) {
+        t = t - 1
+    }
+    return t
+}
+""",
+    # a division: the trap on one side only
+    """
+fn f(a: u64, b: u64) -> u64 {
+    return a / b
+}
+fn g(a: u64, b: u64) -> u64 {
+    if (b == 0) {
+        return 0
+    }
+    return a / b
+}
+""",
+    # match, &&, ||, !, select, conversions, a call
+    """
+fn h(x: u64, y: u64) -> u64 {
+    if (x < y) {
+        return y - x
+    }
+    return x - y
+}
+fn f(a: u64, b: i32, c: bool) -> u64 {
+    var t: u64 = a + 1
+    if (c) {
+        t += u64(b)
+    } else if (a < 3 && b > -2 || !(a == 7)) {
+        t = t * 2
+    }
+    match (a) {
+        1, 2 => { t = 0 }
+        else => { t ^= 5 }
+    }
+    return h(t, a) + select(a < 4, a, 1)
+}
+fn g(a: u64, b: i32, c: bool) -> u64 {
+    var t: u64 = a + 1
+    if (c) {
+        t += u64(b)
+    } else if (a < 3 && b > -2 || !(a == 7)) {
+        t = t << 1
+    }
+    match (a) {
+        1, 2 => { t = 0 }
+        else => { t ^= 5 }
+    }
+    return h(a, t) + select(a < 4, a, 1)
+}
+""",
+    # several results, narrow types, shifts
+    """
+fn two(x: u8, y: i16) -> (u8, i16) {
+    return (x + 1, y >> 2)
+}
+fn f(a: u8, b: i16) -> i32 {
+    var x: u8 = 0
+    var y: i16 = 0
+    x, y = two(a, b)
+    return i32(x) + i32(y)
+}
+fn g(a: u8, b: i16) -> i32 {
+    var x: u8 = 0
+    var y: i16 = 0
+    x, y = two(a, b)
+    return i32(y) + i32(x)
+}
+""",
+    # a loop: not followed yet (3), Python proves it
+    """
+fn f(n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += i
+    }
+    return s
+}
+fn g(n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += i
+    }
+    return s
+}
+""",
+]
+
+
+@pytest.mark.parametrize("k", range(len(PAIRS)))
+def test_pairs(k: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]) -> None:
+    _same(PAIRS[k], tmp_path, proofcheck)
+
+
+# --- the fuzzer ---------------------------------------------------------------------------------------
+
+PARAMS = {"a": "u64", "b": "i32", "c": "u8", "d": "bool"}
+HELPER = """
+fn h(x: u64, y: i32) -> u64 {
+    if (y < 0) {
+        return x + 1
+    }
+    return x ^ u64(y)
+}
+"""
+
+
+class _Gen:
+    """A random scalar function: variables, if/else, match, return, calls of h, division."""
+
+    def __init__(self, rng: random.Random) -> None:
+        self.rng = rng
+        self.names = dict(PARAMS)
+        self.count = 0
+
+    def leaf(self, kind: str) -> str:
+        r = self.rng
+        same = [n for n, k in self.names.items() if k == kind]
+        if same and r.random() < 0.6:
+            return r.choice(same)
+        if r.random() < 0.3:
+            n, k = r.choice(list(self.names.items()))
+            return f"{kind}({n})" if k != "bool" or kind != "bool" else n
+        if kind == "bool":
+            return r.choice(["d", "bool(a & 1)"])
+        v = r.choice([0, 1, 2, 3, 5, 7, 8, 255, 1000])
+        return f"-{v}" if kind[0] == "i" and r.random() < 0.3 and v else str(v)
+
+    def expr(self, kind: str, depth: int = 0) -> str:
+        r = self.rng
+        if kind == "bool" or depth >= 2 or r.random() < 0.3:
+            return self.leaf(kind)
+        pick = r.random()
+        if pick < 0.08 and kind == "u64":
+            return f"h({self.expr('u64', depth + 1)}, {self.expr('i32', depth + 1)})"
+        if pick < 0.15:
+            test = f"{self.expr('u64', depth + 1)} {r.choice(['<', '>=', '=='])} {self.expr('u64', depth + 1)}"
+            return f"select({test}, {self.expr(kind, depth + 1)}, {self.expr(kind, depth + 1)})"
+        op = r.choice(["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "+", "-"])
+        lhs, rhs = self.expr(kind, depth + 1), self.expr(kind, depth + 1)
+        if op in ("<<", ">>"):
+            rhs = f"({rhs} & 7)"
+        return f"({lhs} {op} {rhs})"
+
+    def cond(self, depth: int = 0) -> str:
+        r = self.rng
+        pick = r.random()
+        if pick < 0.15 and depth < 2:
+            return f"{self.cond(depth + 1)} {r.choice(['&&', '||'])} {self.cond(depth + 1)}"
+        if pick < 0.2 and depth < 2:
+            return f"!({self.cond(depth + 1)})"
+        if pick < 0.3 and "d" in self.names:
+            return "d"
+        kind = r.choice(["u64", "i32", "u8"])
+        lhs = self.expr(kind, depth + 1)
+        op = r.choice(["<", "<=", ">", ">=", "==", "!="])
+        return f"{lhs} {op} {self.expr(kind, depth + 1)}"
+
+    def block(self, ret: str, depth: int, n: int) -> list[str]:
+        r = self.rng
+        out: list[str] = []
+        pad = "    " * (depth + 1)
+        for _ in range(n):
+            pick = r.random()
+            if pick < 0.3:
+                self.count += 1
+                name, kind = f"v{self.count}", r.choice(["u64", "i32", "u8", "bool"])
+                out.append(f"{pad}var {name}: {kind} = {self.expr(kind)}")
+                self.names[name] = kind
+            elif pick < 0.55:
+                name, kind = r.choice([(n, k) for n, k in self.names.items() if k != "bool"])
+                op = r.choice(["", "", "+", "-", "^"])
+                out.append(f"{pad}{name} {op}= {self.expr(kind)}")
+            elif pick < 0.75 and depth < 2:
+                saved = dict(self.names)
+                out.append(f"{pad}if ({self.cond()}) {{")
+                out += self.block(ret, depth + 1, r.randint(1, 2))
+                self.names = dict(saved)
+                if r.random() < 0.6:
+                    out.append(f"{pad}}} else {{")
+                    out += self.block(ret, depth + 1, r.randint(1, 2))
+                    self.names = dict(saved)
+                out.append(f"{pad}}}")
+            elif pick < 0.85 and depth < 2:
+                saved = dict(self.names)
+                out.append(f"{pad}match ({self.expr('u64')}) {{")
+                for values in ([r.randint(0, 3)], [5, 7]):
+                    out.append(f"{pad}    {', '.join(map(str, values))} => {{")
+                    out += self.block(ret, depth + 2, 1)
+                    self.names = dict(saved)
+                    out.append(f"{pad}    }}")
+                out.append(f"{pad}    else => {{")
+                out += self.block(ret, depth + 2, 1)
+                self.names = dict(saved)
+                out.append(f"{pad}    }}")
+                out.append(f"{pad}}}")
+            elif depth > 0:
+                out.append(f"{pad}return {self.expr(ret)}")
+                break
+        return out
+
+
+def _mutated(body: list[str], rng: random.Random) -> list[str]:
+    """body with one small change: an operator, a constant, a comparison."""
+    swaps = [(" + ", " - "), (" < ", " <= "), (" ^ ", " | "), (" 1", " 2"), (" & ", " | "), (" > ", " >= ")]
+    rng.shuffle(swaps)
+    lines = list(body)
+    for k in rng.sample(range(len(lines)), len(lines)):
+        for a, b in swaps:
+            if a in lines[k]:
+                lines[k] = lines[k].replace(a, b, 1)
+                return lines
+    return lines
+
+
+def random_pair(seed: int) -> str:
+    rng = random.Random(seed)
+    gen = _Gen(rng)
+    ret = rng.choice(["u64", "i32", "u8", "bool"])
+    body = gen.block(ret, 0, rng.randint(2, 5))
+    body.append(f"    return {gen.expr(ret)}")
+    other = body if rng.random() < 0.3 else _mutated(body, rng)
+    params = ", ".join(f"{n}: {k}" for n, k in PARAMS.items())
+    return "\n".join(
+        [HELPER, f"fn f({params}) -> {ret} {{", *body, "}", f"fn g({params}) -> {ret} {{", *other, "}", ""]
+    )
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_random_pairs(seed: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]) -> None:
+    _same(random_pair(seed), tmp_path, proofcheck)

@@ -504,12 +504,15 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
 
 @needs_cc
 @pytest.mark.parametrize("target", ["x86_64", "aarch64"])
-@pytest.mark.parametrize("name", ["lex", "lexer", "parse", "parser", "smt", "smtcheck", "smtsat", "smtblast"])
+@pytest.mark.parametrize(
+    "name", ["lex", "lexer", "parse", "parser", "smt", "smtcheck", "smtsat", "smtblast", "optproof", "proofcheck"]
+)
 def test_the_bootstrap_sources_are_pythons(x86_ir: list[str], name: str, target: str) -> None:
     """bootstrap/lex.cl, lexer.cl, parse.cl and parser.cl themselves: std.mem's vector copies
     (f32x8 on x86-64, u8x16 on aarch64), more than 64 variables (other_stmt: 265), a local struct's
     field held by value (&p.imports), a call to text() beside a variable named text (not a read of it);
-    smt.cl and smtcheck.cl, the terms of the prover (#931), smtsat.cl and smtblast.cl its questions."""
+    smt.cl and smtcheck.cl, the terms of the prover (#931), smtsat.cl and smtblast.cl its questions,
+    optproof.cl and proofcheck.cl its symbolic run."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     source = ROOT / "bootstrap" / f"{name}.cl"
     args = [str(source), "--target", target, "--lib", str(lib)]
