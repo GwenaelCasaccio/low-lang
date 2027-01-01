@@ -58,3 +58,10 @@ def test_the_other_fields_of_the_module_after() -> None:
     source = "target x86_64 uarch golden_cove\n\nfn f(v: ptr<Vec<u64>>) {\n}\n"
     lines = astdump.dump(parser.parse(source, expand=False, imports=False)).splitlines()
     assert lines[1:] == ['target="x86_64"', 'uarch="golden_cove"', 'generic_uses=[["Vec" 3]]']
+
+
+def test_the_time_a_pass_took_is_left_out() -> None:
+    """applied=: each Applied without its seconds (measured, never the same twice), as irdump."""
+    done = s.Applied("f", 2, "sroa(v)", True, "v : 0 champ(s) en variables ()", (), seconds=0.25)
+    text = astdump.dump(s.Module(applied=(done,)))
+    assert text == 'applied=[(Applied "f" 2 "sroa(v)" 1 "v : 0 champ(s) en variables ()" [])]\n'

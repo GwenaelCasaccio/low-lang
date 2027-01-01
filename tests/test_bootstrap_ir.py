@@ -207,7 +207,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     the 7th integer argument and beyond on the stack (x86-64: stored at [rsp + 8k] before the call,
     loaded after the callee's prologue or left in the caller's slot, stack_args in the IR; aarch64:
     eight registers); loop_expects.cl:
-    a loop's @expect kept when slices.rewrite or the inliner copy it."""
+    a loop's @expect kept when slices.rewrite or the inliner copy it; opt_sroa.cl: @opt(sroa(v)) on
+    functions taken callees first, a try(sroa(w)) refused and reported, applied=[...] written after
+    the externs."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -379,6 +381,7 @@ FRONT_FILES = [
             "generics.cl",
             "overflow_check.cl",
             "std/niches.cl",
+            "opt_sroa.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -394,7 +397,8 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     What the passes add shows too: raw= (unsafes.mark, each raw pointer operation, in unsafe or
     not), instance= and numbers= of a generic's instance, niche= (enums._with_niche), by_value=
     (structvars), a match's enum, total and missing (enums.py); generics.cl, array_fields.cl and
-    std/niches.cl have them."""
+    std/niches.cl have them. opt_sroa.cl: the body after @opt(sroa(v)), applied=[...] without the
+    seconds a pass took."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(

@@ -8867,6 +8867,16 @@ donnent alors le même arbre. Une exception : `unsafes._size` ne connaît pas en
 module (`exprs.ELEM_SIZE` n'est rempli qu'après, #930). `ir.cl` suit donc pour `raw=` un processus
 neuf, où `ptr<S>(p)` compte comme une opération brute.
 
+`@opt(...)` sur une fonction passe par `ir.cl` comme par `opt.run` (#261, PR 1 de 8) : après les
+copies `@inline` et les appels terminaux, avant `fields.promote`, les fonctions appelées d'abord.
+`sroa(v)` est portée avec ses refus (l'adresse de `v` donnée à un appel ou gardée, `v` copiée en
+entier, un tableau dans `v`, une opération atomique), `try(sroa(v))` les rapporte. L'IR et
+`--front` écrivent `applied=[...]` comme Python, sans le temps de chaque passe (jamais le même
+deux fois : `cpu-lang ir --front` ne l'écrit plus non plus). ir.cl refuse encore (code 3) les autres
+passes, un `@opt` ailleurs qu'en tête d'une fonction (une copie `@inline`, un `opt(...) { }`), une
+passe refusée sans `try` (l'erreur de Python n'est pas encore écrite), `var q: ptr<S> = &v` et une
+union dont deux champs servent.
+
 `--front` est une option interne, pour l'oracle seulement : tant qu'elle diffère de Python sur un
 fichier du corpus, aucun outil ne l'emploie. `cpu-lang ir --front --compiler ircl` écrit l'arbre de
 Python, après la note `compilé par Python (ir.cl : --front, pour l'oracle seulement)`.
