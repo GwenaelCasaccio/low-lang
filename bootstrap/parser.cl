@@ -99,7 +99,7 @@ const N_GENFOR = 66     // a variable, c appel, d corps
 const N_YIELD = 67      // c valeur
 const N_BIND = 69       // while (var x = f(a)) : a nom, c appel
 const N_MASKED = 70     // masked(a[i], on) : c lieu, a masque
-const N_OPTPASS = 71    // a nom, c arguments (N_NAME ou N_OPTPASS)
+const N_OPTPASS = 71    // a nom, c arguments (N_NAME ou N_OPTPASS), d limites (N_PAIR a nom, b op, c valeur)
 const N_OPTMODE = 72    // c passes
 const N_ADDROF = 220     // l'adresse d'un symbole (comptime : AddrOf) : a son nom ; lea [rip + nom], adrp + :lo12:
 const N_SSTACK = 73     // sstack { } : c corps, d ligne de sa fin
@@ -2267,6 +2267,33 @@ fn statement(p: ptr<P>) -> u64 {
 fn statement_core(p: ptr<P>) -> u64 {
     var ln: u64 = line(p)
     var st: u64 = NIL
+    if (is(p, "@") && is_at(p, p[0].at + 1, "opt")) {   // @opt(licm) avant une boucle (parser.py, opt_stmt)
+        var oat: u64 = p[0].at
+        next(p)
+        next(p)
+        var opass: u64 = opt_passes(p)
+        end_line(p)
+        var loops: bool = 0
+        if (is(p, "while") || is(p, "for") || is(p, "do") || is_reduction(p) || is_expect(p)) {
+            loops = 1
+        }
+        if (is(p, "@") && (is_at(p, p[0].at + 1, "opt") || is_at(p, p[0].at + 1, "vectorize") || is_at(p, p[0].at + 1, "threaded"))) {
+            loops = 1
+        }
+        if (!loops) {
+            refuse_at(p, oat, "@opt(...) : avant une fonction ou une boucle ; pour un bloc, opt(...) { ... }")
+        }
+        var held: u64 = statement_core(p)
+        var omark: u64 = node(p, N_OPTMODE, ln, 0, 0, opass, 0, 0)
+        return append(p, append(p, omark, held), node(p, N_OPTMODE, ln, 0, 0, NIL, 0, 0))
+    }
+    if (is_opt_block(p)) {                     // opt(licm) { ... } : ses instructions entre deux marques
+        next(p)
+        var bpass: u64 = opt_passes(p)
+        var inner: u64 = block(p)
+        var bmark: u64 = node(p, N_OPTMODE, ln, 0, 0, bpass, 0, 0)
+        return append(p, append(p, bmark, inner), node(p, N_OPTMODE, ln, 0, 0, NIL, 0, 0))
+    }
     if (is_expect(p)) {                        // @expect(...) avant une boucle : les siens, sa ligne la première
         var list: u64 = NIL
         while (is_expect(p)) {
@@ -3610,6 +3637,29 @@ fn attributes(p: ptr<P>) -> u64 {
 }
 
 // (flatten(it), licm) : des OptPass ; un argument sans argument, une variable (sauf pour try, inline)
+// opt(...) { sur la même ligne : un bloc opt, pas un appel d'une fonction nommée opt (grammar.lark, _OPT)
+fn is_opt_block(p: ptr<P>) -> bool {
+    var k: u64 = p[0].at
+    if (!is_at(p, k, "opt") || !is_at(p, k + 1, "(")) {
+        return 0
+    }
+    var ln: u64 = get_line(p, k)
+    var depth: u64 = 0
+    k += 1
+    while (kind_at(p, k) != T_END && get_line(p, k) == ln) {
+        if (is_at(p, k, "(")) {
+            depth += 1
+        } else if (is_at(p, k, ")")) {
+            depth -= 1
+            if (depth == 0) {
+                return is_at(p, k + 1, "{") && get_line(p, k + 1) == ln
+            }
+        }
+        k += 1
+    }
+    return 0
+}
+
 fn opt_passes(p: ptr<P>) -> u64 {
     expect(p, "(")
     var out: u64 = NIL
@@ -3631,14 +3681,28 @@ fn opt_pass(p: ptr<P>) -> u64 {
         variable = 0
     }
     var args: u64 = NIL
+    var limits: u64 = NIL
     if (accept(p, "(")) {
         while (1 == 1) {
-            if (kind(p) == T_NAME && cmp_op_at(p, p[0].at + 1)) {
-                fail(p)                        // inline(f, depth <= 3) : les limites, pas encore
+            if (kind(p) == T_NAME && cmp_op_at(p, p[0].at + 1)) {   // inline(f, depth <= 3) : une limite
+                var lname: u64 = source_ref(p, p[0].at, p[0].at + 1)
+                next(p)
+                var lop: u64 = source_ref(p, p[0].at, p[0].at + 1)
+                next(p)
+                if (kind(p) != T_INT) {
+                    fail(p)
+                }
+                var lim: u64 = node(p, N_PAIR, 0, lname, lop, int_value(p), 0, 0)
+                next(p)
+                limits = append(p, limits, lim)
+                if (!accept(p, ",")) {
+                    break
+                }
+                continue
             }
             var inner: u64 = opt_pass(p)
-            if (variable && get(p, inner, 4) == NIL) {
-                inner = node(p, N_NAME, 0, get(p, inner, 2), 0, 0, 0, 0)
+            if (variable && get(p, inner, 4) == NIL) {   // sroa(v) : v sous son nom dans le bloc (k__2)
+                inner = node(p, N_NAME, 0, renamed(p, get(p, inner, 2)), 0, 0, 0, 0)
             }
             args = append(p, args, inner)
             if (!accept(p, ",")) {
@@ -3647,7 +3711,7 @@ fn opt_pass(p: ptr<P>) -> u64 {
         }
         expect(p, ")")
     }
-    return node(p, N_OPTPASS, 0, name, 0, args, 0, 0)
+    return node(p, N_OPTPASS, 0, name, 0, args, limits, 0)
 }
 
 fn cmp_op_at(p: ptr<P>, k: u64) -> bool {

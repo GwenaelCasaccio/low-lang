@@ -24,6 +24,8 @@ jobs:
         run: |
           version=$(uv version --short)
           test "v$version" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME}, pyproject $version"; exit 1; }
+      - name: La graine est celle des sources du tag (bootstrap/seed, #262 ; sinon bootstrap_seed --update avant le tag)
+        run: uv run python -m cpu_lang.bootstrap_seed --status
       - name: Construction
         run: uv build
       - name: Installation de la wheel, puis un programme compilé et lancé
