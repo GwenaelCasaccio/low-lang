@@ -58,4 +58,7 @@ files = ["src", "tests"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers"]
-markers = ["serial: measures the machine (perf, TSC): runs alone, after the parallel tests"]
+markers = [
+    "serial: measures the machine (perf, TSC): runs alone, after the parallel tests",
+    "python_only: tests the Python compiler itself: skipped under CPU_LANG_COMPILER=ircl (#261)",
+]
