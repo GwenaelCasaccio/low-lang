@@ -10,6 +10,7 @@ import pytest
 
 from cpu_lang import elfas, ircl, irdump, parser, sema
 from cpu_lang.ir import Level
+from cpu_lang.target import select
 
 needs_ircl = pytest.mark.skipif(not ircl.ready(), reason="ir.cl ni donné (CPU_LANG_IR_CL) ni dans le cache")
 
@@ -78,3 +79,15 @@ def test_what_ir_cl_refuses_is_an_error() -> None:
     assert [d.level for d in diags] == [Level.ERROR]
     assert diags[0].message.startswith("ir.cl : ")
     assert ircl.TALLY.refused == before + 1
+
+
+@needs_ircl
+def test_the_target_line_of_the_source_chooses(tmp_path: Path) -> None:
+    """No target given: `target aarch64` in the source is the target, as for Python."""
+    source = "target aarch64\n" + SOURCE
+    program, diags = ircl.compile_source(source)
+    assert not [d for d in diags if d.level is Level.ERROR], diags
+    assert program.target == "aarch64"
+    module = parser.parse(source)
+    want, _ = sema.analyze(module, target=select(module.target, None))
+    assert irdump.dump(program, tmp_path) == irdump.dump(want, tmp_path)

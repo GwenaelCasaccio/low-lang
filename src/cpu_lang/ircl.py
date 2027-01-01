@@ -87,9 +87,10 @@ def _build(exe: Path) -> None:
         made.replace(exe)
 
 
-def run(source: Path, target: str, *extra: str) -> subprocess.CompletedProcess[str]:
-    """ir.cl on a file: its IR on stdout (with --asm, its assembly)."""
-    cmd = [str(binary()), str(source), "--lib", str(LIB), "--target", target, *extra]
+def run(source: Path, target: str | None, *extra: str) -> subprocess.CompletedProcess[str]:
+    """ir.cl on a file: its IR on stdout (with --asm, its assembly). No target: the `target` line of
+    the file, or x86-64 (a --target against that line is an error of ir.cl, as of Python)."""
+    cmd = [str(binary()), str(source), "--lib", str(LIB), *(["--target", target] if target else []), *extra]
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
@@ -126,7 +127,7 @@ TALLY = Tally()
 
 
 def compile_source(
-    source: str, *, base: Path | None = None, target: str = "x86_64"
+    source: str, *, base: Path | None = None, target: str | None = None
 ) -> tuple[Program, list[Diagnostic]]:
     """source through ir.cl: the Program irload reads from its IR, or an empty one and the error
     diagnostics (its refusal, or the program's errors). `base`: the folder of its imports, where
@@ -153,4 +154,4 @@ def compile_source(
     if not any(d.level is Level.ERROR for d in diags):
         why = (done.stderr.strip() or done.stdout.strip() or f"code {done.returncode}").splitlines()[0]
         diags.append(Diagnostic(Level.ERROR, 0, f"ir.cl : {why}"))
-    return Program([], target=target), diags
+    return Program([], target=target or "x86_64"), diags
