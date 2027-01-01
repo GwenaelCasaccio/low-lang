@@ -324,7 +324,7 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
         raise IrFormatError(f"version {version} : des champs de la version 5 (fused)")
     if version in ("1", "2", "3", "4", "5") and any(_has(f, ALLOC_FIELDS) for f in program.functions):
         raise IrFormatError(f"version {version} : des champs de la version 6 (allocated, frame_arrays)")
-    symbols =[g for g in program.globals if g.symbol]
+    symbols = [g for g in program.globals if g.symbol]
     for f in program.functions:
         f.target = program.target
         f.globals = {g.name: g for g in symbols}  # the program's globals in memory (sema, aarch64.lower)
