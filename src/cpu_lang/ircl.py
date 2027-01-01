@@ -19,7 +19,8 @@ import re
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from cpu_lang import elfas, irload
@@ -121,6 +122,25 @@ class Tally:
     lowered: int = 0
     refused: int = 0
     rejected: int = 0
+    reasons: Counter[str] = field(default_factory=Counter)  # "refusé|erreur : why", numbers as N
+
+    def note(self, code: int, why: str) -> None:
+        """A program ir.cl did not lower: counted, and its reason without its file or its numbers
+        (the gaps left, by cause: #261)."""
+        if code == REFUSED:
+            self.refused += 1
+        else:
+            self.rejected += 1
+        kind = "refusé" if code == REFUSED else "erreur"
+        self.reasons[f"{kind} : {reason(why)}"] += 1
+
+
+def reason(why: str) -> str:
+    """A refusal's first line as a cause: without the file it names, its numbers as N, the name it
+    quotes as X (`ir : 'foo' ...`, `f.cl:12: erreur: ...`)."""
+    why = re.sub(r"^\S+\.cl:\d+:(\d+:)?\s*", "", why)
+    why = re.sub(r"(?<!\w)'[^']*'|`[^`]*`|«[^»]*»", "X", why)  # not the apostrophe of « n'a »
+    return re.sub(r"\d+", "N", why).strip()
 
 
 TALLY = Tally()
@@ -147,10 +167,7 @@ def compile_file(path: Path, target: str | None = None, *extra: str) -> Compiled
     if done.returncode == 0:
         TALLY.lowered += 1
         return Compiled(irload.load(done.stdout, base=path.parent, lib=LIB), diags, 0, "", done.stdout)
-    if done.returncode == REFUSED:
-        TALLY.refused += 1
-    else:
-        TALLY.rejected += 1
+    TALLY.note(done.returncode, why)
     if not any(d.level is Level.ERROR for d in diags):
         diags.append(Diagnostic(Level.ERROR, 0, f"ir.cl : {why}"))
     return Compiled(Program([], target=target or "x86_64"), diags, done.returncode, why)
