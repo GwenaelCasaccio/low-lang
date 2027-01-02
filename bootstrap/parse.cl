@@ -91,6 +91,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         pairs(&p, &w, p.generics, 1)
         write_byte(&w, '\n')
     }
+    budget_items(&p, &w, p.budget)
     if (writer_flush(&w) == 0) {                 // disque plein : pas de sortie tronquée en silence (#893)
         eprint("parse : écriture impossible\n")
         return 4
