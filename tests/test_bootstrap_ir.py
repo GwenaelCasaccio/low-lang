@@ -748,6 +748,8 @@ VIEWS = [
     "fn f(p: ptr<u64>, i: u64) -> u64 {\n    var d: ptr<u64> = &p[i]\n    return d[1]\n}\n",
     "fn f(p: ptr<u64>, n: u64) -> u64 {\n    var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)\n    return u64(e[0])\n}\n",
     "fn f(p: ptr<u8>) -> u64 {\n    var d: ptr<u8> = p\n    d[0] = 3\n    return u64(d[1])\n}\n",
+    # ptr<ptr<u8>> : des adresses, pas des nombres (views._scalar) : pas une vue (#977)
+    "fn f(p: ptr<ptr<u8>>) -> u64 {\n    var e: ptr<ptr<u8>> = p\n    var s: u64 = u64(e[3])\n    return s\n}\n",
 ]
 
 
