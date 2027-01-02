@@ -3039,9 +3039,12 @@ sous ses conditions, les mêmes termes dans le même ordre que Python, donc les 
 réponses et le même contre-exemple. P4 suit les scalaires : `var`, `=`, `if`, `match`, `return`, les
 appels des fonctions du module, les entiers de 64 bits au plus et `bool` ; P5 la mémoire, P6 les
 boucles (`turns` tours au plus dont le test va des deux côtés, comme `_Run.loop`, puis un tour de plus
-et le double pour la fonction d'après), `break`, `continue`, les étiquettes et `jmp` en avant. Le reste
-(les flottants, les vecteurs) arrête ir.cl (code 3, « ir : --validate : un flottant (pas encore) »),
-jamais un autre verdict. Ce que Python rend « non vérifiée »
+et le double pour la fonction d'après), `break`, `continue`, les étiquettes et `jmp` en avant ; P7a les
+flottants, comme optproof.py : `f32` et `f64` ont leur largeur, un calcul flottant est une opération
+inconnue de ses opérandes (`*:f64`, `u32 -> f32`, `sqrt:f64:f64`), un test flottant aussi, et un
+littéral vaut ses bits (`struct.pack`, calculés par `bootstrap/floatlit.cl`, partagé avec les
+constantes d'ir.cl). Le reste (les vecteurs, un contre-exemple qui montre un flottant) arrête ir.cl
+(code 3, « ir : --validate : un vecteur (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée »
 sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
 fonction qui finit sans return, un paramètre ou un résultat sans largeur) est un verdict aussi pour
 optproof.cl : la preuve s'arrête là, sans autre ligne de trace ni question au solveur, et dit « ligne

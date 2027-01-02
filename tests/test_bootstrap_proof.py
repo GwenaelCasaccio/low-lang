@@ -753,9 +753,9 @@ def test_ir_cl_validates_a_recursion_as_not_checked(ir_cl: list[str]) -> None:
     assert got.stderr.decode() + got.stdout.decode() == want
 
 
-@pytest.mark.parametrize("name", ["opt_sroa", "opt_scope"])  # opt_motion: floats (P7)
+@pytest.mark.parametrize("name", ["opt_sroa", "opt_scope", "opt_motion"])
 def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> None:
-    """P6: loops, break/continue, labels; each pass proved (or « non vérifiée ») as Python writes it."""
+    """P6, P7a: loops, break/continue, labels, floats; each pass proved (or « non vérifiée ») as Python writes it."""
     path = DATA / "ir" / f"{name}.cl"
     got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
     assert got.returncode == 0, got.stderr[:300]
@@ -765,7 +765,7 @@ def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> N
 
 
 def test_ir_cl_stops_where_it_does_not_follow(ir_cl: list[str]) -> None:
-    """A pass whose proof needs floats (P7): ir.cl --validate stops (code 3), never another verdict;
+    """A pass whose proof needs vectors (P7b): ir.cl --validate stops (code 3), never another verdict;
     without --validate, the same file compiles as before."""
     path = DATA / "proof" / "stops.cl"
     got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
