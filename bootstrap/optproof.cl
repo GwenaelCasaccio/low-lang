@@ -20,6 +20,7 @@ import parser
 import smt
 import smtsat
 import smtblast
+import floatlit
 
 const VD_TURNS = 3
 const VD_QUESTION = 100000               // QUESTION_CONFLICTS
@@ -560,8 +561,11 @@ fn vd_bits(k: u64) -> u64 {
             return 0
         }
     }
-    if (vd_starts(s, "f32") || vd_starts(s, "f64") || vd_starts(s, "f16") || vd_starts(s, "bf16")) {
-        vd_stop("un flottant")
+    if (vd_same(s, "f32")) {                   // ELEM_SIZE × 8 ; f16, bf16 : None (type_of ne les connaît pas)
+        return 32
+    }
+    if (vd_same(s, "f64")) {
+        return 64
     }
     for (var j: u64 = 1; j + 1 < s.len; j += 1) {     // u8x16, i32x8 : un vecteur
         if (s[j] == 'x' && s[j - 1] >= '0' && s[j - 1] <= '9' && s[j + 1] >= '0' && s[j + 1] <= '9') {
@@ -1608,8 +1612,11 @@ fn vd_kind(p: ptr<P>, e: u64, fr: u64) -> u64 {
     if (kd == N_CONVERT) {
         return vd_text(p, get(p, e, 2))
     }
-    if (kd == N_FLOAT) {
-        vd_stop("un flottant")
+    if (kd == N_FLOAT) {                       // FloatLit.kind : celui d'un comptime K: f32, None sinon
+        if (get(p, e, 3) == 0 || get(p, e, 3) == NONE) {
+            return VD_NONE
+        }
+        return vd_text(p, get(p, e, 3))
     }
     if (kd == N_FNCALL) {
         var f: u64 = vd_function(p, vd_text(p, get(p, e, 2)))
@@ -1622,7 +1629,10 @@ fn vd_kind(p: ptr<P>, e: u64, fr: u64) -> u64 {
         return VD_NONE
     }
     if (kd == N_BUILTIN) {
-        vd_stop("un appel intégré")
+        if (vd_is(p, get(p, e, 2), "popcount")) {
+            return vd_k("u64")
+        }
+        return VD_NONE
     }
     if (kd == N_REF || kd == N_ADDROF || kd == N_STR) {
         return vd_k("ptr")
@@ -1703,12 +1713,16 @@ fn vd_computed(p: ptr<P>, e: u64, kind: u64, fr: u64) -> u64 {
     if (bits == 0) {
         vd_stop("un calcul d'un type sans largeur")
     }
-    if (!vd_integer(kind) && !vd_address(kind)) {
-        vd_stop("un calcul hors des entiers")
+    var whole: bool = 0
+    if (vd_integer(kind) || vd_address(kind)) {
+        whole = 1
     }
     var kd: u64 = get(p, e, 0)
-    if (kd == N_IMM) {
+    if (kd == N_IMM && whole) {
         return sm_const(get(p, e, 2), bits)
+    }
+    if (kd == N_IMM || kd == N_FLOAT) {
+        return vd_literal(p, e, kind, bits)
     }
     if (kd == N_NAME) {
         var n: u64 = vd_text(p, get(p, e, 2))
@@ -1722,7 +1736,20 @@ fn vd_computed(p: ptr<P>, e: u64, kind: u64, fr: u64) -> u64 {
             }
             vd_stop("un nom qui n'est pas une variable connue")
         }
-        return vd_resize(v, bits, vd_signed(vd_get(VD_FK[fr], n)))
+        if (whole) {
+            return vd_resize(v, bits, vd_signed(vd_get(VD_FK[fr], n)))
+        }
+        if (SM_W[v] != bits) {
+            vd_tb_reset()
+            vd_tb_name(n)
+            vd_tb_str(": ")
+            vd_tb_name(vd_get(VD_FK[fr], n))
+            vd_tb_str(" pour ")
+            vd_tb_name(kind)
+            vd_halt()
+            return sm_const(0, bits)
+        }
+        return v
     }
     if (kd == N_ADDROF) {
         vd_tb_reset()
@@ -1732,6 +1759,9 @@ fn vd_computed(p: ptr<P>, e: u64, kind: u64, fr: u64) -> u64 {
     }
     if (kd == N_INDEX) {
         var held: u64 = vd_read(p, e, fr)
+        if (!whole) {
+            return held
+        }
         return vd_resize(held, bits, vd_signed(vd_kind(p, e, fr)))
     }
     if (kd == N_REF) {
@@ -1755,12 +1785,32 @@ fn vd_computed(p: ptr<P>, e: u64, kind: u64, fr: u64) -> u64 {
     }
     if (kd == N_CONVERT) {
         var to: u64 = vd_text(p, get(p, e, 2))
+        if (!whole) {
+            return vd_convert(p, to, get(p, e, 4), fr)
+        }
         return vd_resize(vd_convert(p, to, get(p, e, 4), fr), bits, vd_signed(to))
+    }
+    if (kd == N_BUILTIN) {                     // Call : fn:inner:kind, une opération inconnue
+        var inner: u64 = vd_kind(p, get(p, e, 4), fr)
+        if (inner == VD_NONE) {
+            inner = kind
+        }
+        var arg: u64 = vd_value(p, get(p, e, 4), inner, fr)
+        vd_tb_reset()
+        vd_tb_text(p, get(p, e, 2))
+        vd_tb_byte(':')
+        vd_tb_name(inner)
+        vd_tb_byte(':')
+        vd_tb_name(kind)
+        return vd_symbol1(vd_tb_intern(), arg, bits)
     }
     if (kd == N_FNCALL) {
         var got: u64 = vd_call(p, e, fr, 1)
         if (vd_len(got) != 1) {
             vd_stop("un appel sans un résultat")
+        }
+        if (!whole) {
+            return vd_at(got, 0)
         }
         return vd_resize(vd_at(got, 0), bits, vd_signed(vd_kind(p, e, fr)))
     }
@@ -1778,8 +1828,17 @@ fn vd_computed(p: ptr<P>, e: u64, kind: u64, fr: u64) -> u64 {
             var x: u64 = vd_value(p, rhs, kind, fr)
             return sm_ite(c, x, sm_const(0, bits))
         }
-        if (vd_comparison(p, op)) {
+        if (vd_comparison(p, op) && whole) {
             return vd_resize(vd_truth(vd_compared(p, e, fr)), bits, 0)
+        }
+        if (!whole) {                          // op:kind, une opération inconnue des deux valeurs
+            var fa: u64 = vd_value(p, lhs, kind, fr)
+            var fb: u64 = vd_value(p, rhs, kind, fr)
+            vd_tb_reset()
+            vd_tb_text(p, op)
+            vd_tb_byte(':')
+            vd_tb_name(kind)
+            return vd_symbol2(vd_tb_intern(), fa, fb, bits)
         }
         if (vd_is(p, op, "<<") || vd_is(p, op, ">>")) {
             var ck: u64 = vd_kind(p, rhs, fr)
@@ -1881,8 +1940,91 @@ fn vd_convert(p: ptr<P>, to: u64, arg: u64, fr: u64) -> u64 {
         }
         return vd_resize(v, bits, vd_signed(own))
     }
-    vd_stop("une conversion hors des entiers")
-    return 0
+    if (own == to) {
+        return v
+    }
+    vd_tb_reset()                              // own -> to, une opération inconnue
+    vd_tb_name(own)
+    vd_tb_str(" -> ")
+    vd_tb_name(to)
+    return vd_symbol1(vd_tb_intern(), v, bits)
+}
+
+// symbol : une opération laissée inconnue, les mêmes opérandes donnent le même résultat
+fn vd_symbol1(nm: u64, a: u64, bits: u64) -> u64 {
+    var st: u64 = SM_SP
+    sm_push(a)
+    var r: u64 = sm_app(nm, st, 1, bits)
+    SM_SP = st
+    return r
+}
+
+fn vd_symbol2b(nm: u64, a: u64, b: u64) -> u64 {
+    var st: u64 = SM_SP
+    sm_push(a)
+    sm_push(b)
+    var r: u64 = sm_app(nm, st, 2, SM_BOOL)
+    SM_SP = st
+    return r
+}
+
+fn vd_symbol2(nm: u64, a: u64, b: u64, bits: u64) -> u64 {
+    var st: u64 = SM_SP
+    sm_push(a)
+    sm_push(b)
+    var r: u64 = sm_app(nm, st, 2, bits)
+    SM_SP = st
+    return r
+}
+
+// literal : les bits d'un flottant (struct.pack), répétés sur un vecteur ; 0 seulement pour un autre type
+fn vd_literal(p: ptr<P>, e: u64, kind: u64, bits: u64) -> u64 {
+    var s: slice<u8> = sm_name_text(kind)
+    var neg: u64 = 0
+    var mag: u64 = 0
+    var zero: bool = 0
+    if (get(p, e, 0) == N_IMM) {
+        mag = get(p, e, 2)
+        if (get(p, e, 3) != 0) {
+            neg = 1
+            mag = 0 - mag
+        }
+        if (mag == 0) {
+            zero = 1
+        }
+    } else {
+        var ft: slice<u8> = text_of(p, get(p, e, 2))
+        zero = 1
+        for (var k: u64 = 0; k < ft.len; k += 1) {
+            if (ft[k] >= '1' && ft[k] <= '9') {
+                zero = 0
+            }
+            if (ft[k] == 'e' || ft[k] == 'E') {
+                k = ft.len
+            }
+        }
+    }
+    if (!vd_same(s, "f32") && !vd_same(s, "f64")) {
+        if (!zero) {
+            vd_stop("un littéral pour un type qui n'est pas flottant")
+        }
+        return sm_const(0, bits)
+    }
+    FL_ERR = 0
+    var b64: u64 = 0
+    if (get(p, e, 0) == N_IMM) {
+        b64 = fl_f64_of(mag, 0, neg)
+    } else {
+        b64 = fl_f64_bits_of(text_of(p, get(p, e, 2)))
+    }
+    if (vd_same(s, "f32")) {
+        b64 = fl_f32_bits_of(b64)
+    }
+    if (FL_ERR != 0) {
+        FL_ERR = 0
+        vd_stop("un littéral flottant")
+    }
+    return sm_const(b64, bits)
 }
 
 fn vd_negative_imm(p: ptr<P>, e: u64) -> bool {
@@ -1914,7 +2056,11 @@ fn vd_compared(p: ptr<P>, c: u64, fr: u64) -> u64 {
     var a: u64 = vd_value(p, lhs, kind, fr)
     var b: u64 = vd_value(p, rhs, kind, fr)
     if (!(vd_integer(kind) || vd_address(kind))) {
-        vd_stop("une comparaison hors des entiers")
+        vd_tb_reset()                          // op:kind, un test inconnu
+        vd_tb_text(p, op)
+        vd_tb_byte(':')
+        vd_tb_name(kind)
+        return vd_symbol2b(vd_tb_intern(), a, b)
     }
     if (vd_is(p, op, "==")) {
         return sm_eq(a, b)
@@ -2593,7 +2739,9 @@ fn vd_example(p: ptr<P>, f: u64, model: u64, shown: u64) {
             var v: u64 = sb_eval(symbol, model)
             vd_tb_text(p, get(p, ps, 2))
             vd_tb_str(" = ")
-            if (vd_starts(s, "ptr")) {
+            if (vd_same(s, "f32") || vd_same(s, "f64")) {
+                vd_stop("un contre-exemple flottant")   // repr d'un flottant : P7c
+            } else if (vd_starts(s, "ptr")) {
                 vd_tb_hex(v)
             } else if (vd_signed(kind) && ((v >> (bits - 1)) & 1) == 1) {
                 vd_tb_byte('-')

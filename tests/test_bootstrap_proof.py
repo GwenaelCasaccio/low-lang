@@ -430,6 +430,58 @@ fn g(k: u64) -> u64 {
     return k + k
 }
 """,
+    # P7a: floats, unknown operations op:kind, literals as their bits, f64(n) and i32(x)
+    """
+fn f(a: f64, b: f64) -> f64 {
+    var x: f64 = a * b
+    return x + 1.5
+}
+fn g(a: f64, b: f64) -> f64 {
+    return a * b + 1.5
+}
+""",
+    """
+fn f(n: u32) -> u32 {
+    var x: f32 = f32(n) + 1.0
+    return u32(x)
+}
+fn g(n: u32) -> u32 {
+    var x: f32 = f32(n) + 2.0
+    return u32(x)
+}
+""",
+    """
+fn f(a: f64, n: u32) -> f64 {
+    var s: f64 = 0.0
+    if (a < 2.5) {
+        s = f64(n) * 0.1
+    }
+    return s
+}
+fn g(a: f64, n: u32) -> f64 {
+    var s: f64 = 0.0
+    if (a < 2.5) {
+        s = f64(n) * 0.1
+    }
+    return s
+}
+""",
+    """
+fn f(a: f32, n: i32) -> i32 {
+    var x: f32 = a * 3.0
+    if (x >= 1e-05) {
+        return i32(x)
+    }
+    return n
+}
+fn g(a: f32, n: i32) -> i32 {
+    var x: f32 = a * 3.0
+    if (x >= 1e-05) {
+        return i32(x)
+    }
+    return n + 0
+}
+""",
     """
 global G: [u64; 4]
 extern fn touch(p: ptr<u64>)
@@ -701,9 +753,9 @@ def test_ir_cl_validates_a_recursion_as_not_checked(ir_cl: list[str]) -> None:
     assert got.stderr.decode() + got.stdout.decode() == want
 
 
-@pytest.mark.parametrize("name", ["opt_sroa", "opt_scope"])  # opt_motion: floats (P7)
+@pytest.mark.parametrize("name", ["opt_sroa", "opt_scope", "opt_motion"])
 def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> None:
-    """P6: loops, break/continue, labels; each pass proved (or « non vérifiée ») as Python writes it."""
+    """P6, P7a: loops, break/continue, labels, floats; each pass proved (or « non vérifiée ») as Python writes it."""
     path = DATA / "ir" / f"{name}.cl"
     got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
     assert got.returncode == 0, got.stderr[:300]
@@ -713,7 +765,7 @@ def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> N
 
 
 def test_ir_cl_stops_where_it_does_not_follow(ir_cl: list[str]) -> None:
-    """A pass whose proof needs floats (P7): ir.cl --validate stops (code 3), never another verdict;
+    """A pass whose proof needs vectors (P7b): ir.cl --validate stops (code 3), never another verdict;
     without --validate, the same file compiles as before."""
     path = DATA / "proof" / "stops.cl"
     got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
