@@ -160,6 +160,7 @@ simulateur = [
 "sim/analysis" = ["@simulateur", "fair_locks", "barrier", "rc"]
 "sim/cache" = ["memory", "nested_levels", "tlb", "sim", "data"]
 "sim/code" = ["sim", "lsd", "icache", "calls"]
+"sim/detmath" = ["detmath", "lsd", "predictor_memory", "branches"]
 "sim/dispatch" = ["threaded", "goto", "regvm"]
 "sim/frontend" = ["frontend", "lsd", "dsb_ways", "icache", "gracemont*", "fncalls", "control"]
 "sim/hb" = ["program_races", "scope_contracts", "mpmd"]
