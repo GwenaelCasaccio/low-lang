@@ -19,9 +19,9 @@ fn ut_cache_defaults(m: ptr<UaModel>, c: ptr<UaCache>) {
     c[0].size = 0
     c[0].ways = 0
     c[0].latency = 0
-    c[0].fill_bytes_per_cycle = 0.0
+    c[0].fill_bytes_per_cycle = 0
     c[0].shared = 1
-    c[0].shared_fill = 0.0
+    c[0].shared_fill = 0x0  // 0.0
 }
 
 fn ut_tlb_defaults(m: ptr<UaModel>, t: ptr<UaTlb>) {
@@ -75,8 +75,8 @@ fn ut_uarch_defaults(m: ptr<UaModel>, u: ptr<Uarch>) {
     u[0].coherence_latency = 100
     u[0].line_transfer = 30
     u[0].smt = 1
-    u[0].cas_retry = 0.0
-    u[0].lock_herd = 0.0
+    u[0].cas_retry = 0x0  // 0.0
+    u[0].lock_herd = 0x0  // 0.0
     u[0].spawn_cycles = 30000
     u[0].join_cycles = 10000
     u[0].futex_wait_cycles = 600
@@ -105,9 +105,9 @@ fn ut_uarch_defaults(m: ptr<UaModel>, u: ptr<Uarch>) {
     u[0].ports_at_alloc = 0
     vec_init(u64, &u[0].tage_histories)
     u[0].repeat_memory = 0
-    u[0].repeat_falloff = 1.0
+    u[0].repeat_falloff = 0x3ff0000000000000  // 1.0
     u[0].override_penalty = 0
-    u[0].lsd_relock = 0.0
+    u[0].lsd_relock = 0x0  // 0.0
     u[0].imm_fold_ports = 0x0  // {}
     u[0].decode_width = 4
     u[0].fetch_bytes = 16
@@ -155,35 +155,35 @@ fn ut_golden_cove(m: ptr<UaModel>) {
     u[0].llvm_mcpu = ua_text(m, "alderlake")
     u[0].has_uops_data = 1
     u[0].uops_data = ua_text(m, "adl-p.json")
-    var c: ptr<UaCache> = ua_push(UaCache, m, &u[0].caches)
+    var c: ptr<UaCache> = ua_cache(m, &u[0].caches)
     ut_cache_defaults(m, c)
     c[0].name = ua_text(m, "L1")
     c[0].size = 49152
     c[0].ways = 12
     c[0].latency = 5
-    c[0].fill_bytes_per_cycle = 38.0
-    c = ua_push(UaCache, m, &u[0].caches)
+    c[0].fill_bytes_per_cycle = 0x4043000000000000  // 38.0
+    c = ua_cache(m, &u[0].caches)
     ut_cache_defaults(m, c)
     c[0].name = ua_text(m, "L2")
     c[0].size = 1310720
     c[0].ways = 10
     c[0].latency = 15
-    c[0].fill_bytes_per_cycle = 20.0
-    c = ua_push(UaCache, m, &u[0].caches)
+    c[0].fill_bytes_per_cycle = 0x4034000000000000  // 20.0
+    c = ua_cache(m, &u[0].caches)
     ut_cache_defaults(m, c)
     c[0].name = ua_text(m, "L3")
     c[0].size = 18874368
     c[0].ways = 12
     c[0].latency = 60
-    c[0].fill_bytes_per_cycle = 7.0
+    c[0].fill_bytes_per_cycle = 0x401c000000000000  // 7.0
     c[0].shared = 12
-    c[0].shared_fill = 21.0
+    c[0].shared_fill = 0x4035000000000000  // 21.0
     u[0].dram_latency = 400
     u[0].store_commit = 6
     u[0].line_transfer = 33
     u[0].smt = 2
-    u[0].cas_retry = 0.05
-    u[0].lock_herd = 0.6
+    u[0].cas_retry = 0x3fa999999999999a  // 0.05
+    u[0].lock_herd = 0x3fe3333333333333  // 0.6
     u[0].spawn_cycles = 38000
     u[0].join_cycles = 18000
     u[0].futex_wait_cycles = 550
@@ -208,37 +208,37 @@ fn ut_golden_cove(m: ptr<UaModel>) {
     u[0].l1i.size = 32768
     u[0].l1i.ways = 8
     u[0].l1i.latency = 0
-    u[0].l1i.fill_bytes_per_cycle = 32.0
+    u[0].l1i.fill_bytes_per_cycle = 0x4040000000000000  // 32.0
     u[0].dsb_uops = 4096
     u[0].btb_entries = 12288
     u[0].dsb_width = 8
     u[0].dsb_window_ways = 5
     u[0].dsb_switch_penalty = 7
-    var e: ptr<UaEvent> = ua_push(UaEvent, m, &u[0].pmu_port_events)
+    var e: ptr<UaEvent> = ua_event(m, &u[0].pmu_port_events)
     e[0].name = ua_text(m, "p0")
     e[0].config = 434
     e[0].ports = 0x1  // {0}
-    e = ua_push(UaEvent, m, &u[0].pmu_port_events)
+    e = ua_event(m, &u[0].pmu_port_events)
     e[0].name = ua_text(m, "p1")
     e[0].config = 690
     e[0].ports = 0x2  // {1}
-    e = ua_push(UaEvent, m, &u[0].pmu_port_events)
+    e = ua_event(m, &u[0].pmu_port_events)
     e[0].name = ua_text(m, "p2 p3 p10")
     e[0].config = 1202
     e[0].ports = 0x40c  // {2 3 10}
-    e = ua_push(UaEvent, m, &u[0].pmu_port_events)
+    e = ua_event(m, &u[0].pmu_port_events)
     e[0].name = ua_text(m, "p4 p9")
     e[0].config = 4274
     e[0].ports = 0x210  // {4 9}
-    e = ua_push(UaEvent, m, &u[0].pmu_port_events)
+    e = ua_event(m, &u[0].pmu_port_events)
     e[0].name = ua_text(m, "p5 p11")
     e[0].config = 8370
     e[0].ports = 0x820  // {5 11}
-    e = ua_push(UaEvent, m, &u[0].pmu_port_events)
+    e = ua_event(m, &u[0].pmu_port_events)
     e[0].name = ua_text(m, "p6")
     e[0].config = 16562
     e[0].ports = 0x40  // {6}
-    e = ua_push(UaEvent, m, &u[0].pmu_port_events)
+    e = ua_event(m, &u[0].pmu_port_events)
     e[0].name = ua_text(m, "p7 p8")
     e[0].config = 32946
     e[0].ports = 0x180  // {7 8}
@@ -254,9 +254,9 @@ fn ut_golden_cove(m: ptr<UaModel>) {
     ua_int(m, &u[0].tage_histories, 22)
     ua_int(m, &u[0].tage_histories, 46)
     u[0].repeat_memory = 8192
-    u[0].repeat_falloff = 2.0
+    u[0].repeat_falloff = 0x4000000000000000  // 2.0
     u[0].override_penalty = 2
-    u[0].lsd_relock = 13.0
+    u[0].lsd_relock = 0x402a000000000000  // 13.0
     u[0].imm_fold_ports = 0x863  // {0 1 5 6 11}
     u[0].decode_width = 6
     u[0].fetch_bytes = 32
@@ -826,37 +826,37 @@ fn ut_gracemont(m: ptr<UaModel>) {
     u[0].llvm_mcpu = ua_text(m, "gracemont")
     u[0].has_uops_data = 1
     u[0].uops_data = ua_text(m, "adl-e.json")
-    var c: ptr<UaCache> = ua_push(UaCache, m, &u[0].caches)
+    var c: ptr<UaCache> = ua_cache(m, &u[0].caches)
     ut_cache_defaults(m, c)
     c[0].name = ua_text(m, "L1")
     c[0].size = 32768
     c[0].ways = 8
     c[0].latency = 4
-    c[0].fill_bytes_per_cycle = 32.0
-    c = ua_push(UaCache, m, &u[0].caches)
+    c[0].fill_bytes_per_cycle = 0x4040000000000000  // 32.0
+    c = ua_cache(m, &u[0].caches)
     ut_cache_defaults(m, c)
     c[0].name = ua_text(m, "L2")
     c[0].size = 2097152
     c[0].ways = 16
     c[0].latency = 17
-    c[0].fill_bytes_per_cycle = 16.0
+    c[0].fill_bytes_per_cycle = 0x4030000000000000  // 16.0
     c[0].shared = 4
-    c[0].shared_fill = 16.0
-    c = ua_push(UaCache, m, &u[0].caches)
+    c[0].shared_fill = 0x4030000000000000  // 16.0
+    c = ua_cache(m, &u[0].caches)
     ut_cache_defaults(m, c)
     c[0].name = ua_text(m, "L3")
     c[0].size = 18874368
     c[0].ways = 12
     c[0].latency = 75
-    c[0].fill_bytes_per_cycle = 6.0
+    c[0].fill_bytes_per_cycle = 0x4018000000000000  // 6.0
     c[0].shared = 12
-    c[0].shared_fill = 10.5
+    c[0].shared_fill = 0x4025000000000000  // 10.5
     u[0].dram_latency = 450
     u[0].fill_buffers = 12
     u[0].store_commit = 8
     u[0].line_transfer = 25
-    u[0].cas_retry = 0.1
-    u[0].lock_herd = 0.37
+    u[0].cas_retry = 0x3fb999999999999a  // 0.1
+    u[0].lock_herd = 0x3fd7ae147ae147ae  // 0.37
     u[0].spawn_cycles = 58000
     u[0].join_cycles = 29000
     u[0].futex_wait_cycles = 948
@@ -879,7 +879,7 @@ fn ut_gracemont(m: ptr<UaModel>) {
     u[0].l1i.size = 65536
     u[0].l1i.ways = 8
     u[0].l1i.latency = 0
-    u[0].l1i.fill_bytes_per_cycle = 32.0
+    u[0].l1i.fill_bytes_per_cycle = 0x4040000000000000  // 32.0
     u[0].btb_entries = 5120
     ua_int(m, &u[0].hybrid_with, ua_text(m, "golden_cove"))
     u[0].ports_at_alloc = 1
@@ -913,19 +913,19 @@ fn ut_gracemont(m: ptr<UaModel>) {
     ua_int(m, &u[0].port_names, ua_text(m, "v0"))
     ua_int(m, &u[0].port_names, ua_text(m, "v1"))
     ua_int(m, &u[0].port_names, ua_text(m, "v2"))
-    var pc: ptr<UaClass> = ua_push(UaClass, m, &u[0].port_classes)
+    var pc: ptr<UaClass> = ua_class(m, &u[0].port_classes)
     pc[0].name = ua_text(m, "alu")
     vec_init(u64, &pc[0].units)
     ua_int(m, &pc[0].units, 0)
     ua_int(m, &pc[0].units, 1)
     ua_int(m, &pc[0].units, 2)
     ua_int(m, &pc[0].units, 3)
-    pc = ua_push(UaClass, m, &u[0].port_classes)
+    pc = ua_class(m, &u[0].port_classes)
     pc[0].name = ua_text(m, "branch")
     vec_init(u64, &pc[0].units)
     ua_int(m, &pc[0].units, 4)
     ua_int(m, &pc[0].units, 5)
-    pc = ua_push(UaClass, m, &u[0].port_classes)
+    pc = ua_class(m, &u[0].port_classes)
     pc[0].name = ua_text(m, "vector")
     vec_init(u64, &pc[0].units)
     ua_int(m, &pc[0].units, 12)
@@ -1144,33 +1144,33 @@ fn ut_neoverse_n2(m: ptr<UaModel>) {
     u[0].avx512 = 0
     u[0].has_llvm_mcpu = 1
     u[0].llvm_mcpu = ua_text(m, "neoverse-n2")
-    var c: ptr<UaCache> = ua_push(UaCache, m, &u[0].caches)
+    var c: ptr<UaCache> = ua_cache(m, &u[0].caches)
     ut_cache_defaults(m, c)
     c[0].name = ua_text(m, "L1")
     c[0].size = 65536
     c[0].ways = 4
     c[0].latency = 4
-    c[0].fill_bytes_per_cycle = 64.0
-    c = ua_push(UaCache, m, &u[0].caches)
+    c[0].fill_bytes_per_cycle = 0x4050000000000000  // 64.0
+    c = ua_cache(m, &u[0].caches)
     ut_cache_defaults(m, c)
     c[0].name = ua_text(m, "L2")
     c[0].size = 1048576
     c[0].ways = 8
     c[0].latency = 11
-    c[0].fill_bytes_per_cycle = 32.0
-    c = ua_push(UaCache, m, &u[0].caches)
+    c[0].fill_bytes_per_cycle = 0x4040000000000000  // 32.0
+    c = ua_cache(m, &u[0].caches)
     ut_cache_defaults(m, c)
     c[0].name = ua_text(m, "SLC")
     c[0].size = 33554432
     c[0].ways = 16
     c[0].latency = 55
-    c[0].fill_bytes_per_cycle = 8.0
+    c[0].fill_bytes_per_cycle = 0x4020000000000000  // 8.0
     c[0].shared = 64
     u[0].dram_latency = 350
     u[0].fill_buffers = 20
     u[0].line_transfer = 10
-    u[0].cas_retry = 0.4
-    u[0].lock_herd = 0.5
+    u[0].cas_retry = 0x3fd999999999999a  // 0.4
+    u[0].lock_herd = 0x3fe0000000000000  // 0.5
     u[0].has_dtlb = 1
     ut_tlb_defaults(m, &u[0].dtlb)
     u[0].dtlb.l1_4k = 48
@@ -1186,7 +1186,7 @@ fn ut_neoverse_n2(m: ptr<UaModel>) {
     u[0].l1i.size = 65536
     u[0].l1i.ways = 4
     u[0].l1i.latency = 0
-    u[0].l1i.fill_bytes_per_cycle = 32.0
+    u[0].l1i.fill_bytes_per_cycle = 0x4040000000000000  // 32.0
     u[0].dsb_uops = 1536
     u[0].btb_entries = 8192
     u[0].dsb_width = 8
@@ -1209,7 +1209,7 @@ fn ut_neoverse_n2(m: ptr<UaModel>) {
     ua_int(m, &u[0].port_names, ua_text(m, "L2"))
     ua_int(m, &u[0].port_names, ua_text(m, "D0"))
     ua_int(m, &u[0].port_names, ua_text(m, "D1"))
-    var pc: ptr<UaClass> = ua_push(UaClass, m, &u[0].port_classes)
+    var pc: ptr<UaClass> = ua_class(m, &u[0].port_classes)
     pc[0].name = ua_text(m, "alu")
     vec_init(u64, &pc[0].units)
     ua_int(m, &pc[0].units, 2)

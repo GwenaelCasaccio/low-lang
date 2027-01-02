@@ -9518,7 +9518,9 @@ Les modèles des cœurs (`uarch/model.py` et les tables de `golden_cove.py`, `gr
 
 - `bootstrap/uarch.cl` : les structures, dans l'ordre des dataclasses (`Uarch`, `UaCache`, `UaTlb`,
   `UaCost`). Tout vit sur le tas dynamique (`UaModel`) : un texte est un numéro dans la table des
-  textes du modèle (chacun une seule fois), un ensemble de ports un masque `u64`, un champ
+  textes du modèle (chacun une seule fois), un ensemble de ports un masque `u64`, un flottant
+  les bits de son `f64` dans un `u64` (le sous-ensemble du bootstrap n'a pas de flottants ; écrit par
+  `float_write_repr_bits`), un champ
   `X | None` le champ plus `has_<champ>`, un tuple un `Vec`, un dict le `Vec` de ses entrées par clé
   triée ; les coûts sont en plus indexés par une table de hachage (`cost_index`, std.map sur `Str`).
 - `bootstrap/uarchtab.cl` : les tables manuelles, **générées** depuis les objets Python
