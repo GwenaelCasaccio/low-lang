@@ -39,7 +39,10 @@ writes (the Cost of each instruction, for each core of the target).
 loop lowered to uops, for each core of the target), and `EXE --bounds FILE.ir --lib LIB` what
 `python -m cpu_lang.simdump --bounds` writes (the static bounds of analysis.py), and
 `EXE --pipeline FILE.ir --lib LIB` what `python -m cpu_lang.simdump --pipeline` writes
-(pipeline.simulate on each loop, straight).
+(pipeline.simulate on each loop, straight), and `EXE --frontend FILE.ir --asm FILE.s --lib LIB`
+what `python -m cpu_lang.simdump --frontend` writes (the front-end of analyze_loop, synthetic: no
+interpreter), FILE.s being the compiler's assembly of the same program (not for ir.cl itself: its
+assembly by Python takes too long).
 
 `--inject` changes the first output of the built compiler before it is compared: the run must then
 report a divergence (what shows the oracle can fail).
@@ -71,6 +74,8 @@ UARCHCOST = "uarchcost"  # --set uarchcost: the costs of Python's IR text, by bo
 SIM = "sim"  # --set sim: the simulator on Python's IR text, by bootstrap/sim_dump.cl (#947)
 SIMBOUNDS = "simbounds"  # --set sim too: the static bounds of each loop (analysis.py)
 SIMPIPE = "simpipe"  # --set sim too: pipeline.simulate on each loop
+SIMFRONT = "simfront"  # --set sim too: the front-end of analyze_loop, then pipeline.simulate
+SIM_MODES = (SIM, SIMBOUNDS, SIMPIPE, SIMFRONT)
 JIT_NOTE = "comptime jit : "
 REFUSALS = ("ir : ", "irload : ", "uarchdump : ", "simdump : ")  # what a tool that refuses (code 3) writes first
 
@@ -252,6 +257,7 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
         SIM: ["ir", job.path],
         SIMBOUNDS: ["ir", job.path],
         SIMPIPE: ["ir", job.path],
+        SIMFRONT: ["ir", job.path],
     }.get(job.mode, [job.mode, job.path])
     res = CliRunner().invoke(app, [*command, "--target", job.target])
     if job.mode == IRLOAD:  # the text irload.cl reads: stdout alone
@@ -280,6 +286,13 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
         from cpu_lang import simdump  # noqa: PLC0415
 
         return job, 0, res.stdout + "\0" + simdump.pipeline_of(res.stdout), ""
+    if job.mode == SIMFRONT:  # the IR text and the assembly, then the front-end of each loop by Python
+        asm = CliRunner().invoke(app, ["asm", job.path, "--target", job.target])
+        if res.exit_code != 0 or asm.exit_code != 0:
+            return job, res.exit_code or asm.exit_code, "", ""
+        from cpu_lang import simdump  # noqa: PLC0415
+
+        return job, 0, res.stdout + "\1" + asm.stdout + "\0" + simdump.frontend_of(res.stdout), ""
     return job, res.exit_code, res.stderr + res.stdout, _reloaded(res.stdout) if job.mode == "ir" else ""
 
 
@@ -309,7 +322,7 @@ def _reloaded(text: str) -> str:
 
 def _split(job: Job, text: str) -> tuple[str, str]:
     """What the built tool reads and what it must write."""
-    if job.mode in (UARCHCOST, SIM, SIMBOUNDS, SIMPIPE):
+    if job.mode in (UARCHCOST, *SIM_MODES):
         ir, _, want = text.partition("\0")
         return ir, want
     return text, text
@@ -329,6 +342,14 @@ def _built(exe: list[str], job: Job, text: str = "") -> tuple[int, str]:
         return _irload(exe, text, ["--bounds"], ["--lib", str(LIB)])
     if job.mode == SIMPIPE:
         return _irload(exe, text, ["--pipeline"], ["--lib", str(LIB)])
+    if job.mode == SIMFRONT:
+        ir, _, asm = text.partition("\1")
+        with tempfile.NamedTemporaryFile("w", suffix=".s", delete=False) as f:
+            f.write(asm)
+        try:
+            return _irload(exe, ir, ["--frontend"], ["--asm", f.name, "--lib", str(LIB)])
+        finally:
+            Path(f.name).unlink()
     mode = {"asm": ["--asm"], FRONT: ["--front"]}.get(job.mode, [])
     args = [*exe, job.path, "--target", job.target, "--lib", str(LIB), *mode]
     args += ["--jit-check"] if job.comptime else []
@@ -387,7 +408,7 @@ def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = Fal
 def report(results: list[Result], out: Path | None) -> int:
     """The counts per target and mode, each divergence with the start of its diff; 1 if any."""
     for target in TARGETS:
-        for mode in (*MODES, FRONT, IRLOAD, IRERRORS, UARCHCOST, SIM, SIMBOUNDS, SIMPIPE):
+        for mode in (*MODES, FRONT, IRLOAD, IRERRORS, UARCHCOST, *SIM_MODES):
             c = Counter(r.status for r in results if r.job.target == target and r.job.mode == mode)
             if c:
                 print(
@@ -408,6 +429,7 @@ def report(results: list[Result], out: Path | None) -> int:
             SIM: " (sim)",
             SIMBOUNDS: " (sim, bornes)",
             SIMPIPE: " (sim, pipeline)",
+            SIMFRONT: " (sim, front-end)",
         }
         args = f"--target {r.job.target}" + extra.get(r.job.mode, "")
         print(f"DIFFÉRENT {r.job.path} {args} ({r.reason})")
@@ -462,12 +484,14 @@ def main(argv: list[str] | None = None) -> int:
             files = [Path(f).resolve() for f in a.only] if a.only else [*corpus(), ROOT / "bootstrap" / "ir.cl"]
             k, n = (int(x) for x in a.part.split("/"))
             files = files[k - 1 :: n]
-            modes = (SIM, SIMBOUNDS, SIMPIPE) if a.set == SIM else (a.set,)
+            modes = SIM_MODES if a.set == SIM else (a.set,)
         else:
             files = [Path(f).resolve() for f in a.only] if a.only else corpus()
             k, n = (int(x) for x in a.part.split("/"))
             files = files[k - 1 :: n]
         jobs = [Job(str(f), t, m, a.set == "comptime") for f in files for t in TARGETS for m in modes]
+        if a.set == SIM:  # the front-end needs Python's assembly: too long for ir.cl itself
+            jobs = [j for j in jobs if not (j.mode == SIMFRONT and Path(j.path).name == "ir.cl")]
         if a.set == IRERRORS:  # one job per altered text, under the target it was written for
             jobs = [Job(str(f), t, IRERRORS) for f, t in irerror_texts(Path(tmp), a.seed, a.count)]
         results = compare(exe, jobs, a.jobs, inject=a.inject)

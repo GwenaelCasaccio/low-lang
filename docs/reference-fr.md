@@ -9758,6 +9758,33 @@ pour chaque entrée du corps, puis les enregistrements des deux dernières itér
 `I it idx renommage départ fin retrait [ports] [uops]` (`None` : aucun uop d'exécution). `--set sim`
 compare aussi ce texte.
 
+Quatrième marche (P4) : le front-end d'`analyze_loop`, dans un mode **synthétique**, sans
+interpréteur : ce n'est pas ce qu'écrit `cpu-lang sim` pour une boucle à branches. Le code est celui
+de `loop_code` (les blocs @cold et les appelés suivis, avec les copies @rec ; sur une `CodeError`,
+`X "message"` puis la boucle seule), abaissé entier, avec `_stack_syncs` ; le chemin d'une itération
+est celui de `_straight_path` quand la boucle appelle, sinon le corps entier (`paths=None` : ce que
+l'interpréteur décide d'une boucle à branches attend P6, et `lsd_relock` avec lui).
+`bootstrap/sim_code.cl` suit le code et le dispose : sur x86-64, il ne réécrit pas l'émetteur, il lit
+le `.s` du compilateur (`--asm`), recolle les fonctions dans l'ordre de `code_layout`, place une
+étiquette `.Lcl_N` avant chaque instruction, assemble le tout en mémoire avec `bootstrap/elf.cl` et
+lit les décalages (code 3 si le `.s` ne correspond pas à l'IR) ; sur aarch64, chaque instruction
+fait quatre octets. `bootstrap/sim_cache.cl` porte `icache` (l'empreinte, le L1i et le L2 avec leur
+préchargement, la passe à froid) et `bootstrap/sim_front.cl` les sources de `frontend` (le LSD, le
+cache d'uops par fenêtres et ses voies, les décodeurs simples ou en grappes) et `delivery_cycles`.
+
+```sh
+cpu-lang asm prog.cl > prog.s
+./sim_dump --frontend prog.ir --asm prog.s --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --frontend prog.ir)
+```
+
+Le texte : `cpu-lang-sim-frontend 1`, les mêmes en-têtes, puis pour chaque boucle et chaque cœur
+`K code=N loop=N body=N owners=[..]`, `H [..]` (le chemin, en entrées du corps, s'il y en a un),
+`O [..]` et `N [..]` (le décalage et la longueur de chaque instruction du code), `F ...`
+(l'empreinte et la passe à froid), `T [..]` (les sauts pris par itération), `W {k: fenêtre voie}`
+(les fenêtres du cache d'uops qui débordent), `V source=S replayable=B delivery=X` (la source
+qu'`analyze_loop` choisit), puis le résultat de `pipeline.simulate` avec ce front-end (les lignes de
+`--pipeline`). `--set sim` compare aussi ce texte.
+
 ## Développement
 
 ```sh

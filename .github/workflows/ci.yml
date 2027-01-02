@@ -426,10 +426,14 @@ jobs:
           - {set: comptime, part: 1/1}  # les tables @comptime : JIT contre interpréteur contre Python (#258)
           - {set: irload, part: 1/2}  # l'IR de Python relue et réécrite par bootstrap/irload.cl (#947)
           - {set: irload, part: 2/2}
-          - {set: sim, part: 1/4}  # le simulateur de Python contre bootstrap/sim_dump.cl, bâti par ir.cl (#947)
-          - {set: sim, part: 2/4}  # quatre parts : pipeline.simulate en Python est lent (P3)
-          - {set: sim, part: 3/4}
-          - {set: sim, part: 4/4}
+          - {set: sim, part: 1/8}  # le simulateur de Python contre bootstrap/sim_dump.cl, bâti par ir.cl (#947)
+          - {set: sim, part: 2/8}  # huit parts : pipeline.simulate en Python est lent (P3), deux fois (P4)
+          - {set: sim, part: 3/8}
+          - {set: sim, part: 4/8}
+          - {set: sim, part: 5/8}
+          - {set: sim, part: 6/8}
+          - {set: sim, part: 7/8}
+          - {set: sim, part: 8/8}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -461,7 +465,7 @@ jobs:
           if [ "${{ matrix.set }}" = sim ]; then install -m 755 ir-cl-bin/sim_dump-x86_64 sim_dump; EXE=./sim_dump; fi
           uv run python -m cpu_lang.bootstrap_oracle "$EXE" --set ${{ matrix.set }} --part ${{ matrix.part }} --seed "$SEED" --count 40 --out divergences | tee oracle.txt
           status=${PIPESTATUS[0]}
-          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm|irload|sim|simbounds|simpipe) |^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm|irload|sim|simbounds|simpipe|simfront) |^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
       - uses: actions/upload-artifact@v4
         if: failure()

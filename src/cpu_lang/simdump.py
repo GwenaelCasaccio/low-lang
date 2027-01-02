@@ -33,6 +33,23 @@ miss_cycles=N miss_load=N`, `E [..]` (the cycle the last instruction of each ite
 `P {port: X, ...}` (port_totals), `D {..}` (port_uops), `Q K {..}` for each body entry
 (port_usage), port dicts sorted, then the records of the last two iterations:
 `I it idx rename dispatch complete retire [ports] [uops]` (dispatch None: no execution uop).
+
+    python -m cpu_lang.simdump --frontend FILE.ir [--asm FILE.s]  # the front-end (P4)
+
+`--frontend` writes `cpu-lang-sim-frontend 1`, the same headers, then for each loop and core the
+front-end part of analysis.analyze_loop in a SYNTHETIC mode, without the interpreter: this is not
+what `cpu-lang sim` reports for a loop with branches. The code is loop_code's (the @cold blocks and
+the callees followed, `X "message"` and the loop alone after a CodeError), lowered whole, with
+_stack_syncs; the path of an iteration is _straight_path's when the loop calls functions, otherwise
+the whole body (paths=None: what the interpreter decides for a loop with branches is left to P6,
+and lsd_relock, which needs its paths, with it). Lines: `K code=N loop=N body=N owners=[..]`,
+`H [..]` (the path, in body entries, when there is one), `O [..]` and `N [..]` (layout.code_layout:
+the offset and length of each instruction of the code), `F ...` (icache.footprint and cold_pass),
+`T [..]` (frontend.taken_per_iter), `W {k: window way, ...}` (frontend.dsb_overflow), `V source=S
+replayable=B delivery=X` (the source analyze_loop chooses, frontend.delivery_cycles), then the
+result of pipeline.simulate with that front-end (the lines of `--pipeline`). `--asm` is what
+bootstrap/sim_dump.cl reads for the x86-64 layout (the compiler's .s); Python assembles the
+functions itself and ignores it.
 """
 
 from __future__ import annotations
@@ -43,17 +60,30 @@ from collections.abc import Callable
 from pathlib import Path
 
 from cpu_lang import irload, uarch
-from cpu_lang.ir import IrFunction
-from cpu_lang.sim import frontend
-from cpu_lang.sim.analysis import carried_variables, dependency_bound, frontend_bound, port_bound, rename_traits
+from cpu_lang.ir import IrFunction, IrLoop, Program
+from cpu_lang.sim import frontend, icache
+from cpu_lang.sim.analysis import (
+    _stack_syncs,
+    _straight_path,
+    _weights,
+    carried_variables,
+    dependency_bound,
+    frontend_bound,
+    layout_spans,
+    lsd_replayable,
+    port_bound,
+    rename_traits,
+)
+from cpu_lang.sim.code import Code, CodeError, loop_code
 from cpu_lang.sim.lower import LoweredInstr, Uop, lower_body
-from cpu_lang.sim.pipeline import simulate
+from cpu_lang.sim.pipeline import SimResult, simulate
 from cpu_lang.uarch.model import Uarch
 from cpu_lang.uarchdump import quoted
 
 UOPS_VERSION = 1
 BOUNDS_VERSION = 1
 PIPELINE_VERSION = 1
+FRONTEND_VERSION = 1
 RECORDED = 2  # the records of the last RECORDED iterations are written
 
 
@@ -154,7 +184,10 @@ def _ints(xs: tuple[int, ...] | list[int]) -> str:
 
 
 def pipeline_lines(_fn: IrFunction, body: list[LoweredInstr], ua: Uarch) -> list[str]:
-    r = simulate(body, ua)
+    return result_lines(simulate(body, ua))
+
+
+def result_lines(r: SimResult) -> list[str]:
     ends: dict[int, int] = {}
     for rec in r.records:
         ends[rec.it] = max(ends.get(rec.it, 0), rec.retire)
@@ -180,19 +213,122 @@ def pipeline_of(text: str) -> str:
     return _loops(text, f"cpu-lang-sim-pipeline {PIPELINE_VERSION}", pipeline_lines)
 
 
+def _floats(xs: list[float]) -> str:
+    return "[" + " ".join(repr(x) for x in xs) + "]"
+
+
+def frontend_lines(prog: Program, fn: IrFunction, loop: IrLoop, ua: Uarch) -> list[str]:
+    """The front-end part of analysis.analyze_loop, without the interpreter: see the module doc."""
+    out: list[str] = []
+    try:
+        code = loop_code(fn, loop, prog)
+    except CodeError as exc:
+        out.append(f"X {quoted(str(exc))}")
+        n_loop = len(loop.instrs())
+        code = Code(loop.instrs(), loop.labels(), loop.label, n_loop, [fn.name] * n_loop)
+    instrs = code.instrs
+    body = lower_body(instrs, ua, set(code.labels.values()) - {0})
+    if ua.stack_sync_latency:
+        _stack_syncs(code, body, ua.stack_sync_latency)
+    to_body = {id(i): k for k, li in enumerate(body) for i in li.instrs}
+    position = [to_body[id(i)] for i in instrs]
+    iterations = 200
+    paths: list[tuple[int, ...]] | None = None
+    if code.loop_size < len(instrs) and (static := _straight_path(code)) is not None:
+        path: list[int] = []
+        for i in static:
+            if not path or path[-1] != position[i] or len(body[position[i]].instrs) == 1:
+                path.append(position[i])
+        paths = [tuple(path)] * iterations
+    weights = _weights(body, paths)
+    layout, layout_error, spans = layout_spans(fn, code, body, prog)
+    out.append(f"K code={len(instrs)} loop={code.loop_size} body={len(body)} owners={_names(code.callees)}")
+    if paths is not None:
+        out.append(f"H {_ints(list(paths[0]))}")
+    foot: icache.CodeFootprint | None = None
+    fetch_factory = None
+    if layout is None:
+        out.append(f"O error {quoted(layout_error or '')}")
+    else:
+        out.append(f"O {_ints(list(layout.offsets))}")
+        out.append(f"N {_ints(list(layout.lengths))}")
+        lines = icache.body_lines(body, code, layout)
+        foot = icache.footprint(ua, code, body, lines, weights)
+        cold = icache.cold_pass(ua, lines, list(paths[0] if paths else range(len(body))))
+        out.append(
+            f"F bytes={foot.bytes} lines={foot.lines} uops={foot.uops} branches={foot.branch_sites} "
+            f"functions={foot.functions} worst_set={foot.worst_set} l1i={foot.fits_l1i} dsb={foot.fits_dsb} "
+            f"btb={foot.fits_btb} cold_lines={cold.lines} cold_cycles={cold.cycles}"
+        )
+        if not foot.fits_l1i:
+            order = [i for p in (paths or [tuple(range(len(body)))]) for i in p]
+            fetch_factory = icache.make_fetch(ua, lines, order)
+    loop_uops = sum(max(1, li.fused_uops) for li in body)
+    replayable = lsd_replayable(fn, loop, code, body, weights, program=prog)
+    taken = frontend.taken_per_iter(body, paths)
+    ways = frontend.dsb_overflow(body, spans, weights, taken, ua)
+    lsd_ok = bool(ua.lsd_uops) and replayable and loop_uops <= ua.lsd_uops and not ways
+    if lsd_ok:
+        source = frontend.Source.LSD
+    elif not ua.dsb_uops or (foot is not None and not foot.fits_dsb):
+        source = frontend.Source.MITE
+    else:
+        source = frontend.Source.DSB
+    dsb_ways = ways
+    if source is not frontend.Source.DSB:
+        ways = {}
+    fetch = fetch_factory() if fetch_factory else None
+    delivery = frontend.delivery_cycles(body, ua, source, spans, paths, iterations, fetch, ways)
+    out.append(f"T {_floats(taken)}")
+    out.append("W {" + ", ".join(f"{k}: {w[0]} {w[1]}" for k, w in sorted(dsb_ways.items())) + "}")
+    out.append(f"V source={source.value} replayable={replayable} delivery={delivery!r}")
+    fetch = fetch_factory() if fetch_factory else None
+    r = simulate(
+        body,
+        ua,
+        iterations,
+        paths=paths,
+        source=source,
+        spans=spans,
+        fetch=fetch,
+        ways=dsb_ways if source is frontend.Source.DSB else {},
+    )
+    out.extend(result_lines(r))
+    return out
+
+
+def frontend_of(text: str) -> str:
+    prog = irload.load(text)
+    cores = uarch.for_target(prog.target)
+    out = [f"cpu-lang-sim-frontend {FRONTEND_VERSION}"]
+    for f in prog.functions:
+        out.append(f"(IrFunction {quoted(f.name)})")
+        for k, loop in enumerate(f.loops()):
+            for ua in cores:
+                out.append(f"(IrLoop {k} {quoted(loop.label)} {ua.key})")
+                out.extend(frontend_lines(prog, f, loop, ua))
+    return "\n".join(out) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m cpu_lang.simdump", description=__doc__.splitlines()[0])
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--uops", metavar="FILE", help="les uops de chaque boucle de ce texte d'IR")
     mode.add_argument("--bounds", metavar="FILE", help="les bornes statiques de chaque boucle (analysis.py)")
     mode.add_argument("--pipeline", metavar="FILE", help="pipeline.simulate sur chaque boucle (boucle droite)")
+    mode.add_argument(
+        "--frontend", metavar="FILE", help="le front-end d'analyze_loop, mode synthétique sans interpréteur"
+    )
+    ap.add_argument("--asm", metavar="FILE", help="avec --frontend : le .s du compilateur (lu par sim_dump seul)")
     a = ap.parse_args(argv)
     if a.uops is not None:
         sys.stdout.write(uops_of(Path(a.uops).read_text()))
     elif a.bounds is not None:
         sys.stdout.write(bounds_of(Path(a.bounds).read_text()))
-    else:
+    elif a.pipeline is not None:
         sys.stdout.write(pipeline_of(Path(a.pipeline).read_text()))
+    else:
+        sys.stdout.write(frontend_of(Path(a.frontend).read_text()))
     return 0
 
 

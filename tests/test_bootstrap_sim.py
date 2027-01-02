@@ -2,7 +2,9 @@
 Python, nor by the seed), writes what `python -m cpu_lang.simdump` writes, byte for byte. P1: each
 loop lowered to uops (sim/lower.py, sim/lower_a64.py, bootstrap/sim_lower.cl), for each core. P2: the
 static bounds of analysis.py (bootstrap/sim_analysis.cl). P3: pipeline.simulate on a straight loop
-(bootstrap/sim_pipeline.cl)."""
+(bootstrap/sim_pipeline.cl). P4: the front-end of analyze_loop, synthetic (no interpreter): the code
+followed into its callees and its layout (bootstrap/sim_code.cl), the instruction cache
+(bootstrap/sim_cache.cl), the LSD, the uop cache and the decoders (bootstrap/sim_front.cl)."""
 
 from __future__ import annotations
 
@@ -67,6 +69,32 @@ fn h(p: ptr<u64>, c: ptr<u64>, n: u64, d: u64) -> u64 {
 """
 
 
+# a straight callee (the path follows the call, the LSD replays it) and a loop that calls twice
+CALLS = """
+fn sq(x: u64) -> u64 {
+    return x * x + 1
+}
+
+fn k(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += sq(p[i]) + sq(s)
+    }
+    return s
+}
+"""
+
+
+def _asm(tmp_path: Path, source: str, target: str) -> Path:
+    src = tmp_path / "f.cl"
+    src.write_text(source)
+    res = CliRunner().invoke(app, ["asm", str(src), "--target", target])
+    assert res.exit_code == 0, res.output
+    out = tmp_path / f"f.{target}.s"
+    out.write_text(res.stdout)
+    return out
+
+
 def _ir(tmp_path: Path, source: str, target: str) -> Path:
     src = tmp_path / "f.cl"
     src.write_text(source)
@@ -117,7 +145,27 @@ def test_the_pipeline_of_python(tmp_path: Path) -> None:
     assert "\nI 198 0 " in text and "\nI 199 0 " in text and "\nI 197 " not in text
 
 
-DUMPS = {"uops": simdump.uops_of, "bounds": simdump.bounds_of, "pipeline": simdump.pipeline_of}
+def test_the_frontend_of_python(tmp_path: Path) -> None:
+    text = simdump.frontend_of(_ir(tmp_path, LOOPS + CALLS, "x86_64").read_text())
+    assert text.startswith('cpu-lang-sim-frontend 1\n(IrFunction "f")\n(IrLoop 0 ')
+    assert "\nK code=" in text and ' owners=["sq"]\n' in text and "\nH [" in text
+    assert "\nO [" in text and "\nN [" in text and "\nF bytes=" in text and " cold_cycles=" in text
+    assert "\nV source=lsd replayable=True delivery=" in text and "\nV source=mite " in text
+    assert "\nS iterations=200 cycles=" in text
+
+
+DUMPS = {
+    "uops": simdump.uops_of,
+    "bounds": simdump.bounds_of,
+    "pipeline": simdump.pipeline_of,
+    "frontend": simdump.frontend_of,
+}
+SOURCE = LOOPS + SPILLS + LOCKED + CALLS
+
+
+def _args(tmp_path: Path, mode: str, ir: Path, target: str) -> list[str]:
+    asm = ["--asm", str(_asm(tmp_path, SOURCE, target))] if mode == "frontend" else []
+    return [f"--{mode}", str(ir), *asm, "--lib", str(LIB)]
 
 
 @needs_ircl
@@ -125,9 +173,9 @@ DUMPS = {"uops": simdump.uops_of, "bounds": simdump.bounds_of, "pipeline": simdu
 @pytest.mark.parametrize("mode", list(DUMPS))
 def test_sim_dump_writes_what_python_writes(tmp_path: Path, target: str, mode: str) -> None:
     """The tool built by ir.cl for this machine, on an IR text of each target."""
-    ir = _ir(tmp_path, LOOPS + SPILLS + LOCKED, target)
+    ir = _ir(tmp_path, SOURCE, target)
     got = subprocess.run(
-        [str(ircl.tool(SIM_DUMP)), f"--{mode}", str(ir), "--lib", str(LIB)], capture_output=True, text=True, check=False
+        [str(ircl.tool(SIM_DUMP)), *_args(tmp_path, mode, ir, target)], capture_output=True, text=True, check=False
     )
     assert (got.returncode, got.stderr) == (0, "")
     assert got.stdout == DUMPS[mode](ir.read_text())
@@ -139,10 +187,10 @@ def test_sim_dump_on_aarch64(tmp_path: Path) -> None:
     """The tool built by ir.cl for aarch64, run under qemu."""
     exe = tmp_path / "sim_dump"
     ircl.build_tool(SIM_DUMP, exe, "aarch64")
-    ir = _ir(tmp_path, LOOPS + SPILLS + LOCKED, "x86_64")
+    ir = _ir(tmp_path, SOURCE, "x86_64")
     for mode, want in DUMPS.items():
         got = subprocess.run(
-            [*AARCH64.runner, str(exe), f"--{mode}", str(ir), "--lib", str(LIB)],
+            [*AARCH64.runner, str(exe), *_args(tmp_path, mode, ir, "x86_64")],
             capture_output=True,
             text=True,
             check=False,

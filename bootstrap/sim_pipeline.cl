@@ -1,13 +1,15 @@
 // bootstrap/sim_pipeline.cl : la simulation cycle par cycle d'une boucle, comme
-// sim/pipeline.simulate (#947, étape 3, P3), avec ses défauts : 200 itérations, le corps entier à
-// chaque itération (une boucle droite), le cache d'uops (les décodeurs en grappes sur un cœur qui
-// n'en a pas, Gracemont), chaque chargement servi par le L1 (la latence de son uop).
+// sim/pipeline.simulate (#947, étape 3, P3), chaque chargement servi par le L1 (la latence de son
+// uop). Le front-end vient de sim_front.cl (P4) : le flot des itérations (le corps entier, ou le
+// chemin droit d'une boucle qui appelle), la source (LSD, cache d'uops, décodeurs), les blocages du
+// cache d'instructions (sim_cache.cl). --pipeline garde les défauts de P3 : 200 itérations, le
+// corps entier, le cache d'uops (les décodeurs en grappes sur Gracemont, qui n'en a pas).
 //
 // Un outil (préfixe sim_) : hors du sous-ensemble gelé, compilé par ir.cl ; f64 y est permis. Le
 // corps abaissé vient de sim_lower.cl (LwCtx.out, LwCtx.uops), les aides de sim_analysis.cl.
 //
-// Les états : une instruction par position du flot (itération * taille du corps + indice), un uop
-// par PQ rang (itération * uops d'une itération + premier uop de l'instruction + k). La ROB et
+// Les états : une instruction par position du flot (FqCtx.sit, FqCtx.sidx), un uop par rang
+// (PqCtx.gbase de la position + k). La ROB et
 // l'IDQ sont des intervalles du flot : tout y entre et en sort dans l'ordre.
 
 import std.alloc
@@ -27,6 +29,8 @@ import uacost
 import uarch
 import sim_lower
 import sim_analysis
+import sim_cache
+import sim_front
 
 const PQ_ITERS = 200        // simulate : iterations = 200
 const PQ_NONE = 18446744073709551615
@@ -34,23 +38,21 @@ const PQ_PORTS = 64
 
 struct PqCtx {
     a: ptr<AbCtx>
+    f: ptr<FqCtx>           // le front-end et le flot (FqCtx.sit, FqCtx.sidx)
     u: ptr<Uarch>
     h: ptr<Heap>
     nb: u64                 // la taille du corps
-    nu: u64                 // les uops d'une itération
-    n: u64                  // la taille du flot (PQ_ITERS * nb)
-    ng: u64                 // les uops du flot (PQ_ITERS * nu)
+    n: u64                  // la taille du flot
+    ng: u64                 // les uops du flot
     // par indice du corps
-    uoff: ptr<u64>          // le premier uop de l'instruction dans l'itération
     need: ptr<u64>          // max(1, fused_uops)
     branch_at: ptr<u64>     // frontend.branch_uop, PQ_NONE
     software: ptr<u64>      // un prefetch logiciel (prefetch*, prfm*)
     stores: ptr<u64>        // un uop std et aucun uop serial : son retrait écrit dans le L1
     // par position du flot
-    taken: ptr<u64>
+    gbase: ptr<u64>         // le rang de son premier uop
     rename: ptr<u64>
     retire: ptr<u64>
-    ready: ptr<u64>         // décodeurs en grappes : l'instruction est décodée
     // par uop du flot
     upos: ptr<u64>          // sa position dans le flot
     lat: ptr<u64>
@@ -68,14 +70,9 @@ struct PqCtx {
     sched: Vec<u64>
     elim: Vec<u64>
     fills: Vec<u64>         // les fins des défauts de L1 en vol
-    starts: Vec<u64>        // décodeurs en grappes : les débuts de blocs
-    qs: ptr<u64>            // leurs files : 2 entrées (début, fin, bloc) par grappe
-    qn: ptr<u64>
-    next_block: u64
     usage: [u64; 64]
     queued: [u64; 64]
     busy_until: [u64; 64]
-    fpos: u64               // le front-end : la prochaine position à livrer
     rob_full: u64
     miss_cycles: u64
     miss_load: u64
@@ -139,39 +136,29 @@ fn pq_least(mask: u64, key: ptr<u64>) -> u64 {
 
 // --- le corps ----------------------------------------------------------------------------------
 
+fn pq_idx(q: ptr<PqCtx>, p: u64) -> u64 {
+    return fq_idx(q[0].f, p)
+}
+
+fn pq_it(q: ptr<PqCtx>, p: u64) -> u64 {
+    return fq_g(q[0].f[0].sit, p)
+}
+
+// Le corps abaissé (par indice) et le flot du front-end f (fq_stream fait)
 fn pq_body(q: ptr<PqCtx>) {
     var a: ptr<AbCtx> = q[0].a
+    var f: ptr<FqCtx> = q[0].f
     var s: ptr<LwCtx> = a[0].s
-    var t: ptr<IsaTab> = ab_isa(a)
     var nb: u64 = s[0].out.len
     q[0].nb = nb
-    q[0].uoff = pq_new(q, nb, 0)
     q[0].need = pq_new(q, nb, 0)
     q[0].branch_at = pq_new(q, nb, PQ_NONE)
     q[0].software = pq_new(q, nb, 0)
     q[0].stores = pq_new(q, nb, 0)
-    var branch: ptr<u64> = pq_new(q, nb, 0)
-    var always: ptr<u64> = pq_new(q, nb, 0)
-    var nu: u64 = 0
     for (var i: u64 = 0; i < nb; i += 1) {
         var li: ptr<LwInstr> = ab_li(a, i)
-        pq_s(q[0].uoff, i, nu)
-        nu += li[0].nuops
-        var f: u64 = li[0].fused
-        if (f < 1) {
-            f = 1
-        }
-        pq_s(q[0].need, i, f)
+        pq_s(q[0].need, i, fq_g(f[0].need, i))
         pq_s(q[0].branch_at, i, ab_branch_uop(a, li))
-        for (var k: u64 = 0; k < li[0].count; k += 1) {
-            var m: slice<u8> = ab_mnemonic(a, li[0].first + k)
-            if (is_in(t, m, IS_SET_CONTROL)) {
-                pq_s(branch, i, 1)
-                if (!is_in(t, m, IS_SET_BRANCHES)) {
-                    pq_s(always, i, 1)
-                }
-            }
-        }
         if (li[0].count > 0) {
             var m0: slice<u8> = ab_mnemonic(a, li[0].first)
             if (pq_starts_with(m0, "prefetch") || pq_starts_with(m0, "prfm")) {
@@ -193,166 +180,24 @@ fn pq_body(q: ptr<PqCtx>) {
             pq_s(q[0].stores, i, 1)
         }
     }
-    q[0].nu = nu
-    q[0].n = PQ_ITERS * nb
-    q[0].ng = PQ_ITERS * nu
-    // frontend.taken_flags : le corps entier à chaque itération, la branche de la dernière entrée
-    // saute (à l'itération suivante, ou à la fin du flot), une autre seulement si elle saute
-    // toujours (jmp, call, ret)
-    q[0].taken = pq_new(q, q[0].n, 0)
+    q[0].n = f[0].n
+    q[0].gbase = pq_new(q, q[0].n, 0)
+    var ng: u64 = 0
     for (var p: u64 = 0; p < q[0].n; p += 1) {
-        var idx: u64 = p % nb
-        if (pq_g(branch, idx) != 0) {
-            if (pq_g(always, idx) != 0 || idx + 1 == nb) {
-                pq_s(q[0].taken, p, 1)
-            }
-        }
+        pq_s(q[0].gbase, p, ng)
+        var li: ptr<LwInstr> = ab_li(a, pq_idx(q, p))
+        ng += li[0].nuops
     }
-    pq_free(q, branch, nb)
-    pq_free(q, always, nb)
-}
-
-// --- le front-end ------------------------------------------------------------------------------
-
-fn pq_dsb(q: ptr<PqCtx>, room0: u64) -> u64 {
-    var u: ptr<Uarch> = q[0].u
-    var room: u64 = room0
-    var out: u64 = 0
-    var uops: u64 = 0
-    var taken: u64 = 0
-    var width: u64 = u[0].dsb_width
-    while (q[0].fpos < q[0].n) {
-        var need: u64 = pq_g(q[0].need, q[0].fpos % q[0].nb)
-        var lim: u64 = width
-        if (room < lim) {
-            lim = room
-        }
-        if (uops + need > lim && out > 0) {
-            break
-        }
-        if (need > room) {
-            break
-        }
-        out += need
-        uops += need
-        room -= need
-        q[0].fpos += 1
-        if (pq_g(q[0].taken, q[0].fpos - 1) != 0) {
-            taken += 1
-            if (taken >= u[0].taken_per_cycle) {
-                break
-            }
-        }
-    }
-    return out
-}
-
-// FrontEnd._clusters sans disposition du code : un bloc par branche prise, un morceau par bloc
-fn pq_clusters_init(q: ptr<PqCtx>) {
-    var u: ptr<Uarch> = q[0].u
-    q[0].ready = pq_new(q, q[0].n, 0)
-    q[0].starts.len = 0
-    vec_push_or_exit(u64, &q[0].starts, q[0].h, 0)
-    for (var k: u64 = 0; k < q[0].n; k += 1) {
-        if (pq_g(q[0].taken, k) != 0) {
-            vec_push_or_exit(u64, &q[0].starts, q[0].h, k + 1)
-        }
-    }
-    q[0].qs = pq_new(q, u[0].decode_clusters * 6, 0)
-    q[0].qn = pq_new(q, u[0].decode_clusters, 0)
-    q[0].next_block = 0
-}
-
-fn pq_clusters_end(q: ptr<PqCtx>) {
-    var u: ptr<Uarch> = q[0].u
-    pq_free(q, q[0].ready, q[0].n)
-    pq_free(q, q[0].qs, u[0].decode_clusters * 6)
-    pq_free(q, q[0].qn, u[0].decode_clusters)
-}
-
-// La file c : retire son premier morceau
-fn pq_pop(q: ptr<PqCtx>, c: u64) {
-    var b: u64 = c * 6
-    pq_s(q[0].qs, b, pq_g(q[0].qs, b + 3))
-    pq_s(q[0].qs, b + 1, pq_g(q[0].qs, b + 4))
-    pq_s(q[0].qs, b + 2, pq_g(q[0].qs, b + 5))
-    pq_s(q[0].qn, c, pq_g(q[0].qn, c) - 1)
-}
-
-fn pq_clusters(q: ptr<PqCtx>, room0: u64) -> u64 {
-    var u: ptr<Uarch> = q[0].u
-    var nq: u64 = u[0].decode_clusters
-    var n: u64 = q[0].n
-    var ns: u64 = q[0].starts.len
-    var j: u64 = q[0].next_block
-    if (j < ns) {
-        var st: u64 = ab_get(&q[0].starts, j)
-        if (st < n) {
-            var c: u64 = j % nq
-            var len: u64 = pq_g(q[0].qn, c)
-            if (len < 2) {
-                var end: u64 = n
-                if (j + 1 < ns) {
-                    end = ab_get(&q[0].starts, j + 1)
-                }
-                var at: u64 = c * 6 + len * 3
-                pq_s(q[0].qs, at, st)
-                pq_s(q[0].qs, at + 1, end)
-                pq_s(q[0].qs, at + 2, j)
-                pq_s(q[0].qn, c, len + 1)
-                q[0].next_block = j + 1
-            }
-        }
-    }
-    for (var c: u64 = 0; c < nq; c += 1) {
-        var decoded: u64 = 0
-        var b: u64 = c * 6
-        while (pq_g(q[0].qn, c) > 0) {
-            var p: u64 = pq_g(q[0].qs, b)
-            var end: u64 = pq_g(q[0].qs, b + 1)
-            var blk: u64 = pq_g(q[0].qs, b + 2)
-            while (p < end && decoded + 1 <= u[0].decode_width) {
-                pq_s(q[0].ready, p, 1)
-                decoded += 1
-                p += 1
-            }
-            if (p < end) {
-                pq_s(q[0].qs, b, p)
-                break
-            }
-            pq_pop(q, c)
-            if (pq_g(q[0].qn, c) == 0) {
-                break
-            }
-            if (pq_g(q[0].qs, b + 2) != blk) {
-                break
-            }
-        }
-    }
-    var room: u64 = room0
-    var out: u64 = 0
-    while (q[0].fpos < n) {
-        if (pq_g(q[0].ready, q[0].fpos) == 0) {
-            break
-        }
-        var need: u64 = pq_g(q[0].need, q[0].fpos % q[0].nb)
-        if (need > room) {
-            break
-        }
-        out += need
-        room -= need
-        q[0].fpos += 1
-    }
-    return out
+    q[0].ng = ng
 }
 
 // --- les états ---------------------------------------------------------------------------------
 
 // _InstState.complete : la fin de l'instruction en position p, PQ_NONE si un uop n'est pas fini
 fn pq_inst_complete(q: ptr<PqCtx>, p: u64) -> u64 {
-    var idx: u64 = p % q[0].nb
+    var idx: u64 = pq_idx(q, p)
     var li: ptr<LwInstr> = ab_li(q[0].a, idx)
-    var g0: u64 = (p / q[0].nb) * q[0].nu + pq_g(q[0].uoff, idx)
+    var g0: u64 = pq_g(q[0].gbase, p)
     var t: u64 = pq_g(q[0].rename, p)
     for (var k: u64 = 0; k < li[0].nuops; k += 1) {
         var c: u64 = pq_g(q[0].comp, g0 + k)
@@ -418,12 +263,11 @@ fn pq_alloc(q: ptr<PqCtx>) {
 fn pq_release(q: ptr<PqCtx>) {
     var nb: u64 = q[0].nb
     var ng: u64 = q[0].ng
-    pq_free(q, q[0].uoff, nb)
     pq_free(q, q[0].need, nb)
     pq_free(q, q[0].branch_at, nb)
     pq_free(q, q[0].software, nb)
     pq_free(q, q[0].stores, nb)
-    pq_free(q, q[0].taken, q[0].n)
+    pq_free(q, q[0].gbase, q[0].n)
     pq_free(q, q[0].rename, q[0].n)
     pq_free(q, q[0].retire, q[0].n)
     pq_free(q, q[0].upos, ng)
@@ -445,7 +289,7 @@ fn pq_advance(q: ptr<PqCtx>, u: ptr<LwUop>, r: u64, w: u64) -> u64 {
     if (u[0].late_reg == LW_NONE || u[0].late_reg != r) {
         return 0
     }
-    var pidx: u64 = pq_g(q[0].upos, w) % q[0].nb
+    var pidx: u64 = pq_idx(q, pq_g(q[0].upos, w))
     if (ab_reads_late(q[0].a, u, pidx)) {
         return u[0].late_n
     }
@@ -458,8 +302,8 @@ fn pq_rename_one(q: ptr<PqCtx>, p: u64, cycle: u64, fold0: u64) -> u64 {
     var u: ptr<Uarch> = q[0].u
     var h: ptr<Heap> = q[0].h
     var fold: u64 = fold0
-    var idx: u64 = p % q[0].nb
-    var g0: u64 = (p / q[0].nb) * q[0].nu + pq_g(q[0].uoff, idx)
+    var idx: u64 = pq_idx(q, p)
+    var g0: u64 = pq_g(q[0].gbase, p)
     var li: ptr<LwInstr> = ab_li(q[0].a, idx)
     pq_s(q[0].rename, p, cycle)
     for (var k: u64 = 0; k < li[0].nuops; k += 1) {
@@ -488,7 +332,7 @@ fn pq_rename_one(q: ptr<PqCtx>, p: u64, cycle: u64, fold0: u64) -> u64 {
             ports = u[0].imm_fold_ports
             latency = 0
         }
-        if (k == pq_g(q[0].branch_at, idx) && pq_g(q[0].taken, p) != 0) {
+        if (k == pq_g(q[0].branch_at, idx) && fq_g(q[0].f[0].taken, p) != 0) {
             if (ports & u[0].taken_branch_ports != 0) {
                 ports = ports & u[0].taken_branch_ports
             }
@@ -525,28 +369,22 @@ fn pq_simulate(q: ptr<PqCtx>) {
     var a: ptr<AbCtx> = q[0].a
     var nb: u64 = q[0].nb
     var n: u64 = q[0].n
-    var dsb: u64 = 0
-    if (u[0].dsb_uops != 0) {
-        dsb = 1
-    } else {
-        pq_clusters_init(q)
-    }
+    var f: ptr<FqCtx> = q[0].f
     var l1: u64 = u[0].load_latency_gpr
     if (u[0].load_latency_vec > l1) {
         l1 = u[0].load_latency_vec
     }
     var idq_uops: u64 = 0
-    var rob_head: u64 = 0      // la ROB : les positions [rob_head, next) ; l'IDQ : [next, fpos)
+    var rob_head: u64 = 0      // la ROB : les positions [rob_head, next) ; l'IDQ : [next, f.pos)
     var next: u64 = 0
     var rob_uops: u64 = 0
     var serial_until: u64 = 0
     var committed: u64 = 0
     var cycle: u64 = 0
-    q[0].fpos = 0
     q[0].rob_full = 0
     q[0].miss_cycles = 0
     q[0].miss_load = 0
-    while (q[0].fpos < n || next < q[0].fpos || rob_head < next) {
+    while (f[0].pos < n || next < f[0].pos || rob_head < next) {
         // --- le retrait
         var nr: u64 = 0
         while (rob_head < next && nr < u[0].retire_width) {
@@ -555,7 +393,7 @@ fn pq_simulate(q: ptr<PqCtx>) {
                 break
             }
             pq_s(q[0].retire, rob_head, cycle)
-            var idx: u64 = rob_head % nb
+            var idx: u64 = pq_idx(q, rob_head)
             if (pq_g(q[0].stores, idx) != 0) {
                 var after: u64 = cycle
                 if (pq_wait_locked(u) && serial_until > cycle) {
@@ -619,8 +457,8 @@ fn pq_simulate(q: ptr<PqCtx>) {
                 continue
             }
             var p: u64 = pq_g(q[0].upos, g)
-            var idx: u64 = p % nb
-            var k: u64 = g - (p / nb) * q[0].nu - pq_g(q[0].uoff, idx)
+            var idx: u64 = pq_idx(q, p)
+            var k: u64 = g - pq_g(q[0].gbase, p)
             var uop: ptr<LwUop> = pq_uop(q, idx, k)
             var serial: u64 = pq_g(q[0].serial, g)
             if (serial != 0) {
@@ -673,8 +511,8 @@ fn pq_simulate(q: ptr<PqCtx>) {
         // --- le renommage
         var slots: u64 = u[0].issue_width
         var fold: u64 = 0
-        while (next < q[0].fpos && slots > 0) {
-            var idx: u64 = next % nb
+        while (next < f[0].pos && slots > 0) {
+            var idx: u64 = pq_idx(q, next)
             var li: ptr<LwInstr> = ab_li(a, idx)
             var need: u64 = pq_g(q[0].need, idx)
             if (need > slots && slots < u[0].issue_width) {
@@ -698,11 +536,7 @@ fn pq_simulate(q: ptr<PqCtx>) {
             next += 1
         }
         // --- le front-end
-        if (dsb == 1) {
-            idq_uops += pq_dsb(q, u[0].idq_size - idq_uops)
-        } else {
-            idq_uops += pq_clusters(q, u[0].idq_size - idq_uops)
-        }
+        idq_uops += fq_deliver(f, u[0].idq_size - idq_uops)
         var inflight: u64 = 0
         for (var i: u64 = 0; i < q[0].fills.len; i += 1) {
             if (ab_get(&q[0].fills, i) > cycle) {
@@ -716,20 +550,17 @@ fn pq_simulate(q: ptr<PqCtx>) {
         cycle += 1
     }
     q[0].cycles = cycle
-    if (dsb == 0) {
-        pq_clusters_end(q)
-    }
 }
 
-fn pq_init(q: ptr<PqCtx>, a: ptr<AbCtx>) {
+fn pq_init(q: ptr<PqCtx>, a: ptr<AbCtx>, f: ptr<FqCtx>) {
     q[0].a = a
+    q[0].f = f
     q[0].h = a[0].h
     vec_init(u64, &q[0].deps)
     vec_init(u64, &q[0].adv)
     vec_init(u64, &q[0].sched)
     vec_init(u64, &q[0].elim)
     vec_init(u64, &q[0].fills)
-    vec_init(u64, &q[0].starts)
 }
 
 // pipeline.simulate du corps abaissé de a (ab_begin fait) sur le cœur u ; pq_release ensuite
