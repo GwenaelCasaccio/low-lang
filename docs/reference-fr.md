@@ -9045,9 +9045,15 @@ globale, sans code brut ni appel indirect ; une fonction hors du module ne l'est
 
 `strength_reduce` et `lftr` suivent (#261, PR 5), avec les textes d'`optinduct.py` : `i * k`, i un
 compteur de la boucle et k qui n'y change pas, devient une variable augmentée à chaque pas de i ;
-puis le test `i < n` passe sur ce produit et i disparaît. ir.cl ne le fait que pour une borne
-constante : une autre demande ce que `intervals.Ranges` sait de n avant la boucle, pas encore porté,
-et est refusée (code 3).
+puis le test `i < n` passe sur ce produit et i disparaît. Pour une borne qui n'est pas une
+constante, ir.cl porte `intervals.Ranges` (PR 5b, `rg_*`) : l'intervalle de chaque variable entière
+avant chaque instruction, sur la fonction où la portée est remise à sa place (`Scope.placed`), avec
+les tests, les masques, les décalages, les conversions, les boucles tournées jusqu'à ce qu'elles se
+stabilisent (élargies après trois tours), `overflow(check)` et `overflow(wrap)`. Les bornes sont des
+entiers de 256 bits en complément à deux, comme les entiers de Python tant qu'ils y tiennent ; un
+calcul qui en sortirait, un type `index<lo..hi>`, un `while` ou un `for` pas abaissé sont refusés
+(code 3), mais seulement si lftr a besoin de la borne. `n * k` est alors calculé avant la boucle
+(`ix_fin`).
 
 `inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
 par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un

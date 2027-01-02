@@ -413,7 +413,8 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     seconds a pass took; opt_inline.cl: the copies of @opt(inline(f, depth <= 3)), its refusals;
     opt_scope.cl: the scopes inside a function, innermost first, their entry and exit; opt_motion.cl:
     what @opt(licm) moves before a loop, what @opt(cse) computes once; opt_alias.cl: past a store to
-    another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone."""
+    another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone, also when the bound
+    is a variable that intervals.Ranges bounds."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(
