@@ -1010,15 +1010,81 @@ UNPROVEN_OBLIGATIONS = [
     "fn f(x: slice<f32>, k: u64) -> f32 {\n    return get(x, k)\n}\n",
     # a refined result a return does not prove (slices.written_goals)
     "fn f(a: slice<u64>, e: u64) -> r: { r < a.len } {\n    return e\n}\n",
+    # k < x.len known, k + 1 < x.len is not
+    "fn get(a: slice<f32>, i: { i < a.len }) -> f32 {\n    return a[i]\n}\n\n"
+    "fn f(x: slice<f32>, k: u64) -> f32 {\n    if (k < x.len) {\n        return get(x, k + 1)\n    }\n"
+    "    return 0.0\n}\n",
+    # k < x.len tested, then k written: the fact is gone
+    "fn get(a: slice<f32>, i: { i < a.len }) -> f32 {\n    return a[i]\n}\n\n"
+    "fn f(x: slice<f32>, k: u64) -> f32 {\n    if (k < x.len) {\n        k = k + 1\n        return get(x, k)\n"
+    "    }\n    return 0.0\n}\n",
 ]
+
+
+REFINED_GET = "fn get(a: slice<f32>, i: { i < a.len }) -> f32 {\n    return a[i]\n}\n\n"
+PROVEN_OBLIGATIONS = {
+    "tested in an if": REFINED_GET
+    + (
+        "fn f(x: slice<f32>, k: u64) -> f32 {\n    if (k < x.len) {\n"
+        "        return get(x, k)\n    }\n    return 0.0\n}\n"
+    ),
+    "an if above that returns": REFINED_GET
+    + (
+        "fn f(x: slice<f32>, k: u64) -> f32 {\n    if (x.len <= k) {\n"
+        "        return 0.0\n    }\n    return get(x, k)\n}\n"
+    ),
+    "nested ifs, an argument k - 1": REFINED_GET
+    + (
+        "fn f(x: slice<f32>, k: u64) -> f32 {\n    if (k >= 1) {\n"
+        "        if (k <= x.len) {\n            return get(x, k - 1)\n        }\n    }\n"
+        "    return 0.0\n}\n"
+    ),
+    "the caller's own refinement": REFINED_GET
+    + ("fn g(a: slice<f32>, i: { i < a.len }) -> f32 {\n    return get(a, i) + 1.0\n}\n"),
+    "a refined result, each return": (
+        "fn find(a: slice<u64>, e: u64) -> r: { r <= a.len } {\n    if (e < a.len) {\n"
+        "        return e\n    }\n    return 0\n}\n"
+    ),
+    "the contrary of || after a return": REFINED_GET
+    + (
+        "fn f(x: slice<f32>, k: u64, j: u64) -> f32 {\n    if (k >= x.len || j > k) {\n"
+        "        return 0.0\n    }\n    return get(x, k) + get(x, j)\n}\n"
+    ),
+    "&&, three calls": REFINED_GET
+    + (
+        "fn f(x: slice<f32>, k: u64) -> f32 {\n    var s: f32 = 0.0\n"
+        "    if (k < x.len && k >= 2) {\n"
+        "        s = get(x, k) + get(x, k - 2) + get(x, 0)\n    }\n    return s\n}\n"
+    ),
+    "the else of an if": REFINED_GET
+    + (
+        "fn f(x: slice<f32>, k: u64) -> f32 {\n    if (k >= x.len) {\n"
+        "        return 0.0\n    } else {\n        return get(x, k)\n    }\n"
+        "    return 1.0\n}\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("case", list(PROVEN_OBLIGATIONS))
+def test_a_proven_obligation_lowers_as_python(tmp_path: Path, x86_ir: list[str], case: str, target: str) -> None:
+    """#954: the obligations Fourier-Motzkin proves from the facts ir.cl keeps (the refinements of
+    the caller, the tests of the ifs around, of an if above that leaves; atoms, unsigned names never
+    written): proven by Python too, the same IR (outside bounds(check) a proof costs nothing)."""
+    path = tmp_path / "o.cl"
+    path.write_text(PROVEN_OBLIGATIONS[case])
+    said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert said.exit_code == 0, said.output
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.decode() == said.stdout
 
 
 @pytest.mark.parametrize("target", ["x86_64", "aarch64"])
 @pytest.mark.parametrize("k", range(len(UNPROVEN_OBLIGATIONS)))
 def test_an_unproven_obligation_is_refused(tmp_path: Path, x86_ir: list[str], k: int, target: str) -> None:
-    """#968: an obligation of a refinement nothing proves is an error for Python; ir.cl, which does
-    not prove them yet, refuses every call to a refined function and every refined result (never
-    lowered)."""
+    """#968, #954: an obligation of a refinement nothing proves is an error for Python; ir.cl, which
+    proves only by Fourier-Motzkin on a part of Python's facts, refuses it (never lowered)."""
     path = tmp_path / "o.cl"
     path.write_text(UNPROVEN_OBLIGATIONS[k])
     said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
@@ -1066,4 +1132,18 @@ def test_a_form_python_reads_is_refused_not_a_syntax_error(
     got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3, got.stdout[:300]
     assert got.stderr.startswith(b"ir : ") and b"(pas encore)" in got.stderr, got.stderr
+    assert got.stdout == b""
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_refined_parameter_written_is_refused(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """#954: `k: { k < x.len }` then k written: an error for Python (the names of a refinement stay
+    fixed), even with no call to prove; ir.cl refuses it, never lowered."""
+    path = tmp_path / "w.cl"
+    path.write_text("fn f(x: slice<u64>, k: { k < x.len }) -> u64 {\n    k = k + 1\n    return k\n}\n")
+    said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert said.exit_code != 0 and "il reste fixe" in said.output, said.output
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:200]
+    assert got.stderr.startswith(b"ir : "), got.stderr
     assert got.stdout == b""

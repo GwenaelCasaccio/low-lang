@@ -10833,6 +10833,873 @@ fn sl_refined_result(p: ptr<P>, f: u64) -> bool {
     return 1
 }
 
+// --- slices.obligations (#954) : les raffinements prouvés par Fourier-Motzkin ------------------
+// Un appel à une fonction aux paramètres raffinés (i: { i < a.len }) et un return sous
+// -> r: { r < a.len } doivent prouver leurs raffinements (slices.obligations, written_goals). Ici,
+// la même élimination que refine.proves, sur des faits qui sont un sous-ensemble de ceux de Python :
+// les raffinements des paramètres de la fonction, les tests des if autour (leurs conjonctions, ou
+// leur contraire dans else), d'un if au-dessus dans le bloc dont le then sort (return, break,
+// continue) ; un test n'y entre que s'il compare deux atomes, des paramètres entiers non signés
+// jamais écrits ou a.len d'une slice en paramètre jamais écrite. Ce qu'ici on prouve, Python le
+// prouve donc aussi (ses lignes en plus n'ôtent pas une contradiction). Le reste, ce que seul le
+// SMT de Python déciderait compris : refusé (code 3), jamais une preuve de plus.
+
+const RF_MAXV = 16                          // variables d'une preuve, au plus
+const RF_W = 17                             // une ligne : [0] la constante, [1 + v] le coefficient de v
+const RF_MAXR = 400                         // refine.LIMIT : au-delà, inconnu
+const RF_BIG = 1073741824                   // 1 << 30 : un coefficient plus grand fait renoncer
+const RF_MAXF = 64                          // faits connus, au plus
+
+global RF_NV: u64 = 0
+global RF_VAR: [u64; 16]                    // les noms, leur texte : k, x.len
+global RF_FAIL: u64 = 0                     // 1 : pas linéaire, trop de variables, un nombre trop grand
+global RF_A: [u64; 6800]                    // RF_MAXR lignes de RF_W (des i64), chacune <= 0
+global RF_B: [u64; 6800]
+global RF_FN: [u64; 64]                     // les faits connus : un N_COND
+global RF_FF: [u64; 64]                     // 1 : son contraire
+global RF_NF: u64 = 0
+global RF_F: u64 = 0                        // la fonction
+global RF_MODE: u64 = 0                     // 0 : les noms de la fonction ; 1 : un appel ; 2 : un return
+global RF_SUBP: u64 = 0                     // un appel : les paramètres de l'appelée
+global RF_SUBA: u64 = 0                     // ses arguments
+global RF_SUBR: u64 = 0                     // un return : r
+global RF_SUBE: u64 = 0                     // la valeur rendue
+
+fn rf_nth(p: ptr<P>, head: u64, k: u64) -> u64 {
+    var q: u64 = head
+    for (var j: u64 = 0; j < k && q != NIL; j += 1) {
+        q = get(p, q, 7)
+    }
+    return q
+}
+
+fn rf_abs(v: i64) -> i64 {
+    if (v < 0) {
+        return 0 - v
+    }
+    return v
+}
+
+fn rf_unsigned_kind(p: ptr<P>, kind: u64) -> bool {
+    if (kind == NONE || kind == NIL) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    return word_is(kt, "u8") || word_is(kt, "u16") || word_is(kt, "u32") || word_is(kt, "u64") || word_is(kt, "usize")
+}
+
+fn rf_ptr_kind(p: ptr<P>, kind: u64) -> bool {
+    if (kind == NONE || kind == NIL) {
+        return 0
+    }
+    var kt: slice<u8> = text_of(p, kind)
+    if (kt.len > 4 && kt[0] == 'm' && kt[1] == 'u' && kt[2] == 't' && kt[3] == ' ') {
+        kt = kt[4..kt.len]
+    }
+    return kt.len > 4 && kt[0] == 'p' && kt[1] == 't' && kt[2] == 'r' && kt[3] == '<'
+}
+
+// le paramètre de f nommé t (un texte), ou NIL
+fn rf_param(p: ptr<P>, f: u64, t: slice<u8>) -> u64 {
+    for (var q: u64 = get(p, f, 4); q != NIL; q = get(p, q, 7)) {
+        var qt: slice<u8> = text_of(p, get(p, q, 2))
+        if (word_is(qt, t)) {
+            return q
+        }
+    }
+    return NIL
+}
+
+// x.len : la longueur de x (le texte x), sinon une slice vide
+fn rf_len_base(t: slice<u8>) -> slice<u8> {
+    if (t.len > 4 && t[t.len - 4] == '.' && t[t.len - 3] == 'l' && t[t.len - 2] == 'e' && t[t.len - 1] == 'n') {
+        return t[0..t.len - 4]
+    }
+    return t[0..0]
+}
+
+// slices.split + fixed : le nom t de f est un paramètre entier jamais écrit, ou a.len d'une slice
+// en paramètre jamais écrite (un fait sur lui tient partout dans f) ; 1 si en plus non signé
+fn rf_fixed(p: ptr<P>, f: u64, t: slice<u8>) -> u64 {
+    var base: slice<u8> = rf_len_base(t)
+    if (base.len > 0) {
+        var bq: u64 = rf_param(p, f, base)
+        if (bq == NIL || sl_elem(p, get(p, bq, 3)) == NONE || extra_of(p, bq) != NIL) {
+            return 0                           // slice<T, n> : sa longueur est n (pas encore)
+        }
+        if (sf_written(p, get(p, f, 5), base, 1)) {
+            return 0
+        }
+        return 2
+    }
+    var q: u64 = rf_param(p, f, t)
+    if (q == NIL || sl_elem(p, get(p, q, 3)) != NONE) {
+        return 0
+    }
+    if (sf_written(p, get(p, f, 5), t, 1)) {
+        return 0
+    }
+    if (rf_unsigned_kind(p, get(p, q, 3))) {
+        return 2
+    }
+    return 1
+}
+
+// la colonne du nom (son texte) : 1 + son rang ; 0 et RF_FAIL quand il y en a trop
+fn rf_col(p: ptr<P>, name: u64) -> u64 {
+    for (var v: u64 = 0; v < RF_NV; v += 1) {
+        if (same_text(p, RF_VAR[v], name)) {
+            return v + 1
+        }
+    }
+    if (RF_NV == RF_MAXV) {
+        RF_FAIL = 1
+        return 0
+    }
+    RF_VAR[RF_NV] = name
+    RF_NV += 1
+    return RF_NV
+}
+
+fn rf_add(out: ptr<u64>, col: u64, by: i64) {
+    var v: i64 = i64(out[col]) + by
+    if (rf_abs(v) > RF_BIG) {
+        RF_FAIL = 1
+        v = 0
+    }
+    out[col] = u64(v)
+}
+
+// refine.linear : scale fois e ajouté à out (RF_W colonnes) ; RF_FAIL si e n'est pas linéaire.
+// RF_MODE 1 : les paramètres de l'appelée valent ses arguments, a.len la longueur de l'argument ;
+// RF_MODE 2 : r vaut la valeur rendue
+fn rf_lin(p: ptr<P>, e: u64, scale: i64, out: ptr<u64>) {
+    if (RF_FAIL == 1 || e == NIL || e == NONE) {
+        RF_FAIL = 1
+        return
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        var v: i64 = i64(get(p, e, 2))
+        if (rf_abs(v) > RF_BIG) {
+            RF_FAIL = 1
+            return
+        }
+        rf_add(out, 0, v * scale)
+        return
+    }
+    if (kd == N_NAME) {
+        var name: u64 = get(p, e, 2)
+        var t: slice<u8> = text_of(p, name)
+        if (RF_MODE == 2 && same_text(p, name, RF_SUBR)) {
+            var mode2: u64 = RF_MODE
+            RF_MODE = 0
+            rf_lin(p, RF_SUBE, scale, out)
+            RF_MODE = mode2
+            return
+        }
+        if (RF_MODE == 1) {
+            var base: slice<u8> = rf_len_base(t)
+            var k: u64 = 0
+            for (var q: u64 = RF_SUBP; q != NIL; q = get(p, q, 7)) {
+                var qt: slice<u8> = text_of(p, get(p, q, 2))
+                var arg: u64 = rf_nth(p, RF_SUBA, k)
+                if (word_is(qt, t)) {
+                    RF_MODE = 0
+                    rf_lin(p, arg, scale, out)
+                    RF_MODE = 1
+                    return
+                }
+                if (base.len > 0 && word_is(qt, base)) {   // a.len : x.len, x une slice en paramètre de l'appelante
+                    if (arg == NIL || get(p, arg, 0) != N_NAME) {
+                        RF_FAIL = 1
+                        return
+                    }
+                    var at: slice<u8> = text_of(p, get(p, arg, 2))
+                    var lm: u64 = mark(p)
+                    put_str(p, at)
+                    put_str(p, ".len")
+                    var lt: u64 = since(p, lm)
+                    var lts: slice<u8> = text_of(p, lt)
+                    if (rf_fixed(p, RF_F, lts) != 2) {
+                        RF_FAIL = 1
+                        return
+                    }
+                    rf_add(out, rf_col(p, lt), scale)
+                    return
+                }
+                k += 1
+            }
+            RF_FAIL = 1                        // un autre nom : refine.names l'a refusé chez l'appelée
+            return
+        }
+        rf_add(out, rf_col(p, name), scale)
+        return
+    }
+    if (kd == N_BINOP) {
+        var op: slice<u8> = text_of(p, get(p, e, 2))
+        var lhs: u64 = get(p, e, 4)
+        var rhs: u64 = get(p, e, 5)
+        if (word_is(op, "+")) {
+            rf_lin(p, lhs, scale, out)
+            rf_lin(p, rhs, scale, out)
+            return
+        }
+        if (word_is(op, "-")) {
+            rf_lin(p, lhs, scale, out)
+            rf_lin(p, rhs, 0 - scale, out)
+            return
+        }
+        if (word_is(op, "*") && is_kind(p, rhs, N_IMM)) {
+            var c: i64 = i64(get(p, rhs, 2))
+            if (rf_abs(c) > RF_BIG || rf_abs(c * scale) > RF_BIG) {
+                RF_FAIL = 1
+                return
+            }
+            rf_lin(p, lhs, c * scale, out)
+            return
+        }
+        if (word_is(op, "*") && is_kind(p, lhs, N_IMM)) {
+            var c2: i64 = i64(get(p, lhs, 2))
+            if (rf_abs(c2) > RF_BIG || rf_abs(c2 * scale) > RF_BIG) {
+                RF_FAIL = 1
+                return
+            }
+            rf_lin(p, rhs, c2 * scale, out)
+            return
+        }
+        if (word_is(op, "<<") && is_kind(p, rhs, N_IMM) && get(p, rhs, 3) == 0 && get(p, rhs, 2) < 30) {
+            var sh: i64 = i64(1 << get(p, rhs, 2))
+            if (rf_abs(sh * scale) > RF_BIG) {
+                RF_FAIL = 1
+                return
+            }
+            rf_lin(p, lhs, sh * scale, out)
+            return
+        }
+    }
+    RF_FAIL = 1
+}
+
+// refine.atom : un nom, ou un entier >= 0 (en mode 1, l'argument mis à la place)
+fn rf_atom(p: ptr<P>, e: u64) -> bool {
+    if (e == NIL || e == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        return get(p, e, 3) == 0
+    }
+    if (kd != N_NAME) {
+        return 0
+    }
+    var name: u64 = get(p, e, 2)
+    if (RF_MODE == 2 && same_text(p, name, RF_SUBR)) {
+        var mode2: u64 = RF_MODE
+        RF_MODE = 0
+        var a2: bool = rf_atom(p, RF_SUBE)
+        RF_MODE = mode2
+        return a2
+    }
+    if (RF_MODE == 1) {
+        var t: slice<u8> = text_of(p, name)
+        var k: u64 = 0
+        for (var q: u64 = RF_SUBP; q != NIL; q = get(p, q, 7)) {
+            var qt: slice<u8> = text_of(p, get(p, q, 2))
+            if (word_is(qt, t)) {
+                RF_MODE = 0
+                var a1: bool = rf_atom(p, rf_nth(p, RF_SUBA, k))
+                RF_MODE = 1
+                return a1
+            }
+            k += 1
+        }
+    }
+    return 1
+}
+
+// une ligne : lhs - rhs dans out (RF_W colonnes, à zéro d'abord)
+fn rf_diff(p: ptr<P>, lhs: u64, rhs: u64, out: ptr<u64>) {
+    for (var c: u64 = 0; c < RF_W; c += 1) {
+        out[c] = 0
+    }
+    var minus: i64 = 0
+    minus -= 1
+    rf_lin(p, lhs, 1, out)
+    rf_lin(p, rhs, minus, out)
+}
+
+// refine.constraints : le fait lhs op rhs en lignes <= 0 au bout de buf (n lignes) ; le nouveau n
+fn rf_rows(p: ptr<P>, lhs: u64, op: slice<u8>, rhs: u64, buf: ptr<u64>, n: u64) -> u64 {
+    var d: [u64; 17]
+    rf_diff(p, lhs, rhs, &d[0])
+    if (RF_FAIL == 1) {
+        return n
+    }
+    var m: u64 = n
+    var up: u64 = 0                             // lhs - rhs <= 0 (+ 1 si strict)
+    var down: u64 = 0                           // rhs - lhs <= 0 (+ 1 si strict)
+    var strict: i64 = 0
+    if (word_is(op, "<=")) {
+        up = 1
+    } else if (word_is(op, "<")) {
+        up = 1
+        strict = 1
+    } else if (word_is(op, ">=")) {
+        down = 1
+    } else if (word_is(op, ">")) {
+        down = 1
+        strict = 1
+    } else if (word_is(op, "==")) {
+        up = 1
+        down = 1
+    } else {
+        RF_FAIL = 1
+        return n
+    }
+    if (up == 1) {
+        if (m == RF_MAXR) {
+            RF_FAIL = 1
+            return n
+        }
+        for (var c: u64 = 0; c < RF_W; c += 1) {
+            buf[m * RF_W + c] = d[c]
+        }
+        buf[m * RF_W] = u64(i64(d[0]) + strict)
+        m += 1
+    }
+    if (down == 1) {
+        if (m == RF_MAXR) {
+            RF_FAIL = 1
+            return n
+        }
+        for (var c2: u64 = 0; c2 < RF_W; c2 += 1) {
+            buf[m * RF_W + c2] = u64(0 - i64(d[c2]))
+        }
+        buf[m * RF_W] = u64(0 - i64(d[0]) + strict)
+        m += 1
+    }
+    return m
+}
+
+fn rf_flip(op: slice<u8>) -> slice<u8> {
+    if (word_is(op, "<")) {
+        return ">="
+    }
+    if (word_is(op, "<=")) {
+        return ">"
+    }
+    if (word_is(op, ">")) {
+        return "<="
+    }
+    if (word_is(op, ">=")) {
+        return "<"
+    }
+    if (word_is(op, "==")) {
+        return "!="
+    }
+    return "=="
+}
+
+// refine._contradiction sur les n lignes de RF_A : 1 aucune solution rationnelle, 0 une, 2 inconnu
+// (trop de lignes, un coefficient trop grand)
+fn rf_contradiction(n0: u64) -> u64 {
+    var n: u64 = n0
+    var src: ptr<u64> = &RF_A[0]
+    var dst: ptr<u64> = &RF_B[0]
+    while (1 == 1) {
+        for (var r: u64 = 0; r < n; r += 1) {
+            var empty: u64 = 1
+            for (var c: u64 = 1; c < RF_W; c += 1) {
+                if (src[r * RF_W + c] != 0) {
+                    empty = 0
+                }
+            }
+            if (empty == 1 && i64(src[r * RF_W]) > 0) {
+                return 1
+            }
+        }
+        var best: u64 = 0                       // la variable dont l'élimination ajoute le moins de lignes
+        var best_cost: i64 = 0
+        for (var v: u64 = 1; v < RF_W; v += 1) {
+            var pos: i64 = 0
+            var neg: i64 = 0
+            for (var r2: u64 = 0; r2 < n; r2 += 1) {
+                var cv: i64 = i64(src[r2 * RF_W + v])
+                if (cv > 0) {
+                    pos += 1
+                } else if (cv < 0) {
+                    neg += 1
+                }
+            }
+            if (pos + neg > 0) {
+                var cost: i64 = pos * neg - pos - neg
+                if (best == 0 || cost < best_cost) {
+                    best = v
+                    best_cost = cost
+                }
+            }
+        }
+        if (best == 0) {
+            return 0
+        }
+        var m: u64 = 0
+        for (var r3: u64 = 0; r3 < n; r3 += 1) {
+            if (src[r3 * RF_W + best] == 0) {
+                if (m == RF_MAXR) {
+                    return 2
+                }
+                for (var c3: u64 = 0; c3 < RF_W; c3 += 1) {
+                    dst[m * RF_W + c3] = src[r3 * RF_W + c3]
+                }
+                m += 1
+            }
+        }
+        for (var a: u64 = 0; a < n; a += 1) {
+            var cp: i64 = i64(src[a * RF_W + best])
+            if (cp > 0) {
+                for (var b: u64 = 0; b < n; b += 1) {
+                    var cn: i64 = 0 - i64(src[b * RF_W + best])
+                    if (cn > 0) {
+                        if (m == RF_MAXR) {
+                            return 2
+                        }
+                        for (var c4: u64 = 0; c4 < RF_W; c4 += 1) {
+                            var x: i64 = i64(src[a * RF_W + c4]) * cn + i64(src[b * RF_W + c4]) * cp
+                            if (rf_abs(x) > RF_BIG) {
+                                return 2
+                            }
+                            dst[m * RF_W + c4] = u64(x)
+                        }
+                        dst[m * RF_W + best] = 0
+                        m += 1
+                    }
+                }
+            }
+        }
+        var t: ptr<u64> = src
+        src = dst
+        dst = t
+        n = m
+    }
+    return 2
+}
+
+// les faits connus et les noms non signés en lignes de RF_A, puis le contraire du but ; 1 si
+// contradiction (refine.proves_rows), le but déjà vu par rf_lin (ses noms ont leurs colonnes)
+fn rf_proves_rows(p: ptr<P>, lhs: u64, op: slice<u8>, rhs: u64) -> bool {
+    var mode: u64 = RF_MODE
+    RF_MODE = 0
+    var n: u64 = 0
+    for (var j: u64 = 0; j < RF_NF; j += 1) {
+        var fc: u64 = RF_FN[j]
+        var fop: slice<u8> = text_of(p, get(p, fc, 2))
+        if (RF_FF[j] == 1) {
+            fop = rf_flip(fop)
+        }
+        var before: u64 = n
+        n = rf_rows(p, get(p, fc, 4), fop, get(p, fc, 5), &RF_A[0], n)
+        if (RF_FAIL == 1) {                    // un fait de moins : moins de preuves, jamais une de plus
+            RF_FAIL = 0
+            n = before
+        }
+    }
+    for (var v: u64 = 0; v < RF_NV; v += 1) {  // les noms non signés : >= 0
+        var vt: slice<u8> = text_of(p, RF_VAR[v])
+        if (rf_fixed(p, RF_F, vt) == 2) {
+            if (n == RF_MAXR) {
+                RF_MODE = mode
+                return 0
+            }
+            for (var c: u64 = 0; c < RF_W; c += 1) {
+                RF_A[n * RF_W + c] = 0
+            }
+            RF_A[n * RF_W + v + 1] = 18446744073709551615   // -1
+            n += 1
+        }
+    }
+    RF_MODE = mode
+    if (word_is(op, "==")) {
+        return rf_proves_rows(p, lhs, "<=", rhs) && rf_proves_rows(p, lhs, ">=", rhs)
+    }
+    n = rf_rows(p, lhs, rf_flip(op), rhs, &RF_A[0], n)
+    if (RF_FAIL == 1) {
+        return 0
+    }
+    return rf_contradiction(n) == 1
+}
+
+// _Fn.holds : le but lhs op rhs, ses côtés >= 0 (un côté qui n'est pas un atome le prouve), le
+// grand côté sous 2^64 (un atome ici : sinon inconnu, refusé)
+fn rf_holds(p: ptr<P>, lhs: u64, op: slice<u8>, rhs: u64) -> bool {
+    RF_NV = 0
+    RF_FAIL = 0
+    var probe: [u64; 17]
+    rf_diff(p, lhs, rhs, &probe[0])            // les colonnes du but d'abord
+    if (RF_FAIL == 1) {
+        return 0
+    }
+    var zero: u64 = node(p, N_IMM, 0, 0, 0, 0, 0, 0)
+    if (!rf_atom(p, lhs) && !rf_proves_rows(p, lhs, ">=", zero)) {
+        return 0
+    }
+    if (!rf_atom(p, rhs) && !rf_proves_rows(p, rhs, ">=", zero)) {
+        return 0
+    }
+    var big: u64 = rhs
+    if (word_is(op, ">") || word_is(op, ">=")) {
+        big = lhs
+    }
+    if (!rf_atom(p, big)) {
+        return 0
+    }
+    return rf_proves_rows(p, lhs, op, rhs)
+}
+
+// un test qui entre dans les faits (_Fn.tested, en plus étroit) : deux atomes, des noms fixes non
+// signés, pas signed, ni != ni la valeur seule
+fn rf_admits(p: ptr<P>, c: u64, flip: u64) -> bool {
+    if (get(p, c, 0) != N_COND || get(p, c, 3) == 1 || get(p, c, 6) == 1) {
+        return 0
+    }
+    var op: slice<u8> = text_of(p, get(p, c, 2))
+    if (flip == 1) {
+        op = rf_flip(op)
+    }
+    if (word_is(op, "!=")) {
+        return 0
+    }
+    for (var side: u64 = 4; side < 6; side += 1) {
+        var x: u64 = get(p, c, side)
+        if (x == NIL || x == NONE) {
+            return 0
+        }
+        if (get(p, x, 0) == N_IMM) {
+            if (get(p, x, 3) != 0 || get(p, x, 2) > RF_BIG) {
+                return 0
+            }
+        } else if (get(p, x, 0) == N_NAME) {
+            var xt: slice<u8> = text_of(p, get(p, x, 2))
+            if (rf_fixed(p, RF_F, xt) != 2) {
+                return 0
+            }
+        } else {
+            return 0
+        }
+    }
+    return 1
+}
+
+// refine.conjuncts (flip 0) ou refine.contrary (flip 1) : 1 si la forme s'y prête (sinon aucun fait,
+// comme Python), les tests retenus ajoutés aux faits
+fn rf_shape(p: ptr<P>, c: u64, flip: u64) -> bool {
+    if (c == NIL || c == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_COND) {
+        return 1
+    }
+    if (kd == N_BOOLOP) {
+        var op: slice<u8> = text_of(p, get(p, c, 2))
+        if ((flip == 0 && word_is(op, "&&")) || (flip == 1 && word_is(op, "||"))) {
+            return rf_shape(p, get(p, c, 4), flip) && rf_shape(p, get(p, c, 5), flip)
+        }
+        return 0
+    }
+    if (kd == N_NOT && flip == 1) {
+        return rf_shape(p, get(p, c, 4), 0)
+    }
+    return 0
+}
+
+fn rf_push(p: ptr<P>, c: u64, flip: u64) {
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_BOOLOP) {
+        rf_push(p, get(p, c, 4), flip)
+        rf_push(p, get(p, c, 5), flip)
+        return
+    }
+    if (kd == N_NOT) {
+        rf_push(p, get(p, c, 4), 0)
+        return
+    }
+    if (rf_admits(p, c, flip) && RF_NF < RF_MAXF) {
+        RF_FN[RF_NF] = c
+        RF_FF[RF_NF] = flip
+        RF_NF += 1
+    }
+}
+
+fn rf_learn(p: ptr<P>, c: u64, flip: u64) {
+    if (rf_shape(p, c, flip)) {
+        rf_push(p, c, flip)
+    }
+}
+
+// la fonction appelée a des raffinements à prouver : chacun, ses arguments à la place de ses
+// paramètres (_Fn.goals) ; 0 si l'un n'est pas prouvé
+fn rf_call(p: ptr<P>, l: ptr<L>, call: u64) -> bool {
+    var g: u64 = sl_sig(p, l, get(p, call, 2))
+    if (g == NIL || !sl_refined(p, g)) {
+        return 1
+    }
+    var np: u64 = 0
+    var na: u64 = 0
+    for (var q: u64 = get(p, g, 4); q != NIL; q = get(p, q, 7)) {
+        np += 1
+        if (sl_elem(p, get(p, q, 3)) != NONE && extra_of(p, q) != NIL) {
+            return 0                           // slice<T, n> : pas encore
+        }
+    }
+    for (var a: u64 = get(p, call, 4); a != NIL; a = get(p, a, 7)) {
+        na += 1
+    }
+    if (np != na) {
+        return 0
+    }
+    for (var q2: u64 = get(p, g, 4); q2 != NIL; q2 = get(p, q2, 7)) {
+        if (rf_ptr_kind(p, get(p, q2, 3))) {
+            continue                           // p: ptr<T> { p.len >= n } : hors de bounds(check), rien
+        }
+        for (var w: u64 = get(p, q2, 6); w != NIL && w != 0; w = get(p, w, 7)) {
+            if (get(p, w, 0) != N_COND || get(p, w, 3) == 1) {
+                return 0
+            }
+            RF_MODE = 1
+            RF_SUBP = get(p, g, 4)
+            RF_SUBA = get(p, call, 4)
+            var ok: bool = rf_holds(p, get(p, w, 4), text_of(p, get(p, w, 2)), get(p, w, 5))
+            RF_MODE = 0
+            if (!ok) {
+                return 0
+            }
+        }
+    }
+    return 1
+}
+
+// chaque appel de l'expression e (et de ses voisines si chain) : ses obligations prouvées
+fn rf_calls(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL && !rf_call(p, l, k)) {
+            return 0
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (!rf_calls(p, l, get(p, k, fd), 0)) {
+                    return 0
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (!rf_calls(p, l, get(p, k, fd), 1)) {
+                    return 0
+                }
+            }
+        }
+        if (kd == N_MATCH && !rf_calls(p, l, get(p, k, 5), 1)) {
+            return 0
+        }
+        if (chain == 0) {
+            return 1
+        }
+        k = get(p, k, 7)
+    }
+    return 1
+}
+
+// return e sous -> r: { ... } : le raffinement, e à la place de r (written_goals)
+fn rf_return(p: ptr<P>, st: u64) -> bool {
+    var rw: u64 = rf_result_where(p, RF_F)
+    if (rw == NIL || get(p, st, 4) == NIL || get(p, st, 4) == NONE) {
+        return 1
+    }
+    for (var w: u64 = get(p, rw, 3); w != NIL && w != 0; w = get(p, w, 7)) {
+        if (get(p, w, 0) != N_COND || get(p, w, 3) == 1) {
+            return 0
+        }
+        RF_MODE = 2
+        RF_SUBR = get(p, rw, 2)
+        RF_SUBE = get(p, st, 4)
+        var ok: bool = rf_holds(p, get(p, w, 4), text_of(p, get(p, w, 2)), get(p, w, 5))
+        RF_MODE = 0
+        if (!ok) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// -> r: { ... } sur un entier : le N_PAIR (r, conditions), sinon NIL
+fn rf_result_where(p: ptr<P>, f: u64) -> u64 {
+    if (!sl_refined_result(p, f)) {
+        return NIL
+    }
+    return extra_of(p, get(p, get(p, f, 6), 6))
+}
+
+fn rf_leaves(p: ptr<P>, body: u64) -> bool {
+    var last: u64 = NIL
+    for (var k: u64 = body; k != NIL; k = get(p, k, 7)) {
+        last = k
+    }
+    if (last == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, last, 0)
+    return kd == N_RETURN || kd == N_BREAK || kd == N_CONTINUE
+}
+
+// un bloc : ses instructions, les faits qu'elles apprennent à celles d'après (slices._Fn.block) ;
+// 0 si une obligation n'est pas prouvée, ou une forme que ce parcours ne suit pas en porte une
+fn rf_block(p: ptr<P>, l: ptr<L>, stmts: u64) -> bool {
+    var depth: u64 = RF_NF
+    var ok: bool = 1
+    for (var st: u64 = stmts; st != NIL && ok; st = get(p, st, 7)) {
+        ok = rf_statement(p, l, st)
+        var kd: u64 = get(p, st, 0)
+        if (ok && kd == N_IF && (get(p, st, 6) == NIL || get(p, st, 6) == 0) && rf_leaves(p, get(p, st, 5))) {
+            rf_learn(p, get(p, st, 4), 1)      // if (c) { return } : le contraire de c ensuite
+        }
+    }
+    RF_NF = depth
+    return ok
+}
+
+fn rf_statement(p: ptr<P>, l: ptr<L>, st: u64) -> bool {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_IF) {
+        if (!rf_calls(p, l, get(p, st, 4), 0)) {
+            return 0
+        }
+        var depth: u64 = RF_NF
+        rf_learn(p, get(p, st, 4), 0)
+        var then_ok: bool = rf_block(p, l, get(p, st, 5))
+        RF_NF = depth
+        if (!then_ok) {
+            return 0
+        }
+        rf_learn(p, get(p, st, 4), 1)
+        var else_ok: bool = rf_block(p, l, get(p, st, 6))
+        RF_NF = depth
+        return else_ok
+    }
+    if (kd == N_WHILE || kd == N_LOOP) {
+        return rf_calls(p, l, get(p, st, 4), 0) && rf_block(p, l, get(p, st, 5))
+    }
+    if (kd == N_FOR) {
+        return rf_calls(p, l, get(p, st, 2), 1) && rf_calls(p, l, get(p, st, 4), 0) && rf_calls(p, l, get(p, st, 5), 1) && rf_block(p, l, get(p, st, 6))
+    }
+    if (kd == N_RETURN) {
+        return rf_calls(p, l, get(p, st, 4), 0) && rf_return(p, st)
+    }
+    if (kd == N_VARDECL || kd == N_ASSIGN || kd == N_CALLSTMT || kd == N_BREAK || kd == N_CONTINUE) {
+        return rf_calls(p, l, st, 0)
+    }
+    if (sl_owes(p, l, st, 0)) {                // une autre forme : aucun appel à prouver dedans
+        return 0
+    }
+    return rf_result_where(p, RF_F) == NIL || !th_has(p, st, N_RETURN)
+}
+
+// slices._Fn.refined : les raffinements des paramètres de f (des faits partout dans f) et de son
+// résultat, comme Python les veut ; 0 sinon (une erreur pour lui, un refus ici)
+fn rf_own(p: ptr<P>, f: u64) -> bool {
+    for (var q: u64 = get(p, f, 4); q != NIL; q = get(p, q, 7)) {
+        var w: u64 = get(p, q, 6)
+        if (w == NIL || w == 0 || rf_ptr_kind(p, get(p, q, 3))) {
+            continue
+        }
+        if (!rf_unsigned_kind(p, get(p, q, 3))) {
+            return 0
+        }
+        for (var c: u64 = w; c != NIL && c != 0; c = get(p, c, 7)) {
+            if (get(p, c, 0) != N_COND || !rf_names_fixed(p, f, c, NONE)) {
+                return 0
+            }
+            if (RF_NF < RF_MAXF) {
+                RF_FN[RF_NF] = c               // un raffinement : un fait tel quel (self.facts)
+                RF_FF[RF_NF] = 0
+                RF_NF += 1
+            }
+        }
+    }
+    var rw: u64 = rf_result_where(p, f)
+    if (rw != NIL) {
+        var rname: slice<u8> = text_of(p, get(p, rw, 2))
+        if (!rf_unsigned_kind(p, get(p, f, 3)) || rf_param(p, f, rname) != NIL) {
+            return 0
+        }
+        for (var c2: u64 = get(p, rw, 3); c2 != NIL && c2 != 0; c2 = get(p, c2, 7)) {
+            if (get(p, c2, 0) != N_COND || !rf_names_fixed(p, f, c2, get(p, rw, 2))) {
+                return 0
+            }
+        }
+    }
+    return 1
+}
+
+// chaque nom de l'expression e (sauf but, r) est fixe dans f
+fn rf_names_fixed(p: ptr<P>, f: u64, e: u64, but: u64) -> bool {
+    if (e == NIL || e == NONE || e == 0) {
+        return 1
+    }
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        if (but != NONE && same_text(p, get(p, e, 2), but)) {
+            return 1
+        }
+        var t: slice<u8> = text_of(p, get(p, e, 2))
+        return rf_fixed(p, f, t) != 0
+    }
+    if (kd == N_IMM) {
+        return 1
+    }
+    if (kd == N_COND || kd == N_BINOP) {
+        return rf_names_fixed(p, f, get(p, e, 4), but) && rf_names_fixed(p, f, get(p, e, 5), but)
+    }
+    return 0
+}
+
+// un paramètre de f raffiné (i: { i < n }), un contrat p: ptr<T> { ... } à part
+fn rf_own_refined(p: ptr<P>, f: u64) -> bool {
+    for (var q: u64 = get(p, f, 4); q != NIL; q = get(p, q, 7)) {
+        if (get(p, q, 6) != NIL && get(p, q, 6) != 0 && !rf_ptr_kind(p, get(p, q, 3))) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// 0 : chaque obligation de f prouvée (ou aucune) ; 30 un appel, 31 un return, non prouvé ; 32 un
+// raffinement de f que Python refuse (un nom qui s'écrit, un type signé)
+fn rf_function(p: ptr<P>, l: ptr<L>, f: u64) -> u64 {
+    var owes: bool = sl_owes(p, l, get(p, f, 5), 1)
+    var refined: bool = sl_refined_result(p, f)
+    var own: bool = rf_own_refined(p, f)
+    if (!owes && !refined && !own) {
+        return 0
+    }
+    RF_F = f
+    RF_NF = 0
+    RF_MODE = 0
+    if (!rf_own(p, f)) {
+        return 32
+    }
+    if (!rf_block(p, l, get(p, f, 5))) {
+        if (owes) {
+            return 30
+        }
+        return 31
+    }
+    return 0
+}
+
 fn sl_function(p: ptr<P>, l: ptr<L>, f: u64) {
     FE_FN = f
     var s: SL
@@ -10852,11 +11719,9 @@ fn sl_function(p: ptr<P>, l: ptr<L>, f: u64) {
         q = get(p, q, 7)
     }
     sl_collect(&s, p, get(p, f, 5), 1)
-    if (sl_owes(p, l, get(p, f, 5), 1)) {
-        s.bad = 30                             // un appel qui doit prouver des raffinements : pas encore (#968)
-    }
-    if (sl_refined_result(p, f)) {
-        s.bad = 31                             // -> r: { r < a.len } : pas encore (#968)
+    var owed: u64 = rf_function(p, l, f)      // 30 un appel, 31 un return : une obligation non prouvée (#954)
+    if (owed != 0) {
+        s.bad = owed
     }
     for (var j: u64 = 0; j < s.nk; j += 1) {
         var e: u64 = sl_elem(p, s.kk[j])
