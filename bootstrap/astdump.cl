@@ -48,6 +48,31 @@ fn branch_expects(p: ptr<P>, w: ptr<Writer>, body: u64, first: ptr<u64>) {
     }
 }
 
+// budget=[(Limit nom op valeur relative ligne) ...] : les limites de @opt_budget, s'il y en a
+fn budget_items(p: ptr<P>, w: ptr<Writer>, lims: u64) {
+    if (lims == NIL) {
+        return
+    }
+    write_str(w, "budget=[")
+    for (var k: u64 = lims; k != NIL; k = get(p, k, 7)) {
+        if (k != lims) {
+            space(w)
+        }
+        open(w, "Limit ")
+        text(p, w, get(p, k, 2))
+        space(w)
+        text(p, w, get(p, k, 3))
+        space(w)
+        write_str(w, text_of(p, get(p, k, 6)))
+        space(w)
+        write_u64(w, get(p, k, 5))
+        space(w)
+        write_u64(w, get(p, k, 1))
+        write_byte(w, ')')
+    }
+    write_str(w, "]\n")
+}
+
 // un champ du Module après les éléments principaux : nom=[...], s'il n'est pas vide
 fn tail_items(p: ptr<P>, w: ptr<Writer>, v: ptr<Vec<u64>>, head: slice<u8>) {
     var xs: slice<u64> = vec_slice(u64, v)
@@ -518,6 +543,13 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
                 }
             }
             write_byte(w, ']')
+        }
+        if (b != NIL && b != 0) {              // require(...) : ses contrats, des Expect
+            space(w)
+            if (c == NIL || d == NIL) {
+                write_str(w, "contracts=")
+            }
+            list(p, w, b)
         }
     }
     if (kd == N_OPTMODE) {
