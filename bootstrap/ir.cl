@@ -51073,6 +51073,54 @@ fn opt_spliced(p: ptr<P>, head: u64, mk: u64, new: u64) -> u64 {
     return head
 }
 
+// --validate : les structs comme exprs.register_structs les dispose, la table de vd_module (5 mots
+// par ligne : 0 STRUCTS, 1 ELEM_SIZE, 2 SUBSTRUCTS ; struct, champ, type ou taille, décalage) ; ses
+// champs tenus par valeur aplatis (pos.x), sous le préfixe `prefix` et au décalage `base`
+fn opt_lay_fields(p: ptr<P>, rows: ptr<Vec<u64>>, sn: u64, st: u64, prefix: u64, base: u64) {
+    for (var fd: u64 = get(p, st, 4); fd != NIL; fd = get(p, fd, 7)) {
+        var fk: u64 = get(p, fd, 3)
+        var o: u64 = 0
+        field_of(p, st, get(p, fd, 2), &o)
+        var name: u64 = get(p, fd, 2)
+        if (prefix != NONE) {
+            var m: u64 = mark(p)
+            put_ref(p, prefix)
+            put_byte(p, '.')
+            put_ref(p, name)
+            name = since(p, m)
+        }
+        var inner: u64 = struct_named(p, fk)
+        var tag: u64 = 0
+        if (inner != NONE && inner != st && sl_elem(p, fk) == NONE) {
+            tag = 2
+        } else if (af_field(p, fk)) {
+            opt_lay_row(p, rows, 1, fk, NONE, af_elem_size(p, arr_elem(p, fk)) * arr_count(p, fk), 0)
+        }
+        opt_lay_row(p, rows, tag, sn, name, fk, base + o)
+        if (tag == 2) {
+            opt_lay_fields(p, rows, sn, inner, name, base + o)
+        }
+    }
+}
+
+fn opt_lay_row(p: ptr<P>, rows: ptr<Vec<u64>>, tag: u64, st: u64, field: u64, kind: u64, off: u64) {
+    vec_push_or_exit(u64, rows, &p[0].heap, tag)
+    vec_push_or_exit(u64, rows, &p[0].heap, st)
+    vec_push_or_exit(u64, rows, &p[0].heap, field)
+    vec_push_or_exit(u64, rows, &p[0].heap, kind)
+    vec_push_or_exit(u64, rows, &p[0].heap, off)
+}
+
+fn opt_layouts(p: ptr<P>, rows: ptr<Vec<u64>>) {
+    var ss: slice<u64> = vec_slice(u64, &p[0].structs)
+    for (var j: u64 = 0; j < ss.len; j += 1) {
+        if (get(p, ss[j], 3) != 1) {           // une union : pas encore
+            opt_lay_row(p, rows, 1, get(p, ss[j], 2), NONE, struct_size(p, ss[j]), 0)
+            opt_lay_fields(p, rows, get(p, ss[j], 2), ss[j], NONE, 0)
+        }
+    }
+}
+
 // --validate : la marque de la copie (sa ligne, un repère posé avant de copier), NIL sinon
 fn opt_marked(p: ptr<P>, head: u64, line: u64) -> u64 {
     for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
@@ -68892,7 +68940,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (OPT_VALIDATE == 1) {                   // Scope.module : les fonctions et les globales du programme
         var vfs: slice<u64> = slice(m[0].fnode, fns.len)
         var vgs: slice<u64> = vec_slice(u64, &p.globals)
-        vd_module(vfs, vgs)
+        var vlay: Vec<u64>
+        vec_init(u64, &vlay)
+        opt_layouts(&p, &vlay)
+        var vls: slice<u64> = vec_slice(u64, &vlay)
+        vd_module(vfs, vgs, vls)
     }
     opt_all(&p, m, nlow)                       // opt.run : @opt(...), après inline.py et tailcall
     fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle

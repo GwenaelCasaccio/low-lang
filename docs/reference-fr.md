@@ -3037,7 +3037,7 @@ Puis l'exécution symbolique (#931, P4) : `bootstrap/optproof.cl` est optproof.p
 les nœuds du parseur de `bootstrap/parser.cl` : chaque chemin de l'ancienne fonction seul, la nouvelle
 sous ses conditions, les mêmes termes dans le même ordre que Python, donc les mêmes questions, les mêmes
 réponses et le même contre-exemple. P4 suit les scalaires : `var`, `=`, `if`, `match`, `return`, les
-appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (la mémoire, les
+appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (les
 boucles, les étiquettes, les flottants, les vecteurs, les externes) arrête ir.cl (code 3, « ir :
 --validate : une boucle (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée »
 sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
@@ -3047,6 +3047,16 @@ L : pourquoi » comme Python. `bootstrap/proofcheck.cl` prouve f
 contre f avec le corps de g, deux fonctions d'un fichier, et écrit la trace de la preuve (celle de
 `CPU_LANG_PROOF_TRACE`) ; `tests/test_bootstrap_proof.py` la compare octet pour octet à celle de Python,
 sur des paires écrites et des paires tirées au hasard.
+
+La mémoire (P5) suit optproof.py aussi : chaque objet (une région `local N nom` pour un tableau local,
+`@p` pour un paramètre pointeur `noalias`/`mut`, le nom d'une globale, le tas sinon) est un tableau
+d'octets du solveur ; un store écrit ses octets (petit-boutiste), une lecture les relit, et une lecture
+que l'ancienne fonction ne faisait pas, ou une mémoire différente à la sortie, change le programme. Un
+appel externe écrit ce qu'il atteint (« ext écrit R »). La disposition des structs vient d'une table
+passée à `vd_module` (5 mots par ligne : STRUCTS, ELEM_SIZE, SUBSTRUCTS, comme
+`exprs.register_structs`) : ir.cl la remplit de ses propres dispositions, proofcheck.cl d'une copie de
+test restreinte ; optproof.cl ne calcule aucune disposition. Les tables de la mémoire sont prises par
+mmap au premier `--validate`.
 
 ir.cl le branche sur `@opt` : `ir.cl FICHIER --validate [--turns N]` (N de 1 à 16, 3 par défaut)
 prouve chaque passe qui change sa portée, comme `opt._Runner.one` : la fonction avec la portée d'avant
