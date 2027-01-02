@@ -814,7 +814,10 @@ def test_narrow_errors_are_pythons(tmp_path: Path, x86_ir: list[str], source: Pa
     a test, an instance, a closure: Python's message on stderr and its code (#745, #983)."""
     path = tmp_path / source.name
     path.write_text(source.read_text())
-    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    got = subprocess.run(
+        [*x86_ir, str(path), "--lib", lib, "--target", target], capture_output=True, check=False, timeout=60
+    )
     res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
     assert res.exit_code == 2, res.output
     assert got.returncode == res.exit_code, got.stderr
