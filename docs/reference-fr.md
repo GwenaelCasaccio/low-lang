@@ -3037,9 +3037,11 @@ Puis l'exécution symbolique (#931, P4) : `bootstrap/optproof.cl` est optproof.p
 les nœuds du parseur de `bootstrap/parser.cl` : chaque chemin de l'ancienne fonction seul, la nouvelle
 sous ses conditions, les mêmes termes dans le même ordre que Python, donc les mêmes questions, les mêmes
 réponses et le même contre-exemple. P4 suit les scalaires : `var`, `=`, `if`, `match`, `return`, les
-appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (les
-boucles, les étiquettes, les flottants, les vecteurs, les externes) arrête ir.cl (code 3, « ir :
---validate : une boucle (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée »
+appels des fonctions du module, les entiers de 64 bits au plus et `bool` ; P5 la mémoire, P6 les
+boucles (`turns` tours au plus dont le test va des deux côtés, comme `_Run.loop`, puis un tour de plus
+et le double pour la fonction d'après), `break`, `continue`, les étiquettes et `jmp` en avant. Le reste
+(les flottants, les vecteurs) arrête ir.cl (code 3, « ir : --validate : un flottant (pas encore) »),
+jamais un autre verdict. Ce que Python rend « non vérifiée »
 sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
 fonction qui finit sans return, un paramètre ou un résultat sans largeur) est un verdict aussi pour
 optproof.cl : la preuve s'arrête là, sans autre ligne de trace ni question au solveur, et dit « ligne
@@ -3061,10 +3063,11 @@ mmap au premier `--validate`.
 ir.cl le branche sur `@opt` : `ir.cl FICHIER --validate [--turns N]` (N de 1 à 16, 3 par défaut)
 prouve chaque passe qui change sa portée, comme `opt._Runner.one` : la fonction avec la portée d'avant
 contre la même avec celle d'après, et écrit la preuve dans `applied=[...]` (`proof="prouvée pour toutes
-les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme est une erreur, ligne de
-la marque. Une passe qui rend la portée telle quelle (le même texte) n'est pas prouvée. Sans
-`--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI (`cpu-lang asm --validate`)
-reste celle de Python jusqu'à P7.
+les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme arrête ir.cl (code 3,
+« ir : --validate : @opt(p) : la passe change le programme : … »), en attendant que les erreurs de
+passe soient écrites comme Python (#993). Une passe qui rend la portée telle quelle (le même texte)
+n'est pas prouvée. Sans `--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI
+(`cpu-lang asm --validate`) reste celle de Python jusqu'à P7.
 
 Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
 adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio
@@ -9622,9 +9625,23 @@ cpu-lang build bootstrap/uarchdump.cl -o uarchdump
 Le texte (`python -m cpu_lang.uarchdump`, l'oracle) : `cpu-lang-uarch 1`, puis pour chaque cœur
 `(Uarch clé)` et un champ par ligne, `chemin=valeur` : un tuple `chemin=#N` puis `chemin[i]`, un
 dict `chemin=#N` puis `chemin["clé"]` par clé triée, `None`, `True`/`False`, les flottants comme
-`repr`, les textes entre guillemets, les ports `{2 3 10}` ; enfin `default=` et `defaults`. Les
-coûts mesurés d'uops.info (les fichiers JSON lus au démarrage par std.json) et le choix d'un coût
-pour une instruction viennent dans les PR suivantes.
+`repr`, les textes entre guillemets, les ports `{2 3 10}` ; enfin `default=` et `defaults`.
+
+Les coûts mesurés d'uops.info (`adl-p.json`, `adl-e.json`, ~380 Ko chacun) sont lus au démarrage,
+comme `costs.load`, par `bootstrap/uarchjson.cl` : std.json en fait la bande, parcourue pour remplir
+les variantes (`UaVariant`, `UaLatency` : les clés d'une latence gardées dans l'ordre du JSON) et
+l'index mnémonique → variantes (std.map sur `Str`). Le fichier est cherché dans le dossier de données
+à côté de la bibliothèque, `LIB/../uarch/data/` (LIB : le `--lib` des outils). S'il manque : code 2,
+avec son chemin. Ce que ce lecteur ne lit pas comme Python (une clé deux fois, une valeur d'un autre
+type, une clé de latence inconnue, un texte que std.json refuse) est refusé, code 3.
+
+```sh
+./uarchdump --variants --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.uarchdump --variants)
+```
+
+std.json lit les deux fichiers en ~3,5 ms (200 lectures : 0,31 à 0,44 s, un cœur fixé), contre
+22,5 ms pour `json.loads` de Python ; tout `uarchdump --variants` (3 Mo écrits) prend 20 ms. Le
+choix d'un coût pour une instruction (`costs.lookup`) vient dans la PR suivante.
 
 ## Développement
 

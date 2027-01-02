@@ -28,6 +28,7 @@ const VD_BUDGET = 10000                  // BUDGET_STATEMENTS
 const VD_MAX_PATHS = 150
 const VD_MAX_STATEMENTS = 20000
 const VD_MAX_DEPTH = 8
+const VD_MOST_TURNS = 100                // MOST_TURNS : une boucle qui ne décide rien sur les entrées
 const VD_NONE = 0xFFFFFFFFFFFFFFFF
 
 const VD_NP = 1048576                    // les paires des dict et des listes
@@ -78,6 +79,8 @@ global VD_RFIRST: [u64; VD_NR]           // self.first : chaque région telle qu
 global VD_RLOADED: [u64; VD_NR]          // self.loaded : dict (mémoire, adresse, taille) -> terme
 global VD_RREADS: [u64; VD_NR]           // self.reads : région, adresse, octets, condition (4 par lecture)
 global VD_RLOCALS: [u64; VD_NR]          // self.locals
+global VD_RTURNS: [u64; VD_NR]           // self.turns
+global VD_MORE: u64 = 0                  // 1 : _MoreTurnsError, la passe fait tourner une boucle plus longtemps
 global VD_MA: u64 = 0                    // les _Memory : 6 colonnes de VD_NM (mmap)
 global VD_MCOUNT: u64 = 0
 global VD_SEENA: u64 = 0                 // [SM_NR] : objects, les termes déjà vus (une génération)
@@ -102,6 +105,10 @@ global VD_FK: [u64; VD_NF]               // ses types : dict nom -> type
 global VD_FV: [u64; VD_NF]               // ses valeurs : dict nom -> terme
 global VD_FL: [u64; VD_NF]               // les états de ses return
 global VD_FR: [u64; VD_NF]               // regions : dict nom -> région (un tableau local)
+global VD_FLAB: [u64; VD_NF]             // labels : dict étiquette -> les états des sauts vers elle (VD_NONE : ôtée)
+global VD_FPASS: [u64; VD_NF]            // passed : dict étiquette -> 1, celles déjà derrière
+global VD_FBRK: [u64; VD_NF]             // broken : pour chaque boucle autour, ce qui l'a quittée (liste de listes)
+global VD_FCON: [u64; VD_NF]             // continued
 global VD_FCOUNT: u64 = 0
 
 global VD_FNA: u64 = 0                   // les fonctions du programme (vd_module)
@@ -673,6 +680,7 @@ fn vd_run_new(choices: u64) -> u64 {
     VD_RLOADED[r] = vd_new()
     VD_RREADS[r] = vd_new()
     VD_RLOCALS[r] = 0
+    VD_RTURNS[r] = VD_TURNSV
     VD_KGEN += 1
     VD_RKNOWN[r] = VD_KGEN
     return r
@@ -1736,6 +1744,12 @@ fn vd_computed(p: ptr<P>, e: u64, kind: u64, fr: u64) -> u64 {
             if (vd_get(VD_FR[fr], rn) != VD_NONE) {
                 return vd_get(VD_FV[fr], rn)
             }
+            vd_tb_reset()                      // `&k` n'est pas suivi : le texte de Python, sans imprimer l'arbre
+            vd_tb_str("`&")
+            vd_tb_name(rn)
+            vd_tb_str("` n'est pas suivi")
+            vd_halt()
+            return sm_const(0, bits)
         }
         vd_stop("une adresse prise")
     }
@@ -2007,6 +2021,10 @@ fn vd_frame(f: u64) -> u64 {
     VD_FV[fr] = vd_new()
     VD_FL[fr] = vd_new()
     VD_FR[fr] = vd_new()
+    VD_FLAB[fr] = vd_new()
+    VD_FPASS[fr] = vd_new()
+    VD_FBRK[fr] = vd_new()
+    VD_FCON[fr] = vd_new()
     return fr
 }
 
@@ -2088,11 +2106,21 @@ fn vd_function_run(p: ptr<P>, f: u64) -> u64 {
 fn vd_block(p: ptr<P>, head: u64, fr: u64) {
     for (var st: u64 = head; st != NIL; st = get(p, st, 7)) {
         var kd: u64 = get(p, st, 0)
-        if (kd == N_LABEL) {
-            vd_stop("une étiquette")
-        }
         if (VD_STOPPED == 1) {
             return
+        }
+        if (kd == N_LABEL) {
+            var name: u64 = vd_text(p, get(p, st, 2))
+            var came: u64 = vd_get(VD_FLAB[fr], name)
+            if (came != VD_NONE) {
+                vd_put(VD_FLAB[fr], name, VD_NONE)
+            }
+            vd_put(VD_FPASS[fr], name, 1)
+            if (came != VD_NONE && vd_len(came) > 0) {
+                vd_push(came, vd_state(fr, VD_NONE))
+                vd_join(p, came, fr)
+            }
+            continue
         }
         if (sm_is_false(vd_now()) == 1) {
             continue
@@ -2175,10 +2203,126 @@ fn vd_statement(p: ptr<P>, st: u64, fr: u64) {
         vd_halt()
         return
     }
-    if (kd == N_LOOP || kd == N_WHILE || kd == N_FOR || kd == N_BREAK || kd == N_CONTINUE) {
-        vd_stop("une boucle")
+    if (kd == N_LOOP) {
+        vd_loop(p, st, fr)
+        return
+    }
+    if (kd == N_BREAK && vd_len(VD_FBRK[fr]) > 0) {
+        vd_leave_to(vd_at(VD_FBRK[fr], vd_len(VD_FBRK[fr]) - 1), fr)
+        return
+    }
+    if (kd == N_CONTINUE && vd_len(VD_FCON[fr]) > 0) {
+        vd_leave_to(vd_at(VD_FCON[fr], vd_len(VD_FCON[fr]) - 1), fr)
+        return
+    }
+    if (kd == N_INSTR && vd_is(p, get(p, st, 2), "jmp")) {
+        var op: u64 = get(p, st, 4)
+        if (op != NIL && get(p, op, 0) == N_NAME && get(p, op, 7) == NIL) {
+            vd_jump(p, vd_text(p, get(p, op, 2)), fr)
+            return
+        }
+    }
+    if (kd == N_BREAK || kd == N_CONTINUE) {
+        vd_tb_reset()
+        vd_tb_byte('`')
+        if (kd == N_BREAK) {
+            vd_tb_str("break")
+        } else {
+            vd_tb_str("continue")
+        }
+        vd_tb_str("` n'est pas suivi")
+        vd_halt()
+        return
     }
     vd_stop("une instruction")
+}
+
+// leave_to : ce chemin reprend ailleurs
+fn vd_leave_to(waiting: u64, fr: u64) {
+    if (sm_is_false(vd_now()) == 0) {
+        vd_push(waiting, vd_state(fr, VD_NONE))
+    }
+    vd_set_now(sm_false())
+}
+
+// jmp L : en avant seulement (un saut en arrière serait une boucle)
+fn vd_jump(p: ptr<P>, name: u64, fr: u64) {
+    if (vd_get(VD_FPASS[fr], name) != VD_NONE) {
+        vd_tb_reset()
+        vd_tb_str("un saut en arrière, jmp ")
+        vd_tb_name(name)
+        vd_halt()
+        return
+    }
+    var waiting: u64 = vd_get(VD_FLAB[fr], name)
+    if (waiting == VD_NONE) {
+        waiting = vd_new()
+        vd_put(VD_FLAB[fr], name, waiting)
+    }
+    vd_leave_to(waiting, fr)
+}
+
+// la dernière liste de l (une pile de listes), ôtée
+fn vd_pop(l: u64) -> u64 {
+    VD_DN[l] -= 1
+    return vd_at(l, vd_len(l))
+}
+
+// loop : do { corps ; latch } while (c), `turns` tours au plus dont le test va des deux côtés
+fn vd_loop(p: ptr<P>, st: u64, fr: u64) {
+    var r: u64 = VD_R
+    vd_push(VD_FBRK[fr], vd_new())
+    var open: u64 = 0
+    for (var turn: u64 = 0; turn < VD_MOST_TURNS; turn += 1) {
+        var passed: u64 = vd_copy(VD_FPASS[fr])
+        var forks: u64 = VD_RFORKS[r]
+        vd_push(VD_FCON[fr], vd_new())
+        vd_block(p, get(p, st, 5), fr)
+        var came: u64 = vd_pop(VD_FCON[fr])
+        if (VD_STOPPED == 1) {
+            return
+        }
+        if (vd_len(came) > 0) {
+            vd_push(came, vd_state(fr, VD_NONE))
+            vd_join(p, came, fr)
+        }
+        VD_FPASS[fr] = vd_copy(passed)
+        vd_block(p, get(p, st, 6), fr)
+        VD_FPASS[fr] = vd_copy(passed)
+        if (VD_STOPPED == 1) {
+            return
+        }
+        if (sm_is_false(vd_now()) == 1) {
+            break
+        }
+        var more: u64 = vd_split(vd_cond(p, get(p, st, 4), fr))
+        var moreo: u64 = VD_YESO
+        var done: u64 = VD_NO
+        var doneo: u64 = VD_NOO
+        if (VD_RFORKS[r] > forks) {
+            open += 1
+        }
+        vd_set_now_o(done, doneo)
+        var broken: u64 = vd_at(VD_FBRK[fr], vd_len(VD_FBRK[fr]) - 1)
+        vd_push(broken, vd_state(fr, VD_NONE))
+        vd_set_now_o(more, moreo)
+        if (open >= VD_RTURNS[r]) {
+            break
+        }
+        if (sm_is_false(vd_now()) == 1) {
+            break
+        }
+    }
+    if (sm_is_false(vd_now()) == 0) {
+        vd_push(VD_RBEYOND[r], vd_now())
+        if (VD_RCHOICES[r] != VD_NONE) {
+            VD_RABANDONED[r] = 1
+        } else {
+            VD_RABANDONED[r] = 0
+        }
+        vd_set_now(sm_false())
+    }
+    vd_join(p, vd_pop(VD_FBRK[fr]), fr)
 }
 
 fn vd_declare(p: ptr<P>, st: u64, fr: u64) {
@@ -2590,8 +2734,27 @@ fn vd_compare(p: ptr<P>, f: u64, a: u64, b: u64, was: u64, now: u64) {
     for (var k: u64 = 0; k < vd_len(VD_RPATH[a]); k += 1) {
         sb_add(solver, vd_at(VD_RPATH[a], k))
     }
-    if (vd_len(VD_RBEYOND[a]) > 0 || vd_len(VD_RBEYOND[b]) > 0) {
-        vd_stop("une boucle")
+    if (vd_len(VD_RBEYOND[a]) > 0 && vd_asked(solver, vd_k("des entrées dans les tours suivis")) != ST_SAT) {
+        VD_HOLDS = 2
+        vd_say_reset()
+        vd_say("aucune entrée ne tient dans les tours suivis")
+        return
+    }
+    if (vd_len(VD_RBEYOND[b]) > 0) {
+        sb_push(solver)
+        var bst: u64 = SM_SP
+        for (var k: u64 = 0; k < vd_len(VD_RBEYOND[b]); k += 1) {
+            sm_push(vd_at(VD_RBEYOND[b], k))
+        }
+        var longer: u64 = sm_junction(SM_OR, bst, vd_len(VD_RBEYOND[b]))
+        SM_SP = bst
+        sb_add(solver, longer)
+        var more: u64 = vd_asked(solver, vd_k("plus de tours après la passe"))
+        sb_pop(solver)
+        if (more != ST_UNSAT) {
+            VD_MORE = 1
+            return
+        }
     }
     vd_checked()
     for (var k: u64 = 0; k < vd_len(whats); k += 1) {
@@ -2668,16 +2831,36 @@ fn vd_against(p: ptr<P>, a: u64, old: u64, new: u64) {
         vd_say_reset()
         return
     }
-    var b: u64 = vd_run_new(VD_NONE)
-    for (var k: u64 = 0; k < vd_len(VD_RPATH[a]); k += 1) {
-        sb_add(VD_RSOLVER[b], vd_at(VD_RPATH[a], k))
+    for (var t: u64 = 0; t < 3; t += 1) {     // (0, 1, a.turns) : un tour de plus, puis le double
+        var more: u64 = t
+        if (t == 2) {
+            more = VD_RTURNS[a]
+        }
+        var b: u64 = vd_run_new(VD_NONE)
+        VD_RTURNS[b] = VD_RTURNS[a] + more
+        for (var k: u64 = 0; k < vd_len(VD_RPATH[a]); k += 1) {
+            sb_add(VD_RSOLVER[b], vd_at(VD_RPATH[a], k))
+        }
+        VD_R = b
+        var now: u64 = vd_function_run(p, new)
+        if (VD_STOPPED == 1) {
+            return
+        }
+        VD_MORE = 0
+        vd_compare(p, old, a, b, was, now)
+        if (VD_MORE == 0) {
+            return
+        }
+        VD_MORE = 0
+        VD_R = a
     }
-    VD_R = b
-    var now: u64 = vd_function_run(p, new)
-    if (VD_STOPPED == 1) {
-        return
-    }
-    vd_compare(p, old, a, b, was, now)
+    VD_HOLDS = 2
+    vd_say_reset()
+    vd_say("après la passe, une boucle fait plus de ")
+    vd_tb_reset()
+    vd_tb_u64(2 * VD_RTURNS[a])
+    vd_say_tb()
+    vd_say(" tours")
 }
 
 // _by_paths : chaque chemin de l'ancienne seul

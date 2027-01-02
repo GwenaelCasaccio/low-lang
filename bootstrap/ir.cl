@@ -49368,6 +49368,8 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
 // encore (un refus).
 
 global OPT_ERR: u64 = 0                        // le refus d'une passe (OptError), son texte ; 0 : aucun
+global OPT_ERRS: u64 = 0                       // les erreurs de @opt sans try (N_PAIR ligne, message, source)
+const OPT_ERRBIT = 1 << 62                     // opt_errors_written : une erreur parmi les avertissements
 global OPT_APPLIED: u64 = 0                    // --front : les Applied écrits (N_PAIR a adresse, b longueur)
 global OPT_NAMES: u64 = 0                      // Scope.names : les noms de la fonction (N_NAME, liste)
 global OPT_REST: u64 = 0                       // Scope.rest : le corps sans la portée ni les marques (une copie)
@@ -49383,6 +49385,18 @@ global IL_NF: u64 = 0                          // opt._inline : by_name, les fon
 // une passe en texte, str(s.OptPass) : sroa(v), try(sroa(v)), inline(f, depth <= 3)
 fn opt_put_pass(p: ptr<P>, k: u64) {
     put_ref(p, get(p, k, 2))
+    var ct: u64 = get(p, k, 3)
+    if (ct != NIL) {                           // require(...) : ses contrats (OptPass.__str__)
+        put_byte(p, '(')
+        for (var q: u64 = ct; q != NIL; q = get(p, q, 7)) {
+            if (q != ct) {
+                put_str(p, ", ")
+            }
+            opt_put_contract(p, q)
+        }
+        put_byte(p, ')')
+        return
+    }
     var a: u64 = get(p, k, 4)
     var lim: u64 = get(p, k, 5)
     if (a == NIL && lim == NIL) {
@@ -49412,6 +49426,102 @@ fn opt_put_pass(p: ptr<P>, k: u64) {
         }
     }
     put_byte(p, ')')
+}
+
+// un contrat de require écrit comme Expect.__str__ : [cœur: ]métrique[(arg)][ op mot|valeur:g]
+fn opt_put_contract(p: ptr<P>, c: u64) {
+    var mt: slice<u8> = text_of(p, get(p, c, 2))
+    var e2: u64 = get(p, c, 6)
+    var w: u64 = get(p, c, 5)
+    if (word_is(mt, "carries") || word_is(mt, "in_register")) {   // carries(a, b) : les mots de word
+        put_str(p, mt)
+        put_byte(p, '(')
+        if (w != NONE) {
+            put_ref(p, w)
+        }
+        put_byte(p, ')')
+        return
+    }
+    if (word_is(mt, "publishes")) {
+        unsupported("require(publishes...) : Expect.__str__ sans ses deux noms (Python lève)")
+    }
+    if (get(p, e2, 2) != NONE) {
+        put_ref(p, get(p, e2, 2))
+        put_str(p, ": ")
+    }
+    put_str(p, mt)
+    if (get(p, e2, 3) != NONE) {
+        put_byte(p, '(')
+        put_ref(p, get(p, e2, 3))
+        put_byte(p, ')')
+    }
+    if (get(p, c, 3) == NONE) {
+        return
+    }
+    put_byte(p, ' ')
+    put_ref(p, get(p, c, 3))
+    put_byte(p, ' ')
+    if (w != NONE) {
+        put_ref(p, w)
+    } else {
+        opt_put_g(p, text_of(p, get(p, c, 4)))
+    }
+}
+
+// f"{v:g}" d'un repr de float positif sans exposant : au plus six chiffres significatifs et un
+// exposant décimal dans [-4, 6) (sinon %g arrondit ou passe à 1e+06 : pas encore)
+fn opt_put_g(p: ptr<P>, r: slice<u8>) {
+    var all: [u8; 64]
+    var n: u64 = 0
+    var point: u64 = NONE
+    for (var j: u64 = 0; j < r.len; j += 1) {
+        if (r[j] == '.') {
+            point = n
+        } else if (r[j] >= '0' && r[j] <= '9' && n < 64) {
+            all[n] = r[j]
+            n += 1
+        } else {
+            unsupported("require : une valeur que f\"{v:g}\" écrit avec un exposant, pas encore")
+        }
+    }
+    if (point == NONE) {
+        point = n
+    }
+    while (n > point && all[n - 1] == '0') {
+        n -= 1
+    }
+    var first: u64 = 0
+    while (first < n && all[first] == '0') {
+        first += 1
+    }
+    if (first == n) {
+        put_byte(p, '0')
+        return
+    }
+    var last: u64 = n
+    while (all[last - 1] == '0') {
+        last -= 1
+    }
+    var x: i64 = i64(point) - i64(first) - 1
+    if (last - first > 6 || x < -4 || x >= 6) {
+        unsupported("require : une valeur que f\"{v:g}\" arrondit ou écrit avec un exposant, pas encore")
+    }
+    if (first >= point) {
+        put_str(p, "0.")
+        for (var j: u64 = point; j < n; j += 1) {
+            put_byte(p, all[j])
+        }
+        return
+    }
+    for (var j: u64 = first; j < point; j += 1) {
+        put_byte(p, all[j])
+    }
+    if (n > point) {
+        put_byte(p, '.')
+        for (var j: u64 = point; j < n; j += 1) {
+            put_byte(p, all[j])
+        }
+    }
 }
 
 // optscope.names_in : Name, VarDecl et Param, la base d'un Index ou d'une Range (e, la suite si chain)
@@ -59364,38 +59474,211 @@ fn opt_proved(p: ptr<P>, f: u64, mk: u64, ps: u64, before: u64, after: u64) {
         for (var k: u64 = 0; k < VD_SAIDN; k += 1) {
             put_byte(p, VD_SAID[k])
         }
-        refuse_line(p, get(p, mk, 1), text_of(p, since(p, e)))
+        var said: slice<u8> = text_of(p, since(p, e))
+        eprint("ir : --validate : ")              // un refus (rc 3) jusqu'aux erreurs de passe écrites comme
+        eprint(said)                              // Python (#993) : FICHIER:L: sur stderr, coupé à 80 colonnes
+        eprint(" (pas encore)\n")
+        sys_exit_group(3)
     }
+}
+
+// optrequire.require, jusqu'à la simulation : des contrats, le cœur du premier connu pour la cible ;
+// la suite simule les deux versions de la portée (le simulateur, #947) : refusée
+fn opt_require(p: ptr<P>, m: ptr<M>, one: u64, inside: u64) -> u64 {
+    var c: u64 = get(p, one, 3)
+    if (c == NIL) {
+        OPT_ERR = word_ref(p, "des contrats, require(cycles_per_iter <= 2.5) ou require(cycles_per_iter)")
+        return inside
+    }
+    var target: slice<u8> = "x86_64"
+    if (m[0].a64 == 1) {
+        target = "aarch64"
+    }
+    var key: u64 = get(p, get(p, c, 6), 2)
+    if (key == NONE) {
+        key = p[0].uarch
+    }
+    if (key == NONE) {
+        key = word_ref(p, "golden_cove")
+        if (m[0].a64 == 1) {
+            key = word_ref(p, "neoverse_n2")
+        }
+    }
+    var kt: slice<u8> = text_of(p, key)
+    var known: u64 = 0
+    if (m[0].a64 == 1 && word_is(kt, "neoverse_n2")) {
+        known = 1
+    }
+    if (m[0].a64 == 0 && (word_is(kt, "golden_cove") || word_is(kt, "gracemont"))) {
+        known = 1
+    }
+    if (known == 0) {
+        var e: u64 = mark(p)
+        opt_put_contract(p, c)
+        put_str(p, " : cœur inconnu pour ")
+        put_str(p, target)
+        put_str(p, ", '")
+        put_ref(p, key)
+        put_byte(p, '\'')
+        OPT_ERR = since(p, e)
+        return inside
+    }
+    unsupported("require : le simulateur (#947), pas encore")
+    return inside
+}
+
+// une erreur de passe sans try (opt._Runner.one) : « @opt(p) : e » à la ligne de la marque, dans le
+// fichier de la fonction ; gardée pour la fin, comme les diagnostics de Python
+fn opt_error(p: ptr<P>, m: ptr<M>, jo: u64, line: u64, ps: u64) {
+    var e: u64 = mark(p)
+    put_str(p, "@opt(")
+    opt_put_pass(p, ps)
+    put_str(p, ") : ")
+    put_ref(p, OPT_ERR)
+    var msg: u64 = since(p, e)
+    var src: u64 = 0
+    if (jo != NONE) {
+        src = mod_source(p, m[0].fmod[jo])
+    }
+    OPT_ERRS = append(p, OPT_ERRS, node(p, N_PAIR, line, msg, src, 0, 0, 0))
+}
+
+// les diagnostics quand une passe sans try a échoué (cli._load : [*chosen, *diags], print_diagnostics),
+// code 1 : les avertissements de variants.select, puis ceux de sema.front (unsafes) et les erreurs de
+// opt.run dans cet ordre, puis ceux de l'abaissement. x86-64 : tous triés par ligne, stable
+// (sema._x86) ; aarch64 : dans l'ordre des fonctions (lower_module). stacks.check vient après.
+// --front (sema.prepared seul) : ni abaissement ni tri
+fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>, front: u64) {
+    if (OPT_ERRS == NIL) {
+        return
+    }
+    print_variant_warnings(p, l)
+    var nfront: u64 = l[0].sfw.len
+    var nsorted: u64 = m[0].nmw                // --front : ceux de sema.front seulement
+    if (front == 0) {
+        nsorted = m[0].nsort
+    }
+    var items: Vec<u64>                        // k : l'avertissement k ; ERRBIT | q : l'erreur q (N_PAIR)
+    vec_init(u64, &items)
+    for (var k: u64 = 0; k < nfront; k += 1) {
+        vec_push_or_exit(u64, &items, &p[0].heap, k)
+    }
+    for (var q: u64 = OPT_ERRS; q != NIL; q = get(p, q, 7)) {
+        vec_push_or_exit(u64, &items, &p[0].heap, OPT_ERRBIT | q)
+    }
+    for (var k: u64 = nfront; k < m[0].nmw; k += 1) {
+        vec_push_or_exit(u64, &items, &p[0].heap, k)
+    }
+    var es: slice<u64> = vec_slice(u64, &items)
+    var tosort: u64 = es.len - (m[0].nmw - nsorted)
+    if (front == 0) {
+        for (var j: u64 = 1; j < tosort; j += 1) {
+            var x: u64 = es[j]
+            var i: u64 = j
+            while (i > 0 && opt_diag_key(p, m, es[i - 1]) > opt_diag_key(p, m, x)) {
+                es[i] = es[i - 1]
+                i -= 1
+            }
+            es[i] = x
+        }
+    }
+    for (var j: u64 = 0; j < es.len; j += 1) {
+        var it: u64 = es[j]
+        var mk: u64 = mark(p)
+        if ((it & OPT_ERRBIT) != 0) {
+            var q: u64 = it - OPT_ERRBIT
+            if (get(p, q, 3) != 0) {
+                put_ref(p, get(p, q, 3))
+            } else {
+                put_str(p, p[0].path)
+            }
+            put_byte(p, ':')
+            put_number(p, get(p, q, 1))
+            put_str(p, ": erreur: ")
+            put_ref(p, get(p, q, 2))
+        } else {
+            if (WSRC[it] != 0) {
+                put_ref(p, WSRC[it])
+            } else {
+                put_str(p, p[0].path)
+            }
+            put_byte(p, ':')
+            put_number(p, m[0].mwl[it])
+            put_str(p, ": avertissement: ")
+            put_ref(p, m[0].mwm[it])
+        }
+        var lt: slice<u8> = text_of(p, since(p, mk))
+        eprint_wrapped(lt)
+    }
+    sys_exit_group(1)
+}
+
+// la clé du tri d'opt_errors_written : la ligne sur x86-64, la fonction sur aarch64 (sema.front et
+// opt.run avant toutes, à 0 : le tri stable les garde devant)
+fn opt_diag_key(p: ptr<P>, m: ptr<M>, it: u64) -> u64 {
+    if ((it & OPT_ERRBIT) != 0) {
+        if (m[0].a64 == 1) {
+            return 0
+        }
+        return get(p, it - OPT_ERRBIT, 1)
+    }
+    if (m[0].a64 == 1) {
+        return m[0].mwf[it]
+    }
+    return m[0].mwl[it]
 }
 
 // les passes d'une portée, dans l'ordre (opt._Runner.one) : ses instructions après elles
 fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent: ptr<Vec<u64>>) -> u64 {
     var f: u64 = m[0].fnode[jo]
     var inside: u64 = inside0
+    var written: u64 = NIL                     // Scope.written : ce qu'un try(require) refusé rend
+    for (var ps: u64 = get(p, mk, 4); ps != NIL; ps = get(p, ps, 7)) {
+        var tp: u64 = get(p, ps, 4)
+        var tn: slice<u8> = text_of(p, get(p, ps, 2))
+        if (word_is(tn, "try") && tp != NIL && get(p, tp, 0) == N_OPTPASS) {
+            var rn: slice<u8> = text_of(p, get(p, tp, 2))
+            if (word_is(rn, "require")) {
+                written = il_copy(p, inside0, 1)
+            }
+        }
+    }
     for (var ps: u64 = get(p, mk, 4); ps != NIL; ps = get(p, ps, 7)) {
         var attempt: u64 = 0
         var one: u64 = ps
         var pn: slice<u8> = text_of(p, get(p, ps, 2))
+        OPT_ERR = 0
         if (word_is(pn, "try")) {
             var ta: u64 = get(p, ps, 4)
-            if (ta == NIL || get(p, ta, 7) != NIL || get(p, ta, 0) != N_OPTPASS) {
-                unsupported("@opt : try(...) sans une passe (une erreur pour opt.py)")
+            if (ta == NIL || get(p, ta, 7) != NIL || get(p, ta, 0) != N_OPTPASS || get(p, ps, 5) != NIL) {
+                var te: u64 = mark(p)          // un essai mal écrit : refusé comme une passe essayée
+                put_str(p, "une seule passe à essayer, try(sroa(v))")
+                OPT_ERR = since(p, te)
+                opt_applied(p, f, get(p, mk, 1), ps, 0, OPT_ERR, inside)
+                continue
             }
             attempt = 1
             one = ta
         }
         var on: slice<u8> = text_of(p, get(p, one, 2))
-        if (!word_is(on, "sroa") && !word_is(on, "inline") && !word_is(on, "licm") && !word_is(on, "cse") && !word_is(on, "strength_reduce") && !word_is(on, "lftr") && !word_is(on, "if_convert") && !word_is(on, "fuse") && !word_is(on, "fission") && !word_is(on, "flatten")) {
-            unsupported("@opt : une passe autre que sroa, inline, licm, cse, strength_reduce, lftr, if_convert, fuse, fission et flatten, pas encore")
+        if (!word_is(on, "sroa") && !word_is(on, "inline") && !word_is(on, "licm") && !word_is(on, "cse") && !word_is(on, "strength_reduce") && !word_is(on, "lftr") && !word_is(on, "if_convert") && !word_is(on, "fuse") && !word_is(on, "fission") && !word_is(on, "flatten") && !word_is(on, "require")) {
+            var ue: u64 = mark(p)              // un nom inconnu est une faute, essayé ou non (opt.PASSES)
+            put_str(p, "passe inconnue '")
+            put_ref(p, get(p, one, 2))
+            put_str(p, "' ; les passes : flatten, inline, sroa, licm, cse, strength_reduce, lftr, if_convert, fuse, fission, require")
+            OPT_ERR = since(p, ue)
+            opt_error(p, m, jo, get(p, mk, 1), ps)
+            continue
         }
-        OPT_ERR = 0
         var effect: u64 = 0
         var after: u64 = NIL
         var before: u64 = NIL
         if (OPT_VALIDATE == 1) {
             before = il_copy(p, inside, 1)     // inline marque ses appels sur place
         }
-        if (word_is(on, "inline")) {
+        if (word_is(on, "require")) {
+            after = opt_require(p, m, one, inside)
+        } else if (word_is(on, "inline")) {
             after = opt_inline(p, m, jo, nf, one, inside, &effect)
         } else if (word_is(on, "licm")) {
             after = opt_licm(p, m, f, one, inside, &effect)
@@ -59417,10 +59700,14 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
             after = opt_sroa(p, m, f, one, inside, &effect, lent)
         }
         if (OPT_ERR != 0) {
-            if (attempt == 0) {
-                unsupported("@opt : une passe refusée, son erreur (opt.py) pas encore écrite")
+            if (attempt == 0) {                // une erreur, écrite à la fin (opt_errors_written) ; la portée telle quelle
+                opt_error(p, m, jo, get(p, mk, 1), ps)
+                continue
             }
             opt_applied(p, f, get(p, mk, 1), one, 0, OPT_ERR, inside)
+            if (word_is(on, "require")) {      // la promesse n'est pas tenue : aucune des passes
+                inside = il_copy(p, written, 1)
+            }
             continue
         }
         OPT_PROVED = 0
@@ -59438,6 +59725,10 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
 // opt.run : chaque fonction où @opt(...) ouvre une portée, les appelées d'abord ; ses portées, les
 // plus intérieures d'abord
 fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
+    var counted: u64 = 0                       // optrequire.statements du module sans les passes
+    if (p[0].budget != NIL) {
+        counted = opt_statements(p, m, nf)   // les closures du bout : pas des fonctions du module (sema.front)
+    }
     var seen: u64 = 0
     for (var j: u64 = 0; j < nf; j += 1) {
         if (il_has(p, get(p, m[0].fnode[j], 5), 1, N_OPTMODE)) {
@@ -59445,6 +59736,7 @@ fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
         }
     }
     if (seen == 0) {
+        opt_budget(p, m, nf, counted)
         return
     }
     var marks: ptr<u8> = alloc_or_exit(u8, &p[0].heap, nf + 1)
@@ -59503,6 +59795,154 @@ fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
             set(p, f, 5, opt_spliced(p, get(p, f, 5), mk, inside))
         }
     }
+    opt_budget(p, m, nf, counted)
+}
+
+// optrequire.statements : les instructions de chaque fonction du module (exprs.walk), hors des OptMode
+fn opt_statements(p: ptr<P>, m: ptr<M>, total: u64) -> u64 {
+    var n: u64 = 0
+    for (var j: u64 = 0; j < total; j += 1) {
+        n += opt_walk_count(p, get(p, m[0].fnode[j], 5))
+    }
+    return n
+}
+
+fn opt_walk_count(p: ptr<P>, e: u64) -> u64 {
+    var n: u64 = 0
+    for (var k: u64 = e; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd != N_OPTMODE) {
+            n += 1
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            n += opt_walk_count(p, get(p, k, 5))
+            n += opt_walk_count(p, get(p, k, 6))
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                n += opt_walk_count(p, get(p, am, 5))
+            }
+        }
+    }
+    return n
+}
+
+// opt._budget : chaque limite de @opt_budget, le module sans ses passes (before) puis avec elles ;
+// un Applied du module par limite, une erreur pour chacune qui ne tient pas. Rien après une erreur
+// des passes ; code_bytes (la taille assemblée) : pas encore
+fn opt_budget(p: ptr<P>, m: ptr<M>, total: u64, before: u64) {
+    var lims: u64 = p[0].budget
+    if (lims == NIL || OPT_ERRS != NIL) {
+        return
+    }
+    for (var k: u64 = lims; k != NIL; k = get(p, k, 7)) {
+        var lname: slice<u8> = text_of(p, get(p, k, 2))
+        if (word_is(lname, "code_bytes")) {
+            unsupported("@opt_budget(code_bytes ...) : la taille du code assemblé, pas encore")
+        }
+        var digits: slice<u8> = text_of(p, get(p, k, 6))
+        if (digits.len > 12) {
+            unsupported("@opt_budget : une limite de plus de douze chiffres")
+        }
+    }
+    var after: u64 = opt_statements(p, m, total)
+    if (before >= (1 << 40) || after >= (1 << 40)) {
+        unsupported("@opt_budget : plus de 2^40 instructions")
+    }
+    var line: u64 = get(p, lims, 1)
+    for (var k: u64 = lims; k != NIL; k = get(p, k, 7)) {
+        var v: u64 = get(p, k, 4)
+        var strict: u64 = 0
+        var lop: slice<u8> = text_of(p, get(p, k, 3))
+        if (word_is(lop, "<")) {
+            strict = 1
+        }
+        var held: u64 = 0
+        if (get(p, k, 5) == 1) {               // old * (1 + v / 100), un float : l'égalité exacte tient à son arrondi
+            if (v > 1000000 || before * (100 + v) >= 1000000000000000) {
+                unsupported("@opt_budget : +n% sur un grand nombre, l'arrondi du float pas encore")
+            }
+            var most: u64 = before * (100 + v)
+            if (after * 100 == most) {
+                unsupported("@opt_budget : +n% atteint tout juste, l'arrondi du float pas encore")
+            }
+            if (after * 100 < most) {
+                held = 1
+            }
+        } else if (after < v || (strict == 0 && after == v)) {
+            held = 1
+        }
+        var e: u64 = mark(p)
+        put_ref(p, get(p, k, 2))
+        put_byte(p, ' ')
+        put_ref(p, get(p, k, 3))
+        put_byte(p, ' ')
+        if (get(p, k, 5) == 1) {
+            put_byte(p, '+')
+            put_ref(p, get(p, k, 6))
+            put_byte(p, '%')
+        } else {
+            put_ref(p, get(p, k, 6))
+        }
+        put_str(p, " : ")
+        put_number(p, after)
+        put_str(p, " au lieu de ")
+        put_number(p, before)
+        if (before != 0) {
+            put_str(p, ", ")
+            opt_put_gain(p, before, after)
+            put_str(p, " %")
+        }
+        var said: u64 = since(p, e)
+        var aw: Writer
+        var buf: ptr<u8> = alloc_or_exit(u8, &p[0].heap, 4096)
+        writer_init(&aw, -1, buf[0..4096])
+        write_str(&aw, "(Applied \"module\" ")
+        write_u64(&aw, line)
+        write_str(&aw, " \"opt_budget\" ")
+        write_u64(&aw, held)
+        write_byte(&aw, ' ')
+        text(p, &aw, said)
+        write_str(&aw, " [])")
+        var pr: u64 = node(p, N_PAIR, 0, u64(buf), aw.len, 0, 0, 0)
+        set(p, pr, 7, NIL)
+        OPT_APPLIED = append(p, OPT_APPLIED, pr)
+        if (held == 0) {
+            var em: u64 = mark(p)
+            put_str(p, "@opt_budget(")
+            put_ref(p, said)
+            put_byte(p, ')')
+            OPT_ERRS = append(p, OPT_ERRS, node(p, N_PAIR, line, since(p, em), 0, 0, 0, 0))
+        }
+    }
+}
+
+// f"{100 * (new - old) / old:+.1f}" : le quotient arrondi au dixième, au pair sur une égalité exacte
+// (le float vaut alors tout juste k + 0.05) ; une égalité que le float arrondit d'un côté : refusée
+fn opt_put_gain(p: ptr<P>, old: u64, new: u64) {
+    var d: u64 = new - old
+    if (new < old) {
+        d = old - new
+        put_byte(p, '-')
+    } else {
+        put_byte(p, '+')
+    }
+    var td: u64 = 1000 * d
+    var q: u64 = td / old
+    var r: u64 = td % old
+    var odd: u64 = 2 * q + 1
+    if (2 * r > old) {
+        q += 1
+    } else if (2 * r == old) {
+        if (odd % 5 != 0) {
+            unsupported("@opt_budget : un pourcentage à égale distance de deux dixièmes, l'arrondi du float pas encore")
+        }
+        if (q % 2 == 1) {
+            q += 1
+        }
+    }
+    put_number(p, q / 10)
+    put_byte(p, '.')
+    put_number(p, q % 10)
 }
 
 // fields.promote : après inline.py, sur chaque fonction ; _lent sur toutes
@@ -77087,13 +77527,16 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         vd_module(vfs, vgs, vls)
     }
     opt_all(&p, m, nlow)                       // opt.run : @opt(...), après inline.py et tailcall
-    fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle
+    if (OPT_ERRS == NIL) {                     // sema.prepared : pas de fields.promote après une erreur
+        fields_all(&p, m, nlow)                // fields.promote : les champs des structs tenues, en boucle
+    }
     if (FRONT == 1) {                          // --front : l'arbre que l'abaissement reçoit (sema.prepared)
         p.tests.len = 0                        // les tests du fichier, tels que les passes les ont laissés
         for (var j: u64 = ld.t0[km]; j < ld.t1[km]; j += 1) {
             vec_push_or_exit(u64, &p.tests, &p.heap, vget(&ld.tst, j))
         }
         AD_VIAS = ld.vias
+        opt_errors_written(&p, m, &ld, 1)      // sema.prepared : ses diagnostics, code 1
         front_dump(&p, &w, nlow, exs, &fmods, &gmods, m[0].x[0].finst)
         ir_flush_or_exit(&w)
         return 0
@@ -77131,6 +77574,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     tls_block(&p)                              // codegen.tls_block : le bloc des tls var d'un thread
     stack_check(&p, m, &ld)
+    opt_errors_written(&p, m, &ld, 0)
     print_variant_warnings(&p, &ld)
     print_warnings(&p, m)
     if (ASM_MODE == 1) {
@@ -77646,6 +78090,7 @@ fn front_dump(p: ptr<P>, w: ptr<Writer>, nlow: u64, exs: slice<u64>, fmods: ptr<
         }
         write_str(&fw, "]\n")
     }
+    budget_items(p, &fw, p[0].budget)          // budget=[...] : les limites de @opt_budget
     opt_write_applied(p, &fw)                  // applied=[...] : ce que les passes de @opt ont fait
     if (AD_UNKNOWN != 0) {
         var m: u64 = mark(p)

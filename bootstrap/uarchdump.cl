@@ -3,6 +3,7 @@
 //
 //   cpu-lang build bootstrap/uarchdump.cl -o uarchdump
 //   ./uarchdump           // octet pour octet le texte de Python
+//   ./uarchdump --variants --lib src/cpu_lang/lib    // les coûts mesurés, comme --variants
 //
 // Les tables de bootstrap/uarchtab.cl remplissent le modèle (bootstrap/uarch.cl), puis chaque
 // cœur s'écrit un champ par ligne, `chemin=valeur`, dans l'ordre des dataclasses de model.py : un
@@ -10,12 +11,23 @@
 // triée `chemin["clé"]`, None, True/False, les flottants comme repr, les textes entre guillemets
 // (\ et " échappés), les ensembles de ports `{2 3 10}`. Codes : 3 ce que l'outil ne sait pas
 // faire, 4 la sortie refusée par le noyau.
+//
+// --variants : les fichiers de uops.info des cœurs qui en lisent (bootstrap/uarchjson.cl, dans
+// LIB/../uarch/data), chacun `(Variants clé "fichier")`, son en-tête `info` et ses `instructions`,
+// dans l'ordre du JSON, les clés de chaque latence aussi. Codes : 2 un fichier absent ou un argument
+// faux.
 
 import std.alloc
+// std.json avant tout module qui importe std.float (std.io) : sinon le hachage du profil de
+// _json_tape (json.profile) change avec l'ordre des imports et la compilation est refusée (#992)
+import std.json
+import std.args
 import std.array
 import std.float
 import std.io
+import std.sys
 import uarch
+import uarchjson
 import uarchtab
 
 // Le chemin d'une ligne, construit morceau par morceau (`caches[1].`, `costs["add"].`)
@@ -413,10 +425,134 @@ fn ud_model(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>) {
     }
 }
 
+// --- les variantes (--variants) ------------------------------------------------------------------
+
+fn ud_int_or_none(w: ptr<Writer>, p: ptr<UdPath>, name: slice<u8>, has: bool, x: u64) {
+    if (has) {
+        ud_int(w, p, name, x)
+    } else {
+        ud_none(w, p, name)
+    }
+}
+
+fn ud_latency(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>, l: ptr<UaLatency>) {
+    ud_count(w, p, "", l[0].count)
+    for (var i: u64 = 0; i < l[0].count; i += 1) {
+        var key: u64 = (l[0].order >> (4 * i)) & 15
+        if (key == UA_LAT_UPPER_BOUND) {
+            ud_ints(w, m, p, uj_lat_name(key), &l[0].upper_bound, 1)
+        } else {
+            ud_int(w, p, uj_lat_name(key), uj_lat_get(l, key))
+        }
+    }
+}
+
+fn ud_variant(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>, v: ptr<UaVariant>) {
+    ud_text(w, m, p, "form", v[0].form)
+    ud_ints(w, m, p, "operands", &v[0].operands, 1)
+    ud_ints(w, m, p, "operand_idx", &v[0].operand_idx, 0)
+    ud_ints(w, m, p, "flags_idx", &v[0].flags_idx, 0)
+    ud_text(w, m, p, "ports", v[0].ports)
+    ud_text_or_none(w, m, p, "ports_indexed", v[0].has_ports_indexed, v[0].ports_indexed)
+    ud_int_or_none(w, p, "uops", v[0].has_uops, v[0].uops)
+    ud_int_or_none(w, p, "slots", v[0].has_slots, v[0].slots)
+    ud_int_or_none(w, p, "slots_indexed", v[0].has_slots_indexed, v[0].slots_indexed)
+    ud_count(w, p, "latency", v[0].latency.len)
+    var d: ptr<UaLatency> = v[0].latency.data
+    var at: u64 = p[0].n
+    for (var i: u64 = 0; i < v[0].latency.len; i += 1) {
+        ud_add(p, "latency")
+        ud_index(p, i)
+        unsafe { ud_latency(w, m, p, &d[i]) }
+        p[0].n = at
+    }
+    if (v[0].has_throughput) {
+        ud_name(w, p, "throughput")
+        var text: [u8; 40]
+        var n: u64 = float_write_repr_bits(&text[0], v[0].throughput)
+        write_str(w, text[..n])
+        write_byte(w, '\n')
+    } else {
+        ud_none(w, p, "throughput")
+    }
+}
+
+fn ud_uops(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>, x: ptr<UaUops>) {
+    ud_count(w, p, "info", x[0].info.len)
+    var q: ptr<UaPair> = x[0].info.data
+    for (var i: u64 = 0; i < x[0].info.len; i += 1) {
+        unsafe { var e: ptr<UaPair> = &q[i] }
+        ud_add(p, "info")
+        ud_key(p, m, e[0].key)
+        ud_text(w, m, p, "", e[0].value)
+        p[0].n = 0
+    }
+    ud_count(w, p, "instructions", x[0].names.len)
+    var names: ptr<UaMnem> = x[0].names.data
+    var vs: ptr<UaVariant> = x[0].variants.data
+    for (var j: u64 = 0; j < x[0].names.len; j += 1) {
+        unsafe { var n: ptr<UaMnem> = &names[j] }
+        ud_add(p, "instructions")
+        ud_key(p, m, n[0].name)
+        ud_count(w, p, "", n[0].count)
+        var at: u64 = p[0].n
+        for (var k: u64 = 0; k < n[0].count; k += 1) {
+            ud_index(p, k)
+            ud_byte(p, '.')
+            unsafe { ud_variant(w, m, p, &vs[n[0].first + k]) }
+            p[0].n = at
+        }
+        p[0].n = 0
+    }
+}
+
+fn ud_variants(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>, lib: slice<u8>) {
+    write_str(w, "cpu-lang-uarch-variants 1\n")
+    var d: ptr<ptr<Uarch>> = m[0].uarchs.data
+    for (var i: u64 = 0; i < m[0].uarchs.len; i += 1) {
+        unsafe { var u: ptr<Uarch> = d[i] }
+        if (u[0].has_uops_data) {
+            var x: ptr<UaUops> = uj_load(m, lib, u[0].uops_data)
+            write_str(w, "(Variants ")
+            write_str(w, ua_bytes(m, u[0].key))
+            write_byte(w, ' ')
+            ud_quoted(w, m, u[0].uops_data)
+            write_str(w, ")\n")
+            ud_uops(w, m, p, x)
+        }
+    }
+}
+
+fn ud_usage() -> i32 {
+    eprint("uarchdump : [--variants --lib LIB]\n")
+    return 2
+}
+
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
-    if (argc != 1) {
-        eprint("uarchdump : pas d'argument\n")
-        return 2
+    var a: Args
+    args_init(&a, u64(argc), argv)
+    var variants: bool = 0
+    var has_lib: bool = 0
+    var lib: slice<u8> = ""
+    var k: u64 = args_next(&a)
+    while (k != ARG_END) {
+        if (k == ARG_POS) {
+            return ud_usage()
+        } else if (args_is(&a, "variants")) {
+            variants = 1
+        } else if (args_is(&a, "lib")) {
+            if (!args_value(&a)) {
+                return ud_usage()
+            }
+            lib = a.value
+            has_lib = 1
+        } else {
+            return ud_usage()
+        }
+        k = args_next(&a)
+    }
+    if (variants && !has_lib) {
+        return ud_usage()
     }
     var h: Heap
     if (heap_init(&h, 1 << 30) == 0) {
@@ -431,7 +567,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var out: [u8; 65536]
     var w: Writer
     writer_init(&w, 1, out[..])
-    ud_model(&w, &m, &p)
+    if (variants) {
+        ud_variants(&w, &m, &p, lib)
+    } else {
+        ud_model(&w, &m, &p)
+    }
     if (writer_flush(&w) == 0) {
         eprint("uarchdump : écriture impossible\n")
         return 4
