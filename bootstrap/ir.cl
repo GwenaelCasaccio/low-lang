@@ -10572,6 +10572,83 @@ fn sl_collect(s: ptr<SL>, p: ptr<P>, e: u64, chain: u64) {
     }
 }
 
+// slices._is_refined : un paramètre raffiné (i: { i < a.len }, a: slice<T> { a.len >= 4 }) ou
+// slice<T, n> ; p: ptr<T> { p.len >= n } n'en est pas un ici (un contrat, pas une obligation hors
+// de bounds(check))
+fn sl_refined(p: ptr<P>, g: u64) -> bool {
+    var q: u64 = get(p, g, 4)
+    while (q != NIL) {
+        var qk: slice<u8> = text_of(p, get(p, q, 3))
+        var contract: u64 = 0
+        if (qk.len > 4 && qk[0] == 'p' && qk[1] == 't' && qk[2] == 'r' && qk[3] == '<') {
+            contract = 1
+        }
+        if (sl_elem(p, get(p, q, 3)) != NONE && extra_of(p, q) != NIL) {
+            return 1                           // slice<T, n> : a.len == n à prouver
+        }
+        if (contract == 0 && get(p, q, 6) != NIL && get(p, q, 6) != 0) {
+            return 1
+        }
+        q = get(p, q, 7)
+    }
+    return 0
+}
+
+// slices.obligations (#968) : un appel à une fonction aux paramètres raffinés doit prouver leurs
+// raffinements ; sans la preuve (pas encore portée), Python peut refuser ce qu'ici on compilerait
+fn sl_owes(p: ptr<P>, l: ptr<L>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_FNCALL) {
+            var g: u64 = sl_sig(p, l, get(p, k, 2))
+            if (g != NIL && sl_refined(p, g)) {
+                return 1
+            }
+        }
+        var rr: u64 = walk_roles(kd)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (sl_owes(p, l, get(p, k, fd), 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (sl_owes(p, l, get(p, k, fd), 1)) {
+                    return 1
+                }
+            }
+        }
+        if (kd == N_MATCH && sl_owes(p, l, get(p, k, 5), 1)) {
+            return 1
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// -> r: { r < a.len } sur un entier : chaque return le prouve (slices.written_goals), pas encore ici
+fn sl_refined_result(p: ptr<P>, f: u64) -> bool {
+    var at: u64 = get(p, f, 6)
+    if (at == NIL || at == NONE || get(p, at, 0) != N_FATTR) {
+        return 0
+    }
+    var more: u64 = get(p, at, 6)
+    if (more == NIL || more == NONE || extra_of(p, more) == NIL) {
+        return 0
+    }
+    var rt: slice<u8> = text_of(p, get(p, f, 3))
+    if (rt.len > 4 && rt[0] == 'p' && rt[1] == 't' && rt[2] == 'r' && rt[3] == '<') {
+        return 0                               // -> r: ptr<T> { r.len == n } : un contrat (@trusted)
+    }
+    return 1
+}
+
 fn sl_function(p: ptr<P>, l: ptr<L>, f: u64) {
     FE_FN = f
     var s: SL
@@ -10591,6 +10668,12 @@ fn sl_function(p: ptr<P>, l: ptr<L>, f: u64) {
         q = get(p, q, 7)
     }
     sl_collect(&s, p, get(p, f, 5), 1)
+    if (sl_owes(p, l, get(p, f, 5), 1)) {
+        s.bad = 30                             // un appel qui doit prouver des raffinements : pas encore (#968)
+    }
+    if (sl_refined_result(p, f)) {
+        s.bad = 31                             // -> r: { r < a.len } : pas encore (#968)
+    }
     for (var j: u64 = 0; j < s.nk; j += 1) {
         var e: u64 = sl_elem(p, s.kk[j])
         if (e != NONE && sl_index(&s, p, s.kn[j]) == NONE) {
