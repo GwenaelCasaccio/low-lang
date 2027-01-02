@@ -125,3 +125,55 @@ def test_the_sim_sample_is_fixed_and_spread() -> None:
     assert len(picked) == 30 and picked == bootstrap_oracle.sample(list(files), 30)
     assert picked[0] == files[0] and picked[-1] == files[87]  # one file in three, from the first
     assert bootstrap_oracle.sample(files[:10], 30) == files[:10]
+
+
+def _validating(tmp_path: Path, body: str) -> str:
+    """A stand-in for ir.cl --validate: Python's IR with each pass proved (its own times)."""
+    exe = tmp_path / "validating.py"
+    exe.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        "from typer.testing import CliRunner\n"
+        "from cpu_lang import optproof\n"
+        "from cpu_lang.cli import app\n"
+        "assert '--validate' in sys.argv\n"
+        "args = sys.argv[1:]\n"
+        "command = ['ir', args[0], '--target', args[args.index('--target') + 1], '--compiler', 'python']\n"
+        "with optproof.validated():\n"
+        "    res = CliRunner().invoke(app, command)\n"
+        "out = res.stderr + res.stdout\n" + body
+    )
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    return f"{sys.executable} {exe}"
+
+
+def test_the_validate_set_compares_the_proofs_not_the_times(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """--set validate (#931): applied=[...] with its proofs, byte for byte; seconds=[...] left out."""
+    source = str(ROOT / "tests" / "data" / "bootstrap" / "proof" / "validate.cl")
+    assert bootstrap_oracle.SECONDS.sub("", 'applied=[]\nseconds=["0.5"]\ntarget="x"\n') == 'applied=[]\ntarget="x"\n'
+    assert any(f.name == "validate.cl" for f in bootstrap_oracle.with_opt())
+    run = [source, "--set", "validate", "--jobs", "2"]
+    times = "import re\nsys.stdout.write(re.sub(r'seconds=.*', 'seconds=[\"9.0\"]', out))\n"
+    assert bootstrap_oracle.main([_validating(tmp_path, times), "--only", *run]) == 0
+    assert "validate aarch64 : identiques 1, différents 0" in capsys.readouterr().out
+    other = "sys.stdout.write(out.replace('prouvée', 'non vérifiée'))\n"
+    assert bootstrap_oracle.main([_validating(tmp_path, other), "--only", *run]) == 1
+    assert "DIFFÉRENT" in capsys.readouterr().out
+
+
+def test_the_validate_set_leaves_python_out_of_a_refusal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--set validate: the built compiler first; what it refuses (code 3) is counted, and Python
+    (minutes for one proof) is not asked."""
+    exe = tmp_path / "refusing.py"
+    exe.write_text("import sys\nsys.stderr.write('ir : --validate : pas encore\\n')\nsys.exit(3)\n")
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    asked: list[bootstrap_oracle.Job] = []
+    monkeypatch.setattr(bootstrap_oracle, "_python", asked.append)
+    source = str(ROOT / "tests" / "data" / "bootstrap" / "proof" / "validate.cl")
+    results = bootstrap_oracle.compare(
+        [sys.executable, str(exe)], [bootstrap_oracle.Job(source, "x86_64", bootstrap_oracle.VALIDATE)], 1
+    )
+    assert [r.status for r in results] == ["#"] and not asked
+    assert results[0].reason == "ir : --validate : pas encore"
