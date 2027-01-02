@@ -50141,7 +50141,9 @@ fn opt_sroa(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body0: u64, effect: ptr<u64>,
         OPT_ERR = since(p, m2)
         return NIL
     }
-    of_jumps_inside(p, body)                   // optscope.jumps_inside : les jmp vers une étiquette du corps suivis
+    if (opt_by_hand(p, body, 1)) {             // optscope.jumps_inside : les jmp vers une étiquette du corps suivis
+        return NIL
+    }
     var outside: u64 = opt_names_of(p, OPT_REST)
     var fsv: FS
     opt_fs(p, &fsv, m, v, held, lent)
@@ -51546,9 +51548,9 @@ fn mo_out_of_loops(p: ptr<P>, mo: ptr<MO>, head: u64, moved: ptr<u64>) -> u64 {
 }
 
 // Motion(scope, body) : les noms, les types et les écritures de la fonction
-fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) {
-    if (il_has(p, body, 1, N_INSTR) || il_has(p, body, 1, N_GOTO) || il_has(p, body, 1, N_LABEL)) {
-        unsupported("licm/cse : une instruction ou un saut écrit à la main (optscope.by_hand, pas encore)")
+fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) -> bool {
+    if (opt_by_hand(p, body, 0)) {
+        return 1
     }
     mo[0].f = f
     mo[0].m = m
@@ -51591,6 +51593,7 @@ fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) {
         }
         mo[0].local = fs_name_list(p, n, mo[0].local)
     }
+    return 0
 }
 
 // @overflow(check) dans les instructions de head
@@ -51705,7 +51708,9 @@ fn opt_licm(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) 
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     mo[0].mode = 1
     var work: u64 = il_copy(p, body, 1)      // un refus (rien à sortir) rend la portée telle quelle
     var moved: u64 = NIL
@@ -51850,7 +51855,9 @@ fn opt_cse(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var shared: u64 = NIL
     var out: u64 = mo_shared(p, mo, work, &shared)
@@ -52214,7 +52221,9 @@ fn opt_strength(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u6
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     if (mo[0].checked == 1) {
         return ind_error(p, "sous overflow(check), l'addition du dernier tour peut déborder, pas le produit")
     }
@@ -55309,7 +55318,9 @@ fn opt_lftr(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>, 
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     if (mo[0].checked == 1) {
         return ind_error(p, "sous overflow(check), le compteur fait partie de ce qui est vérifié")
     }
@@ -55852,7 +55863,9 @@ fn opt_ifconv(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var done: u64 = NIL
     var out: u64 = ic_block(p, mo, work, &done)
@@ -56443,7 +56456,9 @@ fn opt_fuse(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) 
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var loops: u64 = lp_counted(p, mo, work)
     if (OPT_ERR != 0) {
@@ -56510,7 +56525,9 @@ fn opt_fission(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var loops: u64 = lp_counted(p, mo, work)
     if (OPT_ERR != 0) {
@@ -57682,42 +57699,84 @@ fn of_jump_to(p: ptr<P>, st: u64) -> u64 {
     return get(p, ops, 2)
 }
 
-// une instruction écrite à la main dans la liste (exprs.walk), hors des jmp vers une étiquette de labels : 1
-fn of_by_hand(p: ptr<P>, head: u64, labels: u64) -> bool {
+// la première instruction écrite à la main de la liste (exprs.walk) : Instr, Label, Goto ; labels
+// NONE : optscope.by_hand ; sinon les étiquettes du corps (jumps_inside) : ni Label ni jmp vers
+// l'une d'elles ; NIL sans
+fn of_by_hand(p: ptr<P>, head: u64, labels: u64) -> u64 {
     for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_GOTO) {
-            return 1
+        if (kd == N_GOTO || (kd == N_LABEL && labels == NONE)) {
+            return k
         }
         if (kd == N_INSTR) {
-            var to: u64 = of_jump_to(p, k)
-            if (to == NONE || !opt_listed(p, labels, to)) {
-                return 1
+            if (labels == NONE) {
+                return k
+            }
+            var ops: u64 = get(p, k, 4)        // operands[0] in {Name(l)}
+            if (!mnemonic_is(p, k, "jmp") || ops == NIL || get(p, ops, 0) != N_NAME || !opt_listed(p, labels, get(p, ops, 2))) {
+                return k
             }
         }
+        var found: u64 = NIL
         if (kd == N_IF || kd == N_LOOP) {
-            if (of_by_hand(p, get(p, k, 5), labels) || of_by_hand(p, get(p, k, 6), labels)) {
-                return 1
+            found = of_by_hand(p, get(p, k, 5), labels)
+            if (found == NIL) {
+                found = of_by_hand(p, get(p, k, 6), labels)
             }
         } else if (kd == N_MATCH) {
-            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
-                if (of_by_hand(p, get(p, am, 5), labels)) {
-                    return 1
-                }
+            for (var am: u64 = get(p, k, 5); am != NIL && found == NIL; am = get(p, am, 7)) {
+                found = of_by_hand(p, get(p, am, 5), labels)
             }
         }
+        if (found != NIL) {
+            return found
+        }
     }
-    return 0
+    return NIL
 }
 
-// optscope.jumps_inside : les jmp vers une étiquette du corps suivis ; le reste refusé (code 3 : son
-// message écrit l'instruction)
-fn of_jumps_inside(p: ptr<P>, body: u64) {
-    var labels: u64 = NIL
-    of_labels(p, body, &labels)
-    if (of_by_hand(p, body, labels)) {
-        unsupported("@opt : une instruction ou un saut écrit à la main (optscope.by_hand, pas encore)")
+// optscope.by_hand (jumps 0) ou jumps_inside (jumps 1) : 1 et OPT_ERR, « ligne N, `st` : une
+// instruction ou un saut écrit à la main, que la passe ne suit pas » ; un goto refusé (code 3 : son
+// repr écrit la table que parser.cl ne garde pas)
+fn opt_by_hand(p: ptr<P>, body: u64, jumps: bool) -> bool {
+    var known: u64 = NONE
+    if (jumps) {
+        known = NIL
+        of_labels(p, body, &known)
     }
+    var st: u64 = of_by_hand(p, body, known)
+    if (st == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_GOTO) {
+        unsupported("@opt : un goto écrit à la main dans la portée (optscope.by_hand, son repr), pas encore")
+    }
+    var text: u64 = NONE
+    if (kd == N_INSTR) {
+        text = instr_text(p, st)               // avant la marque : instr_text écrit son propre texte
+    }
+    var m: u64 = mark(p)
+    put_str(p, "ligne ")
+    put_number(p, get(p, st, 1))
+    put_str(p, ", `")
+    if (kd == N_LABEL) {                       // repr(Label) : la dataclass sans __str__
+        put_str(p, "Label(name='")
+        put_ref(p, get(p, st, 2))
+        put_str(p, "', line=")
+        put_number(p, get(p, st, 1))
+        put_byte(p, ')')
+    } else {
+        var md: u64 = get(p, st, 3)
+        if (md != 0 && md != NONE) {           // inline call f
+            put_ref(p, md)
+            put_byte(p, ' ')
+        }
+        put_ref(p, text)
+    }
+    put_str(p, "` : une instruction ou un saut écrit à la main, que la passe ne suit pas")
+    OPT_ERR = since(p, m)
+    return 1
 }
 
 // une affectation de la liste (exprs.walk) dont la cible est le nom name : 1
@@ -57766,13 +57825,14 @@ fn of_copy_fn(p: ptr<P>, fl: ptr<FL>, call: u64, ln: u64, lv: u64) -> u64 {
         OPT_ERR = since(p, m1)
         return NIL
     }
+    var regs: u64 = 0                          // un paramètre au nom de registre (inline._REGISTERS)
     for (var prm: u64 = get(p, f, 4); prm != NIL; prm = get(p, prm, 7)) {
         var pt: slice<u8> = text_of(p, get(p, prm, 2))
-        if (x86_reg(pt) != NONE || a64_reg_name(pt)) {
-            unsupported("flatten : un paramètre au nom de registre (inline._REGISTERS), pas encore")
+        if (il_register(pt)) {
+            regs = 1
         }
     }
-    if (il_mode(p, call) == 2) {
+    if (il_mode(p, call) == 2 || regs == 1) {
         var m2: u64 = mark(p)
         put_ref(p, fname)
         put_str(p, " : ne se recopie pas (noinline, ou écrite en registres)")
@@ -60600,6 +60660,37 @@ fn il_raw_walk(p: ptr<P>, e: u64, chain: u64) -> bool {
         k = get(p, k, 7)
     }
     return 0
+}
+
+// inline._REGISTERS, exactement : registers.REGISTERS (en minuscules) et x|w|v|q|d|s|b 0..31, sp,
+// xzr, wzr, lr, fp
+fn il_register(t: slice<u8>) -> bool {
+    for (var j: u64 = 0; j < t.len; j += 1) {
+        if (t[j] >= 'A' && t[j] <= 'Z') {
+            return 0
+        }
+    }
+    if (x86_reg(t) != NONE) {
+        return 1
+    }
+    if (word_is(t, "sp") || word_is(t, "xzr") || word_is(t, "wzr") || word_is(t, "lr") || word_is(t, "fp")) {
+        return 1
+    }
+    if (t.len < 2 || t.len > 3 || (t.len == 3 && t[1] == '0')) {
+        return 0
+    }
+    var c0: u8 = t[0]
+    if (c0 != 'x' && c0 != 'w' && c0 != 'v' && c0 != 'q' && c0 != 'd' && c0 != 's' && c0 != 'b') {
+        return 0
+    }
+    var k: u64 = 0
+    for (var i: u64 = 1; i < t.len; i += 1) {
+        if (t[i] < '0' || t[i] > '9') {
+            return 0
+        }
+        k = k * 10 + (u64(t[i]) - 48)
+    }
+    return k < 32
 }
 
 // un nom de registre aarch64 (x0, w3, v1, q2, d5, s7, h0, b4, sp, xzr, wzr, lr, fp) : refusé par prudence
