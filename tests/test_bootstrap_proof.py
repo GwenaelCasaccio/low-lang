@@ -420,7 +420,10 @@ class _Gen:
         if pick < 0.15:
             test = f"{self.expr('u16', depth + 1)} {r.choice(['<', '>=', '=='])} {self.expr('u16', depth + 1)}"
             return f"select({test}, {self.expr(kind, depth + 1)}, {self.expr(kind, depth + 1)})"
-        op = r.choice(["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "+", "-"])
+        ops = ["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "+", "-"]
+        if self.memory:  # no products nor divisions: Python blasts them slowly over symbolic loads
+            ops = ["+", "-", "&", "|", "^", "<<", ">>", "+", "-"]
+        op = r.choice(ops)
         lhs, rhs = self.expr(kind, depth + 1), self.expr(kind, depth + 1)
         if op in ("<<", ">>"):
             rhs = f"({rhs} & 7)"
