@@ -430,6 +430,58 @@ fn g(k: u64) -> u64 {
     return k + k
 }
 """,
+    # P7a: floats, unknown operations op:kind, literals as their bits, f64(n) and i32(x)
+    """
+fn f(a: f64, b: f64) -> f64 {
+    var x: f64 = a * b
+    return x + 1.5
+}
+fn g(a: f64, b: f64) -> f64 {
+    return a * b + 1.5
+}
+""",
+    """
+fn f(n: u32) -> u32 {
+    var x: f32 = f32(n) + 1.0
+    return u32(x)
+}
+fn g(n: u32) -> u32 {
+    var x: f32 = f32(n) + 2.0
+    return u32(x)
+}
+""",
+    """
+fn f(a: f64, n: u32) -> f64 {
+    var s: f64 = 0.0
+    if (a < 2.5) {
+        s = f64(n) * 0.1
+    }
+    return s
+}
+fn g(a: f64, n: u32) -> f64 {
+    var s: f64 = 0.0
+    if (a < 2.5) {
+        s = f64(n) * 0.1
+    }
+    return s
+}
+""",
+    """
+fn f(a: f32, n: i32) -> i32 {
+    var x: f32 = a * 3.0
+    if (x >= 1e-05) {
+        return i32(x)
+    }
+    return n
+}
+fn g(a: f32, n: i32) -> i32 {
+    var x: f32 = a * 3.0
+    if (x >= 1e-05) {
+        return i32(x)
+    }
+    return n + 0
+}
+""",
     """
 global G: [u64; 4]
 extern fn touch(p: ptr<u64>)
