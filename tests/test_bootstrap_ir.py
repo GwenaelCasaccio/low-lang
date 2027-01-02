@@ -190,7 +190,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     var s: S held by value (structvars.by_value), a [S; 1] in the frame, s.a in place, &s, @copy s = p[i]
     and p[i] = s, s.d[i] a chain; struct_loops.cl: its fields in variables in a loop (fields.promote),
     stored before a call given &s, reloaded after (struct_branches.cl: weighed through @branch(taken) and
-    match arms, f64 as in Python); struct_calls.cl: structs passed by address, read in
+    match arms, f64 as in Python; field_nested.cl: the flattened fields, v.i.x of a struct inside, s.ptr
+    and s.len of a slice<T>, v.tag and v.i of a union, the payload of a niche, exprs.STRUCTS's order, for
+    fields.promote and sroa alike); struct_calls.cl: structs passed by address, read in
     place or copied on entry when written, returned through ret_out (structcalls.rewrite); same_as.cl:
     @same_as(ref) checked like sema.check_same_as, @align_loops(32) dumped as loop_align=32 (x86-64);
     cold.cl: @cold if, a jump when true to its block after the function's code (cold=[...]), its uses
@@ -218,7 +220,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     its refusals (break leaving, address kept or whole copy outside, declared inside used outside);
     opt_motion.cl: @opt(licm) and @opt(cse), their new variables licm.N and cse.N, their refusals;
     opt_alias.cl: what they move past a store to another base (alias.may_alias) or a call
-    (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr); opt_loops.cl:
+    (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr);
+    opt_lftr_negative.cl: lftr with a negative step (no product follows) or bound (ik < -5 * k); opt_loops.cl:
     @opt(if_convert), @opt(fuse), @opt(fission); x86/opt_by_hand.cl: an instruction or a label written
     by hand in the scope, the pass refused under try (optscope.by_hand: str(Instr), repr(Label))."""
     runner = _build(tmp_path, target)
@@ -399,6 +402,7 @@ FRONT_FILES = [
             "opt_alias.cl",
             "opt_induct.cl",
             "opt_loops.cl",
+            "front/opt_masked.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -420,7 +424,8 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     what @opt(licm) moves before a loop, what @opt(cse) computes once; opt_alias.cl: past a store to
     another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone, also when the bound
     is a variable that intervals.Ranges bounds; opt_loops.cl: an if as selections, two loops as one, one
-    as several."""
+    as several; front/opt_masked.cl: masked(a[i], on) in those scopes, its index computed first
+    (conditions._Hoister), its read in raw= (front only: ir.cl does not lower masked yet)."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(
