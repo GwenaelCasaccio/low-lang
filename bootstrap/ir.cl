@@ -49332,60 +49332,146 @@ fn opt_put_contract(p: ptr<P>, c: u64) {
     }
 }
 
-// f"{v:g}" d'un repr de float positif sans exposant : au plus six chiffres significatifs et un
-// exposant décimal dans [-4, 6) (sinon %g arrondit ou passe à 1e+06 : pas encore)
+// f"{v:g}" d'un repr de float (Expect.value) : six chiffres significatifs arrondis sur la valeur
+// exacte du f64 (à égalité, le pair), l'exposant X de la valeur arrondie ; -4 <= X < 6 : en
+// virgule fixe, sinon d.ddddde±XX ; les zéros de la fin ôtés
 fn opt_put_g(p: ptr<P>, r: slice<u8>) {
-    var all: [u8; 64]
-    var n: u64 = 0
-    var point: u64 = NONE
-    for (var j: u64 = 0; j < r.len; j += 1) {
-        if (r[j] == '.') {
-            point = n
-        } else if (r[j] >= '0' && r[j] <= '9' && n < 64) {
-            all[n] = r[j]
-            n += 1
-        } else {
-            unsupported("require : une valeur que f\"{v:g}\" écrit avec un exposant, pas encore")
-        }
+    var saved: u64 = FL_ERR
+    FL_ERR = 0
+    var bits: u64 = fl_f64_bits_of(r)
+    if (FL_ERR != 0) {
+        unsupported("require : une valeur que floatlit ne lit pas (f\"{v:g}\"), pas encore")
     }
-    if (point == NONE) {
-        point = n
+    FL_ERR = saved
+    if ((bits >> 63) != 0) {
+        put_byte(p, '-')
     }
-    while (n > point && all[n - 1] == '0') {
-        n -= 1
-    }
-    var first: u64 = 0
-    while (first < n && all[first] == '0') {
-        first += 1
-    }
-    if (first == n) {
+    var be: u64 = (bits >> 52) & 0x7FF
+    if (be == 0) {
         put_byte(p, '0')
         return
     }
-    var last: u64 = n
-    while (all[last - 1] == '0') {
+    var mant: u64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    var e2: i64 = i64(be) - 1075               // la valeur : mant × 2^e2
+    var xe: i64 = ((e2 + 52) * 78913) >> 18     // floor(log10(2^(e2 + 52))), à un près
+    var q: u64 = 0
+    while (1 == 1) {
+        q = opt_g_digits(mant, e2, 5 - xe)
+        if (q >= 1000000) {
+            xe += 1
+        } else if (q < 100000) {
+            xe -= 1
+        } else {
+            break
+        }
+    }
+    var dig: [u8; 6]
+    for (var j: u64 = 6; j > 0; j -= 1) {
+        dig[j - 1] = u8(48 + q % 10)
+        q = q / 10
+    }
+    var last: u64 = 6                          // les chiffres gardés : dig[0..last]
+    while (last > 1 && dig[last - 1] == '0') {
         last -= 1
     }
-    var x: i64 = i64(point) - i64(first) - 1
-    if (last - first > 6 || x < -4 || x >= 6) {
-        unsupported("require : une valeur que f\"{v:g}\" arrondit ou écrit avec un exposant, pas encore")
-    }
-    if (first >= point) {
-        put_str(p, "0.")
-        for (var j: u64 = point; j < n; j += 1) {
-            put_byte(p, all[j])
+    if (xe >= -4 && xe < 6) {
+        if (xe < 0) {
+            put_str(p, "0.")
+            for (var z: i64 = -1; z > xe; z -= 1) {
+                put_byte(p, '0')
+            }
+            for (var j2: u64 = 0; j2 < last; j2 += 1) {
+                put_byte(p, dig[j2])
+            }
+            return
+        }
+        var whole: u64 = u64(xe) + 1
+        for (var j3: u64 = 0; j3 < whole; j3 += 1) {
+            put_byte(p, dig[j3])
+        }
+        if (last > whole) {
+            put_byte(p, '.')
+            for (var j4: u64 = whole; j4 < last; j4 += 1) {
+                put_byte(p, dig[j4])
+            }
         }
         return
     }
-    for (var j: u64 = first; j < point; j += 1) {
-        put_byte(p, all[j])
-    }
-    if (n > point) {
+    put_byte(p, dig[0])
+    if (last > 1) {
         put_byte(p, '.')
-        for (var j: u64 = point; j < n; j += 1) {
-            put_byte(p, all[j])
+        for (var j5: u64 = 1; j5 < last; j5 += 1) {
+            put_byte(p, dig[j5])
         }
     }
+    put_byte(p, 'e')
+    var absx: u64 = u64(xe)
+    if (xe < 0) {
+        put_byte(p, '-')
+        absx = u64(0 - xe)
+    } else {
+        put_byte(p, '+')
+    }
+    if (absx < 10) {
+        put_byte(p, '0')
+    }
+    put_number(p, absx)
+}
+
+// round(mant × 2^e2 × 10^sc) à l'entier le plus proche (à égalité, le pair), sur de grands entiers
+// (floatlit) ; 2^31 au plus (au-delà : 2^31, l'exposant sera corrigé)
+fn opt_g_digits(mant: u64, e2: i64, sc: i64) -> u64 {
+    var num: [u64; 48]
+    var den: [u64; 48]
+    var tmp: [u64; 48]
+    num[0] = mant & 0xFFFFFFFF
+    num[1] = mant >> 32
+    var nn: u64 = 2
+    den[0] = 1
+    var dn: u64 = 1
+    if (e2 > 0) {
+        nn = fl_big_shl(&num[0], nn, u64(e2))
+    } else if (e2 < 0) {
+        dn = fl_big_shl(&den[0], dn, u64(0 - e2))
+    }
+    for (var j: i64 = 0; j < sc; j += 1) {
+        nn = fl_big_mul(&num[0], nn, 10)
+    }
+    for (var j2: i64 = sc; j2 < 0; j2 += 1) {
+        dn = fl_big_mul(&den[0], dn, 10)
+    }
+    if (FL_ERR != 0) {
+        unsupported("require : une valeur que f\"{v:g}\" écrit hors des grands entiers de floatlit, pas encore")
+    }
+    for (var k: u64 = 0; k < dn; k += 1) {
+        tmp[k] = den[k]
+    }
+    var tn: u64 = fl_big_shl(&tmp[0], dn, 31)
+    if (big_cmp(&num[0], nn, &tmp[0], tn) != 0) {
+        return 0x80000000
+    }
+    var q: u64 = 0
+    var bit: u64 = 31
+    while (bit > 0) {
+        bit -= 1
+        for (var k2: u64 = 0; k2 < dn; k2 += 1) {
+            tmp[k2] = den[k2]
+        }
+        tn = fl_big_shl(&tmp[0], dn, bit)
+        if (big_cmp(&num[0], nn, &tmp[0], tn) != 0) {
+            nn = big_sub(&num[0], nn, &tmp[0], tn)
+            q = q | (1 << bit)
+        }
+    }
+    nn = fl_big_shl(&num[0], nn, 1)            // 2 × le reste face au diviseur
+    if (FL_ERR != 0) {
+        unsupported("require : une valeur que f\"{v:g}\" écrit hors des grands entiers de floatlit, pas encore")
+    }
+    var c: u64 = big_cmp(&num[0], nn, &den[0], dn)
+    if (c == 2 || (c == 1 && (q & 1) == 1)) {
+        q += 1
+    }
+    return q
 }
 
 // optscope.names_in : Name, VarDecl et Param, la base d'un Index ou d'une Range (e, la suite si chain)

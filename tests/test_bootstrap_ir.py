@@ -528,8 +528,9 @@ def test_opt_errors_are_pythons(x86_ir: list[str], source: Path, target: str) ->
     columns like rich, code 1, the other scopes still run and fields.promote skipped; require without
     contracts or with an unknown core for its first one, before any simulation; @opt_budget(statements
     ...) exceeded (opt._budget), not checked after an error of the passes; a pass unknown, tried or
-    not. With warnings, Python's order: those of variants.select first, then those of sema.front
-    (unsafes) and the errors of opt.run, then the lowering's, all sorted by line on x86-64
+    not; require_values.cl: the value of a contract written by f"{v:g}" (rounded on the exact f64,
+    an exponent outside [-4, 6)). With warnings, Python's order: those of variants.select first, then
+    those of sema.front (unsafes) and the errors of opt.run, then the lowering's, all sorted by line on x86-64
     (sema._x86), stacks.check last; --front: sema.prepared's alone, unsorted."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for extra in ([], ["--front"]):
