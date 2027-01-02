@@ -93,3 +93,27 @@ def test_the_comptime_set_fails_a_compiler_accepting_python_s_refusal(
 ) -> None:
     assert _comptime(_fake(tmp_path, "sys.stdout.write(out)\n")) == 1
     assert "c8.cl --target x86_64 (code 0)" in capsys.readouterr().out
+
+
+def _fake_costs(tmp_path: Path, extra: str = "") -> str:
+    """A stand-in for bootstrap/uarchdump.cl: `--costs FILE.ir --lib LIB`, by the Python oracle."""
+    exe = tmp_path / "fake_costs.py"
+    exe.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        "from pathlib import Path\n"
+        "from cpu_lang import uarchdump\n"
+        "args = sys.argv[1:]\n"
+        "assert args[0] == '--costs' and args[2] == '--lib', args\n"
+        f"sys.stdout.write(uarchdump.costs_of(Path(args[1]).read_text()){extra})\n"
+    )
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    return f"{sys.executable} {exe}"
+
+
+def test_the_uarchcost_set_compares_the_costs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _run(_fake_costs(tmp_path), "--set", "uarchcost") == 0
+    out = capsys.readouterr().out
+    assert "uarchcost x86_64 : identiques 1" in out and "uarchcost aarch64 : identiques 1" in out
+    assert _run(_fake_costs(tmp_path, ".replace('latency=1', 'latency=2')"), "--set", "uarchcost") == 1
+    assert "DIFFÉRENT" in capsys.readouterr().out
