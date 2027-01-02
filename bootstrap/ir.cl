@@ -28354,9 +28354,13 @@ fn x_check_consts(c: ptr<C>, e: u64, ty: u64) {
 }
 
 // exprs.Lowerer.check d'une constante : hors de l'intervalle d'un entier de moins de 64 bits, une erreur
-// de Python (FICHIER:L: erreur, l'instruction abandonnée, l'abaissement continue) ; ici un refus
+// (FICHIER:L: erreur, parmi les avertissements, triée par ligne), l'instruction abandonnée (c.short sans
+// ligne à retenter : ce n'est pas un manque de registre), l'abaissement continue
 fn x_check_imm(c: ptr<C>, e: u64, ty: u64) {
     var p: ptr<P> = c[0].p
+    if (c[0].short == 1) {                     // déjà abandonnée : Python s'est arrêté à la première
+        return
+    }
     var w: u64 = int_bits(p, ty)
     if (w == 0 || w >= 64 || ptr_elem(p, ty) != NONE) {
         return
@@ -28380,18 +28384,29 @@ fn x_check_imm(c: ptr<C>, e: u64, ty: u64) {
     if (ok == 1) {
         return
     }
-    var m: u64 = mark(p)
-    put_str(p, "exprs.check : ")
-    if (neg != 0) {
-        put_byte(p, '-')
-        put_number(p, 0 - v)
-    } else {
-        put_number(p, v)
-    }
+    var m: u64 = mark(p)                   // « V hors de l'intervalle de T (lo..hi) »
+    put_signed(p, v, neg)
     put_str(p, " hors de l'intervalle de ")
     put_ref(p, ty)
-    put_str(p, ", une erreur d'abaissement (l'instruction abandonnée), pas encore")
-    unsupported(text_of(p, since(p, m)))
+    put_str(p, " (")
+    if (kt[0] == 'i') {
+        put_byte(p, '-')
+        put_number(p, 1 << (w - 1))
+        put_str(p, "..")
+        put_number(p, (1 << (w - 1)) - 1)
+    } else if (word_is(kt, "bool")) {
+        put_str(p, "0..1")
+    } else {
+        put_str(p, "0..")
+        put_number(p, (1 << w) - 1)
+    }
+    put_byte(p, ')')
+    if (LOW_KIND == N_VARDECL) {               // Python lie la variable à son registre quand même
+        unsupported("exprs.check : une constante hors de son type dans une déclaration (sa variable)")
+    }
+    err_at(c, LOW_LINE, since(p, m))
+    LOW_ERRED = 1
+    c[0].short = 1                         // _LoweringError : l'instruction abandonnée, sans nouvelle tentative
 }
 
 fn gen_int(c: ptr<C>, e: u64, t: u64) {
@@ -35554,8 +35569,24 @@ fn lower_block(c: ptr<C>, head: u64) -> u64 {
     return out
 }
 
+global LOW_KIND: u64 = 0                  // le genre de l'instruction abaissée et sa ligne (x_check_imm :
+global LOW_LINE: u64 = 0                  // self.line de exprs)
+global LOW_ERRED: u64 = 0                 // une erreur d'abaissement (x_check_imm) déjà écrite
+
 // une instruction : pos, sa position pour les registres (c.at) ; tagpos, celle de ses instructions
 fn lower_stmt(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var outer: u64 = LOW_KIND
+    var outer_line: u64 = LOW_LINE
+    LOW_KIND = get(p, k, 0)
+    LOW_LINE = get(p, k, 1)
+    var out: u64 = lower_stmt_kind(c, k, pos, tagpos)
+    LOW_KIND = outer
+    LOW_LINE = outer_line
+    return out
+}
+
+fn lower_stmt_kind(c: ptr<C>, k: u64, pos: u64, tagpos: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var kd: u64 = get(p, k, 0)
     c[0].at = pos
@@ -44012,6 +44043,12 @@ fn put_canonical(p: ptr<P>, r: u64) {
     }
 }
 
+// une erreur d'abaissement (self.fail de exprs) : gardée parmi les avertissements de la fonction, marquée
+// DG_ERROR ; opt_errors_written les écrit toutes, code 1
+fn err_at(c: ptr<C>, line: u64, msg: u64) {
+    warn_at(c, line, msg | DG_ERROR)
+}
+
 fn warn_at(c: ptr<C>, line: u64, msg: u64) {
     if (c[0].ndg == 64) {
         unsupported("plus de 64 avertissements dans une fonction")
@@ -44054,6 +44091,8 @@ fn track_read(c: ptr<C>, line: u64, r: u64) {
     }
     if (who != NONE) {
         put_ref(p, c[0].vname[who])
+    } else if (LOW_ERRED != 0) {               // l'instruction abandonnée : Python nomme ses temporaires
+        unsupported("un registre lu sans valeur après une erreur d'abaissement (__c<ligne>_<k>)")
     } else {
         put_canonical(p, r)
     }
@@ -49397,6 +49436,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
 global OPT_ERR: u64 = 0                        // le refus d'une passe (OptError), son texte ; 0 : aucun
 global OPT_ERRS: u64 = 0                       // les erreurs de @opt sans try (N_PAIR ligne, message, source)
 const OPT_ERRBIT = 1 << 62                     // opt_errors_written : une erreur parmi les avertissements
+const DG_ERROR = 1 << 61                       // err_at : un avertissement de la fonction qui est une erreur
 global OPT_APPLIED: u64 = 0                    // --front : les Applied écrits (N_PAIR a adresse, b longueur)
 global OPT_NAMES: u64 = 0                      // Scope.names : les noms de la fonction (N_NAME, liste)
 global OPT_REST: u64 = 0                       // Scope.rest : le corps sans la portée ni les marques (une copie)
@@ -59793,7 +59833,13 @@ fn opt_error(p: ptr<P>, m: ptr<M>, jo: u64, line: u64, ps: u64) {
 // (sema._x86) ; aarch64 : dans l'ordre des fonctions (lower_module). stacks.check vient après.
 // --front (sema.prepared seul) : ni abaissement ni tri
 fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>, front: u64) {
-    if (OPT_ERRS == NIL) {
+    var low: u64 = 0                           // une erreur d'abaissement (err_at) parmi les avertissements
+    for (var k: u64 = 0; k < m[0].nmw; k += 1) {
+        if ((m[0].mwm[k] & DG_ERROR) != 0) {
+            low = 1
+        }
+    }
+    if (OPT_ERRS == NIL && low == 0) {
         return
     }
     print_variant_warnings(p, l)
@@ -59848,8 +59894,12 @@ fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>, front: u64) {
             }
             put_byte(p, ':')
             put_number(p, m[0].mwl[it])
-            put_str(p, ": avertissement: ")
-            put_ref(p, m[0].mwm[it])
+            if ((m[0].mwm[it] & DG_ERROR) != 0) {
+                put_str(p, ": erreur: ")
+            } else {
+                put_str(p, ": avertissement: ")
+            }
+            put_ref(p, m[0].mwm[it] & (DG_ERROR ^ 0xFFFFFFFFFFFFFFFF))
         }
         var lt: slice<u8> = text_of(p, since(p, mk))
         eprint_wrapped(lt)
