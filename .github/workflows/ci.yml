@@ -417,6 +417,8 @@ jobs:
           - {set: fuzz, part: 1/1}
           - {set: self, part: 1/1}
           - {set: comptime, part: 1/1}  # les tables @comptime : JIT contre interpréteur contre Python (#258)
+          - {set: irload, part: 1/2}  # l'IR de Python relue et réécrite par bootstrap/irload.cl (#947)
+          - {set: irload, part: 2/2}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -433,6 +435,9 @@ jobs:
           name: ir-cl
           path: ir-cl-bin
       - run: install -m 755 ir-cl-bin/ir-cl-x86_64 ir-cl
+      - name: irload.cl bâti par le compilateur Python (#947)
+        if: matrix.set == 'irload'
+        run: uv run cpu-lang build bootstrap/irload.cl -o irload
       - name: L'oracle détecte une divergence injectée
         run: |
           uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --only tests/data/bootstrap/ir/loop.cl --mode ir --inject | tee inject.txt || true
@@ -440,9 +445,11 @@ jobs:
       - name: Les deux compilateurs comparés (${{ matrix.set }}), IR et assembleur, x86-64 et aarch64
         run: |
           SEED=${{ github.run_number }}00
-          uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --set ${{ matrix.set }} --part ${{ matrix.part }} --seed "$SEED" --count 40 --out divergences | tee oracle.txt
+          EXE=./ir-cl
+          if [ "${{ matrix.set }}" = irload ]; then EXE=./irload; fi
+          uv run python -m cpu_lang.bootstrap_oracle "$EXE" --set ${{ matrix.set }} --part ${{ matrix.part }} --seed "$SEED" --count 40 --out divergences | tee oracle.txt
           status=${PIPESTATUS[0]}
-          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm) |^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm|irload) |^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
       - uses: actions/upload-artifact@v4
         if: failure()

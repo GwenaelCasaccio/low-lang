@@ -7060,7 +7060,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.sstack` | `sstack { … }` (bloc), `sstack_alloc(T, n)` (→ `Option<ptr<T>>`), `sstack_alloc_or_exit`, `sstack_bytes(n, align)`, `sstack_mark`, `sstack_release`, `sstack_used`, `sstack_trim(keep)` : la seconde pile du thread (#370) | une douzaine d'instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
 | `std.num` | `num_write_u64(out, x)`, `num_write_i64` (→ nombre d'octets ; 24 inscriptibles à `out`), `num_parse_u64(s)` (→ `(valeur, octets lus)`, 0 lu : pas de chiffre ou trop grand), `num_parse_i64` : 8 chiffres à la fois dans un registre, sans libc | [contre C++](std-contre-c.md) | idem |
-| `std.float` | `float_parse(s)` (→ `(f64, octets lus)`, 0 lu : pas de nombre) : le `f64` le plus proche, exact, sans libc ; `inf` et `nan` compris. `float_parse_f32(s)` : le `f32` le plus proche, arrondi une seule fois. `float_write(out, x)` (→ nombre d'octets ; 32 inscriptibles à `out`) : le texte le plus court qui se relit exactement ; `float_write_f32(out, x)` : celui d'un `f32`. Une table de 10 Ko, présente dès qu'on appelle l'une d'elles | [contre C++](std-contre-c.md) | idem |
+| `std.float` | `float_parse(s)` (→ `(f64, octets lus)`, 0 lu : pas de nombre) : le `f64` le plus proche, exact, sans libc ; `inf` et `nan` compris. `float_parse_f32(s)` : le `f32` le plus proche, arrondi une seule fois. `float_write(out, x)` (→ nombre d'octets ; 32 inscriptibles à `out`) : le texte le plus court qui se relit exactement ; `float_write_f32(out, x)` : celui d'un `f32`. `float_write_repr(out, x)` : `repr(x)` de Python ; `float_fixed`, `float_exp`, `float_general(out, x, n)` : `.nf`, `.ne`, `.ng` de Python, arrondis comme lui (#947). Une table de 10 Ko, présente dès qu'on appelle l'une d'elles | [contre C++](std-contre-c.md) | idem |
 | `std.string` | `String` (toujours sur le tas) et `SmallString` (23 octets dans la struct), 24 octets chacune : `string_init`, `string_push(&s, &h, c)` (→ `bool`), `string_append(&s, &h, texte)`, `string_insert(&s, &h, i, texte)`, `string_write_u64`, `string_write_i64`, `string_write_f64`, `string_write_f32`, `string_reserve`, `string_clear`, `string_as_slice` (→ `slice<u8>`, sans copie), `string_append_or_exit`, `string_free` ; `small_init`, `small_push`, `small_append`, `small_write_u64`, `small_write_i64`, `small_write_f64`, `small_write_f32`, `small_clear`, `small_as_slice`, `small_on_heap`, `small_free` | un octet poussé : 2,7 c simulés | 6 c |
 | `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes ; `fields_hash`, `fields_eq` : une struct comme clé, champ par champ ; `hash_bytes(s)` (wyhash) | `hash_bytes` : 48 octets en 6,2 c simulés | 48 octets en 5,2 c |
 | `std.map` | `Map<K, V>` (`K: Hash`), `map_init(K, V, &m)`, `map_put(K, V, &m, &h, k, v)` (→ `bool`), `map_put_or_exit`, `map_get(K, V, &m, k)` (→ `Option<V>`), `map_ptr` (→ `Option<ptr<V>>`), `map_has`, `map_ptr_or_put(K, V, &m, &h, k, first)` (une seule recherche, pour compter), `map_del` (→ `bool`), `map_reserve`, `map_clear`, `map_free`, `for (s in map_each(K, V, &m))` : table de hachage sur un tas de `std.alloc`, sans la libc | `map_get`, clé `u64`, en L1 : 8,5 c simulés (trouvée), 14,7 (absente) | 14,8 et 17,0 |
@@ -7374,6 +7374,21 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   `std::to_chars` : aucune différence. De 0,48 à 0,57 fois son temps sur Golden Cove, de 0,64 à 0,73
   sur Gracemont ; de 1,09 à 1,22 sur Neoverse N2, plus lent : près de la moitié des instructions y vont à
   la pile, faute de partager les registres (#399).
+- **Écrire un flottant comme Python** (`std.float`, #947) : les outils portés en cpu-lang (#947)
+  affichent leurs nombres octet pour octet comme leurs versions Python. `float_write_repr(out, x)` écrit
+  `repr(x)` : `float_write` et l'exposant de Python (`1e+22`, `1.5e-07` : un signe toujours, deux
+  chiffres au moins) ; `float_write` ne change pas. `float_fixed(out, x, n)`, `float_exp(out, x, n)`
+  et `float_general(out, x, n)` écrivent `f"{x:.{n}f}"`, `f"{x:.{n}e}"` et `f"{x:.{n}g}"` (`:g` nu :
+  `n = 6`) dans une tranche, et rendent le nombre d'octets, 0 si elle est trop courte ou si `n`
+  dépasse `FLOAT_MAX_PRECISION` (100) ; `FLOAT_FIXED_BYTES + n` octets suffisent toujours.
+  L'arrondi est celui de Python : correct sur la valeur binaire exacte, au pair dans une égalité
+  exacte (`0.125` en `.2f` donne `0.12`, `2.5` en `.0f` donne `2`) ; `-0.00` garde son signe ; `nan`
+  n'a jamais de signe. Les chiffres viennent d'un grand entier sur la pile, `2 · |x| · 10^s`, divisé
+  par des puissances de 5 et de 2 en retenant si un reste non nul est tombé : le dernier bit et ce
+  reste décident l'arrondi. C'est lent à côté de `float_write` (des divisions par mot), fait pour
+  afficher des rapports, pas pour sérialiser. Le `%` de Python (`x * 100.0` puis `f`), le signe `+`
+  et la largeur restent à l'appelant. Comparé à `format` de Python sur les deux cibles, les
+  égalités exactes, les sous-normaux, les extrêmes et les seuils de `g` (`1e-05`, `1e+16`) compris.
 - **Chaînes qui grandissent** (`std.string`, #291) : deux types plutôt qu'une optimisation cachée,
   le coût se lit dans le nom. `String` est un `Vec<u8>` : une allocation dès le premier octet, puis
   un accès direct. `SmallString` garde jusqu'à 23 octets dans la struct (`std::string` : 15 en 32
@@ -9408,6 +9423,51 @@ Le `_start` que build ajoute à un programme sans libc reste écrit par Python
 (`nolibc.entry_source`), dans un fichier que la CLI donne à ir.cl par `--entry FICHIER`. ir.cl
 le lit après tout le reste, comme `cli._expanded` l'ajoute après `expand_module` : ses fonctions
 viennent après celles que le programme atteint, avec les lignes de ce texte.
+
+### L'IR relue en cpu-lang (#947)
+
+Les outils portés en cpu-lang (#947 : simulateur, uarch, advise, bench, profile...) lisent l'IR
+comme les outils Python la lisent aujourd'hui par `irload`. `bootstrap/irload.cl` est ce lecteur,
+suivi de l'écrivain : il relit un texte de `cpu-lang ir` et l'écrit à nouveau, comme
+`irdump.dump(irload.load(texte))`.
+
+```sh
+cpu-lang build bootstrap/irload.cl -o irload
+cpu-lang ir prog.cl > prog.ir
+./irload prog.ir                     # le même texte, octet pour octet
+```
+
+Il se compose de quatre bibliothèques :
+
+- `irarena.cl` : l'arène. Chaque valeur est un nœud étiqueté (nil, entier, flottant, texte, liste,
+  tuple, dict, range, objet d'une classe) rangé dans des `Vec` sur le tas dynamique. Il n'y a
+  aucune grande table statique (la limite de 2 Gio, décision de #947). L'arène fournit aussi
+  l'égalité de Python (`1 == 1.0`, `[] != ()`, un dict sans ordre).
+- `irschema.cl` : les classes de l'IR (celles d'`irload.CLASSES`). Pour chaque champ : son nom, son
+  type écrit comme en Python (`str | nil`, `tuple[int, ...]`), son défaut écrit comme irdump l'écrit
+  (`nil`, `[]`, `(Imm 1)`) et, pour `IrFunction`, la version du format qui l'a apporté. Ce fichier
+  est **généré** depuis les dataclasses d'`ir.py` et `syntax.py` (`python -m cpu_lang.irschema
+  --write`), et un test échoue s'il n'est pas à jour. Après le retrait du compilateur Python (#263),
+  `ir.py` disparaît : `irschema.cl` devient alors la source de vérité et le générateur est retiré.
+- `irread.cl` : le lecteur. Il lit les versions 1 à 8 en deux temps, comme `irload.py` : les valeurs
+  brutes de la ligne, puis chacune typée par le champ qu'elle remplit (`_value`, `_member` : un objet
+  dans un champ de liste, une union, une clé de dict répétée, un entier dans un champ flottant, tout
+  se lit comme en Python). Il refuse ce que Python refuse (code 2, `irload : ...`), y compris un champ
+  d'une version plus récente que l'en-tête.
+- `irwrite.cl` : l'écrivain, pour la version 8. Une valeur s'écrit comme avec `astdump.node` (un
+  flottant comme `repr`, par `float_write_repr_bits` de std.float). Un champ égal à son défaut est
+  sauté et ceux qui le suivent sont nommés, tous à partir de `vs_c` pour `IrFunction`. Le temps des
+  passes de `applied=` est mis à 0.
+
+Ce qu'`irload.cl` ne relit pas encore comme Python est refusé avec le code 3, jamais écrit
+autrement : un entier hors de 64 bits, un flottant qui n'est pas écrit par `repr` (`1_0.5`, ` inf`),
+un `frozenset`, une `source` absolue. Les messages d'erreur identiques à ceux d'`IrFormatError`
+viennent dans une seconde PR.
+
+L'oracle : `python -m cpu_lang.bootstrap_oracle ./irload --set irload [--count N] [--part K/N]`.
+Pour chaque fichier du corpus, pour `bootstrap/ir.cl` lui-même et pour les programmes du fuzz
+(graines `--seed`, `--count`), sur les deux cibles, le texte de `cpu-lang ir` relu par `irload.cl`
+doit revenir octet pour octet.
 
 ## Développement
 
