@@ -502,6 +502,8 @@ jobs:
     name: bootstrap · sim ${{ matrix.part }} (sim_dump.cl bâti par ir.cl contre le simulateur Python)
     runs-on: ubuntu-latest
     needs: [elfas, ir-cl, scope]
+    # pas après une fusion (un push sur master ne lance aucun job bootstrap) : le diff y est déjà passé
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
