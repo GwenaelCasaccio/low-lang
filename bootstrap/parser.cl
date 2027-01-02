@@ -177,6 +177,8 @@ global ERR_PRE_LEN: u64 = 0
 global ERR_USER_IMPORT: u64 = 0           // ir.cl : un module lu ailleurs que dans la bibliothèque
 global ERR_LIB: [u8; 4096]                // ir.cl : le dossier de --lib, / au bout
 global ERR_LIB_LEN: u64 = 0
+global ERR_USER_DONE: u64 = 0             // ir.cl : les modules locaux lus jusqu'au bout (hors bootstrap/) : Python
+                                          // les a analysés (sema.analyze, #1025) avant toute erreur qui suit
 global ERR_DEFER: u64 = 0                // ir.cl, pendant la lecture d'un module : lark lit tout le fichier avant
                                           // le transformeur, la première erreur de celui-ci attend la fin (ERR_HELD)
 global ERR_HELD: [u8; 4096]
@@ -210,6 +212,9 @@ fn err_head(w: ptr<Writer>, p: ptr<P>, ln: u64, col: u64) {
 // la fin de la ligne : écrite, et le code de sortie
 fn err_close(w: ptr<Writer>) {
     if (ERR_WRAPPED == 1) {
+        if (ERR_USER_DONE > 0) {
+            unported("une erreur après un module local lu (Python l'analyse d'abord, sema.analyze, #1025)")
+        }
         var n: u64 = w[0].len
         eprint_wrapped(ERR_OUT[0..n])
         sys_exit_group(2)

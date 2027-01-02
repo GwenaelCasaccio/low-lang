@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from cpu_lang import isa, parser
 from cpu_lang.cli import app
+from cpu_lang.syntax import Module
 from cpu_lang.target import AARCH64, X86_64
 
 from .conftest import built_ir_cl
@@ -854,6 +855,15 @@ PARSE_REFUSED: dict[str, dict[str, str]] = {
     "an error on the braces of a one-line unsafe (#1021)": {
         "g.cl": "fn f(p: ptr<u64>) -> u64 {\n    unsafe { p[0] = p[1] + }\n    return 0\n}\n",
     },
+    "an unreached function of a local module, an error in it (#1025)": {
+        "g.cl": "import a\n\nfn f() -> u64 {\n    return h()\n}\n",
+        "a.cl": "fn h() -> u64 {\n    return 1\n}\n\nfn k() -> u64 {\n    return nope\n}\n",
+    },
+    "an error after a local module read (#1025)": {
+        "g.cl": "import a\nimport b\n\nfn f() -> u64 {\n    return h()\n}\n",
+        "a.cl": "fn h() -> u64 {\n    return 1\n}\n",
+        "b.cl": "fn (\n",
+    },
     "a call in a constant (#1020)": {
         "g.cl": "@comptime\nfn k(a: u64) -> u64 {\n    return a + 1\n}\n\nconst C: u64 = k(10)\n",
     },
@@ -866,7 +876,8 @@ def test_parse_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: str
     """A ParseError as cli._expanded writes it (#1019): on stderr, wrapped as rich wraps it, code 2;
     in an imported module, wrapped by modules.resolve (import m : /abs/m.cl:L: ...) at each level,
     module introuvable (a/b.cl), import circulaire (m.cl). A pass's error beside a module read
-    from the file's folder, and a call in a constant, are refused (code 3)."""
+    from the file's folder, a call in a constant, a local module outside bootstrap/ with a function
+    nothing reaches (which sema.analyze would check alone, #1025) are refused (code 3)."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for k, (what, files) in enumerate([*PARSE_ERRORS.items(), *PARSE_REFUSED.items()]):
         folder = tmp_path / f"c{k}"
@@ -885,6 +896,50 @@ def test_parse_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: str
         assert got.returncode == 2, (what, got.stderr)
         assert got.stdout == b"", what
         assert got.stderr.decode() == res.output, what
+
+
+def test_exempt_modules_pass_sema_alone() -> None:
+    """ir.cl takes the modules of bootstrap/ and of tests/data/bootstrap/ir/ as it takes the std
+    (#1025): never analyzed alone, their unreached functions never lowered. So each module imported
+    there must pass modules.resolve's check, its own sema.analyze: a stub importing every one of
+    them, folder by folder (a ModuleError otherwise)."""
+    fixtures = ROOT / "tests" / "data" / "bootstrap" / "ir"
+    files = [*(ROOT / "bootstrap").glob("*.cl"), *fixtures.rglob("*.cl")]
+    wanted: dict[Path, set[str]] = {}
+    for path in files:
+        for line in path.read_text().splitlines():
+            if m := re.match(r"import ([\w.]+)", line):
+                wanted.setdefault(path.parent, set()).add(m[1])
+    loaded: dict[Path, Module] = {}
+    for folder, names in sorted(wanted.items()):
+        stub = "".join(f"import {name} as a{k}\n" for k, name in enumerate(sorted(names)))
+        parser.parse(stub, expand=False, base=folder, _loaded=loaded)
+    assert len(loaded) > 20
+
+
+MODLOCAL = ROOT / "tests" / "data" / "bootstrap" / "modlocal"
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_local_module_is_refused_unless_all_reached(x86_ir: list[str], target: str) -> None:
+    """Outside bootstrap/ and tests/data/bootstrap/ir/, a local module with a function nothing
+    reaches is refused (#1025): Python checks it alone (here its error, import m : ...); one whose
+    functions are all reached, without error, is compiled as Python compiles it."""
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    path = MODLOCAL / "unreached.cl"
+    res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert res.exit_code == 2, res.output
+    assert "import mods.half : " in res.output
+    got = subprocess.run([*x86_ir, str(path), "--lib", lib, "--target", target], capture_output=True, check=False)
+    assert got.returncode == 3, got.stderr
+    assert got.stderr.startswith(b"ir : une fonction d'un module local que rien n'atteint"), got.stderr
+    path = MODLOCAL / "reached.cl"
+    res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert res.exit_code == 0, res.output
+    got = subprocess.run([*x86_ir, str(path), "--lib", lib, "--target", target], capture_output=True, check=False)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.decode() == res.output
 
 
 NARROW_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "narrow_errors").glob("*.cl"))

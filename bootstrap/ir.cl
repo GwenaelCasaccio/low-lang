@@ -59709,6 +59709,7 @@ fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>, front: u64) {
     if (OPT_ERRS == NIL) {
         return
     }
+    user_gate()
     print_variant_warnings(p, l)
     var nfront: u64 = l[0].sfw.len
     var nsorted: u64 = m[0].nmw                // --front : ceux de sema.front seulement
@@ -70490,6 +70491,103 @@ fn c_path(p: ptr<P>, path: u64, buf: ptr<u8>) {
     buf[s.len] = 0
 }
 
+// modules.resolve analyse chaque module importé seul (sema.analyze(expand_module(m))) : sa première
+// erreur, même dans une fonction que rien n'atteint, devient « import m : /abs/m.cl:L: msg ». ir.cl ne
+// l'abaisse pas à part (#1025) : un module local (USER_MODS, leurs noms d'import et alias) est refusé
+// s'il a une fonction, une globale ou un test que modules.reached ôterait, et toute erreur l'est aussi
+// dès qu'un tel module est lu. Exemptés par leur chemin absolu, comme la bibliothèque : les modules de
+// <dépôt>/bootstrap/ et du sous-arbre <dépôt>/tests/data/bootstrap/ir/ (le dépôt de --lib,
+// <dépôt>/src/cpu_lang/lib) ; test_exempt_modules_pass_sema_alone vérifie qu'ils passent l'analyse seuls
+global USER_MODS: u64 = 0                      // NIL : (nom d'import) des modules locaux lus
+global REPO_DIR: u64 = 0                       // <dépôt>/, absolu ; NONE sans --lib de dépôt
+
+fn repo_dir(p: ptr<P>) -> u64 {
+    if (REPO_DIR != 0) {
+        return REPO_DIR
+    }
+    REPO_DIR = NONE
+    if (ERR_LIB_LEN == 0) {
+        return REPO_DIR
+    }
+    if (DBG_CWD == 0) {
+        DBG_CWD = dw_cwd(p)
+    }
+    var lm: u64 = mark(p)
+    put_str(p, ERR_LIB[0..ERR_LIB_LEN])
+    var lib: u64 = dw_absolute(p, since(p, lm))
+    var ls: slice<u8> = text_of(p, lib)
+    var tail: slice<u8> = "/src/cpu_lang/lib"
+    if (ls.len <= tail.len) {
+        return REPO_DIR
+    }
+    for (var j: u64 = 0; j < tail.len; j += 1) {
+        if (ls[ls.len - tail.len + j] != tail[j]) {
+            return REPO_DIR
+        }
+    }
+    REPO_DIR = text_ref(lib >> 24, ls.len - tail.len + 1)   // jusqu'au '/' de /src
+    return REPO_DIR
+}
+
+// s commence par le dossier du dépôt suivi de sub ; sans '/' après si flat
+fn under_repo(p: ptr<P>, s: slice<u8>, sub: slice<u8>, flat: bool) -> bool {
+    var rs: slice<u8> = text_of(p, REPO_DIR)
+    if (s.len <= rs.len + sub.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < rs.len; j += 1) {
+        if (s[j] != rs[j]) {
+            return 0
+        }
+    }
+    for (var j: u64 = 0; j < sub.len; j += 1) {
+        if (s[rs.len + j] != sub[j]) {
+            return 0
+        }
+    }
+    if (flat) {
+        for (var j: u64 = rs.len + sub.len; j < s.len; j += 1) {
+            if (s[j] == '/') {
+                return 0
+            }
+        }
+    }
+    for (var j: u64 = 0; j + 2 < s.len; j += 1) {   // pas de /../ : resolve() l'aurait ôté
+        if (s[j] == '/' && s[j + 1] == '.' && (s[j + 2] == '.' || s[j + 2] == '/')) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// le chemin absolu abs est un module exempté : dans bootstrap/ du dépôt, ou sous tests/data/bootstrap/ir/
+fn in_boot(p: ptr<P>, abs: u64) -> bool {
+    if (repo_dir(p) == NONE) {
+        return 0
+    }
+    var s: slice<u8> = text_of(p, abs)
+    return under_repo(p, s, "bootstrap/", 1) || under_repo(p, s, "tests/data/bootstrap/ir/", 0)
+}
+
+fn user_mod(p: ptr<P>, name: u64) -> bool {
+    if (name == NONE || name == NIL) {
+        return 0
+    }
+    for (var q: u64 = USER_MODS; q != NIL; q = get(p, q, 7)) {
+        if (same_text(p, get(p, q, 2), name)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// une erreur d'ir.cl quand un module local a été lu : Python aurait d'abord écrit la sienne, s'il en a une
+fn user_gate() {
+    if (USER_MODS != NIL) {
+        unsupported("une erreur avec un module local importé (Python l'analyse seul d'abord, #1025)")
+    }
+}
+
 // la suite de ERR_PRE pour l'import name (ligne ln) du module en cours : dans le fichier compilé
 // « FICHIER:L:1: erreur: », plus bas « L: » (une ModuleError enveloppée par modules.resolve), puis
 // « import name : »
@@ -70524,6 +70622,9 @@ fn err_pre_put(p: ptr<P>, r: u64) {
 // modules.resolve : import name : module introuvable (a/b.cl), import circulaire (m.cl) ; ERR_PRE
 // tient déjà « … import name : »
 fn import_error(p: ptr<P>, name: u64, what: slice<u8>, shown: u64) {
+    if (ERR_USER_DONE > 0) {
+        unported("une erreur après un module local lu (Python l'analyse d'abord, sema.analyze, #1025)")
+    }
     var m: u64 = mark(p)
     put_str(p, what)
     put_str(p, " (")
@@ -72202,6 +72303,7 @@ fn pk_same(p: ptr<P>, have: u64, wanted: u64, where: u64, what: u64, line: u64, 
 
 // PointerError, montrée comme une erreur du parseur sur stderr, coupée comme rich la coupe
 fn pk_refuse(p: ptr<P>, line: u64, msg: u64) {
+    user_gate()
     var mk: u64 = mark(p)
     put_str(p, p[0].path)
     put_byte(p, ':')
@@ -76935,13 +77037,25 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
             return j
         }
     }
-    if (local == 1) {
-        ERR_USER_IMPORT = 1
-    }
     if (DBG_CWD == 0) {
         DBG_CWD = dw_cwd(p)
     }
     var abs: u64 = dw_absolute(p, path)        // path.resolve() : absolu (les liens ne sont pas suivis)
+    var user: u64 = 0                          // un module local hors de bootstrap/ (#1025)
+    if (local == 1) {
+        ERR_USER_IMPORT = 1
+    }
+    if (local == 1 && !in_boot(p, abs)) {
+        user = 1
+        var un: u64 = node(p, N_PAIR, 0, name, 0, 0, 0, 0)
+        set(p, un, 7, NIL)
+        USER_MODS = append(p, USER_MODS, un)
+        if (get(p, imp, 3) != NONE) {          // import m as a : ses fonctions viennent du module a
+            var ua: u64 = node(p, N_PAIR, 0, get(p, imp, 3), 0, 0, 0, 0)
+            set(p, ua, 7, NIL)
+            USER_MODS = append(p, USER_MODS, ua)
+        }
+    }
     var am: u64 = mark(p)
     put_ref(p, abs)
     put_byte(p, ':')
@@ -76953,6 +77067,12 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
     p[0].target = target
     var got: u64 = gather_module(p, l, path)
     ERR_PRE_LEN = pre
+    if (user == 1) {
+        ERR_USER_DONE += 1
+        if (l[0].t1[got] > l[0].t0[got]) {
+            unsupported("un module local importé avec des tests (Python les analyse seuls, #1025)")
+        }
+    }
     return got
 }
 
@@ -77042,6 +77162,9 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
     vec_init(u64, &p[0].functions)
     vec_init(u64, fm)
     for (var j: u64 = 0; j < nf; j += 1) {
+        if (seen[j] == 0 && user_mod(p, vget(&l[0].fmod, f0 + j))) {
+            unsupported("une fonction d'un module local que rien n'atteint (Python l'analyse, #1025)")
+        }
         if (seen[j] == 1 && !gf_is_gen(p, vget(&l[0].fns, f0 + j)) && !as_is(p, vget(&l[0].fns, f0 + j))) {   // generators.fuse : oubliées
             vec_push_or_exit(u64, &p[0].functions, &p[0].heap, vget(&l[0].fns, f0 + j))
             vec_push_or_exit(u64, fm, &p[0].heap, vget(&l[0].fmod, f0 + j))
@@ -77059,6 +77182,8 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
         if (m == NONE || !global_symbol(p, g) || has_text(p, &all, get(p, g, 2))) {
             vec_push_or_exit(u64, &p[0].globals, &p[0].heap, g)
             vec_push_or_exit(u64, gm, &p[0].heap, m)
+        } else if (user_mod(p, m)) {
+            unsupported("une globale d'un module local que rien n'atteint (Python l'analyse, #1025)")
         }
     }
 }
