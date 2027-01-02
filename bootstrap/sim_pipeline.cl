@@ -688,7 +688,11 @@ fn pq_simulate(q: ptr<PqCtx>) {
                 break
             }
             idq_uops -= need
-            slots -= need
+            if (need >= slots) {
+                slots = 0           // Python : slots négatif (un uop plus large que issue_width)
+            } else {
+                slots -= need
+            }
             fold = pq_rename_one(q, next, cycle, fold)
             rob_uops += need
             next += 1
