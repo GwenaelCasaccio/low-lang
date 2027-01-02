@@ -52663,7 +52663,7 @@ fn lf_pair(p: ptr<P>, head: u64, st: u64, after: u64) -> bool {
 
 // optinduct._product_of : var ik = i * k juste au-dessus de la boucle, augmentée de c * k juste après
 // le pas de i ; la déclaration, NIL sinon
-fn lf_product(p: ptr<P>, above: u64, lp: u64, i: u64, kind: u64, by: u64, step: u64) -> u64 {
+fn lf_product(p: ptr<P>, above: u64, lp: u64, i: u64, kind: u64, by: u64, byneg: u64, step: u64) -> u64 {
     for (var d: u64 = above; d != NIL && d != lp; d = get(p, d, 7)) {
         var init: u64 = get(p, d, 4)
         if (get(p, d, 0) != N_VARDECL || init == NIL || !same_text(p, get(p, d, 3), kind)) {
@@ -52691,10 +52691,14 @@ fn lf_product(p: ptr<P>, above: u64, lp: u64, i: u64, kind: u64, by: u64, step: 
         }
         var t: u64 = get(p, last, 4)
         var v: u64 = get(p, last, 5)
-        if (get(p, t, 0) != N_NAME || !same_text(p, get(p, t, 2), name) || get(p, v, 0) != N_IMM || get(p, v, 3) != 0) {
+        if (get(p, t, 0) != N_NAME || !same_text(p, get(p, t, 2), name) || get(p, v, 0) != N_IMM || get(p, v, 3) != byneg) {
             continue
         }
-        if (mulhi(by, k) != 0 || get(p, v, 2) != by * k) {
+        if (byneg != 0) {                      // s.Imm(by * k), by < 0 : la même valeur négative
+            if (mulhi(0 - by, k) != 0 || 0 - get(p, v, 2) != (0 - by) * k) {
+                continue
+            }
+        } else if (mulhi(by, k) != 0 || get(p, v, 2) != by * k) {
             continue
         }
         if (lf_pair(p, get(p, lp, 5), step, last) || lf_pair(p, get(p, lp, 6), step, last)) {
@@ -55435,11 +55439,9 @@ fn lf_without(p: ptr<P>, mo: ptr<MO>, ifs: u64, lp: u64) {
     if (!op_is(p, st, "+") || get(p, byn, 0) != N_IMM) {
         return
     }
-    if (get(p, byn, 3) != 0) {
-        unsupported("lftr : un pas négatif, pas encore")
-    }
     var by: u64 = get(p, byn, 2)
-    var prod: u64 = lf_product(p, get(p, ifs, 5), lp, i, kind, by, st)
+    var byneg: u64 = get(p, byn, 3)            // i += -c : un produit écrit ik += -c * k seulement
+    var prod: u64 = lf_product(p, get(p, ifs, 5), lp, i, kind, by, byneg, st)
     if (prod == NIL || lf_count(p, get(p, lp, 5), 1, i) + lf_count(p, get(p, lp, 6), 1, i) != 1) {
         return
     }
@@ -55467,10 +55469,7 @@ fn lf_without(p: ptr<P>, mo: ptr<MO>, ifs: u64, lp: u64) {
     var k: u64 = get(p, get(p, get(p, prod, 4), 5), 2)
     var most: [u64; 4]                         // _Counters.most
     if (get(p, n, 0) == N_IMM) {
-        if (get(p, n, 3) != 0) {
-            unsupported("lftr : une borne négative, pas encore")
-        }
-        rw_set(&most[0], get(p, n, 2), 0)
+        rw_set(&most[0], get(p, n, 2), get(p, n, 3))
     } else {
         var iv: [u64; 8]
         var known: bool = 0
@@ -55491,7 +55490,7 @@ fn lf_without(p: ptr<P>, mo: ptr<MO>, ifs: u64, lp: u64) {
     var saved: u64 = RG_BAD
     RG_BAD = 0
     var wb: [u64; 4]
-    rw_set(&wb[0], by, 0)
+    rw_set(&wb[0], by, byneg)
     var x: [u64; 4]
     rw_add(&x[0], &most[0], &wb[0], 0)
     rw_set(&wb[0], k, 0)
@@ -55522,7 +55521,13 @@ fn lf_without(p: ptr<P>, mo: ptr<MO>, ifs: u64, lp: u64) {
         return
     }
     var end: u64 = NIL
-    if (get(p, n, 0) == N_IMM) {
+    if (get(p, n, 0) == N_IMM && get(p, n, 3) != 0) {
+        var mag: u64 = 0 - get(p, n, 2)        // s.Imm(n * k), n < 0
+        if (mulhi(mag, k) != 0 || mag * k > 0x8000000000000000) {
+            unsupported("lftr : une borne négative dont le produit passe sous -2^63, pas encore")
+        }
+        end = node(p, N_IMM, 0, 0 - mag * k, 1, 0, 0, 0)
+    } else if (get(p, n, 0) == N_IMM) {
         end = node(p, N_IMM, 0, get(p, n, 2) * k, 0, 0, 0, 0)
     } else {
         var en: u64 = ind_fresh(p, name, "_fin")

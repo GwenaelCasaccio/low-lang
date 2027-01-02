@@ -218,7 +218,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     its refusals (break leaving, address kept or whole copy outside, declared inside used outside);
     opt_motion.cl: @opt(licm) and @opt(cse), their new variables licm.N and cse.N, their refusals;
     opt_alias.cl: what they move past a store to another base (alias.may_alias) or a call
-    (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr); opt_loops.cl:
+    (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr);
+    opt_lftr_negative.cl: lftr with a negative step (no product follows) or bound (ik < -5 * k); opt_loops.cl:
     @opt(if_convert), @opt(fuse), @opt(fission); x86/opt_by_hand.cl: an instruction or a label written
     by hand in the scope, the pass refused under try (optscope.by_hand: str(Instr), repr(Label))."""
     runner = _build(tmp_path, target)
