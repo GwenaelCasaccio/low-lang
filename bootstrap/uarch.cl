@@ -3,7 +3,9 @@
 // Un Uarch par cœur (golden_cove, gracemont, neoverse_n2), rempli par les tables de
 // bootstrap/uarchtab.cl (générées depuis les objets Python tant qu'ils existent). Tout vit sur le tas
 // (std.alloc) du UaModel, rien dans une grande table statique :
-//   - un champ entier, flottant ou booléen de Python est un champ u64, f64 ou bool ;
+//   - un champ entier ou booléen de Python est un champ u64 ou bool ; un flottant, les bits de son
+//     f64 dans un u64 (pas de flottant dans le sous-ensemble du bootstrap), écrits par
+//     float_write_repr_bits ;
 //   - un texte est un numéro dans la table des textes du modèle (ua_text : chaque texte une seule
 //     fois, 0 est le texte vide) ;
 //   - un ensemble de ports (frozenset[int]) est un masque u64, le port p au bit p ;
@@ -26,9 +28,9 @@ struct UaCache {
     size: u64
     ways: u64
     latency: u64
-    fill_bytes_per_cycle: f64
+    fill_bytes_per_cycle: u64      // bits du f64
     shared: u64
-    shared_fill: f64
+    shared_fill: u64      // bits du f64
 }
 
 struct UaTlb {
@@ -103,8 +105,8 @@ struct Uarch {
     coherence_latency: u64
     line_transfer: u64
     smt: u64
-    cas_retry: f64
-    lock_herd: f64
+    cas_retry: u64      // bits du f64
+    lock_herd: u64      // bits du f64
     spawn_cycles: u64
     join_cycles: u64
     futex_wait_cycles: u64
@@ -133,9 +135,9 @@ struct Uarch {
     ports_at_alloc: bool
     tage_histories: Vec<u64>
     repeat_memory: u64
-    repeat_falloff: f64
+    repeat_falloff: u64      // bits du f64
     override_penalty: u64
-    lsd_relock: f64
+    lsd_relock: u64      // bits du f64
     imm_fold_ports: u64
     decode_width: u64
     fetch_bytes: u64
@@ -210,8 +212,44 @@ fn ua_bytes(m: ptr<UaModel>, t: u64) -> slice<u8> {
 }
 
 // Une place de plus à la fin de v, à remplir (valable jusqu'au prochain ajout dans v)
-fn ua_push(comptime T: type, m: ptr<UaModel>, v: ptr<Vec<T>>) -> ptr<T> {
-    var o: Option<ptr<T>> = vec_grow(T, v, m[0].h, 1)
+fn ua_cache(m: ptr<UaModel>, v: ptr<Vec<UaCache>>) -> ptr<UaCache> {
+    var o: Option<ptr<UaCache>> = vec_grow(UaCache, v, m[0].h, 1)
+    if (o.tag == Option.None) {
+        ua_no_memory()
+    }
+    return o.Some
+}
+
+// Une place de plus à la fin de v, à remplir (valable jusqu'au prochain ajout dans v)
+fn ua_cost_slot(m: ptr<UaModel>, v: ptr<Vec<UaCost>>) -> ptr<UaCost> {
+    var o: Option<ptr<UaCost>> = vec_grow(UaCost, v, m[0].h, 1)
+    if (o.tag == Option.None) {
+        ua_no_memory()
+    }
+    return o.Some
+}
+
+// Une place de plus à la fin de v, à remplir (valable jusqu'au prochain ajout dans v)
+fn ua_event(m: ptr<UaModel>, v: ptr<Vec<UaEvent>>) -> ptr<UaEvent> {
+    var o: Option<ptr<UaEvent>> = vec_grow(UaEvent, v, m[0].h, 1)
+    if (o.tag == Option.None) {
+        ua_no_memory()
+    }
+    return o.Some
+}
+
+// Une place de plus à la fin de v, à remplir (valable jusqu'au prochain ajout dans v)
+fn ua_class(m: ptr<UaModel>, v: ptr<Vec<UaClass>>) -> ptr<UaClass> {
+    var o: Option<ptr<UaClass>> = vec_grow(UaClass, v, m[0].h, 1)
+    if (o.tag == Option.None) {
+        ua_no_memory()
+    }
+    return o.Some
+}
+
+// Une place de plus à la fin de v, à remplir (valable jusqu'au prochain ajout dans v)
+fn ua_pair_slot(m: ptr<UaModel>, v: ptr<Vec<UaPair>>) -> ptr<UaPair> {
+    var o: Option<ptr<UaPair>> = vec_grow(UaPair, v, m[0].h, 1)
     if (o.tag == Option.None) {
         ua_no_memory()
     }
@@ -245,13 +283,13 @@ fn ua_cost(m: ptr<UaModel>, u: ptr<Uarch>, key: slice<u8>) -> ptr<UaCost> {
         ua_die("uarch : un coût écrit deux fois\n")
     }
     map_put_or_exit(Str, u64, &u[0].cost_index, m[0].h, k, u[0].costs.len)
-    var c: ptr<UaCost> = ua_push(UaCost, m, &u[0].costs)
+    var c: ptr<UaCost> = ua_cost_slot(m, &u[0].costs)
     c[0].key = t
     return c
 }
 
 fn ua_pair(m: ptr<UaModel>, key: slice<u8>, value: slice<u8>) {
-    var p: ptr<UaPair> = ua_push(UaPair, m, &m[0].defaults)
+    var p: ptr<UaPair> = ua_pair_slot(m, &m[0].defaults)
     p[0].key = ua_text(m, key)
     p[0].value = ua_text(m, value)
 }

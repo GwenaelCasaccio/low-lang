@@ -22,6 +22,7 @@ import sys
 import types
 import typing
 from pathlib import Path
+from struct import pack, unpack
 from typing import Any
 
 from cpu_lang import uarch
@@ -32,6 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 OUT = ROOT / "bootstrap" / "uarchtab.cl"
 
 # dataclass -> (cl struct, defaults function, variable name in the functions)
+# the function of uarch.cl that adds an element to a Vec of each struct
+PUSH = {"UaCache": "ua_cache", "UaEvent": "ua_event", "UaClass": "ua_class"}
 STRUCTS: dict[type, tuple[str, str, str]] = {
     model.CacheSpec: ("UaCache", "ut_cache_defaults", "c"),
     model.TlbSpec: ("UaTlb", "ut_tlb_defaults", "t"),
@@ -82,9 +85,11 @@ def _mask(ports: frozenset[int]) -> str:
 
 
 def _comment(tp: Any, v: Any) -> str:
-    """A port set's ports, at the end of the line that writes its mask."""
+    """A port set's ports, a float's value, at the end of the line that writes its bits."""
     if tp == frozenset[int]:
         return f"  // {{{' '.join(str(p) for p in sorted(v))}}}"
+    if tp is float:
+        return f"  // {v!r}"
     return ""
 
 
@@ -98,13 +103,10 @@ def _scalar(tp: Any, v: Any, where: str) -> str:
         if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v >= 1 << 63:
             raise ValueError(f"{where} : {v!r} pour un entier positif")
         return str(v)
-    if tp is float:
+    if tp is float:  # the bits of the f64: the bootstrap subset has no floats
         if not isinstance(v, float):
             raise ValueError(f"{where} : {v!r} pour un float (écrire {v}.0)")
-        text = repr(v)
-        if "." not in text or "e" in text or "n" in text:
-            raise ValueError(f"{where} : le flottant {text} ne s'écrit pas en décimal simple")
-        return text
+        return f"{unpack('<Q', pack('<d', v))[0]:#x}"
     if tp is str:
         return f"ua_text(m, {quoted(v)})"
     if tp == frozenset[int]:
@@ -151,7 +153,7 @@ def _field(fn: _Fn, target: str, name: str, tp: Any, v: Any, *, where: str) -> N
             w = f"{where}[{i}]"
             if elem in STRUCTS:
                 struct, _, var = STRUCTS[elem]
-                fn.point(var, struct, f"ua_push({struct}, m, &{target}.{name})")
+                fn.point(var, struct, f"{PUSH[struct]}(m, &{target}.{name})")
                 _defaults_call(fn, elem, var)
                 _instance(fn, f"{var}[0]", x, w)
             elif all(a in (int, Ellipsis) for a in args):
@@ -162,7 +164,7 @@ def _field(fn: _Fn, target: str, name: str, tp: Any, v: Any, *, where: str) -> N
                 fn.put(f"ua_int(m, &{target}.{name}, {_mask(x)}){_comment(elem, x)}")
             elif typing.get_origin(elem) is tuple and name == "pmu_port_events":
                 struct, names = EVENT
-                fn.point("e", struct, f"ua_push({struct}, m, &{target}.{name})")
+                fn.point("e", struct, f"{PUSH[struct]}(m, &{target}.{name})")
                 for fname, ftp, fx in zip(names, typing.get_args(elem), x, strict=True):
                     fn.put(f"e[0].{fname} = {_scalar(ftp, fx, w)}{_comment(ftp, fx)}")
             else:
@@ -170,7 +172,7 @@ def _field(fn: _Fn, target: str, name: str, tp: Any, v: Any, *, where: str) -> N
     elif origin is dict and name == "port_classes":
         struct, key, units = CLASS
         for k in sorted(v):
-            fn.point("pc", struct, f"ua_push({struct}, m, &{target}.{name})")
+            fn.point("pc", struct, f"{PUSH[struct]}(m, &{target}.{name})")
             fn.put(f"pc[0].{key} = {_scalar(str, k, where)}")
             fn.put(f"vec_init(u64, &pc[0].{units})")
             for x in v[k]:
@@ -205,8 +207,6 @@ def _zero(tp: Any) -> tuple[str, ...]:
     origin = typing.get_origin(tp)
     if origin in (tuple, dict):
         return ()
-    if tp is float:
-        return ("0.0",)
     return ("0",)
 
 

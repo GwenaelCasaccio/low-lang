@@ -109,10 +109,11 @@ fn ud_none(w: ptr<Writer>, p: ptr<UdPath>, name: slice<u8>) {
     write_str(w, "None\n")
 }
 
-fn ud_float(w: ptr<Writer>, p: ptr<UdPath>, name: slice<u8>, x: f64) {
+// un flottant donné par les bits de son f64
+fn ud_float(w: ptr<Writer>, p: ptr<UdPath>, name: slice<u8>, x: u64) {
     ud_name(w, p, name)
     var text: [u8; 40]
-    var n: u64 = float_write_repr(&text[0], x)
+    var n: u64 = float_write_repr_bits(&text[0], x)
     write_str(w, text[..n])
     write_byte(w, '\n')
 }
