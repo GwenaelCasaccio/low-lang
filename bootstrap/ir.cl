@@ -53697,19 +53697,25 @@ fn opt_lay_fields(p: ptr<P>, rows: ptr<Vec<u64>>, sn: u64, st: u64, prefix: u64,
         if (inner != NONE && inner != st && sl_elem(p, fk) == NONE) {
             tag = 2
         } else if (af_field(p, fk)) {
-            opt_lay_row(p, rows, 1, fk, NONE, af_elem_size(p, arr_elem(p, fk)) * arr_count(p, fk), 0)
+            opt_lay_row(p, rows, 1, fk, NONE)
+            opt_lay_end(p, rows, af_elem_size(p, arr_elem(p, fk)) * arr_count(p, fk), 0)
         }
-        opt_lay_row(p, rows, tag, sn, name, fk, base + o)
+        opt_lay_row(p, rows, tag, sn, name)
+        opt_lay_end(p, rows, fk, base + o)
         if (tag == 2) {
             opt_lay_fields(p, rows, sn, inner, name, base + o)
         }
     }
 }
 
-fn opt_lay_row(p: ptr<P>, rows: ptr<Vec<u64>>, tag: u64, st: u64, field: u64, kind: u64, off: u64) {
+// une ligne de la table : tag, struct, champ ; opt_lay_end y ajoute le type (ou la taille) et le décalage
+fn opt_lay_row(p: ptr<P>, rows: ptr<Vec<u64>>, tag: u64, st: u64, field: u64) {
     vec_push_or_exit(u64, rows, &p[0].heap, tag)
     vec_push_or_exit(u64, rows, &p[0].heap, st)
     vec_push_or_exit(u64, rows, &p[0].heap, field)
+}
+
+fn opt_lay_end(p: ptr<P>, rows: ptr<Vec<u64>>, kind: u64, off: u64) {
     vec_push_or_exit(u64, rows, &p[0].heap, kind)
     vec_push_or_exit(u64, rows, &p[0].heap, off)
 }
@@ -53718,7 +53724,8 @@ fn opt_layouts(p: ptr<P>, rows: ptr<Vec<u64>>) {
     var ss: slice<u64> = vec_slice(u64, &p[0].structs)
     for (var j: u64 = 0; j < ss.len; j += 1) {
         if (get(p, ss[j], 3) != 1) {           // une union : pas encore
-            opt_lay_row(p, rows, 1, get(p, ss[j], 2), NONE, struct_size(p, ss[j]), 0)
+            opt_lay_row(p, rows, 1, get(p, ss[j], 2), NONE)
+            opt_lay_end(p, rows, struct_size(p, ss[j]), 0)
             opt_lay_fields(p, rows, get(p, ss[j], 2), ss[j], NONE, 0)
         }
     }
