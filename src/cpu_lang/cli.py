@@ -170,16 +170,23 @@ def _load(
     asm: bool = False,
     debug: bool = False,
     via: Via = Via.PYTHON,
+    proving: tuple[str, ...] = (),
 ) -> tuple[Program, Uarch]:
     """`entry` (build): a program that calls no libc gets an @entry _start if it has none (nolibc.py).
     `compiler` ircl: the program lowered by ir.cl, else (what it cannot do yet) by Python, told;
     `asm` (`debug`): its assembly too, in _IRCL_ASM. `via` ir: the program read back from its IR
-    text (irload.through); ir.cl's already is (`--via ir --compiler ircl`: nothing more to do)."""
+    text (irload.through); ir.cl's already is (`--via ir --compiler ircl`: nothing more to do).
+    `proving`: --validate and --turns N for ir.cl (the same verdicts and text as optproof.py; a
+    refusal and the whole file is Python's, proved by optproof.py)."""
     if _compiler(compiler) == "ircl":
         why = _not_for_ircl(function=function)
         why = why or (f"{python_for}, pas encore" if python_for else None)
         checks = (*(["--overflow-check"] if overflow_check else []), *(["--bounds-check"] if bounds_check else []))
-        done = _through_ircl(path, uarch_key, target, checks, entry=entry, asm=asm, debug=debug) if why is None else why
+        done = (
+            _through_ircl(path, uarch_key, target, checks, entry=entry, asm=asm, debug=debug, proving=proving)
+            if why is None
+            else why
+        )
         if not isinstance(done, str):
             return done
         err.print(f"[yellow]note:[/] compilé par Python (ir.cl : {escape(done)})", soft_wrap=True)
@@ -205,9 +212,14 @@ def _compiler(option: str | None) -> str:
     return name
 
 
-def _asm_only(validate: bool, passes: bool) -> str | None:
-    """The options of asm that read what @opt did: Python's."""
-    return "--validate" if validate else "--passes" if passes else None
+def _asm_only(passes: bool) -> str | None:
+    """The option of asm that Python's report of @opt writes (--validate goes to ir.cl: _proving)."""
+    return "--passes" if passes else None
+
+
+def _proving(validate: bool, turns: int) -> tuple[str, ...]:
+    """--validate and --turns N, as ir.cl reads them."""
+    return ("--validate", "--turns", str(turns)) if validate else ()
 
 
 def _not_for_ircl(*, function: str | None) -> str | None:
@@ -226,10 +238,12 @@ def _through_ircl(
     entry: bool,
     asm: bool,
     debug: bool,
+    proving: tuple[str, ...] = (),
 ) -> tuple[Program, Uarch] | str:
     """The program by ir.cl (#261), or why Python compiles it: what ir.cl refused, or cannot be
     asked yet. Its errors are the program's: told, exit code 1. With `asm`, ir.cl's assembly (the
-    same text as codegen's, `--debug`: its .file and .loc) kept in _IRCL_ASM for build and asm."""
+    same text as codegen's, `--debug`: its .file and .loc) kept in _IRCL_ASM for build and asm.
+    `proving` (--validate): asked of the runs that give the Program, not of the one of --asm."""
     try:
         module = parser.parse(path.read_text(), expand=False, base=path.parent, imports=False)
     except parser.ParseError:
@@ -239,7 +253,7 @@ def _through_ircl(
         return f"{ua.key} : avx512, pas encore"
     if variants.has_variants(module):
         return "des variantes par cible ou par cœur, pas encore"
-    done = ircl.compile_file(path, machine.name, *checks)
+    done = ircl.compile_file(path, machine.name, *checks, *proving)
     if done.code == ircl.REFUSED:
         return done.why.removeprefix("ir : ")
     print_diagnostics(err, done.diags, str(path))
@@ -263,7 +277,7 @@ def _through_ircl(
             written = Path(work, "entry.cl")
             written.write_text(start)
             extra += ["--entry", str(written)]
-            done = ircl.compile_file(path, machine.name, *extra)
+            done = ircl.compile_file(path, machine.name, *extra, *proving)
             if done.code != 0:
                 return done.why.removeprefix("ir : ")
             program = done.program
@@ -495,9 +509,10 @@ def asm(  # noqa: PLR0917 - les options de la commande
             target,
             overflow_check,
             compiler=compiler,
-            python_for=_asm_only(validate, passes),
+            python_for=_asm_only(passes),
             asm=True,
             via=via,
+            proving=_proving(validate, turns),
         )
     if validate:
         _print_proofs(program)
