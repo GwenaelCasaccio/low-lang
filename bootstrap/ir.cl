@@ -46705,7 +46705,7 @@ fn pf_roles(kd: u64) -> u64 {
     if (kd == N_LOOP) {
         return il_roles(kd)
     }
-    var rr: u64 = child_roles(kd)
+    var rr: u64 = opt_roles(kd)             // masked(a[i], on) : son lieu
     if (rr != NONE) {
         return rr
     }
@@ -48693,7 +48693,7 @@ fn fs_roles(kd: u64) -> u64 {
     if (kd == N_MODE) {
         return 0                               // OverflowMode, BoundsMode : aucun nom
     }
-    var rr: u64 = child_roles(kd)
+    var rr: u64 = opt_roles(kd)              // masked(a[i], on) : son lieu
     if (kd == N_LOOP && rr != NONE) {
         rr = rr | (1 << 14)
     }
@@ -75861,7 +75861,7 @@ fn sv_scan(p: ptr<P>, l: ptr<L>, sv: ptr<SV>, e: u64, chain: u64, decls: ptr<u64
         } else if (kd == N_INSTR || kd == N_LABEL || kd == N_GOTO) {
             out = out | 2
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = opt_roles(kd)            // masked(a[i], on) : son lieu (champ 4)
         if (kd == N_MODE) {
             rr = 0                             // overflow(wrap) { : un repère, sans enfants
         }
@@ -75924,7 +75924,7 @@ fn sv_expr(p: ptr<P>, sv: ptr<SV>, e: u64) -> u64 {
             return node(p, N_CHAINED, 0, get(p, e, 3), 0, inner, sv_expr(p, sv, get(p, e, 4)), 0)
         }
     }
-    var rr: u64 = child_roles(kd)
+    var rr: u64 = opt_roles(kd)                // masked(a[i], on) : le lieu récrit, le masque est un nom
     if (rr == NONE) {
         sv[0].bad = 1
         return e
@@ -76006,7 +76006,7 @@ fn sv_stmt(p: ptr<P>, sv: ptr<SV>, st: u64) -> u64 {
     if (kd == N_MODE) {
         return st                              // un repère de mode : rien à récrire
     }
-    var rr: u64 = child_roles(kd)
+    var rr: u64 = opt_roles(kd)
     if (rr == NONE) {
         sv[0].bad = 1
         return st
