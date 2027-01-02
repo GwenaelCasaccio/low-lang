@@ -836,6 +836,15 @@ PARSE_ERRORS: dict[str, dict[str, str]] = {
     },
     "transformer alone": {"g.cl": "fn f(a: u64) -> u64 {\n    assert(a == 1)\n    return a\n}\n"},
     "one-line unsafe": {"g.cl": "fn f(p: ptr<u64>) -> u64 {\n    unsafe { p[0] = = 1 }  // x\n    return 0\n}\n"},
+    # where lark stops, through its tables (lalr.cl, #1027): a keyword lark does not expect read as a
+    # name by its contextual lexer, an error on the braces of a one-line unsafe (read without them)
+    "for for": {"g.cl": "fn f() {\n    for for (var i: u64 = 0; i < 4; i += 1) {\n    }\n}\n"},
+    "return then a blank line": {"g.cl": "fn f() -> u64 {\n    return\n\n    + 1\n}\n"},
+    "var var": {"g.cl": "fn f() {\n    var var x: u64 = 0\n}\n"},
+    "sum without in": {"g.cl": "fn f(n: u64) -> u64 {\n    return sum(i  0..n, i)\n}\n"},
+    "the braces of a one-line unsafe": {
+        "g.cl": "fn f(p: ptr<u64>) -> u64 {\n    unsafe { p[0] = p[1] + }\n    return 0\n}\n",
+    },
     # an import chain: the error at its bottom, wrapped once per level by modules.resolve
     "nested syntax": {
         "g.cl": "\nimport a\n\nfn main() -> u64 {\n    return 0\n}\n",
@@ -857,9 +866,6 @@ PARSE_REFUSED: dict[str, dict[str, str]] = {
     "comptime beside an import": {
         "g.cl": "import a\n\n@comptime\nfn k(a: u64) -> u64 {\n    return a / 0\n}\n\nglobal T: [u64; 2] = |i| k(i)\n",
         "a.cl": "fn h() -> u64 {\n    return 1\n}\n",
-    },
-    "an error on the braces of a one-line unsafe (#1021)": {
-        "g.cl": "fn f(p: ptr<u64>) -> u64 {\n    unsafe { p[0] = p[1] + }\n    return 0\n}\n",
     },
     "an unreached function of a local module, an error in it (#1025)": {
         "g.cl": "import a\n\nfn f() -> u64 {\n    return h()\n}\n",

@@ -21,6 +21,7 @@ import std.io
 import std.sys
 import lexer
 import ctjit
+import lalr
 
 const NW = 8
 const NIL = 0
@@ -484,8 +485,17 @@ fn line_end(out: slice<u8>, ls: u64, width: u64) -> u64 {
 }
 
 
+// parse.cl (sans ERR_WRAPPED, un fichier seul) : lark lit tout le fichier avant le transformeur, son
+// erreur de syntaxe plus bas passe avant (lalr.cl) ; ir.cl garde l'erreur du transformeur (ERR_DEFER)
+fn err_lark_first(p: ptr<P>) {
+    if (ERR_WRAPPED == 0) {
+        fail_lark(p)
+    }
+}
+
 // une erreur du transformeur de parser.py, au lexème at : FICHIER:L:C: erreur: 'nom<reste>
 fn refuse(p: ptr<P>, at: u64, name: u64, rest: slice<u8>) {
+    err_lark_first(p)
     var tk: slice<u64> = p[0].tk
     var w: Writer
     err_writer(&w)
@@ -498,6 +508,7 @@ fn refuse(p: ptr<P>, at: u64, name: u64, rest: slice<u8>) {
 
 // une erreur du transformeur à la ligne ln, colonne 1 : FICHIER:L:1: erreur: msg
 fn refuse_line(p: ptr<P>, ln: u64, msg: slice<u8>) {
+    err_lark_first(p)
     var w: Writer
     err_writer(&w)
     err_head(&w, p, ln, 1)
@@ -514,6 +525,7 @@ fn refuse_pass_line(p: ptr<P>, ln: u64, msg: slice<u8>) {
 
 // une erreur du transformeur au lexème at : FICHIER:L:C: erreur: msg (meta.line, meta.column)
 fn refuse_at(p: ptr<P>, at: u64, msg: slice<u8>) {
+    err_lark_first(p)
     var tk: slice<u64> = p[0].tk
     var w: Writer
     err_writer(&w)
@@ -636,21 +648,20 @@ fn refuse_unported(p: ptr<P>) {
     }
 }
 
-global FAIL_LINE: [u8; 4096]              // one_line_unsafe : la ligne telle que lark la lit
-global FAIL_SHIFTED: u64 = 0              // et ce que l'erreur recule : 9 (unsafe { ) ou 11 (après } )
 
 fn is_re_space(c: u8) -> bool {           // \s de re, en ASCII
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 11 || c == 12
 }
 
-// parser._unsafe_lines sur la ligne qui commence à ls (_ONE_LINE : ^(\s*)unsafe \{ (.+?) \}(\s*(?://.*)?)$,
-// le milieu pas fini par {) : sa longueur récrite dans FAIL_LINE et FAIL_SHIFTED pour l'octet pos de
-// l'erreur ; 0 si la ligne reste telle quelle. Une erreur sur unsafe { ou sur } : lark ne les voit pas, un refus
-fn one_line_unsafe(src: slice<u8>, ls: u64, pos: u64) -> u64 {
+// parser._unsafe_lines, la ligne qui commence à ls (_ONE_LINE : ^(\s*)unsafe \{ (.+?) \}(\s*(?://.*)?)$, le
+// milieu pas fini par {) : 1 si elle est récrite, m[0] sa fin, m[1] le début de « unsafe { », m[2] celui
+// du milieu, m[3] celui de « } » (après une espace)
+fn one_line_match(src: slice<u8>, ls: u64, m: ptr<u64>) -> bool {
     var le: u64 = ls
     while (le < src.len && src[le] != '\n') {
         le += 1
     }
+    m[0] = le
     var g: u64 = ls
     while (g < le && is_re_space(src[g])) {
         g += 1
@@ -684,54 +695,59 @@ fn one_line_unsafe(src: slice<u8>, ls: u64, pos: u64) -> u64 {
     if (found == 0 || src[e - 1] == '{') {
         return 0
     }
-    if (pos < g2 || (pos >= e && pos < e + 2)) {
-        unported("une erreur de syntaxe sur le unsafe { } d'une ligne (lark lit la ligne sans)")
-    }
-    if (le - ls >= 4096) {
-        unported("une ligne de plus de 4096 octets (son erreur)")
-    }
-    FAIL_SHIFTED = head.len
-    if (pos >= e + 2) {
-        FAIL_SHIFTED = head.len + 2
-    }
-    var n: u64 = 0
-    for (var j: u64 = ls; j < le; j += 1) {
-        if ((j >= g && j < g2) || j == e || j == e + 1) {
-            continue
-        }
-        FAIL_LINE[n] = src[j]
-        n += 1
-    }
-    return n
+    m[1] = g
+    m[2] = g2
+    m[3] = e
+    return 1
 }
 
-// l'erreur de lark sur le lexème courant : FICHIER:L:C: erreur: syntaxe invalide près de
-// 'avant après\n   ^', quarante caractères de chaque côté sur sa ligne (get_context), sans les
-// blancs des bords ; T_END prend la place du lexème d'avant, comme le $END de lark
-global FAIL_SHIFT: u64 = 0                // fail : l'erreur tant d'octets après le début du lexème (4.5 : au point)
+// le texte tel que lark le lit : parser._unsafe_lines sur chaque ligne, puis "\n" au bout
+fn lark_text(src: slice<u8>, out: ptr<Vec<u8>>, h: ptr<Heap>) {
+    var ls: u64 = 0
+    var m: [u64; 4]
+    while (ls <= src.len) {
+        var one: bool = one_line_match(src, ls, &m[0])
+        var le: u64 = m[0]
+        for (var j: u64 = ls; j < le; j += 1) {
+            if (one && ((j >= m[1] && j < m[2]) || j == m[3] || j == m[3] + 1)) {
+                continue
+            }
+            vec_push_or_exit(u8, out, h, src[j])
+        }
+        if (le < src.len) {
+            vec_push_or_exit(u8, out, h, '\n')
+        }
+        ls = le + 1
+    }
+    vec_push_or_exit(u8, out, h, '\n')
+}
 
-fn fail(p: ptr<P>) {
-    refuse_unported(p)
-    var tk: slice<u64> = p[0].tk
-    var src: slice<u8> = p[0].src
-    var i: u64 = p[0].at * 5
-    if (tk[i] == T_END && i > 0) {
-        i -= 5
+// l'erreur de lark où ses tables s'arrêtent (lalr.cl, #1027) : le fichier rejoué tel que lark le lit ;
+// 0 si lark l'accepte (l'erreur est alors celle de parser.cl, écrite par fail)
+fn fail_lark(p: ptr<P>) -> bool {
+    var h: ptr<Heap> = &p[0].heap
+    var text: Vec<u8>
+    vec_init(u8, &text)
+    lark_text(p[0].src, &text, h)
+    var t: LR
+    lr_init(&t)
+    var st: LrStop
+    var all: slice<u8> = vec_slice(u8, &text)
+    lr_stop(&t, h, all, &st)
+    if (st.found == 0) {
+        return 0
     }
-    var at_pos: u64 = tk[i + 1] + FAIL_SHIFT
-    var shift: u64 = 0                // parser._unsafe_lines : lark lit la ligne sans son unsafe { }
-    var full: slice<u8> = src
-    var pos: u64 = at_pos
-    var ls: u64 = at_pos
-    while (ls > 0 && src[ls - 1] != '\n') {
-        ls -= 1
+    var tok_end: u64 = st.tok_end
+    if (tok_end == LR_NONE) {
+        tok_end = st.at
     }
-    var nl: u64 = one_line_unsafe(src, ls, at_pos)
-    if (nl != 0) {
-        shift = FAIL_SHIFTED
-        src = FAIL_LINE[0..nl]
-        pos = at_pos - ls - shift
-    }
+    fail_at(p, all[0..all.len - 1], st.at, tok_end, st.line, st.column)
+    return 1
+}
+
+// FICHIER:L:C: erreur: syntaxe invalide près de get_context(src, pos), puis l'indice d'un mot réservé :
+// le lexème src[pos..tok_end] sans ses blancs, ou le nom qui commence à pos
+fn fail_at(p: ptr<P>, src: slice<u8>, pos: u64, tok_end: u64, ln: u64, col: u64) {
     var start: u64 = pos              // quarante caractères avant, sur la ligne
     var n: u64 = 0
     while (start > 0 && n < 40 && src[start - 1] != '\n') {
@@ -748,13 +764,13 @@ fn fail(p: ptr<P>) {
         }
         end += 1
     }
-    var col: u64 = 0                  // len(avant.expandtabs())
+    var width: u64 = 0                // len(avant.expandtabs())
     var k: u64 = start
     while (k < pos) {
         if (src[k] == '\t') {
-            col += 8 - col % 8
+            width += 8 - width % 8
         } else if ((src[k] & 0xC0) != 0x80) {
-            col += 1
+            width += 1
         }
         k += 1
     }
@@ -768,29 +784,25 @@ fn fail(p: ptr<P>) {
     }
     vec_push_or_exit(u8, &msg, h, '\n')
     k = 0
-    while (k < col) {
+    while (k < width) {
         vec_push_or_exit(u8, &msg, h, ' ')
         k += 1
     }
     vec_push_or_exit(u8, &msg, h, '^')
     var m: slice<u8> = vec_slice(u8, &msg)
     var a: u64 = 0
-    var b: u64 = m.len
-    while (a < b && is_space(m[a])) {
+    while (a < m.len && is_space(m[a])) {
         a += 1
     }
-    src = full
-    pos = at_pos
-    var tok: slice<u8> = src[pos..tk[i + 2]]  // le mot du lexème, ou le nom qui commence là
-    var t0: u64 = 0
-    var t1: u64 = tok.len
-    while (t0 < t1 && is_space(tok[t0])) {
+    var t0: u64 = pos
+    var t1: u64 = tok_end
+    while (t0 < t1 && is_space(src[t0])) {
         t0 += 1
     }
-    while (t1 > t0 && is_space(tok[t1 - 1])) {
+    while (t1 > t0 && is_space(src[t1 - 1])) {
         t1 -= 1
     }
-    var word: slice<u8> = tok[t0..t1]
+    var word: slice<u8> = src[t0..t1]
     if (word.len == 0) {
         var e: u64 = pos
         if (e < src.len && is_alpha(src[e])) {
@@ -802,16 +814,24 @@ fn fail(p: ptr<P>) {
     }
     var w: Writer
     err_writer(&w)
-    err_head(&w, p, tk[i + 3], tk[i + 4] + FAIL_SHIFT - shift)
+    err_head(&w, p, ln, col)
     write_str(&w, "syntaxe invalide près de ")
-    quoted_repr(&w, m[a..b])
-    var after: u64 = pos + word.len
-    if (reserved(word) && (after >= src.len || src[after] != '<')) {             // ptr<u8> est un seul lexème pour lark : pas un mot réservé
+    quoted_repr(&w, m[a..m.len])
+    if (reserved(word)) {
         write_str(&w, " : '")
         write_str(&w, word)
         write_str(&w, "' est un mot réservé, choisis un autre nom")
     }
     err_close(&w)
+}
+
+// une erreur de syntaxe : celle de lark, où ses tables s'arrêtent. Si lark accepte le fichier, parser.cl
+// est plus strict que sa grammaire : Python n'écrirait pas « syntaxe invalide », un refus
+fn fail(p: ptr<P>) {
+    refuse_unported(p)
+    if (!fail_lark(p)) {
+        unported("une erreur de syntaxe de parser.cl dans un fichier que lark accepte")
+    }
 }
 
 // --- lexèmes -----------------------------------------------------------------------------------
@@ -6951,29 +6971,11 @@ fn opt_most(p: ptr<P>) -> u64 {
     var s: slice<u8> = p[0].src
     var a: u64 = start_of(p, p[0].at)
     var b: u64 = end_of(p, p[0].at)
-    if (kind(p) == T_FLOAT && s[a] >= '0' && s[a] <= '9') {
-        var dot: u64 = a
-        while (dot < b && s[dot] >= '0' && s[dot] <= '9') {
-            dot += 1
-        }
-        if (relative == 0) {
-            FAIL_SHIFT = dot - a
-        } else {
-            p[0].at = from
-        }
-        fail(p)
-    }
-    if (kind(p) == T_FLOAT || s[a] < '0' || s[a] > '9') {   // 4.5 : OPT_SIZE prend 4, lark bute sur .5
-        p[0].at = from
+    if (kind(p) == T_FLOAT || s[a] < '0' || s[a] > '9') {   // 4.5, 0x10 : lark bute après OPT_SIZE (lalr.cl)
         fail(p)
     }
     for (var j: u64 = a; j < b; j += 1) {
         if (s[j] < '0' || s[j] > '9') {
-            if (relative == 1) {
-                p[0].at = from
-            } else {
-                FAIL_SHIFT = j - a             // 0x10 : OPT_SIZE prend 0, lark bute sur x10
-            }
             fail(p)
         }
     }
