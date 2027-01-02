@@ -474,6 +474,14 @@ test "integers and floats, both ways" {
     assert(str_eq(slice(&buf[0], n), "1e22"))
     n = float_write_f32(&buf[0], f32(0.1))
     assert(str_eq(slice(&buf[0], n), "0.1"))
+
+    n = float_write_repr(&buf[0], 1e22)              // exactly Python's repr
+    assert(str_eq(slice(&buf[0], n), "1e+22"))
+    var wide: [u8; 64]
+    n = float_fixed(wide[..], 0.125, 2)        // f"{0.125:.2f}": the exact tie goes to even
+    assert(str_eq(wide[0..n], "0.12"))
+    n = float_general(wide[..], 1234567.0, 6)  // f"{1234567.0:g}"
+    assert(str_eq(wide[0..n], "1.23457e+06"))
 }
 ```
 
@@ -486,6 +494,9 @@ test "integers and floats, both ways" {
 - `float_write` writes the **shortest** text that reads back to the same `f64` (Schubfach), in
   Python's style: `0.1`, `1234.5`, `100.0`, `1e22`. `float_write_f32` does the same for an `f32`,
   so `0.1` prints as `0.1`, not `0.10000000149011612`.
+- `float_write_repr`, `float_fixed`, `float_exp` and `float_general` print exactly what Python's `repr`,
+  `.nf`, `.ne` and `.ng` formats print, rounding included (the tools ported from Python keep their
+  output byte for byte). They return 0 when the slice is too short.
 
 Against C++, from the README: `float_parse` takes 0.6 to 1.06 times the time of
 `std::from_chars` and is 4 to 9 times faster than glibc's `strtod`; `float_write` takes 0.37 to

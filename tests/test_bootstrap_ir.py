@@ -209,7 +209,14 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     eight registers); loop_expects.cl:
     a loop's @expect kept when slices.rewrite or the inliner copy it; opt_sroa.cl: @opt(sroa(v)) on
     functions taken callees first, a try(sroa(w)) refused and reported, applied=[...] written after
-    the externs."""
+    the externs; opt_inline.cl: @opt(inline(f)) one level or down to depth, its copies numbered
+    after the names already taken, recursion and depth refused under try; opt_scope.cl: scopes inside
+    a function (before a loop, opt(...) { }, in a branch or an arm, nested, copied with an @inline
+    body), sroa(v) of a struct declared outside (its fields read at the entry, stored at the exit),
+    its refusals (break leaving, address kept or whole copy outside, declared inside used outside);
+    opt_motion.cl: @opt(licm) and @opt(cse), their new variables licm.N and cse.N, their refusals;
+    opt_alias.cl: what they move past a store to another base (alias.may_alias) or a call
+    (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -382,6 +389,11 @@ FRONT_FILES = [
             "overflow_check.cl",
             "std/niches.cl",
             "opt_sroa.cl",
+            "opt_inline.cl",
+            "opt_scope.cl",
+            "opt_motion.cl",
+            "opt_alias.cl",
+            "opt_induct.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -398,7 +410,10 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     not), instance= and numbers= of a generic's instance, niche= (enums._with_niche), by_value=
     (structvars), a match's enum, total and missing (enums.py); generics.cl, array_fields.cl and
     std/niches.cl have them. opt_sroa.cl: the body after @opt(sroa(v)), applied=[...] without the
-    seconds a pass took."""
+    seconds a pass took; opt_inline.cl: the copies of @opt(inline(f, depth <= 3)), its refusals;
+    opt_scope.cl: the scopes inside a function, innermost first, their entry and exit; opt_motion.cl:
+    what @opt(licm) moves before a loop, what @opt(cse) computes once; opt_alias.cl: past a store to
+    another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(
@@ -450,25 +465,20 @@ def test_a_wide_vector_across_a_vzeroupper_is_refused(tmp_path: Path, x86_ir: li
     assert got.stdout == b""
 
 
-# @opt forms ir.cl parses but does not run yet (#261): refused, never another output than Python's
+# @opt forms ir.cl does not run yet (#261): refused, never another output than Python's
 OPT_LATER = {
-    "loop": "    @opt(sroa(v))\n    while (v.a < n) {\n        v.a += 1\n    }\n",
-    "block": "    opt(sroa(v)) {\n        v.a = n\n    }\n",
-    "licm": None,
-    "error": None,
+    "pass": "@opt(try(fuse))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n    return v.a\n}\n",
+    "error": "@opt(sroa(n))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n    return v.a\n}\n",
 }
 
 
 @needs_cc
-@pytest.mark.parametrize("form", OPT_LATER, ids=list(OPT_LATER))
+@pytest.mark.parametrize("form", OPT_LATER)
 def test_the_opt_forms_not_ported_yet_are_refused(tmp_path: Path, x86_ir: list[str], form: str) -> None:
-    """A scope inside a function (@opt before a loop, opt(...) { }), another pass than sroa, a pass
-    refused without try (the error of opt.py is not written yet): code 3."""
-    head = "struct S {\n    a: u64\n}\n"
-    attr = {"licm": "@opt(try(licm))\n", "error": "@opt(sroa(n))\n"}.get(form, "")
-    inner = OPT_LATER[form] or "    v.a = n\n"
+    """A pass other than sroa, inline, licm, cse, strength_reduce and lftr; a pass refused without
+    try (the error of opt.py is not written yet): code 3."""
     path = tmp_path / "opt.cl"
-    path.write_text(f"{head}{attr}fn f(n: u64) -> u64 {{\n    var v: S\n    v.a = 0\n{inner}    return v.a\n}}\n")
+    path.write_text("struct S {\n    a: u64\n}\n" + OPT_LATER[form])
     res = CliRunner().invoke(app, ["ir", str(path)])
     assert res.exit_code == (1 if form == "error" else 0), res.output
     got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
@@ -794,3 +804,44 @@ def test_the_soft_floats_are_ieee_doubles(tmp_path: Path) -> None:
         assert int(r, 16) == bits(want), line
         if op != "4":
             assert lt == ("1" if x < y else "0"), line
+
+
+UNARMED_MATCH = """enum Kind {
+    One
+    Two
+}
+
+fn armed(n: u64, k: Kind) -> u64 {
+    var r: u64 = 0
+    match (k) {
+        Kind.One => {
+            r = 1
+        }
+        Kind.Two => {
+            r = 2
+        }
+    }
+    return r + n
+}
+"""
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_match_on_an_enum_without_else_is_refused(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """#950: every variant has an arm, but a value outside the enum (read in memory, computed) would
+    take none: an error for Python (enums.check_matches, #264), refused by ir.cl, never lowered.
+    With `else`, both lower it."""
+    path = tmp_path / "m.cl"
+    path.write_text(UNARMED_MATCH)
+    said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert said.exit_code == 1 and "ne prendrait aucun bras" in said.output, said.output
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:200]
+    assert got.stderr.startswith(b"ir : "), got.stderr
+    assert got.stdout == b""
+    path.write_text(UNARMED_MATCH.replace("        Kind.Two => {", "        else => {"))
+    said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert said.exit_code == 0, said.output
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout.decode() == said.stdout

@@ -492,11 +492,33 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         space(w)
         write_u64(w, ln)
     }
-    if (kd == N_OPTPASS) {
+    if (kd == N_OPTPASS) {                     // args et limits laissés vides : omis, puis nommés
         open(w, "OptPass ")
         text(p, w, a)
-        space(w)
-        list(p, w, c)
+        if (c != NIL) {
+            space(w)
+            list(p, w, c)
+        }
+        if (d != NIL) {
+            space(w)
+            if (c == NIL) {
+                write_str(w, "limits=")
+            }
+            write_byte(w, '[')
+            for (var lk: u64 = d; lk != NIL; lk = get(p, lk, 7)) {
+                write_byte(w, '[')
+                text(p, w, get(p, lk, 2))
+                space(w)
+                text(p, w, get(p, lk, 3))
+                space(w)
+                write_u64(w, get(p, lk, 4))
+                write_byte(w, ']')
+                if (get(p, lk, 7) != NIL) {
+                    space(w)
+                }
+            }
+            write_byte(w, ']')
+        }
     }
     if (kd == N_OPTMODE) {
         open(w, "OptMode ")
