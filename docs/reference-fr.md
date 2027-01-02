@@ -9191,7 +9191,10 @@ place (`built_in`, `by_field`). Puis `sroa(it)` et des autres structs laissées 
 `sroa` suit désormais les sauts vers une étiquette de la portée (`optscope.jumps_inside`), les champs
 aplatis d'une struct intérieure (`inner.seen`, `exprs.STRUCTS`) et vérifie qu'aucun membre d'une union
 n'en chevauche un autre (`opt._apart`). Refusés (code 3) : une instruction écrite à la main ou un
-`goto` dans la fonction recopiée, un paramètre au nom de registre, les unions à niche.
+`goto` dans la fonction recopiée, un paramètre au nom de registre, une union à niche d'un bool,
+d'une enum ou d'une slice, ou dont la charge est une struct. Une union à niche n'a que sa charge pour
+champ (`exprs._register_union`) ; un champ `slice<T>` donne `f.ptr` (`ptr<T>`) et `f.len` (`u64`),
+comme `slices._laid_out`, dans `sroa` comme dans `flatten`.
 
 `inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
 par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
