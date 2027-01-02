@@ -961,6 +961,22 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
     c[0].nv += 1
 }
 
+// sema.bind (x86) : une variable ou un paramètre tenu dans un registre ne porte pas le nom d'un
+// registre (« 'si' est un nom de registre, choisis un autre nom de variable », #953) ; en mémoire
+// (un spill, un tableau), Python ne le lie pas : accepté
+fn check_register_names(c: ptr<C>) {
+    var p: ptr<P> = c[0].p
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == NONE || c[0].valias[v] != 0) {
+            continue
+        }
+        var vt: slice<u8> = text_of(p, c[0].vname[v])
+        if (x86_reg(vt) != NONE) {
+            unsupported("une variable qui porte le nom d'un registre")
+        }
+    }
+}
+
 // var i: rax, p: rdi (sema.bind) : un nom du registre, sans type (une comparaison est non signée)
 fn add_alias(c: ptr<C>, name: u64, rc: u64, param: u64) {
     var p: ptr<P> = c[0].p
@@ -46116,6 +46132,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         unsupported("plus de registre libre pour un résultat intermédiaire")
     }
     check_in_register(c)
+    check_register_names(c)
     ir = one_multiplication(p, ir)             // products.one_multiplication, avant folds.fold_copies
     ir = fold_copies(p, ir)
     ir = bool_flags(c, ir, 0)

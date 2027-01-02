@@ -847,3 +847,25 @@ def test_a_match_on_an_enum_without_else_is_refused(tmp_path: Path, x86_ir: list
     got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
     assert got.returncode == 0, got.stderr
     assert got.stdout.decode() == said.stdout
+
+
+REGISTER_NAMED = "fn f(n: u64) -> u64 {\n    var si: u64 = n + 1\n    return si\n}\n"
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_variable_named_like_a_register(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """#953: on x86, `var si` is an error for Python (sema.bind: a register's name), refused by
+    ir.cl, never lowered; aarch64 has no register named si: both lower it, the same way."""
+    path = tmp_path / "r.cl"
+    path.write_text(REGISTER_NAMED)
+    said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    if target == "x86_64":
+        assert said.exit_code == 1 and "est un nom de registre" in said.output, said.output
+        assert got.returncode == 3, got.stdout[:200]
+        assert got.stderr.startswith(b"ir : "), got.stderr
+        assert got.stdout == b""
+    else:
+        assert said.exit_code == 0, said.output
+        assert got.returncode == 0, got.stderr
+        assert got.stdout.decode() == said.stdout
