@@ -26,6 +26,10 @@ import std.io
 import std.sys
 import parser
 import astdump
+import irarena
+import irschema
+import irread
+import irwrite
 import optproof
 
 // --- les nœuds de l'IR (dans le même Vec que l'arbre) ------------------------------------------
@@ -1492,84 +1496,6 @@ fn check_global(p: ptr<P>, g: u64) {
     } else if (vals != 0 && vals != n) {
         unsupported("une globale hors du premier jalon")
     }
-}
-
-// (Global nom type nombre [valeurs] const ligne "texte") (astdump, la taille déjà comptée)
-// module="std.mem" : une fonction importée (irdump.FUNCTION_FIELDS, après body)
-fn fn_module(p: ptr<P>, w: ptr<Writer>, module: u64) {
-    if (module != NONE) {
-        write_str(w, " module=")
-        quoted_ref(p, w, module)
-    }
-}
-
-fn fn_instance(p: ptr<P>, w: ptr<Writer>, shown: u64) {
-    if (shown != NONE) {
-        write_str(w, " instance=")
-        quoted_ref(p, w, shown)
-    }
-}
-
-fn dump_global(p: ptr<P>, w: ptr<Writer>, g: u64, module: u64) {
-    write_str(w, "(Global ")
-    quoted_ref(p, w, get(p, g, 2))
-    write_byte(w, ' ')
-    quoted_ref(p, w, get(p, g, 3))
-    write_byte(w, ' ')
-    var n: u64 = global_count(p, g)
-    if (n == NONE) {
-        write_str(w, "nil")
-    } else {
-        write_u64(w, n)
-    }
-    write_str(w, " [")
-    var text: u64 = 0
-    var v: u64 = get(p, g, 5)
-    while (v != NIL) {
-        if (v != get(p, g, 5)) {
-            write_byte(w, ' ')
-        }
-        if (get(p, v, 0) == N_FLOAT) {
-            quoted_ref(p, w, get(p, v, 2))
-        } else {
-            if (get(p, v, 3) != 0) {
-                write_byte(w, '-')
-                write_u64(w, 0 - get(p, v, 2))
-            } else {
-                write_u64(w, get(p, v, 2))
-            }
-            if (get(p, v, 4) != 0) {
-                text = get(p, v, 4)
-            }
-        }
-        v = get(p, v, 7)
-    }
-    write_str(w, "] ")
-    write_u64(w, get(p, g, 6) & 1)
-    write_byte(w, ' ')
-    write_u64(w, get(p, g, 1))
-    if (text != 0) {
-        write_byte(w, ' ')
-        quoted_ref(p, w, text - 1)
-    }
-    if ((get(p, g, 6) >> 8) != 0) {
-        write_str(w, " align=")
-        write_u64(w, get(p, g, 6) >> 8)
-    }
-    if (module != NONE) {                      // module="std.mem" : une globale importée
-        write_str(w, " module=")
-        quoted_ref(p, w, module)
-    }
-    if ((get(p, g, 6) & G_TLS) != 0) {
-        write_str(w, " tls=1")
-    }
-    var share: u64 = (get(p, g, 6) >> 2) & 3   // shared global, frozen global (sharing.py)
-    if (share == 1) {
-        write_str(w, " sharing=\"shared\"")
-    } else if (share == 2) {
-        write_str(w, " sharing=\"frozen\"")
-    }
-    write_str(w, ")\n")
 }
 
 // size_of(T), align_of(T) (exprs.size_and_align) : un entier, un pointeur, f32, f64 ou une struct
@@ -29734,28 +29660,6 @@ fn cold_end_ref(p: ptr<P>, l: u64) -> u64 {
     return since(p, m)
 }
 
-// cold=[[".Lf_cold1" ".Lf_cold1_end"] ...] (irdump.FUNCTION_FIELDS, après loop_align)
-fn dump_cold(c: ptr<C>, w: ptr<Writer>) {
-    var p: ptr<P> = c[0].p
-    if (c[0].coldn == NIL) {
-        return
-    }
-    write_str(w, " cold=[")
-    var k: u64 = c[0].coldn
-    while (k != NIL) {
-        if (k != c[0].coldn) {
-            write_byte(w, ' ')
-        }
-        write_byte(w, '[')
-        quoted_ref(p, w, get(p, k, 2))
-        write_byte(w, ' ')
-        quoted_ref(p, w, get(p, k, 3))
-        write_byte(w, ']')
-        k = get(p, k, 7)
-    }
-    write_byte(w, ']')
-}
-
 fn lower_if(c: ptr<C>, st: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var k: u64 = c[0].if_count
@@ -31385,51 +31289,6 @@ fn f_iconst(c: ptr<C>, e: u64) -> u64 {
         m[0].lcs = append(p, m[0].lcs, lc)
     }
     return node(p, O_MEM, 0, G_RIP, name, 0, NONE, 0)
-}
-
-// (Global ".LC0" "f64" 1 ["1.5"] 1 ligne) : après les autres globales ; (Global ".LC1" "i32" 8 [5 ...])
-fn dump_pool(p: ptr<P>, m: ptr<M>, w: ptr<Writer>) {
-    var q: u64 = m[0].lcs
-    while (q != NIL) {
-        write_str(w, "(Global ")
-        quoted_ref(p, w, get(p, q, 4))
-        if (get(p, q, 6) != 0) {
-            write_str(w, " ")
-            quoted_ref(p, w, get(p, q, 6))
-            write_str(w, " ")
-            write_u64(w, get(p, q, 5))
-            write_str(w, " [")
-            for (var k: u64 = 0; k < get(p, q, 5); k += 1) {
-                if (k > 0) {
-                    write_byte(w, ' ')
-                }
-                var irs: slice<u8> = text_of(p, get(p, q, 3))
-                write_str(w, irs)
-            }
-            write_str(w, "] 1 ")
-            write_u64(w, get(p, q, 1))
-            write_str(w, ")\n")
-            q = get(p, q, 7)
-            continue
-        }
-        if (get(p, q, 2) == 32) {
-            write_str(w, " \"f32\" ")
-        } else {
-            write_str(w, " \"f64\" ")
-        }
-        write_u64(w, get(p, q, 5))
-        write_str(w, " [")
-        for (var k: u64 = 0; k < get(p, q, 5); k += 1) {
-            if (k > 0) {
-                write_byte(w, ' ')
-            }
-            quoted_ref(p, w, get(p, q, 3))
-        }
-        write_str(w, "] 1 ")
-        write_u64(w, get(p, q, 1))
-        write_str(w, ")\n")
-        q = get(p, q, 7)
-    }
 }
 
 // exprs.Lowerer.indexed : p[i] devient son I_MEM, un littéral sa constante (créée ici, dans l'ordre)
@@ -37619,356 +37478,8 @@ fn renamed_text(p: ptr<P>, text: u64, dn: u64, sn: u64) -> u64 {
 
 // --- l'IR en texte (irdump) ---------------------------------------------------------------------
 
-// (Expect metric op value line word= uarch= arg= at= per=) : après un défaut, nommés (parse.cl)
-fn expect_field(w: ptr<Writer>, named: ptr<u64>, value: u64, default: u64, name: slice<u8>) -> bool {
-    if (value == default) {
-        named[0] = 1
-        return 0
-    }
-    write_byte(w, ' ')
-    if (named[0] == 1) {
-        write_str(w, name)
-        write_byte(w, '=')
-    }
-    return 1
-}
-
-fn dump_expect(p: ptr<P>, w: ptr<Writer>, e: u64) {
-    write_str(w, "(Expect ")
-    quoted_ref(p, w, get(p, e, 2))
-    write_byte(w, ' ')
-    if (get(p, e, 3) == NONE) {
-        write_str(w, "\"\"")
-    } else {
-        quoted_ref(p, w, get(p, e, 3))
-    }
-    write_byte(w, ' ')
-    quoted_ref(p, w, get(p, e, 4))
-    write_byte(w, ' ')
-    write_u64(w, get(p, e, 1))
-    var x: u64 = get(p, e, 6)
-    var named: u64 = 0
-    if (expect_field(w, &named, get(p, e, 5), NONE, "word")) {
-        quoted_ref(p, w, get(p, e, 5))
-    }
-    if (expect_field(w, &named, get(p, x, 2), NONE, "uarch")) {
-        quoted_ref(p, w, get(p, x, 2))
-    }
-    if (expect_field(w, &named, get(p, x, 3), NONE, "arg")) {
-        quoted_ref(p, w, get(p, x, 3))
-    }
-    if (expect_field(w, &named, get(p, x, 5), 0, "at")) {
-        write_u64(w, get(p, x, 5))
-    }
-    if (expect_field(w, &named, get(p, x, 4), NONE, "per")) {
-        quoted_ref(p, w, get(p, x, 4))
-    }
-    write_byte(w, ')')
-}
-
 // --- la meta d'une fonction (irdump.META_FIELDS, version 2, #260) : après son code, toujours
 // nommée, chaque champ omis à son défaut : ses contrats, puis les entrées du simulateur
-
-// les @expect de la fonction pour le champ which (0 : vs_c, 1 : scaling, 2 : memory, leaks ou
-// use_after_free), dans l'ordre écrit : vs_c=[(Expect ...)] ; au plus 8 paramètres (une tranche : 2)
-fn meta_expects(p: ptr<P>, w: ptr<Writer>, f: u64, which: u64) {
-    var m: slice<u8> = "vs_c"
-    var m2: slice<u8> = "vs_c"
-    var name: slice<u8> = "vs_c"
-    if (which == 1) {
-        m = "scaling"
-        m2 = "scaling"
-        name = "scaling"
-    } else if (which == 2) {
-        m = "leaks"
-        m2 = "use_after_free"
-        name = "memory"
-    }
-    var attrs: u64 = get(p, f, 6)
-    if (attrs == NIL || attrs == 0) {
-        return
-    }
-    var n: u64 = 0
-    for (var e: u64 = loop_expects(p, attrs); e != NIL; e = get(p, e, 7)) {
-        if (get(p, e, 0) != N_EXPECT || get(p, e, 2) == NONE) {
-            continue
-        }
-        var mt: slice<u8> = text_of(p, get(p, e, 2))
-        if (!word_is(mt, m) && !word_is(mt, m2)) {
-            continue
-        }
-        if (n == 0) {
-            write_byte(w, ' ')
-            write_str(w, name)
-            write_str(w, "=[")
-        } else {
-            write_byte(w, ' ')
-        }
-        n += 1
-        dump_expect(p, w, e)
-    }
-    if (n > 0) {
-        write_byte(w, ']')
-    }
-}
-
-// dict(f.data) : une clé écrite deux fois garde sa première place et prend sa dernière valeur
-fn meta_first(p: ptr<P>, list: u64, k: u64) -> bool {
-    for (var j: u64 = list; j != k; j = get(p, j, 7)) {
-        if (same_text(p, get(p, j, 2), get(p, k, 2))) {
-            return 0
-        }
-    }
-    return 1
-}
-
-fn meta_last(p: ptr<P>, k: u64) -> u64 {
-    var last: u64 = k
-    for (var j: u64 = get(p, k, 7); j != NIL; j = get(p, j, 7)) {
-        if (same_text(p, get(p, j, 2), get(p, k, 2))) {
-            last = j
-        }
-    }
-    return last
-}
-
-// (Distribution "uniform" [0 255]), (Distribution "global" [] "PROG")
-fn meta_law(p: ptr<P>, w: ptr<Writer>, d: u64) {
-    write_str(w, "(Distribution ")
-    quoted_ref(p, w, get(p, d, 2))
-    write_str(w, " [")
-    for (var a: u64 = get(p, d, 4); a != NIL; a = get(p, a, 7)) {
-        if (a != get(p, d, 4)) {
-            write_byte(w, ' ')
-        }
-        signed_out(w, get(p, a, 2))
-    }
-    write_byte(w, ']')
-    if (get(p, d, 3) != NONE) {
-        write_byte(w, ' ')
-        quoted_ref(p, w, get(p, d, 3))
-    }
-    write_byte(w, ')')
-}
-
-// data=[["n" 64]], contents=[["a" (Distribution ...)]]
-fn meta_data(p: ptr<P>, w: ptr<Writer>, list: u64, laws: u64, name: slice<u8>) {
-    var n: u64 = 0
-    for (var k: u64 = list; k != NIL; k = get(p, k, 7)) {
-        if (!meta_first(p, list, k)) {
-            continue
-        }
-        if (n == 0) {
-            write_byte(w, ' ')
-            write_str(w, name)
-            write_str(w, "=[")
-        } else {
-            write_byte(w, ' ')
-        }
-        n += 1
-        write_byte(w, '[')
-        quoted_ref(p, w, get(p, k, 2))
-        write_byte(w, ' ')
-        var last: u64 = meta_last(p, k)
-        if (laws == 1) {
-            meta_law(p, w, get(p, last, 3))
-        } else {
-            write_u64(w, get(p, last, 3))
-        }
-        write_byte(w, ']')
-    }
-    if (n > 0) {
-        write_byte(w, ']')
-    }
-}
-
-// exprs.type_of(ptr<T>).pointee, ELEM_SIZE.get(T, 8) : les octets d'un élément ; 0 : pas un pointeur
-// typé (un type que Python ne connaît pas : sans pointee)
-fn meta_elem_size(p: ptr<P>, kind: u64) -> u64 {
-    var t: u64 = ptr_elem(p, kind)
-    if (t == NONE) {
-        return 0
-    }
-    var tt: slice<u8> = text_of(p, t)
-    if (word_is(tt, "u8") || word_is(tt, "i8") || word_is(tt, "bool")) {
-        return 1
-    }
-    if (word_is(tt, "u16") || word_is(tt, "i16")) {
-        return 2
-    }
-    if (word_is(tt, "u32") || word_is(tt, "i32") || word_is(tt, "f32")) {
-        return 4
-    }
-    if (word_is(tt, "u64") || word_is(tt, "i64") || word_is(tt, "f64")) {
-        return 8
-    }
-    if (kt_starts(p, t, "fn(")) {              // une table de fonctions : 8 octets chacune
-        return 8
-    }
-    if (kt_starts(p, t, "ptr<")) {             // ptr<ptr<u8>> : des adresses
-        if (meta_elem_size(p, t) == 0) {
-            return 0
-        }
-        return 8
-    }
-    var st: u64 = struct_named(p, t)
-    if (st != NONE) {
-        return struct_size(p, st)
-    }
-    if (kt_starts(p, t, "[")) {
-        unsupported("meta : un pointeur sur un tableau (pas encore)")
-    }
-    return 0
-}
-
-// elems=[["p" 4]] puis pointees=[["p" "f32"]] : les paramètres pointeurs, dans l'ordre
-fn meta_pointers(p: ptr<P>, w: ptr<Writer>, f: u64, sizes: u64) {
-    var n: u64 = 0
-    for (var q: u64 = get(p, f, 4); q != NIL; q = get(p, q, 7)) {
-        var size: u64 = meta_elem_size(p, get(p, q, 3))
-        if (size == 0) {
-            continue
-        }
-        if (n == 0 && sizes == 1) {
-            write_str(w, " elems=[")
-        } else if (n == 0) {
-            write_str(w, " pointees=[")
-        } else {
-            write_byte(w, ' ')
-        }
-        n += 1
-        write_byte(w, '[')
-        quoted_ref(p, w, get(p, q, 2))
-        write_byte(w, ' ')
-        if (sizes == 1) {
-            write_u64(w, size)
-        } else {
-            quoted_ref(p, w, ptr_elem(p, get(p, q, 3)))
-        }
-        write_byte(w, ']')
-    }
-    if (n > 0) {
-        write_byte(w, ']')
-    }
-}
-
-// vs_c scaling scaled scopes memory same_as core data contents elems pointees ; entry_regs et aligns
-// après, écrits par chaque cible. scaling, scaled : x86-64 seulement (sema._scaling, pas aarch64.py)
-fn fn_meta(p: ptr<P>, w: ptr<Writer>, f: u64, fname: u64, a64: u64) {
-    var attrs: u64 = get(p, f, 6)
-    var more: u64 = NIL
-    if (attrs != NIL && attrs != 0) {
-        more = get(p, attrs, 6)
-    }
-    meta_expects(p, w, f, 0)
-    if (a64 == 0) {
-        meta_expects(p, w, f, 1)
-        if (more != NIL && more != 0 && get(p, more, 5) != NIL) {
-            var sc: u64 = get(p, more, 5)      // scaled=["t" [1 2 4]]
-            write_str(w, " scaled=[")
-            quoted_ref(p, w, get(p, sc, 2))
-            write_str(w, " [")
-            for (var a: u64 = get(p, sc, 3); a != NIL; a = get(p, a, 7)) {
-                if (a != get(p, sc, 3)) {
-                    write_byte(w, ' ')
-                }
-                write_u64(w, get(p, a, 2))
-            }
-            write_str(w, "]]")
-        }
-    }
-    for (var h: u64 = TH_FNSCOPES; h != NIL; h = get(p, h, 7)) {
-        if (get(p, h, 2) == f) {               // scopes=[[58 (Expect ...)]]
-            write_str(w, " scopes=[")
-            for (var k: u64 = get(p, h, 3); k != NIL; k = get(p, k, 7)) {
-                if (k != get(p, h, 3)) {
-                    write_byte(w, ' ')
-                }
-                write_byte(w, '[')
-                write_u64(w, get(p, k, 2))
-                write_byte(w, ' ')
-                dump_expect(p, w, get(p, k, 3))
-                write_byte(w, ']')
-            }
-            write_byte(w, ']')
-        }
-    }
-    meta_expects(p, w, f, 2)
-    if (more != NIL && more != 0 && get(p, more, 3) != NONE) {
-        write_str(w, " same_as=")
-        quoted_ref(p, w, get(p, more, 3))
-    }
-    var pins: u64 = 0                          // stacks._pinned : chaque spawn de f sur une même sorte de cœur
-    var kinds: u64 = 0
-    for (var t: u64 = TH_PINS; t != NIL && a64 == 0; t = get(p, t, 7)) {
-        if (same_text(p, get(p, t, 2), fname)) {
-            kinds = kinds | (1 << get(p, t, 3))
-            pins += 1
-        }
-    }
-    if (pins > 0 && kinds == 2) {
-        write_str(w, " core=\"golden_cove\"")
-    } else if (pins > 0 && kinds == 4) {
-        write_str(w, " core=\"gracemont\"")
-    }
-    if (attrs != NIL && attrs != 0) {
-        meta_data(p, w, get(p, attrs, 2), 0, "data")
-        meta_data(p, w, get(p, attrs, 3), 1, "contents")
-    }
-    meta_pointers(p, w, f, 1)
-    meta_pointers(p, w, f, 0)
-}
-
-fn quoted_ref(p: ptr<P>, w: ptr<Writer>, r: u64) {
-    write_byte(w, '"')
-    var s: slice<u8> = text_of(p, r)
-    for (var j: u64 = 0; j < s.len; j += 1) {
-        var b8: u8 = s[j]
-        if (b8 == '\\' || b8 == '"') {
-            write_byte(w, '\\')
-            write_byte(w, b8)
-        } else if (b8 == '\n') {
-            write_str(w, "\\n")
-        } else {
-            write_byte(w, b8)
-        }
-    }
-    write_byte(w, '"')
-}
-
-// "rax", "ymm3" : un registre x86 (16 + k : xmm, ymm ou zmm k)
-fn quoted_reg(w: ptr<Writer>, r: u64, bits: u64) {
-    if (r >= AQ && r < AQ + 32) {              // aarch64 : q<k> (d<k>, s<k> : 65, 33 bits)
-        var qn: slice<u8> = a64_reg(r, bits)
-        var ql: slice<u8> = a64_lanes(bits)
-        write_byte(w, '"')
-        write_str(w, qn)
-        write_str(w, ql)
-        write_byte(w, '"')
-        return
-    }
-    if (r >= 16 && r < 48) {
-        write_byte(w, '"')
-        if (bits == 128) {
-            write_str(w, "xmm")
-        } else if (bits == 256) {
-            write_str(w, "ymm")
-        } else {
-            write_str(w, "zmm")
-        }
-        write_u64(w, r - 16)
-        write_byte(w, '"')
-        return
-    }
-    var name: slice<u8> = reg_name(r, bits)
-    quoted_str(w, name)
-}
-
-fn quoted_str(w: ptr<Writer>, s: slice<u8>) {
-    write_byte(w, '"')
-    write_str(w, s)
-    write_byte(w, '"')
-}
 
 fn signed_out(w: ptr<Writer>, v: u64) {
     if ((v >> 63) == 1) {
@@ -37977,357 +37488,6 @@ fn signed_out(w: ptr<Writer>, v: u64) {
     } else {
         write_u64(w, v)
     }
-}
-
-fn dump_operand(p: ptr<P>, w: ptr<Writer>, o: u64) {
-    var kd: u64 = get(p, o, 0)
-    if (kd == O_REG) {
-        write_str(w, "(RegOp ")
-        quoted_reg(w, get(p, o, 2), get(p, o, 3))
-    } else if (kd == O_IMM) {
-        write_str(w, "(ImmOp ")
-        if (get(p, o, 3) != 0) {
-            signed_out(w, get(p, o, 2))
-        } else {
-            write_u64(w, get(p, o, 2))
-        }
-    } else if (kd == O_LABEL) {
-        write_str(w, "(LabelOp ")
-        quoted_ref(p, w, get(p, o, 2))
-        if (get(p, o, 3) == 1) {
-            write_str(w, " 1")
-        }
-        if (get(p, o, 4) == 1) {
-            write_str(w, " 1")                 // noreturn
-        }
-        if (get(p, o, 5) == 2) {
-            write_str(w, " results=[\"rax\" \"rdx\"]")
-        } else if (get(p, o, 5) == 3) {
-            write_str(w, " results=[\"xmm0\" \"rax\"]")
-        } else if (get(p, o, 5) == 4) {
-            write_str(w, " results=[\"rax\" \"xmm0\"]")
-        } else if (get(p, o, 5) == 5) {
-            write_str(w, " results=[\"xmm0\" \"xmm1\"]")
-        }
-    } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_FS) {
-        write_str(w, "(MemOp nil nil size=\"qword\" segment=\"fs\"")
-    } else if (get(p, o, 0) == O_MEM && get(p, o, 4) == A_TPOFF) {
-        write_str(w, "(MemOp ")
-        var tb: slice<u8> = reg64(get(p, o, 2))
-        quoted_str(w, tb)
-        write_str(w, " nil symbol=")
-        quoted_ref(p, w, get(p, o, 3))
-    } else if (get(p, o, 0) == O_MEM && get(p, o, 2) == G_RIP && get(p, o, 6) != 0) {
-        write_str(w, "(MemOp \"rip\" nil disp=")  // [rip + G + k] (views.globals_at)
-        signed_out(w, get(p, o, 6))
-        var rs: u64 = get(p, o, 4)
-        if (rs == 1) {
-            write_str(w, " size=\"qword\"")
-        } else if (rs == 3) {
-            write_str(w, " size=\"dword\"")
-        } else if (rs == 4) {
-            write_str(w, " size=\"word\"")
-        } else if (rs == 5) {
-            write_str(w, " size=\"byte\"")
-        }
-        write_str(w, " symbol=")
-        quoted_ref(p, w, get(p, o, 3))
-    } else if (get(p, o, 6) != 0) {            // (MemOp base index scale disp size) : après un défaut, nommés
-        write_str(w, "(MemOp ")
-        if (get(p, o, 2) == NONE) {
-            write_str(w, "nil")
-        } else {
-            var b2: slice<u8> = reg64(get(p, o, 2))
-            quoted_str(w, b2)
-        }
-        if (get(p, o, 5) == NONE) {
-            write_str(w, " nil")
-        } else {
-            write_byte(w, ' ')
-            var i2: slice<u8> = reg64(get(p, o, 5))
-            quoted_str(w, i2)
-        }
-        var named: u64 = 0
-        if (get(p, o, 6) == 1) {
-            named = 1
-        } else {
-            write_byte(w, ' ')
-            write_u64(w, get(p, o, 6))
-        }
-        if (get(p, o, 3) == 0) {
-            named = 1
-        } else {
-            write_byte(w, ' ')
-            if (named == 1) {
-                write_str(w, "disp=")
-            }
-            signed_out(w, get(p, o, 3))
-        }
-        var sz: u64 = get(p, o, 4)
-        if (sz != 0) {
-            write_byte(w, ' ')
-            if (named == 1) {
-                write_str(w, "size=")
-            }
-            if (sz == 1) {
-                write_str(w, "\"qword\"")
-            } else if (sz == 3) {
-                write_str(w, "\"dword\"")
-            } else if (sz == 4) {
-                write_str(w, "\"word\"")
-            } else if (sz == 7) {
-                write_str(w, "\"xmmword\"")
-            } else if (sz == 8) {
-                write_str(w, "\"ymmword\"")
-            } else {
-                write_str(w, "\"byte\"")
-            }
-        }
-    } else if (get(p, o, 2) == G_RIP) {       // (MemOp "rip" nil size="qword" symbol="nom")
-        write_str(w, "(MemOp \"rip\" nil")
-        if (get(p, o, 4) == 1) {
-            write_str(w, " size=\"qword\"")
-        } else if (get(p, o, 4) == 3) {
-            write_str(w, " size=\"dword\"")
-        } else if (get(p, o, 4) == 4) {
-            write_str(w, " size=\"word\"")
-        } else if (get(p, o, 4) == 5) {
-            write_str(w, " size=\"byte\"")
-        }
-        write_str(w, " symbol=")
-        quoted_ref(p, w, get(p, o, 3))
-    } else {
-        write_str(w, "(MemOp ")
-        var base: slice<u8> = reg64(get(p, o, 2))
-        quoted_str(w, base)
-        write_str(w, " nil")
-        if (get(p, o, 3) != 0 && get(p, o, 4) != A_SYM) {
-            write_str(w, " disp=")
-            signed_out(w, get(p, o, 3))
-        }
-        if (get(p, o, 4) == A_SYM) {           // (MemOp "x9" nil symbol="nom") : aarch64, :lo12:
-            write_str(w, " symbol=")
-            quoted_ref(p, w, get(p, o, 3))
-        } else if (get(p, o, 4) == 1) {
-            write_str(w, " size=\"qword\"")
-        } else if (get(p, o, 4) == 2) {
-            write_str(w, " size=\"!\"")
-        } else if (get(p, o, 4) == 3) {
-            write_str(w, " size=\"dword\"")
-        } else if (get(p, o, 4) == 5) {
-            write_str(w, " size=\"byte\"")
-        }
-    }
-    write_byte(w, ')')
-}
-
-fn dump_nodes(p: ptr<P>, w: ptr<Writer>, head: u64) {
-    write_byte(w, '[')
-    var k: u64 = head
-    while (k != NIL) {
-        if (k != head) {
-            write_byte(w, ' ')
-        }
-        dump_node(p, w, k)
-        k = get(p, k, 7)
-    }
-    write_byte(w, ']')
-}
-
-fn dump_node(p: ptr<P>, w: ptr<Writer>, n: u64) {
-    var kd: u64 = get(p, n, 0)
-    if (kd == I_LABEL) {
-        write_str(w, "(IrLabel ")
-        quoted_ref(p, w, get(p, n, 2))
-        write_byte(w, ')')
-        return
-    }
-    if (kd == I_LOOP) {
-        write_str(w, "(IrLoop ")
-        quoted_ref(p, w, get(p, n, 2))
-        write_byte(w, ' ')
-        dump_nodes(p, w, get(p, n, 4))
-        write_str(w, " [")
-        var ex: u64 = get(p, n, 5)
-        while (ex != NIL) {
-            dump_expect(p, w, ex)
-            ex = get(p, ex, 7)
-            if (ex != NIL) {
-                write_byte(w, ' ')
-            }
-        }
-        write_str(w, "] ")
-        write_u64(w, get(p, n, 1))
-        if (get(p, n, 3) != 0 && get(p, n, 3) != NIL) {   // role : une boucle d'un verrou
-            write_byte(w, ' ')
-            quoted_ref(p, w, get(p, n, 3))
-        }
-        if (get(p, n, 6) != 0) {               // elements : une boucle de sum
-            write_byte(w, ' ')
-            write_u64(w, get(p, n, 6))
-        }
-        write_byte(w, ')')
-        return
-    }
-    write_str(w, "(IrInstr ")
-    quoted_ref(p, w, get(p, n, 2))
-    write_str(w, " [")
-    var o: u64 = get(p, n, 4)
-    var rd: u64 = NIL
-    while (o != NIL) {
-        if (get(p, o, 0) == O_READS) {
-            rd = o
-        } else {
-            if (o != get(p, n, 4)) {
-                write_byte(w, ' ')
-            }
-            dump_operand(p, w, o)
-        }
-        o = get(p, o, 7)
-    }
-    write_str(w, "] ")
-    write_u64(w, get(p, n, 1))
-    write_byte(w, ' ')
-    quoted_ref(p, w, get(p, n, 3))
-    if (kd == I_BR0 || kd == I_BR1) {
-        var prof: u64 = NIL
-        if (get(p, n, 4) != NIL && get(p, get(p, n, 4), 0) == O_LABEL) {
-            prof = get(p, get(p, n, 4), 4)
-        }
-        write_str(w, " (BranchInfo ")
-        if (prof == NIL || prof == 0) {
-            write_str(w, "nil")
-        } else {                               // (BranchProfile "0.3"), (BranchProfile pattern="TTN")
-            write_str(w, "(BranchProfile")
-            if (get(p, prof, 2) != NONE) {
-                write_byte(w, ' ')
-                quoted_ref(p, w, get(p, prof, 2))
-            }
-            if (get(p, prof, 3) != NONE) {
-                if (get(p, prof, 2) == NONE) {
-                    write_str(w, " pattern=")
-                } else {
-                    write_byte(w, ' ')
-                }
-                quoted_ref(p, w, get(p, prof, 3))
-            }
-            if (get(p, prof, 4) != 0) {
-                write_str(w, " bounds=1")     // @branch(check) : BranchProfile(0.0, bounds=True)
-            }
-            if (get(p, prof, 5) == 1) {
-                write_str(w, " measured=1")   // pgo.apply : la part comptée
-            }
-            write_byte(w, ')')
-        }
-        if (kd == I_BR0) {
-            write_str(w, " 0)")
-        } else {
-            write_str(w, " 1)")
-        }
-    }
-    if (get(p, n, 5) != NONE) {
-        if (kd == I_BR0 || kd == I_BR1) {      // après branch : à sa place, sans nom
-            write_byte(w, ' ')
-        } else {
-            write_str(w, " origin=")
-        }
-        quoted_ref(p, w, get(p, n, 5))
-    }
-    var first: u64 = get(p, n, 4)
-    if (kd == I_INSTR && first != NIL && get(p, first, 0) == O_REG && get(p, first, 5) != 0 && (mnemonic_is(p, n, "jmp") || mnemonic_is(p, n, "br"))) {
-        write_str(w, " table=")
-        dump_table(p, w, get(p, first, 5))
-        if (get(p, first, 6) == 1) {
-            write_str(w, " dispatch=1")
-        }
-    }
-    if (first != NIL && get(p, first, 0) == O_LABEL && get(p, first, 5) == 1) {
-        write_str(w, " loop_test=1")
-    }
-    var pos: u64 = get(p, n, 6)
-    var marked: bool = 0
-    if (is_dispatch(p, n)) {
-        marked = 1
-    }
-    if (pos == P_LOOP || pos == P_LOOP_D) {
-        write_str(w, " pos=-1")
-    } else if (pos != P_NONE && pos != P_NONE_D) {
-        write_str(w, " pos=")
-        write_u64(w, pos & (D_BIT ^ 0xFFFFFFFFFFFFFFFF))
-    }
-    var am: u64 = get(p, n, 4)                 // atomic=1, consume=1 : marqués sur l'opérande mémoire
-    var sect: u64 = 0
-    while (kd == I_INSTR && am != NIL) {
-        if (get(p, am, 0) == O_MEM && (get(p, am, 1) & 3) == 1) {
-            write_str(w, " atomic=1")
-        } else if (get(p, am, 0) == O_MEM && (get(p, am, 1) & 3) == 2) {
-            write_str(w, " consume=1")
-        }
-        if (get(p, am, 0) == O_MEM) {
-            sect = sect | (get(p, am, 1) & 12)
-        }
-        am = get(p, am, 7)
-    }
-    if ((sect & 12) == 12) {
-        write_str(w, " section=\"barrier\"")
-    } else if ((sect & 4) != 0) {
-        write_str(w, " section=\"acquire\"")
-    } else if ((sect & 8) != 0) {
-        write_str(w, " section=\"release\"")
-    }
-    if (marked) {
-        write_str(w, " dispatch_part=1")
-    }
-    if (kd == I_INSTR && is_tail(p, n)) {       // tail=1 args=["rdi" "rsi"]
-        write_str(w, " tail=1")
-        var tf: u64 = get(p, get(p, n, 4), 6)
-        var na: u64 = (tf & 0xFFFFFFFF) - 1
-        if (na > 0) {
-            write_str(w, " args=[")
-            var ti: u64 = 0
-            var tff: u64 = 0
-            for (var k: u64 = 0; k < na; k += 1) {
-                if (k > 0) {
-                    write_byte(w, ' ')
-                }
-                write_byte(w, '"')
-                if (((tf >> (32 + k)) & 1) == 1) {   // un flottant : zmm0, zmm1... (calls.ARG_REGS)
-                    write_str(w, "zmm")
-                    write_u64(w, tff)
-                    tff += 1
-                } else {
-                    write_str(w, reg_name(abi_reg(ti), 64))
-                    ti += 1
-                }
-                write_byte(w, '"')
-            }
-            write_byte(w, ']')
-        }
-    }
-    var cm: u64 = get(p, n, 4)                 // copy=taille : marquée sur un opérande mémoire (champ 1 >> 16)
-    while (kd == I_INSTR && cm != NIL) {
-        if (get(p, cm, 0) == O_MEM && (get(p, cm, 1) >> 16) != 0) {
-            write_str(w, " copy=")
-            write_u64(w, get(p, cm, 1) >> 16)
-        }
-        cm = get(p, cm, 7)
-    }
-    if (kd == I_INSTR && NRC > 0 && is_rc(n)) {
-        write_str(w, " rc=1")
-    }
-    if (rd != NIL && get(p, rd, 3) > get(p, rd, 2)) {
-        write_str(w, " reads=[")
-        for (var k: u64 = get(p, rd, 2); k < get(p, rd, 3); k += 1) {
-            if (k > get(p, rd, 2)) {
-                write_byte(w, ' ')
-            }
-            write_byte(w, '"')
-            write_str(w, reg_name(sys_reg_of(p, rd, k), 64))
-            write_byte(w, '"')
-        }
-        write_byte(w, ']')
-    }
-    write_byte(w, ')')
 }
 
 // le k-ième registre du noyau (O_READS : c, 1 sur aarch64)
@@ -38348,43 +37508,6 @@ fn reads_of(p: ptr<P>, n: u64) -> u64 {
         o = get(p, o, 7)
     }
     return NIL
-}
-
-// tables=[...] d'une fonction qui a des tables de sauts
-fn dump_tables(c: ptr<C>, w: ptr<Writer>) {
-    var p: ptr<P> = c[0].p
-    if (c[0].tables == NIL) {
-        return
-    }
-    write_str(w, " tables=[")
-    var tb: u64 = c[0].tables
-    while (tb != NIL) {
-        if (tb != c[0].tables) {
-            write_byte(w, ' ')
-        }
-        dump_table(p, w, get(p, tb, 2))
-        tb = get(p, tb, 7)
-    }
-    write_byte(w, ']')
-}
-
-// (JumpTable ".Lf_match0_table" [".Lf_match0_arm0" ...] "rdi")
-fn dump_table(p: ptr<P>, w: ptr<Writer>, tb: u64) {
-    write_str(w, "(JumpTable ")
-    quoted_ref(p, w, get(p, tb, 2))
-    write_str(w, " [")
-    var t: u64 = get(p, tb, 4)
-    while (t != NIL) {
-        if (t != get(p, tb, 4)) {
-            write_byte(w, ' ')
-        }
-        quoted_ref(p, w, get(p, t, 2))
-        t = get(p, t, 7)
-    }
-    write_str(w, "] ")
-    var rn: slice<u8> = reg64(get(p, tb, 5))
-    quoted_str(w, rn)
-    write_byte(w, ')')
 }
 
 // --- une fonction ------------------------------------------------------------------------------
@@ -38601,19 +37724,6 @@ fn sa_place(p: ptr<P>, f: u64, k: u64) -> u64 {
         x = get(p, x, 7)
     }
     return NONE
-}
-
-// loop_align=N : @align_loops(N), N autre que 16 (x86-64 seulement : sema.py, pas aarch64.py)
-fn fn_loop_align(p: ptr<P>, w: ptr<Writer>, f: u64) {
-    var a: u64 = get(p, f, 6)
-    if (a == NIL || a == 0 || get(p, a, 6) == NIL || get(p, a, 6) == 0) {
-        return
-    }
-    var n: u64 = get(p, get(p, a, 6), 2)
-    if (n != NONE && n != 0 && n != 16) {
-        write_str(w, " loop_align=")
-        signed_out(w, n)
-    }
 }
 
 // --- comptime._literals : "texte" dans une expression, un tableau const anonyme .LstrN (ses octets,
@@ -45216,483 +44326,6 @@ fn src_relative(p: ptr<P>, path: u64) -> u64 {
     return rest
 }
 
-// source="std/sys.cl" : une fonction importée (sema : ir.source = f.source)
-fn fn_source(p: ptr<P>, w: ptr<Writer>, module: u64) {
-    var src: u64 = mod_source(p, module)
-    if (src == 0) {
-        return
-    }
-    write_str(w, " source=")
-    quoted_ref(p, w, src_relative(p, src))
-}
-
-// variables=[["a" "u64" 3 1] ...] : les paramètres puis les déclarations écrites (avant views.fold) ;
-// aarch64 : les paramètres seulement
-fn fn_variables(c: ptr<C>, w: ptr<Writer>, f: u64, me: u64, a64: u64) {
-    var p: ptr<P> = c[0].p
-    var nw: u64 = 0
-    var prm: u64 = get(p, f, 4)
-    while (prm != NIL) {
-        if (get(p, prm, 0) == N_PARAM) {
-            src_variable(p, w, get(p, prm, 2), get(p, prm, 3), get(p, prm, 1), 1, nw)
-            nw += 1
-        }
-        prm = get(p, prm, 7)
-    }
-    if (a64 == 0) {
-        var dv: u64 = DBG_DV[me]
-        while (dv != NIL) {
-            var kind: u64 = get(p, dv, 3)
-            var la: u64 = arr_index(c, get(p, dv, 2))
-            if (la != NONE && vindex(c, get(p, dv, 2)) == NONE) {
-                kind = c[0].lkind[la]          // [u64; N] : le nombre écrit (comptime.constants)
-            }
-            src_variable(p, w, get(p, dv, 2), kind, get(p, dv, 1), 0, nw)
-            nw += 1
-            dv = get(p, dv, 7)
-        }
-    }
-    if (nw > 0) {
-        write_byte(w, ']')
-    }
-}
-
-fn src_variable(p: ptr<P>, w: ptr<Writer>, name: u64, kind: u64, line: u64, param: u64, nw: u64) {
-    if (nw == 0) {
-        write_str(w, " variables=[")
-    } else {
-        write_byte(w, ' ')
-    }
-    write_byte(w, '[')
-    quoted_ref(p, w, name)
-    write_byte(w, ' ')
-    quoted_ref(p, w, kind)
-    write_byte(w, ' ')
-    write_u64(w, line)
-    write_byte(w, ' ')
-    write_u64(w, param)
-    write_byte(w, ']')
-}
-
-// names=[["a" "rdi"] ...] (x86-64) : le registre de chaque variable qui en a un, dans l'ordre des
-// variables (sema._Fn.bind) ; un nom déclaré deux fois, une fois
-fn fn_names(c: ptr<C>, w: ptr<Writer>, f: u64) {
-    var p: ptr<P> = c[0].p
-    var nw: u64 = 0
-    var prm: u64 = get(p, f, 4)
-    while (prm != NIL) {
-        if (get(p, prm, 0) == N_PARAM) {
-            nw = src_name(c, w, get(p, prm, 2), get(p, prm, 3), nw, f, NIL)
-        }
-        prm = get(p, prm, 7)
-    }
-    var dv: u64 = DBG_DL[c[0].me]
-    while (dv != NIL) {
-        nw = src_name(c, w, get(p, dv, 2), get(p, dv, 3), nw, f, dv)
-        dv = get(p, dv, 7)
-    }
-    if (nw > 0) {
-        write_byte(w, ']')
-    }
-}
-
-// name : déjà écrit (un paramètre, une déclaration avant until) ?
-fn src_named_before(p: ptr<P>, f: u64, name: u64, until: u64) -> u64 {
-    var prm: u64 = get(p, f, 4)
-    while (prm != NIL) {
-        if (get(p, prm, 0) == N_PARAM && same_text(p, get(p, prm, 2), name)) {
-            return 1
-        }
-        prm = get(p, prm, 7)
-    }
-    var dv: u64 = DBG_DV_HEAD
-    while (dv != NIL && dv != until) {
-        if (same_text(p, get(p, dv, 2), name)) {
-            return 1
-        }
-        dv = get(p, dv, 7)
-    }
-    return 0
-}
-
-fn src_name(c: ptr<C>, w: ptr<Writer>, name: u64, kind: u64, nw: u64, f: u64, dv: u64) -> u64 {
-    var p: ptr<P> = c[0].p
-    if (dv != NIL) {
-        DBG_DV_HEAD = DBG_DL[c[0].me]
-        if (src_named_before(p, f, name, dv) == 1) {
-            return nw
-        }
-    }
-    var v: u64 = vindex(c, name)
-    if (v == NONE || c[0].vreg[v] == NONE) {
-        return nw
-    }
-    if (nw == 0) {
-        write_str(w, " names=[")
-    } else {
-        write_byte(w, ' ')
-    }
-    write_byte(w, '[')
-    quoted_ref(p, w, name)
-    write_byte(w, ' ')
-    if (c[0].valias[v] != 0) {                 // var i: eax : le registre écrit (reg_info, en minuscules)
-        var kt: slice<u8> = text_of(p, kind)
-        write_byte(w, '"')
-        for (var k: u64 = 0; k < kt.len; k += 1) {
-            var b: u8 = kt[k]
-            if (b >= 'A' && b <= 'Z') {
-                b = b + 32
-            }
-            write_byte(w, b)
-        }
-        write_byte(w, '"')
-    } else if (c[0].vflt[v] >= 128) {         // un vecteur : xmm, ymm, zmm
-        quoted_reg(w, c[0].vreg[v], c[0].vflt[v])
-    } else {
-        quoted_str(w, reg64(c[0].vreg[v]))
-    }
-    write_byte(w, ']')
-    return nw + 1
-}
-
-// version 3 : source, variables, names ; version 4 : fn_safety
-fn fn_whence(c: ptr<C>, w: ptr<Writer>, f: u64, module: u64, a64: u64) {
-    var p: ptr<P> = c[0].p
-    fn_source(p, w, module)
-    fn_variables(c, w, f, c[0].me, a64)
-    if (a64 == 0) {
-        fn_names(c, w, f)
-    }
-    fn_safety(p, w, f)
-    fn_fused(p, w, c[0].fname)                 // version 5 : fused (raw, sites : des analyses, hors du format)
-    if (a64 == 0) {
-        fn_allocated(c, w)                     // version 6 : allocated
-        fn_live(c, w, f)                       // version 8 : spans, segments
-    } else {
-        a_allocated(c, w)                      // version 6 : allocated, frame_arrays
-    }
-}
-
-// spans=[["a" [0 9]] ...] segments=[["a" [[0 3] [6 9]]] ...] (version 8, sema : ir.spans) : où
-// chaque variable de `variables` est vivante (dwarf.plan), dans leur ordre, un nom une fois ;
-// rien sans durées de vie (un goto, un corps vide)
-fn fn_live(c: ptr<C>, w: ptr<Writer>, f: u64) {
-    var p: ptr<P> = c[0].p
-    if (c[0].nolive == 1 || get(p, c[0].f, 5) == NIL) {
-        DBG_GONE = NIL
-        return
-    }
-    var names: Vec<u64>                        // les noms, dans l'ordre de variables
-    vec_init(u64, &names)
-    var all: Vec<u64>                          // leurs morceaux (NIL : pas dans spans)
-    vec_init(u64, &all)
-    var prm: u64 = get(p, f, 4)
-    while (prm != NIL) {
-        if (get(p, prm, 0) == N_PARAM) {
-            live_add(c, &names, &all, get(p, prm, 2))
-        }
-        prm = get(p, prm, 7)
-    }
-    var dv: u64 = DBG_DV[c[0].me]
-    while (dv != NIL) {
-        live_add(c, &names, &all, get(p, dv, 2))
-        dv = get(p, dv, 7)
-    }
-    DBG_GONE = NIL
-    for (var round: u64 = 0; round < 2; round += 1) {
-        if (round == 0) {
-            write_str(w, " spans=[")
-        } else {
-            write_str(w, " segments=[")
-        }
-        var nw: u64 = 0
-        for (var k: u64 = 0; k < names.len; k += 1) {
-            var pieces: u64 = vget(&all, k)
-            if (pieces == NIL) {
-                continue
-            }
-            if (nw > 0) {
-                write_byte(w, ' ')
-            }
-            nw += 1
-            write_byte(w, '[')
-            quoted_ref(p, w, vget(&names, k))
-            write_str(w, " [")
-            if (round == 0) {
-                var last: u64 = pieces
-                while (get(p, last, 7) != NIL) {
-                    last = get(p, last, 7)
-                }
-                write_u64(w, get(p, pieces, 2))
-                write_byte(w, ' ')
-                write_u64(w, get(p, last, 3))
-            } else {
-                var pc: u64 = pieces
-                while (pc != NIL) {
-                    if (pc != pieces) {
-                        write_byte(w, ' ')
-                    }
-                    write_byte(w, '[')
-                    write_u64(w, get(p, pc, 2))
-                    write_byte(w, ' ')
-                    write_u64(w, get(p, pc, 3))
-                    write_byte(w, ']')
-                    pc = get(p, pc, 7)
-                }
-            }
-            write_str(w, "]]")
-        }
-        write_byte(w, ']')
-    }
-}
-
-// fn_live : name et ses morceaux (dw_pieces, DBG_ASEG d'un tableau), s'il n'est pas déjà là
-fn live_add(c: ptr<C>, names: ptr<Vec<u64>>, all: ptr<Vec<u64>>, name: u64) {
-    var p: ptr<P> = c[0].p
-    for (var k: u64 = 0; k < names[0].len; k += 1) {
-        if (same_text(p, vget(names, k), name)) {
-            return
-        }
-    }
-    var pieces: u64 = NIL
-    var v: u64 = vindex(c, name)
-    if (v != NONE) {
-        pieces = dw_pieces(c, v)
-    } else {
-        var ai: u64 = arr_index(c, name)
-        if (ai != NONE) {
-            pieces = DBG_ASEG[ai]
-        }
-    }
-    vec_push_or_exit(u64, names, &p[0].heap, name)
-    vec_push_or_exit(u64, all, &p[0].heap, pieces)
-}
-
-// allocated=[["a" "x8"] ["s" "d31"] ["k" "v31.4s"] ["y" "[x29, #24]"] ["t" "[x29, #48]"]]
-// (aarch64.lower : homes, _view, _lanes, puis array_at) : les variables dans l'ordre où declare
-// les place, puis les tableaux locaux ; frame_arrays=[[48 112]] : leurs octets depuis x29
-fn a_allocated(c: ptr<C>, w: ptr<Writer>) {
-    var p: ptr<P> = c[0].p
-    var n: u64 = 0
-    for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vglob[v] != NONE || (c[0].vreg[v] == NONE && c[0].slot[v] == NONE)) {
-            continue
-        }
-        n = alloc_open(p, w, c[0].vname[v], n)
-        var r: u64 = c[0].vreg[v]
-        if (r == NONE) {
-            a_frame_text(w, a_slot(c, c[0].slot[v]))
-        } else if (c[0].vflt[v] >= 128) {
-            var lk: u64 = a_any_lk(p, c[0].vkind[v])
-            write_byte(w, '"')
-            write_str(w, a64_reg(r, lk))
-            write_str(w, a64_lanes(lk))
-            write_byte(w, '"')
-        } else if (c[0].vflt[v] == 32) {
-            quoted_str(w, a64_reg(r, 33))
-        } else if (c[0].vflt[v] != 0) {
-            quoted_str(w, a64_reg(r, 65))
-        } else {
-            quoted_str(w, a64_reg(r, 64))
-        }
-        write_byte(w, ']')
-    }
-    n = a_alias_homes(c, w, c[0].m[0].x[0].alias[c[0].me], n)
-    for (var la: u64 = 0; la < c[0].nla; la += 1) {
-        n = alloc_open(p, w, c[0].lname[la], n)
-        a_frame_text(w, c[0].lat[la])
-        write_byte(w, ']')
-    }
-    if (n > 0) {
-        write_byte(w, ']')
-    }
-    if (c[0].nla > 0) {
-        write_str(w, " frame_arrays=[")
-        for (var la: u64 = 0; la < c[0].nla; la += 1) {
-            if (la > 0) {
-                write_byte(w, ' ')
-            }
-            write_byte(w, '[')
-            write_u64(w, c[0].lat[la])
-            write_byte(w, ' ')
-            write_u64(w, c[0].lat[la] + c[0].lesz[la] * c[0].lcount[la])
-            write_byte(w, ']')
-        }
-        write_byte(w, ']')
-    }
-}
-
-// views.aliases : un alias a la place de sa racine (homes[name] = homes[root]), après les
-// déclarations, dans l'ordre de la fonction (la liste est à l'envers : la fin d'abord)
-fn a_alias_homes(c: ptr<C>, w: ptr<Writer>, a: u64, n: u64) -> u64 {
-    var p: ptr<P> = c[0].p
-    if (a == NIL) {
-        return n
-    }
-    var m: u64 = a_alias_homes(c, w, get(p, a, 4), n)
-    var r: u64 = vindex(c, get(p, a, 3))       // une racine alias elle-même : la sienne (views.aliases)
-    if (r == NONE || c[0].vflt[r] != 0 || (c[0].vreg[r] == NONE && c[0].slot[r] == NONE)) {
-        unsupported("allocated : un alias (views.aliases) dont la racine n'a pas de place entière")
-    }
-    m = alloc_open(p, w, get(p, a, 2), m)
-    if (c[0].vreg[r] == NONE) {
-        a_frame_text(w, a_slot(c, c[0].slot[r]))
-    } else {
-        quoted_str(w, a64_reg(c[0].vreg[r], 64))
-    }
-    write_byte(w, ']')
-    return m
-}
-
-fn a_frame_text(w: ptr<Writer>, at: u64) {
-    write_str(w, "\"[x29, #")
-    write_u64(w, at)
-    write_str(w, "]\"")
-}
-
-fn alloc_open(p: ptr<P>, w: ptr<Writer>, name: u64, n: u64) -> u64 {
-    if (n == 0) {
-        write_str(w, " allocated=[")
-    } else {
-        write_byte(w, ' ')
-    }
-    write_byte(w, '[')
-    quoted_ref(p, w, name)
-    write_byte(w, ' ')
-    return n + 1
-}
-
-// allocated=[["a" "rdi"] ... ["x" "[rsp + 8] (pile)"]] (x86-64, sema : alloc.registers puis
-// alloc.spills) : les paramètres restés dans leur registre d'arrivée, puis les autres variables
-// dans l'ordre des déclarations (exprs.allocate : auto), puis celles en mémoire, les paramètres
-// de pile en dernier. Une variable épinglée (var i: eax) n'y est pas.
-fn fn_allocated(c: ptr<C>, w: ptr<Writer>) {
-    var n: u64 = 0
-    for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 1 && c[0].vmoved[v] == 0 && c[0].vreg[v] != NONE && c[0].valias[v] == 0) {
-            n = alloc_entry(c, w, v, n)
-        }
-    }
-    for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vreg[v] != NONE && c[0].valias[v] == 0) {
-            n = alloc_entry(c, w, v, n)
-        }
-    }
-    for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vreg[v] == NONE && c[0].slot[v] != NONE && c[0].vglob[v] == NONE && !stk_param(c, v)) {
-            n = alloc_entry(c, w, v, n)
-        }
-    }
-    for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vreg[v] == NONE && c[0].vparam[v] == 1 && stk_param(c, v)) {
-            n = alloc_entry(c, w, v, n)
-        }
-    }
-    if (n > 0) {
-        write_byte(w, ']')
-    }
-}
-
-fn alloc_entry(c: ptr<C>, w: ptr<Writer>, v: u64, n: u64) -> u64 {
-    alloc_open(c[0].p, w, c[0].vname[v], n)
-    if (c[0].vreg[v] == NONE) {
-        var d: u64 = c[0].slot[v]
-        write_str(w, "\"[rsp")                   // str(spill_slot) sans sa taille, puis « (pile) »
-        if ((d >> 63) == 1) {
-            write_str(w, " - ")
-            write_u64(w, 0 - d)
-        } else if (d != 0) {
-            write_str(w, " + ")
-            write_u64(w, d)
-        }
-        write_str(w, "] (pile)\"")
-    } else if (c[0].vflt[v] >= 128) {
-        quoted_reg(w, c[0].vreg[v], c[0].vflt[v])
-    } else {
-        quoted_str(w, reg64(c[0].vreg[v]))
-    }
-    write_byte(w, ']')
-    return n + 1
-}
-
-// fused=["..."] : les notes de la fonction (asm_note : générateurs fondus, machines, spawn)
-fn fn_fused(p: ptr<P>, w: ptr<Writer>, fname: u64) {
-    var n: u64 = 0
-    var k: u64 = ASM_NOTES
-    while (k != NIL) {
-        if (same_text(p, get(p, k, 2), fname)) {
-            if (n == 0) {
-                write_str(w, " fused=[")
-            } else {
-                write_byte(w, ' ')
-            }
-            n += 1
-            quoted_ref(p, w, get(p, k, 3))
-        }
-        k = get(p, k, 7)
-    }
-    if (n > 0) {
-        write_byte(w, ']')
-    }
-}
-
-// version 4 (irdump.SAFETY_FIELDS) : unsafe_blocks=[[début fin] ...] (N_FATTR2 e), unsafe=1 (@unsafe
-// fn), trusted="pourquoi" (N_FATTR2 c), borrows=["p"] (ses paramètres mut)
-fn fn_safety(p: ptr<P>, w: ptr<Writer>, f: u64) {
-    var attrs: u64 = get(p, f, 6)
-    var flags: u64 = 0
-    var more: u64 = NIL
-    if (attrs != NIL && attrs != 0) {
-        flags = get(p, attrs, 5)
-        more = get(p, attrs, 6)
-    }
-    if (more != NIL && more != 0) {
-        var nb: u64 = 0
-        var b: u64 = get(p, more, 6)
-        while (b != NIL) {
-            if (nb == 0) {
-                write_str(w, " unsafe_blocks=[")
-            } else {
-                write_byte(w, ' ')
-            }
-            nb += 1
-            write_byte(w, '[')
-            write_u64(w, get(p, b, 2))
-            write_byte(w, ' ')
-            write_u64(w, get(p, b, 3))
-            write_byte(w, ']')
-            b = get(p, b, 7)
-        }
-        if (nb > 0) {
-            write_byte(w, ']')
-        }
-    }
-    if ((flags & F_UNSAFE) != 0) {
-        write_str(w, " unsafe=1")
-    }
-    if (more != NIL && more != 0 && get(p, more, 4) != NONE) {
-        write_str(w, " trusted=")
-        quoted_ref(p, w, get(p, more, 4))
-    }
-    var nm: u64 = 0
-    var prm: u64 = get(p, f, 4)
-    while (prm != NIL) {
-        if (get(p, prm, 0) == N_PARAM && get(p, prm, 5) == 1) {
-            if (nm == 0) {
-                write_str(w, " borrows=[")
-            } else {
-                write_byte(w, ' ')
-            }
-            nm += 1
-            quoted_ref(p, w, get(p, prm, 2))
-        }
-        prm = get(p, prm, 7)
-    }
-    if (nm > 0) {
-        write_byte(w, ']')
-    }
-}
-
 // les avertissements de la fonction, gardés dans le module (aarch64 : chacun une fois par fonction)
 fn flush_warnings(c: ptr<C>) {
     var p: ptr<P> = c[0].p
@@ -46040,7 +44673,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         if (ASM_MODE == 1) {
             x86_asm_function(c, w, rir)
         } else {
-            dump_function(c, w, rir)
+            ir_function(c, w, rir)
         }
         return
     }
@@ -46247,26 +44880,1171 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     if (ASM_MODE == 1) {
         x86_asm_function(c, w, ir)
     } else {
-        dump_function(c, w, ir)
+        ir_function(c, w, ir)
     }
 }
 
-// (IrFunction nom ligne [paramètres] ret= stack=(Frame ...) body=[...] module=)
-fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
-    var p: ptr<P> = c[0].p
-    var m: ptr<M> = c[0].m
-    var me: u64 = c[0].me
-    var f: u64 = c[0].f
-    var ret: u64 = get(p, f, 3)
-    if (ret_count(p, ret) > 1) {                 // -> (a, b) : fn.ret est None (fn.rets)
-        ret = NONE
+// --- l'IR dans l'arène (#947, étape 1) : chaque fonction, globale et Layout construite en nœuds
+// typés par irschema.cl (xb_obj, xb_put, les rangs XO_*), écrite par irwrite.cl (l'écrivain unique,
+// celui d'irload.cl), puis l'arène vidée. Un champ laissé absent (0) est à son défaut : irwrite le
+// saute et nomme ceux qui suivent, comme irdump.
+
+global IRN: u64 = 0                          // ptr<IrNodes> : l'arène, sur le tas de p
+global IRN_W: u64 = 0                        // sa taille après le schéma (xo_reset)
+global IRN_B: u64 = 0
+
+fn xo() -> ptr<IrNodes> {
+    return ptr<IrNodes>(IRN)
+}
+
+fn xo_init(p: ptr<P>) {
+    var n: ptr<IrNodes> = alloc_or_exit(IrNodes, &p[0].heap, 1)
+    xn_init(n)
+    xr_schema(n)
+    var (wlen: u64, blen: u64) = xb_size(n)
+    IRN = u64(n)
+    IRN_W = wlen
+    IRN_B = blen
+}
+
+fn xo_reset() {
+    xb_reset(xo(), IRN_W, IRN_B)
+}
+
+// une valeur en une ligne, puis l'arène vidée
+fn xo_line(w: ptr<Writer>, h: u64) {
+    xw_value(xo(), w, h)
+    write_byte(w, '\n')
+    xo_reset()
+}
+
+fn xo_obj(c: u64) -> u64 {
+    return xb_obj(xo(), c)
+}
+
+fn xo_put(h: u64, k: u64, v: u64) {
+    xb_put(xo(), h, k, v)
+}
+
+fn xo_ref(p: ptr<P>, r: u64) -> u64 {
+    var s: slice<u8> = text_of(p, r)
+    return xn_str(xo(), s)
+}
+
+fn xo_s(s: slice<u8>) -> u64 {
+    return xn_str(xo(), s)
+}
+
+fn xo_u(v: u64) -> u64 {
+    return xb_uint(xo(), v)
+}
+
+fn xo_i(v: u64) -> u64 {
+    return xb_sint(xo(), v)
+}
+
+fn xo_nil() -> u64 {
+    return xn_nil(xo())
+}
+
+fn xo_mark() -> u64 {
+    return xb_mark(xo())
+}
+
+fn xo_add(v: u64) {
+    xb_add(xo(), v)
+}
+
+// les éléments ajoutés depuis mark ; aucun : 0 (le champ à son défaut vide)
+fn xo_opt(mark: u64, kind: u64) -> u64 {
+    if (xo_mark() == mark) {
+        return 0
     }
-    write_str(w, "(IrFunction ")
-    quoted_ref(p, w, c[0].fname)
-    write_byte(w, ' ')
-    write_u64(w, get(p, f, 1))
-    var np: u64 = 0
-    for (var pass: u64 = 0; pass < 2; pass += 1) {      // ceux en registre, puis ceux en mémoire
+    return xb_close(xo(), mark, kind)
+}
+
+fn xo_close(mark: u64, kind: u64) -> u64 {
+    return xb_close(xo(), mark, kind)
+}
+
+fn xo_pair(a: u64, b: u64) -> u64 {
+    return xb_pair(xo(), a, b)
+}
+
+// le texte écrit dans w (un tampon local), en valeur
+fn xo_w(w: ptr<Writer>) -> u64 {
+    var b: ptr<u8> = w[0].buf
+    return xn_str(xo(), b[0..w[0].len])
+}
+
+// un flottant écrit dans la source ("1.5") : sa valeur, que irwrite écrit comme repr
+fn xo_float(p: ptr<P>, r: u64) -> u64 {
+    var s: slice<u8> = text_of(p, r)
+    var (bits: u64, used: u64) = float_parse_bits(s)
+    if (used == 0 || used != s.len) {
+        unsupported("IR : un flottant illisible")
+    }
+    return xn_float(xo(), bits)
+}
+
+// un entier écrit en décimal ("-5", "12")
+fn xo_int_text(s: slice<u8>) -> u64 {
+    var neg: u64 = 0
+    var k: u64 = 0
+    if (s.len > 0 && s[0] == '-') {
+        neg = 1
+        k = 1
+    }
+    if (k == s.len) {
+        unsupported("IR : un entier illisible")
+    }
+    var v: u64 = 0
+    while (k < s.len) {
+        if (s[k] < '0' || s[k] > '9') {
+            unsupported("IR : un entier illisible")
+        }
+        v = v * 10 + u64(s[k] - '0')
+        k += 1
+    }
+    return xn_int(xo(), neg, v)
+}
+
+// "rax", "ymm3", "v3.4s" : un registre (16 + k : xmm, ymm ou zmm k ; AQ + k : q<k> d'aarch64)
+fn reg_text(w: ptr<Writer>, r: u64, bits: u64) {
+    if (r >= AQ && r < AQ + 32) {
+        var qn: slice<u8> = a64_reg(r, bits)
+        var ql: slice<u8> = a64_lanes(bits)
+        write_str(w, qn)
+        write_str(w, ql)
+        return
+    }
+    if (r >= 16 && r < 48) {
+        if (bits == 128) {
+            write_str(w, "xmm")
+        } else if (bits == 256) {
+            write_str(w, "ymm")
+        } else {
+            write_str(w, "zmm")
+        }
+        write_u64(w, r - 16)
+        return
+    }
+    var name: slice<u8> = reg_name(r, bits)
+    write_str(w, name)
+}
+
+fn xo_reg(r: u64, bits: u64) -> u64 {
+    var buf: [u8; 32]
+    var w: Writer
+    writer_init(&w, -1, buf[..])
+    reg_text(&w, r, bits)
+    return xo_w(&w)
+}
+
+fn xo_a64(r: u64, bits: u64) -> u64 {
+    var s: slice<u8> = a64_reg(r, bits)
+    return xo_s(s)
+}
+
+fn xo_size(sz: u64) -> u64 {
+    var s: slice<u8> = mem_size_text(sz)
+    return xo_s(s)
+}
+
+fn xo_reg64(r: u64) -> u64 {
+    var s: slice<u8> = reg64(r)
+    return xo_s(s)
+}
+
+// une case de pile x86 en texte : "[rsp]", "[rsp + 8]", "[rsp - 16]"
+fn rsp_text(w: ptr<Writer>, d: u64) {
+    write_str(w, "[rsp")
+    if ((d >> 63) == 1) {
+        write_str(w, " - ")
+        write_u64(w, 0 - d)
+    } else if (d != 0) {
+        write_str(w, " + ")
+        write_u64(w, d)
+    }
+    write_byte(w, ']')
+}
+
+// --- les opérandes et les nœuds ----------------------------------------------------------------
+
+// la taille d'un MemOp (champ 4 de O_MEM) : 0 aucune
+fn mem_size_text(sz: u64) -> slice<u8> {
+    if (sz == 1) {
+        return "qword"
+    } else if (sz == 2) {
+        return "!"
+    } else if (sz == 3) {
+        return "dword"
+    } else if (sz == 4) {
+        return "word"
+    } else if (sz == 5) {
+        return "byte"
+    } else if (sz == 7) {
+        return "xmmword"
+    } else if (sz == 8) {
+        return "ymmword"
+    }
+    return "byte"
+}
+
+fn xo_operand(p: ptr<P>, o: u64) -> u64 {
+    var kd: u64 = get(p, o, 0)
+    if (kd == O_REG) {
+        var rg: u64 = xo_obj(XO_RegOp)
+        xo_put(rg, XO_RegOp_name, xo_reg(get(p, o, 2), get(p, o, 3)))
+        return rg
+    }
+    if (kd == O_IMM) {
+        var im: u64 = xo_obj(XO_ImmOp)
+        if (get(p, o, 3) != 0) {
+            xo_put(im, XO_ImmOp_value, xo_i(get(p, o, 2)))
+        } else {
+            xo_put(im, XO_ImmOp_value, xo_u(get(p, o, 2)))
+        }
+        return im
+    }
+    if (kd == O_LABEL) {
+        var lb: u64 = xo_obj(XO_LabelOp)
+        xo_put(lb, XO_LabelOp_label, xo_ref(p, get(p, o, 2)))
+        if (get(p, o, 3) == 1) {
+            xo_put(lb, XO_LabelOp_extern, xo_u(1))
+        }
+        if (get(p, o, 4) == 1) {
+            xo_put(lb, XO_LabelOp_noreturn, xo_u(1))
+        }
+        var res: u64 = get(p, o, 5)
+        if (res >= 2 && res <= 5) {
+            var mk: u64 = xo_mark()
+            if (res == 2) {
+                xo_add(xo_s("rax"))
+                xo_add(xo_s("rdx"))
+            } else if (res == 3) {
+                xo_add(xo_s("xmm0"))
+                xo_add(xo_s("rax"))
+            } else if (res == 4) {
+                xo_add(xo_s("rax"))
+                xo_add(xo_s("xmm0"))
+            } else {
+                xo_add(xo_s("xmm0"))
+                xo_add(xo_s("xmm1"))
+            }
+            xo_put(lb, XO_LabelOp_results, xo_close(mk, VK_TUPLE))
+        }
+        return lb
+    }
+    return xo_mem(p, o)
+}
+
+fn xo_mem(p: ptr<P>, o: u64) -> u64 {
+    var h: u64 = xo_obj(XO_MemOp)
+    xo_put(h, XO_MemOp_index, xo_nil())
+    var sz: u64 = get(p, o, 4)
+    if (get(p, o, 2) == G_FS) {
+        xo_put(h, XO_MemOp_base, xo_nil())
+        xo_put(h, XO_MemOp_size, xo_s("qword"))
+        xo_put(h, XO_MemOp_segment, xo_s("fs"))
+        return h
+    }
+    if (sz == A_TPOFF) {
+        xo_put(h, XO_MemOp_base, xo_reg64(get(p, o, 2)))
+        xo_put(h, XO_MemOp_symbol, xo_ref(p, get(p, o, 3)))
+        return h
+    }
+    if (get(p, o, 2) == G_RIP) {               // [rip + G + k] (views.globals_at), [rip + G]
+        xo_put(h, XO_MemOp_base, xo_s("rip"))
+        if (get(p, o, 6) != 0) {
+            xo_put(h, XO_MemOp_disp, xo_i(get(p, o, 6)))
+        }
+        if (sz == 1 || sz == 3 || sz == 4 || sz == 5) {
+            xo_put(h, XO_MemOp_size, xo_size(sz))
+        }
+        xo_put(h, XO_MemOp_symbol, xo_ref(p, get(p, o, 3)))
+        return h
+    }
+    if (get(p, o, 6) != 0) {                   // base index scale disp size
+        if (get(p, o, 2) == NONE) {
+            xo_put(h, XO_MemOp_base, xo_nil())
+        } else {
+            xo_put(h, XO_MemOp_base, xo_reg64(get(p, o, 2)))
+        }
+        if (get(p, o, 5) != NONE) {
+            xo_put(h, XO_MemOp_index, xo_reg64(get(p, o, 5)))
+        }
+        xo_put(h, XO_MemOp_scale, xo_u(get(p, o, 6)))
+        if (get(p, o, 3) != 0) {
+            xo_put(h, XO_MemOp_disp, xo_i(get(p, o, 3)))
+        }
+        if (sz == 2) {
+            xo_put(h, XO_MemOp_size, xo_s("byte"))
+        } else if (sz != 0) {
+            xo_put(h, XO_MemOp_size, xo_size(sz))
+        }
+        return h
+    }
+    xo_put(h, XO_MemOp_base, xo_reg64(get(p, o, 2)))
+    if (sz == A_SYM) {                         // (MemOp "x9" nil symbol="nom") : aarch64, :lo12:
+        xo_put(h, XO_MemOp_symbol, xo_ref(p, get(p, o, 3)))
+        return h
+    }
+    if (get(p, o, 3) != 0) {
+        xo_put(h, XO_MemOp_disp, xo_i(get(p, o, 3)))
+    }
+    if (sz == 1 || sz == 2 || sz == 3 || sz == 5) {
+        xo_put(h, XO_MemOp_size, xo_size(sz))
+    }
+    return h
+}
+
+// (Expect "vs_c" "<=" 1.5 12 ...) : word, uarch, arg, at, per à leur défaut sautés
+fn xo_expect(p: ptr<P>, e: u64) -> u64 {
+    var h: u64 = xo_obj(XO_Expect)
+    xo_put(h, XO_Expect_metric, xo_ref(p, get(p, e, 2)))
+    if (get(p, e, 3) == NONE) {
+        xo_put(h, XO_Expect_op, xo_s(""))
+    } else {
+        xo_put(h, XO_Expect_op, xo_ref(p, get(p, e, 3)))
+    }
+    xo_put(h, XO_Expect_value, xo_float(p, get(p, e, 4)))
+    xo_put(h, XO_Expect_line, xo_u(get(p, e, 1)))
+    if (get(p, e, 5) != NONE) {
+        xo_put(h, XO_Expect_word, xo_ref(p, get(p, e, 5)))
+    }
+    var x: u64 = get(p, e, 6)
+    if (get(p, x, 2) != NONE) {
+        xo_put(h, XO_Expect_uarch, xo_ref(p, get(p, x, 2)))
+    }
+    if (get(p, x, 3) != NONE) {
+        xo_put(h, XO_Expect_arg, xo_ref(p, get(p, x, 3)))
+    }
+    if (get(p, x, 5) != 0) {
+        xo_put(h, XO_Expect_at, xo_u(get(p, x, 5)))
+    }
+    if (get(p, x, 4) != NONE) {
+        xo_put(h, XO_Expect_per, xo_ref(p, get(p, x, 4)))
+    }
+    return h
+}
+
+fn xo_nodes(p: ptr<P>, head: u64) -> u64 {
+    var mk: u64 = xo_mark()
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        xo_add(xo_node(p, k))
+    }
+    return xo_close(mk, VK_LIST)
+}
+
+// (BranchInfo profil sauté_si_vrai) d'un I_BR0, I_BR1
+fn xo_branch(p: ptr<P>, n: u64) -> u64 {
+    var h: u64 = xo_obj(XO_BranchInfo)
+    var prof: u64 = NIL
+    if (get(p, n, 4) != NIL && get(p, get(p, n, 4), 0) == O_LABEL) {
+        prof = get(p, get(p, n, 4), 4)
+    }
+    if (prof == NIL || prof == 0) {
+        xo_put(h, XO_BranchInfo_profile, xo_nil())
+    } else {                                   // (BranchProfile 0.3), (BranchProfile pattern="TTN")
+        var prf: u64 = xo_obj(XO_BranchProfile)
+        if (get(p, prof, 2) != NONE) {
+            xo_put(prf, XO_BranchProfile_taken, xo_float(p, get(p, prof, 2)))
+        }
+        if (get(p, prof, 3) != NONE) {
+            xo_put(prf, XO_BranchProfile_pattern, xo_ref(p, get(p, prof, 3)))
+        }
+        if (get(p, prof, 4) != 0) {
+            xo_put(prf, XO_BranchProfile_bounds, xo_u(1))   // @branch(check) : BranchProfile(0.0, bounds=True)
+        }
+        if (get(p, prof, 5) == 1) {
+            xo_put(prf, XO_BranchProfile_measured, xo_u(1)) // pgo.apply : la part comptée
+        }
+        xo_put(h, XO_BranchInfo_profile, prf)
+    }
+    if (get(p, n, 0) == I_BR0) {
+        xo_put(h, XO_BranchInfo_jumps_when_true, xo_u(0))
+    } else {
+        xo_put(h, XO_BranchInfo_jumps_when_true, xo_u(1))
+    }
+    return h
+}
+
+fn xo_node(p: ptr<P>, n: u64) -> u64 {
+    var kd: u64 = get(p, n, 0)
+    if (kd == I_LABEL) {
+        var lb: u64 = xo_obj(XO_IrLabel)
+        xo_put(lb, XO_IrLabel_name, xo_ref(p, get(p, n, 2)))
+        return lb
+    }
+    if (kd == I_LOOP) {
+        var lp: u64 = xo_obj(XO_IrLoop)
+        xo_put(lp, XO_IrLoop_label, xo_ref(p, get(p, n, 2)))
+        xo_put(lp, XO_IrLoop_body, xo_nodes(p, get(p, n, 4)))
+        var mk: u64 = xo_mark()
+        for (var ex: u64 = get(p, n, 5); ex != NIL; ex = get(p, ex, 7)) {
+            xo_add(xo_expect(p, ex))
+        }
+        xo_put(lp, XO_IrLoop_expects, xo_close(mk, VK_TUPLE))
+        xo_put(lp, XO_IrLoop_line, xo_u(get(p, n, 1)))
+        if (get(p, n, 3) != 0 && get(p, n, 3) != NIL) {   // role : une boucle d'un verrou
+            xo_put(lp, XO_IrLoop_role, xo_ref(p, get(p, n, 3)))
+        }
+        if (get(p, n, 6) != 0) {               // elements : une boucle de sum
+            xo_put(lp, XO_IrLoop_elements, xo_u(get(p, n, 6)))
+        }
+        return lp
+    }
+    var h: u64 = xo_obj(XO_IrInstr)
+    xo_put(h, XO_IrInstr_mnemonic, xo_ref(p, get(p, n, 2)))
+    var rd: u64 = NIL
+    var mk: u64 = xo_mark()
+    for (var o: u64 = get(p, n, 4); o != NIL; o = get(p, o, 7)) {
+        if (get(p, o, 0) == O_READS) {
+            rd = o
+        } else {
+            xo_add(xo_operand(p, o))
+        }
+    }
+    xo_put(h, XO_IrInstr_operands, xo_close(mk, VK_TUPLE))
+    xo_put(h, XO_IrInstr_line, xo_u(get(p, n, 1)))
+    xo_put(h, XO_IrInstr_source, xo_ref(p, get(p, n, 3)))
+    if (kd == I_BR0 || kd == I_BR1) {
+        xo_put(h, XO_IrInstr_branch, xo_branch(p, n))
+    }
+    if (get(p, n, 5) != NONE) {
+        xo_put(h, XO_IrInstr_origin, xo_ref(p, get(p, n, 5)))
+    }
+    var first: u64 = get(p, n, 4)
+    if (kd == I_INSTR && first != NIL && get(p, first, 0) == O_REG && get(p, first, 5) != 0 && (mnemonic_is(p, n, "jmp") || mnemonic_is(p, n, "br"))) {
+        xo_put(h, XO_IrInstr_table, xo_table(p, get(p, first, 5)))
+        if (get(p, first, 6) == 1) {
+            xo_put(h, XO_IrInstr_dispatch, xo_u(1))
+        }
+    }
+    if (first != NIL && get(p, first, 0) == O_LABEL && get(p, first, 5) == 1) {
+        xo_put(h, XO_IrInstr_loop_test, xo_u(1))
+    }
+    var pos: u64 = get(p, n, 6)
+    if (pos == P_LOOP || pos == P_LOOP_D) {
+        xo_put(h, XO_IrInstr_pos, xn_int(xo(), 1, 1))
+    } else if (pos != P_NONE && pos != P_NONE_D) {
+        xo_put(h, XO_IrInstr_pos, xo_u(pos & (D_BIT ^ 0xFFFFFFFFFFFFFFFF)))
+    }
+    xo_instr_marks(p, h, n)
+    if (kd == I_INSTR && is_tail(p, n)) {       // tail=1 args=["rdi" "rsi"]
+        xo_put(h, XO_IrInstr_tail, xo_u(1))
+        xo_tail_args(p, h, n)
+    }
+    if (kd == I_INSTR && NRC > 0 && is_rc(n)) {
+        xo_put(h, XO_IrInstr_rc, xo_u(1))
+    }
+    if (rd != NIL && get(p, rd, 3) > get(p, rd, 2)) {
+        var mr: u64 = xo_mark()
+        for (var k: u64 = get(p, rd, 2); k < get(p, rd, 3); k += 1) {
+            var rn: slice<u8> = reg_name(sys_reg_of(p, rd, k), 64)
+            xo_add(xo_s(rn))
+        }
+        xo_put(h, XO_IrInstr_reads, xo_close(mr, VK_TUPLE))
+    }
+    return h
+}
+
+// atomic, consume, section (marqués sur l'opérande mémoire), dispatch_part, copy=taille
+fn xo_instr_marks(p: ptr<P>, h: u64, n: u64) {
+    var kd: u64 = get(p, n, 0)
+    var sect: u64 = 0
+    for (var am: u64 = get(p, n, 4); kd == I_INSTR && am != NIL; am = get(p, am, 7)) {
+        if (get(p, am, 0) != O_MEM) {
+            continue
+        }
+        if ((get(p, am, 1) & 3) == 1) {
+            xo_put(h, XO_IrInstr_atomic, xo_u(1))
+        } else if ((get(p, am, 1) & 3) == 2) {
+            xo_put(h, XO_IrInstr_consume, xo_u(1))
+        }
+        sect = sect | (get(p, am, 1) & 12)
+        if ((get(p, am, 1) >> 16) != 0) {
+            xo_put(h, XO_IrInstr_copy, xo_u(get(p, am, 1) >> 16))
+        }
+    }
+    if ((sect & 12) == 12) {
+        xo_put(h, XO_IrInstr_section, xo_s("barrier"))
+    } else if ((sect & 4) != 0) {
+        xo_put(h, XO_IrInstr_section, xo_s("acquire"))
+    } else if ((sect & 8) != 0) {
+        xo_put(h, XO_IrInstr_section, xo_s("release"))
+    }
+    if (is_dispatch(p, n)) {
+        xo_put(h, XO_IrInstr_dispatch_part, xo_u(1))
+    }
+}
+
+// args=["rdi" "zmm0"] d'un appel terminal : les registres de ses arguments (calls.ARG_REGS)
+fn xo_tail_args(p: ptr<P>, h: u64, n: u64) {
+    var tf: u64 = get(p, get(p, n, 4), 6)
+    var na: u64 = (tf & 0xFFFFFFFF) - 1
+    if (na == 0) {
+        return
+    }
+    var mk: u64 = xo_mark()
+    var ti: u64 = 0
+    var tff: u64 = 0
+    for (var k: u64 = 0; k < na; k += 1) {
+        if (((tf >> (32 + k)) & 1) == 1) {     // un flottant : zmm0, zmm1...
+            var buf: [u8; 16]
+            var w: Writer
+            writer_init(&w, -1, buf[..])
+            write_str(&w, "zmm")
+            write_u64(&w, tff)
+            xo_add(xo_w(&w))
+            tff += 1
+        } else {
+            var rn: slice<u8> = reg_name(abi_reg(ti), 64)
+            xo_add(xo_s(rn))
+            ti += 1
+        }
+    }
+    xo_put(h, XO_IrInstr_args, xo_close(mk, VK_TUPLE))
+}
+
+// (JumpTable ".Lf_match0_table" [".Lf_match0_arm0" ...] "rdi")
+fn xo_table(p: ptr<P>, tb: u64) -> u64 {
+    var h: u64 = xo_obj(XO_JumpTable)
+    xo_put(h, XO_JumpTable_label, xo_ref(p, get(p, tb, 2)))
+    var mk: u64 = xo_mark()
+    for (var t: u64 = get(p, tb, 4); t != NIL; t = get(p, t, 7)) {
+        xo_add(xo_ref(p, get(p, t, 2)))
+    }
+    xo_put(h, XO_JumpTable_targets, xo_close(mk, VK_TUPLE))
+    xo_put(h, XO_JumpTable_index, xo_reg64(get(p, tb, 5)))
+    return h
+}
+
+// tables=[...] d'une fonction qui a des tables de sauts
+fn xo_tables(c: ptr<C>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var mk: u64 = xo_mark()
+    for (var tb: u64 = c[0].tables; tb != NIL; tb = get(p, tb, 7)) {
+        xo_add(xo_table(p, get(p, tb, 2)))
+    }
+    return xo_opt(mk, VK_LIST)
+}
+
+// cold=[[".Lf_cold1" ".Lf_cold1_end"] ...] (irdump.FUNCTION_FIELDS, après loop_align)
+fn xo_cold(c: ptr<C>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var mk: u64 = xo_mark()
+    for (var k: u64 = c[0].coldn; k != NIL; k = get(p, k, 7)) {
+        xo_add(xo_pair(xo_ref(p, get(p, k, 2)), xo_ref(p, get(p, k, 3))))
+    }
+    return xo_opt(mk, VK_LIST)
+}
+
+// loop_align=N : @align_loops(N), N autre que 16 (x86-64 seulement : sema.py, pas aarch64.py)
+fn xo_loop_align(p: ptr<P>, h: u64, f: u64) {
+    var a: u64 = get(p, f, 6)
+    if (a == NIL || a == 0 || get(p, a, 6) == NIL || get(p, a, 6) == 0) {
+        return
+    }
+    var n: u64 = get(p, get(p, a, 6), 2)
+    if (n != NONE && n != 0 && n != 16) {
+        xo_put(h, XO_IrFunction_loop_align, xo_i(n))
+    }
+}
+
+// module="std.mem", instance= (irdump.FUNCTION_FIELDS, après body)
+fn xo_module(p: ptr<P>, h: u64, module: u64, shown: u64) {
+    if (module != NONE) {
+        xo_put(h, XO_IrFunction_module, xo_ref(p, module))
+    }
+    if (shown != NONE) {
+        xo_put(h, XO_IrFunction_instance, xo_ref(p, shown))
+    }
+}
+
+// --- la meta d'une fonction (irdump.META_FIELDS, version 2, #260) : après son code, toujours
+// nommée, chaque champ omis à son défaut : ses contrats, puis les entrées du simulateur
+
+// les @expect de la fonction pour which (0 : vs_c, 1 : scaling, 2 : memory, leaks ou use_after_free),
+// dans l'ordre écrit ; aucun : 0
+fn xo_expects(p: ptr<P>, f: u64, which: u64) -> u64 {
+    var m: slice<u8> = "vs_c"
+    var m2: slice<u8> = "vs_c"
+    if (which == 1) {
+        m = "scaling"
+        m2 = "scaling"
+    } else if (which == 2) {
+        m = "leaks"
+        m2 = "use_after_free"
+    }
+    var attrs: u64 = get(p, f, 6)
+    if (attrs == NIL || attrs == 0) {
+        return 0
+    }
+    var mk: u64 = xo_mark()
+    for (var e: u64 = loop_expects(p, attrs); e != NIL; e = get(p, e, 7)) {
+        if (get(p, e, 0) != N_EXPECT || get(p, e, 2) == NONE) {
+            continue
+        }
+        var mt: slice<u8> = text_of(p, get(p, e, 2))
+        if (word_is(mt, m) || word_is(mt, m2)) {
+            xo_add(xo_expect(p, e))
+        }
+    }
+    return xo_opt(mk, VK_TUPLE)
+}
+
+// dict(f.data) : une clé écrite deux fois garde sa première place et prend sa dernière valeur
+fn meta_first(p: ptr<P>, list: u64, k: u64) -> bool {
+    for (var j: u64 = list; j != k; j = get(p, j, 7)) {
+        if (same_text(p, get(p, j, 2), get(p, k, 2))) {
+            return 0
+        }
+    }
+    return 1
+}
+
+fn meta_last(p: ptr<P>, k: u64) -> u64 {
+    var last: u64 = k
+    for (var j: u64 = get(p, k, 7); j != NIL; j = get(p, j, 7)) {
+        if (same_text(p, get(p, j, 2), get(p, k, 2))) {
+            last = j
+        }
+    }
+    return last
+}
+
+// (Distribution "uniform" [0 255]), (Distribution "global" [] "PROG")
+fn xo_law(p: ptr<P>, d: u64) -> u64 {
+    var h: u64 = xo_obj(XO_Distribution)
+    xo_put(h, XO_Distribution_kind, xo_ref(p, get(p, d, 2)))
+    var mk: u64 = xo_mark()
+    for (var a: u64 = get(p, d, 4); a != NIL; a = get(p, a, 7)) {
+        xo_add(xo_i(get(p, a, 2)))
+    }
+    xo_put(h, XO_Distribution_args, xo_close(mk, VK_TUPLE))
+    if (get(p, d, 3) != NONE) {
+        xo_put(h, XO_Distribution_symbol, xo_ref(p, get(p, d, 3)))
+    }
+    return h
+}
+
+// data=[["n" 64]], contents=[["a" (Distribution ...)]]
+fn xo_data(p: ptr<P>, list: u64, laws: u64) -> u64 {
+    var mk: u64 = xo_mark()
+    for (var k: u64 = list; k != NIL; k = get(p, k, 7)) {
+        if (!meta_first(p, list, k)) {
+            continue
+        }
+        xo_add(xo_ref(p, get(p, k, 2)))
+        var last: u64 = meta_last(p, k)
+        if (laws == 1) {
+            xo_add(xo_law(p, get(p, last, 3)))
+        } else {
+            xo_add(xo_u(get(p, last, 3)))
+        }
+    }
+    return xo_opt(mk, VK_DICT)
+}
+
+// exprs.type_of(ptr<T>).pointee, ELEM_SIZE.get(T, 8) : les octets d'un élément ; 0 : pas un pointeur
+// typé (un type que Python ne connaît pas : sans pointee)
+fn meta_elem_size(p: ptr<P>, kind: u64) -> u64 {
+    var t: u64 = ptr_elem(p, kind)
+    if (t == NONE) {
+        return 0
+    }
+    var tt: slice<u8> = text_of(p, t)
+    if (word_is(tt, "u8") || word_is(tt, "i8") || word_is(tt, "bool")) {
+        return 1
+    }
+    if (word_is(tt, "u16") || word_is(tt, "i16")) {
+        return 2
+    }
+    if (word_is(tt, "u32") || word_is(tt, "i32") || word_is(tt, "f32")) {
+        return 4
+    }
+    if (word_is(tt, "u64") || word_is(tt, "i64") || word_is(tt, "f64")) {
+        return 8
+    }
+    if (kt_starts(p, t, "fn(")) {              // une table de fonctions : 8 octets chacune
+        return 8
+    }
+    if (kt_starts(p, t, "ptr<")) {             // ptr<ptr<u8>> : des adresses
+        if (meta_elem_size(p, t) == 0) {
+            return 0
+        }
+        return 8
+    }
+    var st: u64 = struct_named(p, t)
+    if (st != NONE) {
+        return struct_size(p, st)
+    }
+    if (kt_starts(p, t, "[")) {
+        unsupported("meta : un pointeur sur un tableau (pas encore)")
+    }
+    return 0
+}
+
+// elems=[["p" 4]] (sizes 1) ou pointees=[["p" "f32"]] : les paramètres pointeurs, dans l'ordre
+fn xo_pointers(p: ptr<P>, f: u64, sizes: u64) -> u64 {
+    var mk: u64 = xo_mark()
+    for (var q: u64 = get(p, f, 4); q != NIL; q = get(p, q, 7)) {
+        var size: u64 = meta_elem_size(p, get(p, q, 3))
+        if (size == 0) {
+            continue
+        }
+        xo_add(xo_ref(p, get(p, q, 2)))
+        if (sizes == 1) {
+            xo_add(xo_u(size))
+        } else {
+            xo_add(xo_ref(p, ptr_elem(p, get(p, q, 3))))
+        }
+    }
+    return xo_opt(mk, VK_DICT)
+}
+
+// scopes=[[58 (Expect ...)]] : les @expect des portées de f
+fn xo_scopes(p: ptr<P>, f: u64) -> u64 {
+    var out: u64 = 0
+    for (var h: u64 = TH_FNSCOPES; h != NIL; h = get(p, h, 7)) {
+        if (get(p, h, 2) == f) {
+            var mk: u64 = xo_mark()
+            for (var k: u64 = get(p, h, 3); k != NIL; k = get(p, k, 7)) {
+                xo_add(xo_pair(xo_u(get(p, k, 2)), xo_expect(p, get(p, k, 3))))
+            }
+            out = xo_close(mk, VK_TUPLE)
+        }
+    }
+    return out
+}
+
+// vs_c scaling scaled scopes memory same_as core data contents elems pointees ; entry_regs et aligns
+// après, écrits par chaque cible. scaling, scaled : x86-64 seulement (sema._scaling, pas aarch64.py)
+fn xo_meta(p: ptr<P>, h: u64, f: u64, fname: u64, a64: u64) {
+    var attrs: u64 = get(p, f, 6)
+    var more: u64 = NIL
+    if (attrs != NIL && attrs != 0) {
+        more = get(p, attrs, 6)
+    }
+    xo_put(h, XO_IrFunction_vs_c, xo_expects(p, f, 0))
+    if (a64 == 0) {
+        xo_put(h, XO_IrFunction_scaling, xo_expects(p, f, 1))
+        if (more != NIL && more != 0 && get(p, more, 5) != NIL) {
+            var sc: u64 = get(p, more, 5)      // scaled=["t" [1 2 4]]
+            var mk: u64 = xo_mark()
+            for (var a: u64 = get(p, sc, 3); a != NIL; a = get(p, a, 7)) {
+                xo_add(xo_u(get(p, a, 2)))
+            }
+            var ns: u64 = xo_close(mk, VK_TUPLE)
+            xo_put(h, XO_IrFunction_scaled, xo_pair(xo_ref(p, get(p, sc, 2)), ns))
+        }
+    }
+    xo_put(h, XO_IrFunction_scopes, xo_scopes(p, f))
+    xo_put(h, XO_IrFunction_memory, xo_expects(p, f, 2))
+    if (more != NIL && more != 0 && get(p, more, 3) != NONE) {
+        xo_put(h, XO_IrFunction_same_as, xo_ref(p, get(p, more, 3)))
+    }
+    var pins: u64 = 0                          // stacks._pinned : chaque spawn de f sur une même sorte de cœur
+    var kinds: u64 = 0
+    for (var t: u64 = TH_PINS; t != NIL && a64 == 0; t = get(p, t, 7)) {
+        if (same_text(p, get(p, t, 2), fname)) {
+            kinds = kinds | (1 << get(p, t, 3))
+            pins += 1
+        }
+    }
+    if (pins > 0 && kinds == 2) {
+        xo_put(h, XO_IrFunction_core, xo_s("golden_cove"))
+    } else if (pins > 0 && kinds == 4) {
+        xo_put(h, XO_IrFunction_core, xo_s("gracemont"))
+    }
+    if (attrs != NIL && attrs != 0) {
+        xo_put(h, XO_IrFunction_data, xo_data(p, get(p, attrs, 2), 0))
+        xo_put(h, XO_IrFunction_contents, xo_data(p, get(p, attrs, 3), 1))
+    }
+    xo_put(h, XO_IrFunction_elems, xo_pointers(p, f, 1))
+    xo_put(h, XO_IrFunction_pointees, xo_pointers(p, f, 0))
+}
+
+// --- version 3 à 8 : source, variables, names, la sûreté, fused, allocated, spans ----------------
+
+// source="std/sys.cl" : une fonction importée (sema : ir.source = f.source)
+fn xo_source(p: ptr<P>, h: u64, module: u64) {
+    var src: u64 = mod_source(p, module)
+    if (src != 0) {
+        xo_put(h, XO_IrFunction_source, xo_ref(p, src_relative(p, src)))
+    }
+}
+
+// [nom type ligne paramètre] d'une variable
+fn xo_variable(p: ptr<P>, name: u64, kind: u64, line: u64, param: u64) {
+    var mk: u64 = xo_mark()
+    xo_add(xo_ref(p, name))
+    xo_add(xo_ref(p, kind))
+    xo_add(xo_u(line))
+    xo_add(xo_u(param))
+    xo_add(xo_close(mk, VK_TUPLE))
+}
+
+// variables=[["a" "u64" 3 1] ...] : les paramètres puis les déclarations écrites (avant views.fold) ;
+// aarch64 : les paramètres seulement
+fn xo_variables(c: ptr<C>, h: u64, f: u64, me: u64, a64: u64) {
+    var p: ptr<P> = c[0].p
+    var mk: u64 = xo_mark()
+    for (var prm: u64 = get(p, f, 4); prm != NIL; prm = get(p, prm, 7)) {
+        if (get(p, prm, 0) == N_PARAM) {
+            xo_variable(p, get(p, prm, 2), get(p, prm, 3), get(p, prm, 1), 1)
+        }
+    }
+    if (a64 == 0) {
+        for (var dv: u64 = DBG_DV[me]; dv != NIL; dv = get(p, dv, 7)) {
+            var kind: u64 = get(p, dv, 3)
+            var la: u64 = arr_index(c, get(p, dv, 2))
+            if (la != NONE && vindex(c, get(p, dv, 2)) == NONE) {
+                kind = c[0].lkind[la]          // [u64; N] : le nombre écrit (comptime.constants)
+            }
+            xo_variable(p, get(p, dv, 2), kind, get(p, dv, 1), 0)
+        }
+    }
+    xo_put(h, XO_IrFunction_variables, xo_opt(mk, VK_LIST))
+}
+
+// names=[["a" "rdi"] ...] (x86-64) : le registre de chaque variable qui en a un, dans l'ordre des
+// variables (sema._Fn.bind) ; un nom déclaré deux fois, une fois
+fn xo_names(c: ptr<C>, h: u64, f: u64) {
+    var p: ptr<P> = c[0].p
+    var mk: u64 = xo_mark()
+    for (var prm: u64 = get(p, f, 4); prm != NIL; prm = get(p, prm, 7)) {
+        if (get(p, prm, 0) == N_PARAM) {
+            src_name(c, get(p, prm, 2), get(p, prm, 3), f, NIL)
+        }
+    }
+    for (var dv: u64 = DBG_DL[c[0].me]; dv != NIL; dv = get(p, dv, 7)) {
+        src_name(c, get(p, dv, 2), get(p, dv, 3), f, dv)
+    }
+    xo_put(h, XO_IrFunction_names, xo_opt(mk, VK_DICT))
+}
+
+// name : déjà écrit (un paramètre, une déclaration avant until) ?
+fn src_named_before(p: ptr<P>, f: u64, name: u64, until: u64) -> u64 {
+    var prm: u64 = get(p, f, 4)
+    while (prm != NIL) {
+        if (get(p, prm, 0) == N_PARAM && same_text(p, get(p, prm, 2), name)) {
+            return 1
+        }
+        prm = get(p, prm, 7)
+    }
+    var dv: u64 = DBG_DV_HEAD
+    while (dv != NIL && dv != until) {
+        if (same_text(p, get(p, dv, 2), name)) {
+            return 1
+        }
+        dv = get(p, dv, 7)
+    }
+    return 0
+}
+
+// la paire nom, registre d'une variable de names (ajoutée au dict en construction)
+fn src_name(c: ptr<C>, name: u64, kind: u64, f: u64, dv: u64) {
+    var p: ptr<P> = c[0].p
+    if (dv != NIL) {
+        DBG_DV_HEAD = DBG_DL[c[0].me]
+        if (src_named_before(p, f, name, dv) == 1) {
+            return
+        }
+    }
+    var v: u64 = vindex(c, name)
+    if (v == NONE || c[0].vreg[v] == NONE) {
+        return
+    }
+    xo_add(xo_ref(p, name))
+    if (c[0].valias[v] != 0) {                 // var i: eax : le registre écrit (reg_info, en minuscules)
+        var kt: slice<u8> = text_of(p, kind)
+        var buf: [u8; 64]
+        var w: Writer
+        writer_init(&w, -1, buf[..])
+        for (var k: u64 = 0; k < kt.len; k += 1) {
+            var b: u8 = kt[k]
+            if (b >= 'A' && b <= 'Z') {
+                b = b + 32
+            }
+            write_byte(&w, b)
+        }
+        xo_add(xo_w(&w))
+    } else if (c[0].vflt[v] >= 128) {         // un vecteur : xmm, ymm, zmm
+        xo_add(xo_reg(c[0].vreg[v], c[0].vflt[v]))
+    } else {
+        xo_add(xo_reg64(c[0].vreg[v]))
+    }
+}
+
+// version 3 : source, variables, names ; version 4 : la sûreté ; 5 : fused ; 6 : allocated ; 8 : spans
+fn xo_whence(c: ptr<C>, h: u64, f: u64, module: u64, a64: u64) {
+    var p: ptr<P> = c[0].p
+    xo_source(p, h, module)
+    xo_variables(c, h, f, c[0].me, a64)
+    if (a64 == 0) {
+        xo_names(c, h, f)
+    }
+    xo_safety(p, h, f)
+    xo_fused(p, h, c[0].fname)                 // fused (raw, sites : des analyses, hors du format)
+    if (a64 == 0) {
+        xo_allocated(c, h)
+        xo_live(c, h, f)
+    } else {
+        xo_a_allocated(c, h)                   // allocated, frame_arrays
+    }
+}
+
+// spans=[["a" [0 9]] ...] segments=[["a" [[0 3] [6 9]]] ...] (version 8, sema : ir.spans) : où
+// chaque variable de `variables` est vivante (dwarf.plan), dans leur ordre, un nom une fois ;
+// rien sans durées de vie (un goto, un corps vide)
+fn xo_live(c: ptr<C>, h: u64, f: u64) {
+    var p: ptr<P> = c[0].p
+    if (c[0].nolive == 1 || get(p, c[0].f, 5) == NIL) {
+        DBG_GONE = NIL
+        return
+    }
+    var names: Vec<u64>                        // les noms, dans l'ordre de variables
+    vec_init(u64, &names)
+    var all: Vec<u64>                          // leurs morceaux (NIL : pas dans spans)
+    vec_init(u64, &all)
+    for (var prm: u64 = get(p, f, 4); prm != NIL; prm = get(p, prm, 7)) {
+        if (get(p, prm, 0) == N_PARAM) {
+            live_add(c, &names, &all, get(p, prm, 2))
+        }
+    }
+    for (var dv: u64 = DBG_DV[c[0].me]; dv != NIL; dv = get(p, dv, 7)) {
+        live_add(c, &names, &all, get(p, dv, 2))
+    }
+    DBG_GONE = NIL
+    for (var round: u64 = 0; round < 2; round += 1) {
+        var mk: u64 = xo_mark()
+        for (var k: u64 = 0; k < names.len; k += 1) {
+            var pieces: u64 = vget(&all, k)
+            if (pieces == NIL) {
+                continue
+            }
+            xo_add(xo_ref(p, vget(&names, k)))
+            if (round == 0) {
+                var last: u64 = pieces
+                while (get(p, last, 7) != NIL) {
+                    last = get(p, last, 7)
+                }
+                xo_add(xo_pair(xo_u(get(p, pieces, 2)), xo_u(get(p, last, 3))))
+            } else {
+                var ms: u64 = xo_mark()
+                for (var pc: u64 = pieces; pc != NIL; pc = get(p, pc, 7)) {
+                    xo_add(xo_pair(xo_u(get(p, pc, 2)), xo_u(get(p, pc, 3))))
+                }
+                xo_add(xo_close(ms, VK_TUPLE))
+            }
+        }
+        if (round == 0) {
+            xo_put(h, XO_IrFunction_spans, xo_close(mk, VK_DICT))
+        } else {
+            xo_put(h, XO_IrFunction_segments, xo_close(mk, VK_DICT))
+        }
+    }
+}
+
+// xo_live : name et ses morceaux (dw_pieces, DBG_ASEG d'un tableau), s'il n'est pas déjà là
+fn live_add(c: ptr<C>, names: ptr<Vec<u64>>, all: ptr<Vec<u64>>, name: u64) {
+    var p: ptr<P> = c[0].p
+    for (var k: u64 = 0; k < names[0].len; k += 1) {
+        if (same_text(p, vget(names, k), name)) {
+            return
+        }
+    }
+    var pieces: u64 = NIL
+    var v: u64 = vindex(c, name)
+    if (v != NONE) {
+        pieces = dw_pieces(c, v)
+    } else {
+        var ai: u64 = arr_index(c, name)
+        if (ai != NONE) {
+            pieces = DBG_ASEG[ai]
+        }
+    }
+    vec_push_or_exit(u64, names, &p[0].heap, name)
+    vec_push_or_exit(u64, all, &p[0].heap, pieces)
+}
+
+// "[x29, #24]" : une place de la pile d'aarch64
+fn xo_frame_text(at: u64) -> u64 {
+    var buf: [u8; 48]
+    var w: Writer
+    writer_init(&w, -1, buf[..])
+    write_str(&w, "[x29, #")
+    write_u64(&w, at)
+    write_byte(&w, ']')
+    return xo_w(&w)
+}
+
+// allocated=[["a" "x8"] ["s" "d31"] ["k" "v31.4s"] ["y" "[x29, #24]"] ["t" "[x29, #48]"]]
+// (aarch64.lower : homes, _view, _lanes, puis array_at) : les variables dans l'ordre où declare
+// les place, puis les tableaux locaux ; frame_arrays=[[48 112]] : leurs octets depuis x29
+fn xo_a_allocated(c: ptr<C>, h: u64) {
+    var p: ptr<P> = c[0].p
+    var mk: u64 = xo_mark()
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vglob[v] != NONE || (c[0].vreg[v] == NONE && c[0].slot[v] == NONE)) {
+            continue
+        }
+        xo_add(xo_ref(p, c[0].vname[v]))
+        var r: u64 = c[0].vreg[v]
+        if (r == NONE) {
+            xo_add(xo_frame_text(a_slot(c, c[0].slot[v])))
+        } else if (c[0].vflt[v] >= 128) {
+            var lk: u64 = a_any_lk(p, c[0].vkind[v])
+            var buf: [u8; 32]
+            var w: Writer
+            writer_init(&w, -1, buf[..])
+            var qn: slice<u8> = a64_reg(r, lk)
+            var ql: slice<u8> = a64_lanes(lk)
+            write_str(&w, qn)
+            write_str(&w, ql)
+            xo_add(xo_w(&w))
+        } else if (c[0].vflt[v] == 32) {
+            xo_add(xo_a64(r, 33))
+        } else if (c[0].vflt[v] != 0) {
+            xo_add(xo_a64(r, 65))
+        } else {
+            xo_add(xo_a64(r, 64))
+        }
+    }
+    xo_alias_homes(c, c[0].m[0].x[0].alias[c[0].me])
+    for (var la: u64 = 0; la < c[0].nla; la += 1) {
+        xo_add(xo_ref(p, c[0].lname[la]))
+        xo_add(xo_frame_text(c[0].lat[la]))
+    }
+    xo_put(h, XO_IrFunction_allocated, xo_opt(mk, VK_DICT))
+    var mf: u64 = xo_mark()
+    for (var la: u64 = 0; la < c[0].nla; la += 1) {
+        var rg: u64 = xn_slots(xo(), VK_RANGE, 0, 2)
+        xn_set(xo(), rg, 1, xo_u(c[0].lat[la]))
+        xn_set(xo(), rg, 2, xo_u(c[0].lat[la] + c[0].lesz[la] * c[0].lcount[la]))
+        xo_add(rg)
+    }
+    xo_put(h, XO_IrFunction_frame_arrays, xo_opt(mf, VK_TUPLE))
+}
+
+// views.aliases : un alias a la place de sa racine (homes[name] = homes[root]), après les
+// déclarations, dans l'ordre de la fonction (la liste est à l'envers : la fin d'abord)
+fn xo_alias_homes(c: ptr<C>, a: u64) {
+    var p: ptr<P> = c[0].p
+    if (a == NIL) {
+        return
+    }
+    xo_alias_homes(c, get(p, a, 4))
+    var r: u64 = vindex(c, get(p, a, 3))       // une racine alias elle-même : la sienne (views.aliases)
+    if (r == NONE || c[0].vflt[r] != 0 || (c[0].vreg[r] == NONE && c[0].slot[r] == NONE)) {
+        unsupported("allocated : un alias (views.aliases) dont la racine n'a pas de place entière")
+    }
+    xo_add(xo_ref(p, get(p, a, 2)))
+    if (c[0].vreg[r] == NONE) {
+        xo_add(xo_frame_text(a_slot(c, c[0].slot[r])))
+    } else {
+        xo_add(xo_a64(c[0].vreg[r], 64))
+    }
+}
+
+// allocated=[["a" "rdi"] ... ["x" "[rsp + 8] (pile)"]] (x86-64, sema : alloc.registers puis
+// alloc.spills) : les paramètres restés dans leur registre d'arrivée, puis les autres variables
+// dans l'ordre des déclarations (exprs.allocate : auto), puis celles en mémoire, les paramètres
+// de pile en dernier. Une variable épinglée (var i: eax) n'y est pas.
+fn xo_allocated(c: ptr<C>, h: u64) {
+    var mk: u64 = xo_mark()
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 1 && c[0].vmoved[v] == 0 && c[0].vreg[v] != NONE && c[0].valias[v] == 0) {
+            alloc_entry(c, v)
+        }
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if ((c[0].vparam[v] == 0 || c[0].vmoved[v] == 1) && c[0].vreg[v] != NONE && c[0].valias[v] == 0) {
+            alloc_entry(c, v)
+        }
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == NONE && c[0].slot[v] != NONE && c[0].vglob[v] == NONE && !stk_param(c, v)) {
+            alloc_entry(c, v)
+        }
+    }
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == NONE && c[0].vparam[v] == 1 && stk_param(c, v)) {
+            alloc_entry(c, v)
+        }
+    }
+    xo_put(h, XO_IrFunction_allocated, xo_opt(mk, VK_DICT))
+}
+
+fn alloc_entry(c: ptr<C>, v: u64) {
+    xo_add(xo_ref(c[0].p, c[0].vname[v]))
+    if (c[0].vreg[v] == NONE) {
+        var buf: [u8; 64]
+        var w: Writer
+        writer_init(&w, -1, buf[..])
+        rsp_text(&w, c[0].slot[v])             // str(spill_slot) sans sa taille, puis « (pile) »
+        write_str(&w, " (pile)")
+        xo_add(xo_w(&w))
+    } else if (c[0].vflt[v] >= 128) {
+        xo_add(xo_reg(c[0].vreg[v], c[0].vflt[v]))
+    } else {
+        xo_add(xo_reg64(c[0].vreg[v]))
+    }
+}
+
+// fused=["..."] : les notes de la fonction (asm_note : générateurs fondus, machines, spawn)
+fn xo_fused(p: ptr<P>, h: u64, fname: u64) {
+    var mk: u64 = xo_mark()
+    for (var k: u64 = ASM_NOTES; k != NIL; k = get(p, k, 7)) {
+        if (same_text(p, get(p, k, 2), fname)) {
+            xo_add(xo_ref(p, get(p, k, 3)))
+        }
+    }
+    xo_put(h, XO_IrFunction_fused, xo_opt(mk, VK_TUPLE))
+}
+
+// version 4 (irdump.SAFETY_FIELDS) : unsafe_blocks=[[début fin] ...] (N_FATTR2 e), unsafe=1 (@unsafe
+// fn), trusted="pourquoi" (N_FATTR2 c), borrows=["p"] (ses paramètres mut)
+fn xo_safety(p: ptr<P>, h: u64, f: u64) {
+    var attrs: u64 = get(p, f, 6)
+    var flags: u64 = 0
+    var more: u64 = NIL
+    if (attrs != NIL && attrs != 0) {
+        flags = get(p, attrs, 5)
+        more = get(p, attrs, 6)
+    }
+    if (more != NIL && more != 0) {
+        var mk: u64 = xo_mark()
+        for (var b: u64 = get(p, more, 6); b != NIL; b = get(p, b, 7)) {
+            xo_add(xo_pair(xo_u(get(p, b, 2)), xo_u(get(p, b, 3))))
+        }
+        xo_put(h, XO_IrFunction_unsafe_blocks, xo_opt(mk, VK_TUPLE))
+    }
+    if ((flags & F_UNSAFE) != 0) {
+        xo_put(h, XO_IrFunction_unsafe, xo_u(1))
+    }
+    if (more != NIL && more != 0 && get(p, more, 4) != NONE) {
+        xo_put(h, XO_IrFunction_trusted, xo_ref(p, get(p, more, 4)))
+    }
+    var mb: u64 = xo_mark()
+    for (var prm: u64 = get(p, f, 4); prm != NIL; prm = get(p, prm, 7)) {
+        if (get(p, prm, 0) == N_PARAM && get(p, prm, 5) == 1) {
+            xo_add(xo_ref(p, get(p, prm, 2)))
+        }
+    }
+    xo_put(h, XO_IrFunction_borrows, xo_opt(mb, VK_TUPLE))
+}
+
+// --- une fonction x86-64 ----------------------------------------------------------------------
+
+// params : ceux en registre, puis ceux en mémoire (p: rdi : le registre nommé ; "qword [rsp + 8]")
+fn xo_params(c: ptr<C>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var mk: u64 = xo_mark()
+    for (var pass: u64 = 0; pass < 2; pass += 1) {
         for (var v: u64 = 0; v < c[0].nv; v += 1) {
             if (c[0].vparam[v] == 0) {
                 continue
@@ -46278,96 +46056,71 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
             if (in_reg == pass) {
                 continue
             }
-            if (np == 0) {
-                write_str(w, " [")
-            } else {
-                write_byte(w, ' ')
-            }
-            np += 1
-            write_byte(w, '[')
-            quoted_ref(p, w, c[0].vname[v])
-            write_byte(w, ' ')
-            if (pass == 0 && c[0].valias[v] != 0) {   // p: rdi : le registre nommé
-                quoted_reg(w, c[0].vreg[v], (c[0].valias[v] >> 8) & 0xFFF)
+            xo_add(xo_ref(p, c[0].vname[v]))
+            if (pass == 0 && c[0].valias[v] != 0) {
+                xo_add(xo_reg(c[0].vreg[v], (c[0].valias[v] >> 8) & 0xFFF))
             } else if (pass == 0 && c[0].vflt[v] == 256) {
-                quoted_reg(w, c[0].vreg[v], 256)   // un vecteur de 256 bits : ymm
+                xo_add(xo_reg(c[0].vreg[v], 256))  // un vecteur de 256 bits : ymm
             } else if (pass == 0) {
-                var rn: slice<u8> = reg64(c[0].vreg[v])
-                quoted_str(w, rn)
+                xo_add(xo_reg64(c[0].vreg[v]))
             } else {
                 if (c[0].vflt[v] >= 128) {
                     unsupported("un paramètre vecteur en mémoire (pas encore)")
                 }
+                var buf: [u8; 48]
+                var w: Writer
+                writer_init(&w, -1, buf[..])
                 if (c[0].vflt[v] == 32) {
-                    write_str(w, "\"dword [rsp")
+                    write_str(&w, "dword ")
                 } else {
-                    write_str(w, "\"qword [rsp")
+                    write_str(&w, "qword ")
                 }
-                var d: u64 = c[0].slot[v]
-                if ((d >> 63) == 1) {
-                    write_str(w, " - ")
-                    write_u64(w, 0 - d)
-                } else if (d != 0) {
-                    write_str(w, " + ")
-                    write_u64(w, d)
-                }
-                write_str(w, "]\"")
+                rsp_text(&w, c[0].slot[v])
+                xo_add(xo_w(&w))
             }
-            write_byte(w, ']')
         }
     }
-    if (np > 0) {
-        write_byte(w, ']')
-    }
-    var pos: u64 = 0                           // stack_args : un champ de plus, ceux qui suivent sans nom
+    return xo_opt(mk, VK_DICT)
+}
+
+// stack_args=[["x" 16]] : les paramètres passés sur la pile
+fn xo_stack_args(c: ptr<C>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var mk: u64 = xo_mark()
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (stk_param(c, v)) {
-            if (pos == 0) {
-                write_str(w, " [")
-            } else {
-                write_byte(w, ' ')
-            }
-            pos = 1
-            write_byte(w, '[')
-            quoted_ref(p, w, c[0].vname[v])
-            write_byte(w, ' ')
-            write_u64(w, c[0].abi[v] & 0xFFFFFFFF)
-            write_byte(w, ']')
+            xo_add(xo_ref(p, c[0].vname[v]))
+            xo_add(xo_u(c[0].abi[v] & 0xFFFFFFFF))
         }
     }
-    if (pos == 1) {
-        write_byte(w, ']')
-    }
-    if (ret == NONE) {
-        pos = 0
-    }
-    if (ret != NONE && pos == 1) {
-        write_byte(w, ' ')
-        quoted_ref(p, w, ret)
-    } else if (ret != NONE) {
-        write_str(w, " ret=")
-        quoted_ref(p, w, ret)
-    }
-    if (pos == 1) {
-        write_str(w, " (Frame [")
-    } else {
-        write_str(w, " stack=(Frame [")
-    }
-    var ns: u64 = 0
+    return xo_opt(mk, VK_DICT)
+}
+
+// (StackSlot nom déplacement taille genre type)
+fn xo_slot(p: ptr<P>, name: u64, disp: u64, size: u64, kind: slice<u8>, tp: u64) -> u64 {
+    var h: u64 = xo_obj(XO_StackSlot)
+    xo_put(h, XO_StackSlot_name, xo_ref(p, name))
+    xo_put(h, XO_StackSlot_disp, xo_i(disp))
+    xo_put(h, XO_StackSlot_size, xo_u(size))
+    xo_put(h, XO_StackSlot_kind, xo_s(kind))
+    xo_put(h, XO_StackSlot_type, xo_ref(p, tp))
+    return h
+}
+
+// (Frame [sauvés] taille [cases] dynamique) : les cases par déplacement croissant (sema._frame),
+// les tableaux mêlés aux cases
+fn xo_frame(c: ptr<C>) -> u64 {
+    var p: ptr<P> = c[0].p
+    var h: u64 = xo_obj(XO_Frame)
+    var ms: u64 = xo_mark()
     for (var k: u64 = 0; k < 6; k += 1) {
         if ((c[0].saved & (1 << callee_reg(k))) != 0) {
-            if (ns > 0) {
-                write_byte(w, ' ')
-            }
-            ns += 1
-            var sn: slice<u8> = reg64(callee_reg(k))
-            quoted_str(w, sn)
+            xo_add(xo_reg64(callee_reg(k)))
         }
     }
-    write_str(w, "] ")
-    write_u64(w, c[0].frame)
-    write_str(w, " [")
-    var byd: [u64; 384]                        // par déplacement croissant (sema._frame)
+    xo_put(h, XO_Frame_saved, xo_close(ms, VK_LIST))
+    xo_put(h, XO_Frame_frame, xo_u(c[0].frame))
+    var byd: [u64; 384]
     var nslot: u64 = 0
     for (var v: u64 = 0; v < c[0].nv; v += 1) {
         if (c[0].slot[v] != NONE && c[0].vglob[v] == NONE) {
@@ -46381,8 +46134,6 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
             nslot += 1
         }
     }
-    var nout: u64 = 0
-    var ai: u64 = 0                            // les tableaux, par déplacement croissant, mêlés aux cases
     var order_a: [u64; 32]
     for (var a: u64 = 0; a < c[0].nla; a += 1) {
         var j: u64 = a
@@ -46392,6 +46143,8 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
         }
         order_a[j] = a
     }
+    var mk: u64 = xo_mark()
+    var ai: u64 = 0
     var sk: u64 = 0
     while (sk < nslot || ai < c[0].nla) {
         var take_a: u64 = 0
@@ -46400,83 +46153,395 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
         } else if (ai < c[0].nla && (c[0].lat[order_a[ai]] ^ 0x8000000000000000) < (c[0].slot[byd[sk]] ^ 0x8000000000000000)) {
             take_a = 1
         }
-        if (nout > 0) {
-            write_byte(w, ' ')
-        }
-        nout += 1
-        write_str(w, "(StackSlot ")
         if (take_a == 1) {
             var la: u64 = order_a[ai]
             var lsize: u64 = c[0].lesz[la]
             lsize = lsize * c[0].lcount[la]
-            quoted_ref(p, w, c[0].lname[la])
-            write_byte(w, ' ')
-            signed_out(w, c[0].lat[la])
-            write_byte(w, ' ')
-            write_u64(w, lsize)
-            write_str(w, " \"array\" ")
-            quoted_ref(p, w, c[0].lkind[la])
-            write_byte(w, ')')
+            xo_add(xo_slot(p, c[0].lname[la], c[0].lat[la], lsize, "array", c[0].lkind[la]))
             ai += 1
             continue
         }
         var sv: u64 = byd[sk]
-        quoted_ref(p, w, c[0].vname[sv])
-        write_byte(w, ' ')
-        signed_out(w, c[0].slot[sv])
+        var size: u64 = 8                      // la taille de l'élément (ELEM_SIZE), pas celle de la case
         if (c[0].vflt[sv] == 32) {
-            write_str(w, " 4 \"spill\" ")       // la taille de l'élément (ELEM_SIZE), pas celle de la case
-        } else {
-            write_str(w, " 8 \"spill\" ")
+            size = 4
         }
-        quoted_ref(p, w, c[0].vkind[sv])
-        write_byte(w, ')')
+        xo_add(xo_slot(p, c[0].vname[sv], c[0].slot[sv], size, "spill", c[0].vkind[sv]))
         sk += 1
     }
-    write_byte(w, ']')
+    xo_put(h, XO_Frame_slots, xo_close(mk, VK_LIST))
     if (c[0].dyn != 0) {
-        write_byte(w, ' ')
-        write_u64(w, c[0].dyn)
+        xo_put(h, XO_Frame_dynamic, xo_u(c[0].dyn))
     }
-    if (pos == 1) {
-        write_str(w, ") ")
-    } else {
-        write_str(w, ") body=")
+    return h
+}
+
+// (IrFunction nom ligne [paramètres] ret= stack=(Frame ...) body=[...] module= ...), écrite
+fn ir_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
+    var p: ptr<P> = c[0].p
+    var m: ptr<M> = c[0].m
+    var me: u64 = c[0].me
+    var f: u64 = c[0].f
+    var ret: u64 = get(p, f, 3)
+    if (ret_count(p, ret) > 1) {                 // -> (a, b) : fn.ret est None (fn.rets)
+        ret = NONE
     }
-    dump_nodes(p, w, ir)
-    dump_tables(c, w)
-    fn_loop_align(p, w, m[0].fnode[me])
-    dump_cold(c, w)
+    var h: u64 = xo_obj(XO_IrFunction)
+    xo_put(h, XO_IrFunction_name, xo_ref(p, c[0].fname))
+    xo_put(h, XO_IrFunction_line, xo_u(get(p, f, 1)))
+    xo_put(h, XO_IrFunction_params, xo_params(c))
+    xo_put(h, XO_IrFunction_stack_args, xo_stack_args(c))
+    if (ret != NONE) {
+        xo_put(h, XO_IrFunction_ret, xo_ref(p, ret))
+    }
+    xo_put(h, XO_IrFunction_stack, xo_frame(c))
+    xo_put(h, XO_IrFunction_body, xo_nodes(p, ir))
+    xo_put(h, XO_IrFunction_tables, xo_tables(c))
+    xo_loop_align(p, h, m[0].fnode[me])
+    xo_put(h, XO_IrFunction_cold, xo_cold(c))
     if (c[0].dyn != 0) {
-        write_str(w, " stack_arrays=")
-        write_u64(w, c[0].dyn)
+        xo_put(h, XO_IrFunction_stack_arrays, xo_u(c[0].dyn))
     }
-    fn_module(p, w, m[0].fmod[me])
-    fn_instance(p, w, m[0].x[0].finst[me])
-    fn_meta(p, w, f, c[0].fname, 0)
-    var ne: u64 = 0                            // entry_regs=[["a" "rdi"]] : alloc.entry_moves, dans leur ordre
+    xo_module(p, h, m[0].fmod[me], m[0].x[0].finst[me])
+    xo_meta(p, h, f, c[0].fname, 0)
+    var mk: u64 = xo_mark()                    // entry_regs=[["a" "rdi"]] : alloc.entry_moves, dans leur ordre
     for (var i: u64 = 0; i < c[0].nmoves; i += 1) {
         var v: u64 = c[0].moves[i]
         if (c[0].vflt[v] >= 128) {
             unsupported("meta : un paramètre vecteur copié à l'entrée (pas encore)")
         }
-        if (ne == 0) {
-            write_str(w, " entry_regs=[")
-        } else {
-            write_byte(w, ' ')
+        xo_add(xo_ref(p, c[0].vname[v]))
+        xo_add(xo_reg64(c[0].abi[v]))
+    }
+    xo_put(h, XO_IrFunction_entry_regs, xo_opt(mk, VK_DICT))
+    xo_whence(c, h, f, m[0].fmod[me], 0)
+    xo_line(w, h)
+}
+
+// --- une fonction aarch64 ----------------------------------------------------------------------
+
+fn a_ir_function(c: ptr<C>, w: ptr<Writer>) {
+    var p: ptr<P> = c[0].p
+    var f: u64 = c[0].f
+    var h: u64 = xo_obj(XO_IrFunction)
+    xo_put(h, XO_IrFunction_name, xo_ref(p, c[0].fname))
+    xo_put(h, XO_IrFunction_line, xo_u(get(p, f, 1)))
+    var mp: u64 = xo_mark()
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 0) {
+            continue
         }
-        ne += 1
-        write_byte(w, '[')
-        quoted_ref(p, w, c[0].vname[v])
-        write_byte(w, ' ')
-        quoted_str(w, reg64(c[0].abi[v]))
-        write_byte(w, ']')
+        xo_add(xo_ref(p, c[0].vname[v]))
+        var home: u64 = c[0].vreg[v]
+        if (home == NONE) {
+            home = c[0].aarr[v]
+        }
+        var hb: u64 = 64
+        if (home >= AQ) {
+            hb = 1                             // un flottant : v31, v0 (le registre entier)
+        }
+        xo_add(xo_a64(home, hb))
     }
-    if (ne > 0) {
-        write_byte(w, ']')
+    xo_put(h, XO_IrFunction_params, xo_opt(mp, VK_DICT))
+    var ret: u64 = get(p, f, 3)
+    if (ret != NONE) {
+        xo_put(h, XO_IrFunction_ret, xo_ref(p, ret))
     }
-    fn_whence(c, w, f, m[0].fmod[me], 0)
-    write_str(w, ")\n")
+    xo_put(h, XO_IrFunction_body, xo_nodes(p, c[0].out))
+    xo_put(h, XO_IrFunction_tables, xo_tables(c))
+    xo_put(h, XO_IrFunction_cold, xo_cold(c))
+    if (c[0].dyn != 0) {
+        xo_put(h, XO_IrFunction_stack_arrays, xo_u(c[0].dyn))
+    }
+    xo_module(p, h, c[0].m[0].fmod[c[0].me], c[0].m[0].x[0].finst[c[0].me])
+    xo_meta(p, h, f, c[0].fname, 1)
+    var mk: u64 = xo_mark()                    // entry_regs : un paramètre placé hors de son registre d'arrivée
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vparam[v] == 0 || c[0].vreg[v] == NONE || c[0].aarr[v] == NONE || c[0].vreg[v] == c[0].aarr[v]) {
+            continue
+        }
+        xo_add(xo_ref(p, c[0].vname[v]))
+        var ab: u64 = 64
+        if (c[0].aarr[v] >= AQ) {
+            ab = 1
+        }
+        xo_add(xo_a64(c[0].aarr[v], ab))
+    }
+    xo_put(h, XO_IrFunction_entry_regs, xo_opt(mk, VK_DICT))
+    xo_whence(c, h, f, c[0].m[0].fmod[c[0].me], 1)
+    xo_line(w, h)
+}
+
+// --- le programme : les globales, les .LCk, externs=, applied=, structs=, target= ----------------
+
+// (Global nom type nombre [valeurs] const ligne "texte") (astdump, la taille déjà comptée)
+fn xo_global(p: ptr<P>, g: u64, module: u64) -> u64 {
+    var h: u64 = xo_obj(XO_Global)
+    xo_put(h, XO_Global_name, xo_ref(p, get(p, g, 2)))
+    xo_put(h, XO_Global_kind, xo_ref(p, get(p, g, 3)))
+    var n: u64 = global_count(p, g)
+    if (n == NONE) {
+        xo_put(h, XO_Global_count, xo_nil())
+    } else {
+        xo_put(h, XO_Global_count, xo_u(n))
+    }
+    var text: u64 = 0
+    var mk: u64 = xo_mark()
+    for (var v: u64 = get(p, g, 5); v != NIL; v = get(p, v, 7)) {
+        if (get(p, v, 0) == N_FLOAT) {
+            xo_add(xo_float(p, get(p, v, 2)))
+        } else {
+            if (get(p, v, 3) != 0) {
+                xo_add(xn_int(xo(), 1, 0 - get(p, v, 2)))
+            } else {
+                xo_add(xo_u(get(p, v, 2)))
+            }
+            if (get(p, v, 4) != 0) {
+                text = get(p, v, 4)
+            }
+        }
+    }
+    xo_put(h, XO_Global_values, xo_close(mk, VK_TUPLE))
+    xo_put(h, XO_Global_const, xo_u(get(p, g, 6) & 1))
+    xo_put(h, XO_Global_line, xo_u(get(p, g, 1)))
+    if (text != 0) {
+        xo_put(h, XO_Global_text, xo_ref(p, text - 1))
+    }
+    if ((get(p, g, 6) >> 8) != 0) {
+        xo_put(h, XO_Global_align, xo_u(get(p, g, 6) >> 8))
+    }
+    if (module != NONE) {                      // module="std.mem" : une globale importée
+        xo_put(h, XO_Global_module, xo_ref(p, module))
+    }
+    if ((get(p, g, 6) & G_TLS) != 0) {
+        xo_put(h, XO_Global_tls, xo_u(1))
+    }
+    var share: u64 = (get(p, g, 6) >> 2) & 3   // shared global, frozen global (sharing.py)
+    if (share == 1) {
+        xo_put(h, XO_Global_sharing, xo_s("shared"))
+    } else if (share == 2) {
+        xo_put(h, XO_Global_sharing, xo_s("frozen"))
+    }
+    return h
+}
+
+// (Global ".LC0" "f64" 1 [1.5] 1 ligne) : après les autres globales ; (Global ".LC1" "i32" 8 [5 ...])
+fn xo_pool(p: ptr<P>, q: u64) -> u64 {
+    var h: u64 = xo_obj(XO_Global)
+    xo_put(h, XO_Global_name, xo_ref(p, get(p, q, 4)))
+    if (get(p, q, 6) != 0) {
+        xo_put(h, XO_Global_kind, xo_ref(p, get(p, q, 6)))
+    } else if (get(p, q, 2) == 32) {
+        xo_put(h, XO_Global_kind, xo_s("f32"))
+    } else {
+        xo_put(h, XO_Global_kind, xo_s("f64"))
+    }
+    xo_put(h, XO_Global_count, xo_u(get(p, q, 5)))
+    var mk: u64 = xo_mark()
+    for (var k: u64 = 0; k < get(p, q, 5); k += 1) {
+        if (get(p, q, 6) != 0) {
+            var irs: slice<u8> = text_of(p, get(p, q, 3))
+            xo_add(xo_int_text(irs))
+        } else {
+            xo_add(xo_float(p, get(p, q, 3)))
+        }
+    }
+    xo_put(h, XO_Global_values, xo_close(mk, VK_TUPLE))
+    xo_put(h, XO_Global_const, xo_u(1))
+    xo_put(h, XO_Global_line, xo_u(get(p, q, 1)))
+    return h
+}
+
+// applied=[...] : les Applied écrits par astdump quand chaque passe a tourné (opt_applied), relus
+// dans l'arène (irread : les classes de syntax.py) ; #975 : astdump.cl construira ces nœuds lui-même
+fn xo_applied(p: ptr<P>, prog: u64) {
+    if (OPT_APPLIED == NIL) {
+        return
+    }
+    if (AD_UNKNOWN != 0) {
+        unsupported("applied= : un nœud que astdump.cl n'écrit pas encore")
+    }
+    var len: u64 = 10
+    for (var q: u64 = OPT_APPLIED; q != NIL; q = get(p, q, 7)) {
+        len += get(p, q, 3) + 1
+    }
+    var buf: ptr<u8> = alloc_or_exit(u8, &p[0].heap, len)
+    var w: Writer
+    writer_init(&w, -1, buf[0..len])
+    write_str(&w, "applied=[")
+    for (var q: u64 = OPT_APPLIED; q != NIL; q = get(p, q, 7)) {
+        if (q != OPT_APPLIED) {
+            write_byte(&w, ' ')
+        }
+        var ab: ptr<u8> = ptr<u8>(get(p, q, 2))
+        write_str(&w, ab[0..get(p, q, 3)])
+    }
+    write_byte(&w, ']')
+    xr_program_line(xo(), prog, buf[0..w.len])
+}
+
+// la fin du programme : ses globales (puis les .LCk des littéraux flottants), externs=, applied=,
+// structs=, target=
+fn ir_program_end(p: ptr<P>, m: ptr<M>, w: ptr<Writer>, gs: slice<u64>, gmods: ptr<Vec<u64>>, exs: slice<u64>) {
+    var prog: u64 = xo_obj(XO_Program)
+    var mk: u64 = xo_mark()
+    for (var g: u64 = 0; g < gs.len; g += 1) {
+        xo_add(xo_global(p, gs[g], vget(gmods, g)))
+    }
+    for (var q: u64 = m[0].lcs; q != NIL; q = get(p, q, 7)) {
+        xo_add(xo_pool(p, q))
+    }
+    xo_put(prog, XO_Program_functions, xo_close(xo_mark(), VK_LIST))
+    xo_put(prog, XO_Program_globals, xo_opt(mk, VK_LIST))
+    var me: u64 = xo_mark()
+    for (var j: u64 = 0; j < exs.len; j += 1) {
+        xo_add(xo_ref(p, get(p, exs[j], 2)))
+    }
+    xo_put(prog, XO_Program_externs, xo_opt(me, VK_LIST))
+    xo_applied(p, prog)
+    xo_put(prog, XO_Program_structs, xo_structs(p))   // version 7 : structs= (#922)
+    if (m[0].a64 == 1) {
+        xo_put(prog, XO_Program_target, xo_s("aarch64"))
+    } else {
+        xo_put(prog, XO_Program_target, xo_s("x86_64"))
+    }
+    xw_program_end(xo(), w, prog)
+    xo_reset()
+}
+fn xo_layout_field(p: ptr<P>, name: u64, kind: u64, off: u64) {
+    var mk: u64 = xo_mark()
+    xo_add(xo_ref(p, name))
+    xo_add(xo_ref(p, kind))
+    xo_add(xo_u(off))
+    xo_add(xo_close(mk, VK_TUPLE))
+}
+
+// les champs d'une union (exprs._register_union, ce que DWARF en montre) : sans tag (une niche), son
+// seul champ en 0 ; sinon le tag, les variantes d'un type simple, puis celles tenues par valeur
+fn ly_union_fields(p: ptr<P>, st: u64) {
+    var f: u64 = get(p, st, 4)
+    if ((get(p, st, 6) & (NICHE_BIT | NICHE_BAD)) != 0) {
+        if (f != NIL) {
+            var ft: slice<u8> = text_of(p, get(p, f, 2))
+            if (word_is(ft, "tag")) {
+                f = get(p, f, 7)
+            }
+        }
+        if (f != NIL) {
+            xo_layout_field(p, get(p, f, 2), ly_kind(p, get(p, f, 3)), 0)
+        }
+        return
+    }
+    if (f == NIL) {
+        return
+    }
+    var off: u64 = 0
+    field_of(p, st, get(p, f, 2), &off)
+    xo_layout_field(p, get(p, f, 2), get(p, f, 3), off)
+    for (var pass: u64 = 0; pass < 2; pass += 1) {   // STRUCTS puis SUBSTRUCTS
+        for (var vf: u64 = get(p, f, 7); vf != NIL; vf = get(p, vf, 7)) {
+            var vk: u64 = get(p, vf, 3)
+            var has: u64 = 0
+            if (vk != NONE && vk != NIL) {
+                var vt: slice<u8> = text_of(p, vk)
+                if (vt.len > 0) {
+                    has = 1
+                }
+            }
+            if (has == 1) {
+                var byv: u64 = 0
+                if (struct_named(p, vk) != NONE || sl_elem(p, vk) != NONE) {
+                    byv = 1
+                }
+                if (byv == pass) {
+                    off = 0
+                    field_of(p, st, get(p, vf, 2), &off)
+                    xo_layout_field(p, get(p, vf, 2), ly_kind(p, vk), off)
+                }
+            }
+        }
+    }
+}
+
+// une niche sans pointeur (exprs._register_union, st.niche) : la taille et l'alignement de sa
+// variante, 16 et 8 pour une slice<T> (slice__T), sinon ceux du scalaire
+fn ly_niche_size(p: ptr<P>, h: u64, st: u64) {
+    var f: u64 = get(p, st, 4)
+    if (f != NIL) {
+        var ft: slice<u8> = text_of(p, get(p, f, 2))
+        if (word_is(ft, "tag")) {
+            f = get(p, f, 7)
+        }
+    }
+    if (f == NIL) {
+        unsupported("structs= : une niche sans variante")
+    }
+    var n: u64 = 16
+    var a: u64 = 8
+    if (sl_elem(p, get(p, f, 3)) == NONE) {
+        n = field_size(p, get(p, f, 3))
+        a = n
+    }
+    xo_put(h, XO_Layout_size, xo_u(n))
+    xo_put(h, XO_Layout_align, xo_u(a))
+}
+
+// (Layout "S" taille alignement [[champ type décalage] ...]) : les champs dans l'ordre de leurs décalages
+fn ly_struct(p: ptr<P>, name: u64, st: u64, el: u64) -> u64 {
+    var h: u64 = xo_obj(XO_Layout)
+    xo_put(h, XO_Layout_name, xo_ref(p, name))
+    if (st == NONE) {                          // slice__T { ptr: ptr<T>, len: u64 }
+        xo_put(h, XO_Layout_size, xo_u(16))
+        xo_put(h, XO_Layout_align, xo_u(8))
+        var mk: u64 = xo_mark()
+        var et: slice<u8> = text_of(p, el)
+        var buf: ptr<u8> = alloc_or_exit(u8, &p[0].heap, et.len + 5)
+        var w: Writer
+        writer_init(&w, -1, buf[0..et.len + 5])
+        write_str(&w, "ptr<")
+        write_str(&w, et)
+        write_byte(&w, '>')
+        var m2: u64 = xo_mark()
+        xo_add(xo_s("ptr"))
+        xo_add(xo_w(&w))
+        xo_add(xo_u(0))
+        xo_add(xo_close(m2, VK_TUPLE))
+        var m3: u64 = xo_mark()
+        xo_add(xo_s("len"))
+        xo_add(xo_s("u64"))
+        xo_add(xo_u(8))
+        xo_add(xo_close(m3, VK_TUPLE))
+        xo_put(h, XO_Layout_fields, xo_close(mk, VK_TUPLE))
+        return h
+    }
+    if (get(p, st, 3) == 1 && (get(p, st, 6) & NICHE_BAD) != 0) {
+        ly_niche_size(p, h, st)                // Option<slice<T>>, Option<bool> : la variante seule
+    } else {
+        xo_put(h, XO_Layout_size, xo_u(struct_size(p, st)))
+        xo_put(h, XO_Layout_align, xo_u(struct_align(p, st)))
+    }
+    var f: u64 = get(p, st, 4)
+    if (get(p, st, 3) == 1 && (get(p, st, 6) & (NICHE_BIT | NICHE_BAD)) != 0 && f != NIL) {
+        var ft: slice<u8> = text_of(p, get(p, f, 2))
+        if (word_is(ft, "tag")) {
+            f = get(p, f, 7)                   // une niche : son seul champ après le tag
+        }
+    }
+    if (f == NIL) {                            // sans champ : fields à son défaut, omis
+        return h
+    }
+    var mk: u64 = xo_mark()
+    if (get(p, st, 3) == 1) {
+        ly_union_fields(p, st)
+    } else {
+        for (var g: u64 = f; g != NIL; g = get(p, g, 7)) {
+            var off: u64 = 0
+            field_of(p, st, get(p, g, 2), &off)
+            xo_layout_field(p, get(p, g, 2), ly_kind(p, get(p, g, 3)), off)
+        }
+    }
+    xo_put(h, XO_Layout_fields, xo_close(mk, VK_TUPLE))
+    return h
 }
 
 // une fonction du module : son corps récrit une fois pour toutes (while, conditions finies par ||)
@@ -62479,81 +62544,7 @@ fn a_function(c: ptr<C>, w: ptr<Writer>, shown: u64) {
         asm_function(c, w)
         return
     }
-    write_str(w, "(IrFunction ")
-    quoted_ref(p, w, c[0].fname)
-    write_byte(w, ' ')
-    write_u64(w, get(p, f, 1))
-    var np: u64 = 0
-    for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 0) {
-            continue
-        }
-        if (np == 0) {
-            write_str(w, " [")
-        } else {
-            write_byte(w, ' ')
-        }
-        np += 1
-        write_byte(w, '[')
-        quoted_ref(p, w, c[0].vname[v])
-        write_byte(w, ' ')
-        var home: u64 = c[0].vreg[v]
-        if (home == NONE) {
-            home = c[0].aarr[v]
-        }
-        var hb: u64 = 64
-        if (home >= AQ) {
-            hb = 1                             // un flottant : v31, v0 (le registre entier)
-        }
-        var rn: slice<u8> = a64_reg(home, hb)
-        quoted_str(w, rn)
-        write_byte(w, ']')
-    }
-    if (np > 0) {
-        write_byte(w, ']')
-    }
-    var ret: u64 = get(p, f, 3)
-    if (ret != NONE) {
-        write_str(w, " ret=")
-        quoted_ref(p, w, ret)
-    }
-    write_str(w, " body=")
-    dump_nodes(p, w, c[0].out)
-    dump_tables(c, w)
-    dump_cold(c, w)
-    if (c[0].dyn != 0) {
-        write_str(w, " stack_arrays=")
-        write_u64(w, c[0].dyn)
-    }
-    fn_module(p, w, c[0].m[0].fmod[c[0].me])
-    fn_instance(p, w, c[0].m[0].x[0].finst[c[0].me])
-    fn_meta(p, w, f, c[0].fname, 1)
-    var ne: u64 = 0                            // entry_regs : un paramètre placé hors de son registre d'arrivée
-    for (var v: u64 = 0; v < c[0].nv; v += 1) {
-        if (c[0].vparam[v] == 0 || c[0].vreg[v] == NONE || c[0].aarr[v] == NONE || c[0].vreg[v] == c[0].aarr[v]) {
-            continue
-        }
-        if (ne == 0) {
-            write_str(w, " entry_regs=[")
-        } else {
-            write_byte(w, ' ')
-        }
-        ne += 1
-        write_byte(w, '[')
-        quoted_ref(p, w, c[0].vname[v])
-        write_byte(w, ' ')
-        var ab: u64 = 64
-        if (c[0].aarr[v] >= AQ) {
-            ab = 1
-        }
-        quoted_str(w, a64_reg(c[0].aarr[v], ab))
-        write_byte(w, ']')
-    }
-    if (ne > 0) {
-        write_byte(w, ']')
-    }
-    fn_whence(c, w, f, c[0].m[0].fmod[c[0].me], 1)
-    write_str(w, ")\n")
+    a_ir_function(c, w)
 }
 
 // --- l'assembleur aarch64 (aarch64.generate, #253) : le texte de chaque fonction (ses instructions
@@ -71752,31 +71743,12 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         ir_flush_or_exit(&w)
         return 0
     }
+    xo_init(&p)                                // l'arène de l'IR (irarena.cl), écrite par irwrite.cl
     write_str(&w, "cpu-lang-ir 8\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }
-    for (var g: u64 = 0; g < gs.len; g += 1) {
-        dump_global(&p, &w, gs[g], vget(&gmods, g))
-    }
-    dump_pool(&p, m, &w)                       // les .LCk des littéraux flottants
-    if (exs.len > 0) {
-        write_str(&w, "externs=[")
-        for (var j: u64 = 0; j < exs.len; j += 1) {
-            if (j > 0) {
-                write_str(&w, " ")
-            }
-            quoted_ref(&p, &w, get(&p, exs[j], 2))
-        }
-        write_str(&w, "]\n")
-    }
-    opt_write_applied(&p, &w)
-    dump_structs(&p, &w)                       // version 7 : structs= (#922)
-    if (m[0].a64 == 1) {
-        write_str(&w, "target=\"aarch64\"\n")
-    } else {
-        write_str(&w, "target=\"x86_64\"\n")
-    }
+    ir_program_end(&p, m, &w, gs, &gmods, exs)
     ir_flush_or_exit(&w)
     return 0
 }
@@ -71943,153 +71915,6 @@ fn ly_add(p: ptr<P>, names: ptr<Vec<u64>>, sts: ptr<Vec<u64>>, els: ptr<Vec<u64>
     vec_push_or_exit(u64, els, &p[0].heap, el)
 }
 
-// [champ type décalage]
-fn ly_field(p: ptr<P>, w: ptr<Writer>, name: u64, kind: u64, off: u64, first: u64) {
-    if (first == 0) {
-        write_byte(w, ' ')
-    }
-    write_byte(w, '[')
-    quoted_ref(p, w, name)
-    write_byte(w, ' ')
-    quoted_ref(p, w, kind)
-    write_byte(w, ' ')
-    write_u64(w, off)
-    write_byte(w, ']')
-}
-
-// les champs d'une union (exprs._register_union, ce que DWARF en montre) : sans tag (une niche), son
-// seul champ en 0 ; sinon le tag, les variantes d'un type simple, puis celles tenues par valeur
-fn ly_union_fields(p: ptr<P>, w: ptr<Writer>, st: u64) -> u64 {
-    var f: u64 = get(p, st, 4)
-    if ((get(p, st, 6) & (NICHE_BIT | NICHE_BAD)) != 0) {
-        if (f != NIL) {
-            var ft: slice<u8> = text_of(p, get(p, f, 2))
-            if (word_is(ft, "tag")) {
-                f = get(p, f, 7)
-            }
-        }
-        if (f == NIL) {
-            return 0
-        }
-        ly_field(p, w, get(p, f, 2), ly_kind(p, get(p, f, 3)), 0, 1)
-        return 1
-    }
-    if (f == NIL) {
-        return 0
-    }
-    var n: u64 = 0
-    var off: u64 = 0
-    field_of(p, st, get(p, f, 2), &off)
-    ly_field(p, w, get(p, f, 2), get(p, f, 3), off, 1)
-    n += 1
-    for (var pass: u64 = 0; pass < 2; pass += 1) {   // STRUCTS puis SUBSTRUCTS
-        var vf: u64 = get(p, f, 7)
-        while (vf != NIL) {
-            var vk: u64 = get(p, vf, 3)
-            var has: u64 = 0
-            if (vk != NONE && vk != NIL) {
-                var vt: slice<u8> = text_of(p, vk)
-                if (vt.len > 0) {
-                    has = 1
-                }
-            }
-            if (has == 1) {
-                var byv: u64 = 0
-                if (struct_named(p, vk) != NONE || sl_elem(p, vk) != NONE) {
-                    byv = 1
-                }
-                if (byv == pass) {
-                    off = 0
-                    field_of(p, st, get(p, vf, 2), &off)
-                    ly_field(p, w, get(p, vf, 2), ly_kind(p, vk), off, 0)
-                    n += 1
-                }
-            }
-            vf = get(p, vf, 7)
-        }
-    }
-    return n
-}
-
-// (Layout "S" taille alignement [[champ type décalage] ...]) : les champs dans l'ordre de leurs décalages
-// une niche sans pointeur (exprs._register_union, st.niche) : la taille et l'alignement de sa variante,
-// 16 et 8 pour une slice<T> (slice__T), sinon ceux du scalaire
-fn ly_niche_size(p: ptr<P>, w: ptr<Writer>, st: u64) {
-    var f: u64 = get(p, st, 4)
-    if (f != NIL) {
-        var ft: slice<u8> = text_of(p, get(p, f, 2))
-        if (word_is(ft, "tag")) {
-            f = get(p, f, 7)
-        }
-    }
-    if (f == NIL) {
-        unsupported("structs= : une niche sans variante")
-    }
-    var n: u64 = 16
-    var a: u64 = 8
-    if (sl_elem(p, get(p, f, 3)) == NONE) {
-        n = field_size(p, get(p, f, 3))
-        a = n
-    }
-    write_u64(w, n)
-    write_byte(w, ' ')
-    write_u64(w, a)
-}
-
-fn ly_struct(p: ptr<P>, w: ptr<Writer>, name: u64, st: u64, el: u64) {
-    write_str(w, "(Layout ")
-    quoted_ref(p, w, name)
-    if (st == NONE) {                          // slice__T { ptr: ptr<T>, len: u64 }
-        write_str(w, " 16 8 [[\"ptr\" \"ptr<")
-        var et: slice<u8> = text_of(p, el)
-        for (var j: u64 = 0; j < et.len; j += 1) {
-            if (et[j] == '"' || et[j] == '\\') {
-                write_byte(w, '\\')
-            }
-            write_byte(w, et[j])
-        }
-        write_str(w, ">\" 0] [\"len\" \"u64\" 8]])")
-        return
-    }
-    write_byte(w, ' ')
-    if (get(p, st, 3) == 1 && (get(p, st, 6) & NICHE_BAD) != 0) {
-        ly_niche_size(p, w, st)                // Option<slice<T>>, Option<bool> : la variante seule
-    } else {
-        write_u64(w, struct_size(p, st))
-        write_byte(w, ' ')
-        write_u64(w, struct_align(p, st))
-    }
-    var f: u64 = get(p, st, 4)
-    if (get(p, st, 3) == 1 && (get(p, st, 6) & (NICHE_BIT | NICHE_BAD)) != 0 && f != NIL) {
-        var ft: slice<u8> = text_of(p, get(p, f, 2))
-        if (word_is(ft, "tag")) {
-            f = get(p, f, 7)                   // une niche : son seul champ après le tag
-        }
-    }
-    if (f == NIL) {                            // sans champ : fields à son défaut, omis
-        write_byte(w, ')')
-        return
-    }
-    write_str(w, " [")
-    if (get(p, st, 3) == 1) {
-        ly_union_fields(p, w, st)
-    } else {
-        var n: u64 = 0
-        while (f != NIL) {
-            var off: u64 = 0
-            field_of(p, st, get(p, f, 2), &off)
-            var first: u64 = 0
-            if (n == 0) {
-                first = 1
-            }
-            ly_field(p, w, get(p, f, 2), ly_kind(p, get(p, f, 3)), off, first)
-            n += 1
-            f = get(p, f, 7)
-        }
-    }
-    write_str(w, "])")
-}
-
 global LY_WANT: [u64; 1024]                  // les instances que generics.instantiate ferait (ly_note_all)
 global LY_NWANT: u64 = 0
 
@@ -72183,7 +72008,7 @@ fn ly_wanted(p: ptr<P>, st: u64) -> bool {
     return 0
 }
 
-fn dump_structs(p: ptr<P>, w: ptr<Writer>) {
+fn xo_structs(p: ptr<P>) -> u64 {
     var names: Vec<u64>
     var sts: Vec<u64>
     var els: Vec<u64>
@@ -72208,7 +72033,7 @@ fn dump_structs(p: ptr<P>, w: ptr<Writer>) {
         }
     }
     if (names.len == 0) {
-        return
+        return 0
     }
     var order: Vec<u64>
     vec_init(u64, &order)
@@ -72221,15 +72046,12 @@ fn dump_structs(p: ptr<P>, w: ptr<Writer>) {
         }
         vput(&order, at, j)
     }
-    write_str(w, "structs=[")
+    var mk: u64 = xo_mark()
     for (var j: u64 = 0; j < order.len; j += 1) {
         var k: u64 = vget(&order, j)
-        if (j > 0) {
-            write_byte(w, ' ')
-        }
-        ly_struct(p, w, vget(&names, k), vget(&sts, k), vget(&els, k))
+        xo_add(ly_struct(p, vget(&names, k), vget(&sts, k), vget(&els, k)))
     }
-    write_str(w, "]\n")
+    return xo_close(mk, VK_TUPLE)
 }
 
 // --front (cpu-lang ir --front) : le module que l'abaissement reçoit, comme astdump.dump l'écrit :
@@ -72481,7 +72303,7 @@ fn al_out(w: ptr<Writer>, a: ptr<AL>) {
     }
 }
 
-// RegOp : son nom (quoted_reg sans guillemets)
+// RegOp : son nom (reg_text)
 fn as_reg(a: ptr<AL>, r: u64, bits: u64) {
     if (r >= AQ && r < AQ + 32) {
         unsupported("asm : un registre aarch64 dans l'assembleur x86")
@@ -72501,7 +72323,7 @@ fn as_reg(a: ptr<AL>, r: u64, bits: u64) {
     al_str(a, name)
 }
 
-// "qword ptr " : la taille d'un MemOp (codes de dump_operand), rien sans
+// "qword ptr " : la taille d'un MemOp (codes de xo_mem), rien sans
 fn as_size(a: ptr<AL>, sz: u64, wide: u64) {
     if (sz == 0) {
         return
@@ -73202,7 +73024,7 @@ fn as_global(p: ptr<P>, w: ptr<Writer>, g: u64, pass: u64, any: u64) -> u64 {
     return 1
 }
 
-// un littéral du pool (.LCk, dump_pool) : const, dans .rodata
+// un littéral du pool (.LCk, xo_pool) : const, dans .rodata
 fn as_pool(p: ptr<P>, w: ptr<Writer>, q: u64) {
     var size: u64 = 8
     var fk: u64 = 64
@@ -73373,8 +73195,8 @@ global DBG_CWD: u64 = 0                        // Path.cwd() : le comp_dir de l'
 global DBG_FILES: u64 = 0                      // NIL : N_PAIR a chemin, b numéro (.file), dans l'ordre
 global DBG_NF: u64 = 0
 global DBG_FNS: u64 = 0                        // NIL : N_PAIR par fonction écrite (dw_record)
-global DBG_DV_HEAD: u64 = 0                     // fn_names : la liste DBG_DV parcourue
-global DBG_DL: [u64; 4096]                     // les mêmes dans l'ordre de l'abaissement (fn_names)
+global DBG_DV_HEAD: u64 = 0                     // xo_names : la liste DBG_DV parcourue
+global DBG_DL: [u64; 4096]                     // les mêmes dans l'ordre de l'abaissement (xo_names)
 global DBG_DV: [u64; 4096]                     // par fonction (FMAX) : ses déclarations écrites (avant views.fold)
 global DBG_GONE: u64 = 0                       // boolflags.reuse : les setcc retirés (N_PAIR a pos, b registre)
 global DBG_TYPES: u64 = 0                      // _Types.labels : N_PAIR a type, b numéro ; NIL
