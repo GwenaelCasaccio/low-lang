@@ -3,8 +3,10 @@ rewriting and the same values as src/cpu_lang/smtterm.py.
 
 The oracle is a script of the calls optproof makes to smtterm (recorded while it proves passes of
 @opt), replayed by Python and by bootstrap/smtcheck.cl: the results and the tables, byte for byte.
-Random scripts add what the corpus does not build. smt.cl refuses the widths beyond 64 bits (P7):
-Python replays them with the same refusal.
+Random scripts add what the corpus does not build. P7b: smt.cl has the widths of 65 to 256 bits for
+constants, variables, unknown functions, ifs, extracts, concats, sums and products (their numbers in
+a pool of wide numbers); it refuses the other operations on them and the widths beyond: Python replays
+them with the same refusal.
 
 P3: the solvers of smtblast.py (bootstrap/smtblast.cl, smtsat.cl) are in the script too: the same
 answers, conflicts, reasons and models (a dict's order included)."""
@@ -30,7 +32,8 @@ from cpu_lang.target import X86_64
 from .test_opt_proof import GEMM, SUM, _another_product, broken, proofs
 
 ROOT = Path(__file__).parent.parent
-WIDEST = 64  # smt.cl: beyond, not yet (P7)
+WIDEST = 256  # smt.cl: beyond, not yet
+WIDE_OPS = {t.CONST, t.VAR, t.APP, t.ITE, t.EXTRACT, t.CONCAT, t.ADD, t.MUL}  # the rows of more than 64 bits
 
 
 # --- the script ------------------------------------------------------------------------------------
@@ -273,16 +276,56 @@ def _run(line: str) -> str:
     return _call(op, words)
 
 
+def _refused(w: int) -> None:
+    if w != t.ARRAY and w > 64:
+        raise t.SortError(f"largeur {w} : pas encore dans ir.cl")
+
+
+def _narrow(real: Callable[..., int], first: int, count: int = 2) -> Callable[..., int]:
+    """An operation smt.cl does on 64 bits at most: its operands' width checked first, as smt.cl does."""
+
+    def call(*args: Any) -> int:
+        _refused(t._bv(*args[first : first + count]))
+        return real(*args)
+
+    return call
+
+
+def _sext(n: int, a: int) -> int:
+    w = t._bv(a)
+    if n:
+        _refused(w + n)
+    return REAL_SEXT(n, a)
+
+
+REAL_SEXT = t.sext
+
+
+def _smallest(self: smtblast.Solver, symbols: list[int]) -> smtblast.Model:
+    for x in symbols:
+        _refused(t.width(x))
+    return REAL_SMALLEST(self, symbols)
+
+
+REAL_SMALLEST = smtblast.Solver.smallest
+
+
 def replay(script: str, monkeypatch: pytest.MonkeyPatch, *, keep: bool = False) -> str:
-    """What smtcheck writes for the script, done by smtterm.py (the widths beyond 64 bits refused)."""
+    """What smtcheck writes for the script, done by smtterm.py (what smt.cl does not do refused)."""
     real = t._row
 
     def row(op: int, width: int, args: tuple[int, ...] = (), num: int = 0, name: str = "") -> int:
-        if width != t.ARRAY and width > WIDEST:
+        if width != t.ARRAY and width > 64 and (width > WIDEST or op not in WIDE_OPS):
             raise t.SortError(f"largeur {width} : pas encore dans ir.cl")
         return real(op, width, args, num, name)
 
     monkeypatch.setattr(t, "_row", row)
+    monkeypatch.setattr(t, "_bitwise", _narrow(t._bitwise, 1))
+    monkeypatch.setattr(t, "bnot", _narrow(t.bnot, 0, 1))
+    for name in ("shift", "division", "compare"):
+        monkeypatch.setattr(t, name, _narrow(getattr(t, name), 1))
+    monkeypatch.setattr(t, "sext", _sext)
+    monkeypatch.setattr(smtblast.Solver, "smallest", _smallest)
     t.reset()
     SOLVERS.clear()
     MODELS.clear()
@@ -339,14 +382,14 @@ def _same(script: str, smtcheck: Callable[[str], str], monkeypatch: pytest.Monke
 
 def test_a_small_script(smtcheck: Callable[[str], str], monkeypatch: pytest.MonkeyPatch) -> None:
     """The sum a + 3 + 3 is a + 6; an extract beyond the width is an error, the rest skipped until the
-    next reset; a width beyond 64 bits is refused."""
+    next reset; a width beyond 256 bits is refused."""
     script = "\n".join([
         "var 61 8", "const 3 8", "add 2 0 1", "add 2 2 1", "eq 2 3", "show 3 6", "eval 3 1 0 250 0 0",
-        "var 62 64", "extract 100 0 10", "var 63 8", "reset", "var 64 200", "reset", "true",
+        "var 62 64", "extract 100 0 10", "var 63 8", "reset", "var 64 300", "reset", "true",
     ])  # fmt: skip
     want = replay(script, monkeypatch)
     assert "! extract 100 0 de 64 bits" in want
-    assert "! largeur 200 : pas encore dans ir.cl" in want
+    assert "! largeur 300 : pas encore dans ir.cl" in want
     _same(script, smtcheck, monkeypatch)
 
 
@@ -445,6 +488,130 @@ def test_random_scripts(smtcheck: Callable[[str], str], monkeypatch: pytest.Monk
         r = random.Random(seed)
         script = "".join(_random_script(r, 60, monkeypatch) + "reset\n" for _ in range(25))
         _same(script, smtcheck, monkeypatch)
+
+
+# --- wide numbers (P7b) ---------------------------------------------------------------------------
+
+
+def _wide_value(r: random.Random, w: int) -> int:
+    """A value of w bits where the carries and the overflows are: near 0, near the top, at a word's edge."""
+    edge = 64 * r.randrange(1, 4)
+    return r.choice([
+        0, 1, 2, (1 << w) - 1, (1 << w) - 2, r.randrange(1 << w), (1 << min(edge, w - 1)) - 1,
+        1 << min(edge, w - 1), (1 << w) - (1 << min(edge, w - 1)), 0x5A5A5A5A00000000 + r.randrange(4),
+    ]) & ((1 << w) - 1)  # fmt: skip
+
+
+def _random_wide_call(r: random.Random, rows: dict[int, list[int]], truths: list[int]) -> str:
+    """A call of the wide arithmetic: sums, products, opposites, slices, joins, tests, unknown results."""
+    wide = [x for x in rows if rows[x] and x > 64]
+    w = r.choice(wide or [x for x in rows if rows[x]])
+    a, b = r.choice(rows[w]), r.choice(rows[w])
+    pick = r.randrange(40)
+    if pick == 0:
+        return f"const {_wide_value(r, w)} {w}"
+    if pick == 1:
+        return f"{r.choice(['sub', 'mul'])} {a} {b}"
+    if pick == 2:
+        return f"neg {a}"
+    if pick == 3:
+        return f"add {r.choice([2, 3])} {a} {b} {r.choice(rows[w])}"
+    if pick == 4:
+        lo = r.randrange(w)
+        return f"extract {r.randrange(lo, min(w, lo + r.choice([8, 64, 100, 256])))} {lo} {a}"
+    if pick == 5:
+        fits = [x for x in rows if rows[x] and x + w <= WIDEST]
+        return f"concat 2 {a} {r.choice(rows[r.choice(fits)])}" if fits else f"neg {a}"
+    if pick == 6:
+        return f"eq {a} {b}"
+    if pick == 7 and truths:
+        return f"ite {r.choice(truths)} {a} {b}"
+    if pick == 8:
+        return f"app {_hex('f')} {w} 2 {a} {b}"
+    if pick == 9:
+        return f"zext {r.randrange(0, 80)} {a}"
+    if pick == 10:  # what smt.cl does not do on more than 64 bits: refused
+        return r.choice(
+            [f"compare {t.ULT} {a} {b}", f"shift {t.SHL} {a} {b}", f"band {a} {b}", f"bnot {a}", f"sext 3 {a}"]
+        )
+    return r.choice([f"add 2 {a} {b}", f"mul {a} {b}", f"sub {a} {b}", f"const {_wide_value(r, w)} {w}"])
+
+
+def _random_wide_script(r: random.Random, count: int, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Random wide terms (the rows replayed as they are made), then their values and their forms."""
+    widths = [r.randrange(65, WIDEST + 1) for _ in range(3)] + [r.choice([8, 64])]
+    lines = [f"var {_hex(f'v{k}')} {w}" for k, w in enumerate(widths)]
+    lines += [f"const {_wide_value(r, w)} {w}" for w in widths]
+    replay("\n".join(lines), monkeypatch, keep=True)
+    rows: dict[int, list[int]] = {}
+    truths: list[int] = []
+    for k in range(len(t.table.op)):
+        rows.setdefault(t.width(k), []).append(k)
+    for _ in range(count):
+        line = _random_wide_call(r, rows, truths)
+        lines.append(line)
+        try:
+            made = int(_call(line.split()[0], line.split()[1:]))
+        except t.SortError:
+            break
+        width = t.width(made)
+        if width == t.BOOL:
+            truths.append(made)
+        elif width != t.ARRAY:
+            rows.setdefault(width, []).append(made)
+    variables = [x for x in range(len(t.table.op)) if t.op(x) == t.VAR]
+    for x in [*r.sample(truths, min(3, len(truths))), *(r.choice(v) for v in rows.values() if v)]:
+        values = [f"{y} {_wide_value(r, t.width(y))}" for y in variables]
+        lines.append(" ".join(["eval", str(x), str(len(values)), *values, "0", "0"]))
+        lines.append(f"show {x} {r.randrange(8)}")
+    monkeypatch.undo()
+    return "\n".join(lines) + "\n"
+
+
+def test_random_wide_scripts(smtcheck: Callable[[str], str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wide arithmetic (65 to 256 bits, carries and overflows): the same rows, numbers and values as
+    Python's ints; the operations smt.cl does not do on them refused the same way."""
+    for seed in range(6):
+        r = random.Random(seed)
+        script = "".join(_random_wide_script(r, 50, monkeypatch) + "reset\n" for _ in range(25))
+        _same(script, smtcheck, monkeypatch)
+
+
+def _random_wide_questions(r: random.Random, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Questions on wide terms: a sum equal to a constant, unknown results compared, a product by a
+    constant; the same answers and models (the wide values of the variables and of the calls)."""
+    replay("", monkeypatch, keep=True)
+    lines: list[str] = []
+
+    def emit(line: str) -> str:
+        lines.append(line)
+        return _run(line)
+
+    w = r.choice([65, 96, 128, 200, 256])
+    x, y = int(emit(f"var {_hex('x')} {w}")), int(emit(f"var {_hex('y')} {w}"))
+    k = int(emit(f"const {_wide_value(r, w)} {w}"))
+    total = int(emit(f"add 2 {x} {k}"))
+    asked = [
+        int(emit(f"eq {total} {emit(f'const {_wide_value(r, w)} {w}')}")),
+        int(emit(f"ne {emit(f'app {_hex(chr(102))} {w} 1 {x}')} {emit(f'app {_hex(chr(102))} {w} 1 {y}')}")),
+    ]
+    high, low = emit(f"extract {w - 1} {w // 2} {x}"), emit(f"extract {w // 2 - 1} 0 {y}")
+    asked.append(int(emit(f"eq {emit(f'mul {k} {y}')} {emit(f'concat 2 {high} {low}')}")))
+    s = int(emit(f"solver {r.choice([30, 1000])}"))
+    emit(f"sadd {s} {_rows(r.sample(asked, r.randrange(1, 4)))}")
+    answer = emit(f"check {s} 0").split()[0]
+    if answer == "sat":
+        m = emit(f"model {s}").split()[0]
+        for v in (x, y, total):
+            emit(f"meval {m} {v}")
+    monkeypatch.undo()
+    return "\n".join(lines) + "\n"
+
+
+def test_random_wide_questions(smtcheck: Callable[[str], str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """20 questions on wide terms: the same answers, conflicts and models."""
+    for seed in range(20):
+        _same(_random_wide_questions(random.Random(seed), monkeypatch), smtcheck, monkeypatch)
 
 
 # --- random questions (P3) -------------------------------------------------------------------------

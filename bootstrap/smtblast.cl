@@ -689,7 +689,7 @@ fn sb_made(sv: u64, x: u64) -> u64 {
     if (o == SM_CONST) {
         var at: u64 = sb_alloc(w)
         for (var k: u64 = 0; k < w; k += 1) {
-            if (((SM_NUM[x] >> k) & 1) == 1) {
+            if (sm_nbit(SM_NUM[x], w, k) == 1) {
                 SB_P[at + k] = ST_TRUE
             } else {
                 SB_P[at + k] = ST_FALSE
@@ -751,11 +751,11 @@ fn sb_made(sv: u64, x: u64) -> u64 {
     }
     if (o == SM_MUL && SM_OP[sm_arg(x, 0)] == SM_CONST) {     // une constante : ses bits, ou ceux de son opposé
         var k: u64 = SM_NUM[sm_arg(x, 0)]
-        var minus: u64 = (0 - k) & sm_mask(w)
-        if (sb_popcount(minus) < sb_popcount(k)) {
+        var minus: u64 = sm_nneg(k, w) & sm_nmask64(w)
+        if (sb_npopcount(minus, w) < sb_npopcount(k, w)) {
             var bits: u64 = sb_alloc(w)
             for (var i: u64 = 0; i < w; i += 1) {
-                if (((minus >> i) & 1) == 1) {
+                if (sm_nbit(minus, w, i) == 1) {
                     SB_P[bits + i] = ST_TRUE
                 } else {
                     SB_P[bits + i] = ST_FALSE
@@ -1264,14 +1264,32 @@ fn sb_reached(sv: u64, g: u64) -> u64 {
 fn sb_number(sv: u64, x: u64) -> u64 {
     var at: u64 = sb_out(sv, x)
     var n: u64 = sb_outn(sv, x)
-    var v: u64 = 0
+    var a: [u64; 4]
+    for (var j: u64 = 0; j < 4; j += 1) {
+        a[j] = 0
+    }
     for (var k: u64 = 0; k < n; k += 1) {
         var lit: u64 = SB_P[at + k]
         if (sb_in_cone(lit) == 1 && st_true(sb_lit(lit)) == 1) {
-            v = v | (1 << k)
+            a[k / 64] = a[k / 64] | (1 << (k % 64))
         }
     }
-    return v
+    if (n <= 64) {
+        return a[0]
+    }
+    return sm_wput(&a[0], n)                    // un nombre large
+}
+
+// les bits à 1 du nombre x de w bits
+fn sb_npopcount(x: u64, w: u64) -> u64 {
+    if (w <= 64) {
+        return sb_popcount(x)
+    }
+    var n: u64 = 0
+    for (var k: u64 = 0; k < w; k += 1) {
+        n += sm_nbit(x, w, k)
+    }
+    return n
 }
 
 fn sb_decided(sv: u64, x: u64) -> u64 {
@@ -1618,6 +1636,11 @@ fn sb_cleared(question: u64, x: u64, k: u64, value: u64, now: u64) -> u64 {
 // smallest : le plus petit modèle des assertions (sat), symboles SM_STK[st..st + n] dans l'ordre,
 // leurs bits du plus haut mis à 0 quand ils le peuvent
 fn sb_smallest(s: u64, st: u64, n: u64) -> u64 {
+    for (var k: u64 = 0; k < n; k += 1) {             // des symboles de plus de 64 bits : pas encore
+        if (sm_wide_refused(SM_W[SM_STK[st + k]]) == 1) {
+            return 0
+        }
+    }
     var list: u64 = SB_ASSERT[s]
     var qbase: u64 = SM_SP
     for (var k: u64 = 0; k < SB_LN[list]; k += 1) {

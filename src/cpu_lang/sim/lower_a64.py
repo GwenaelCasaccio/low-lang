@@ -124,13 +124,35 @@ def _atomic(instr: IrInstr, ua: Uarch) -> LoweredInstr:
     """One uop on the load ports: reads the operands and the address, gives the old value, and
     waits (serial) for every older instruction, like a fence."""
     m = instr.mnemonic
-    cost = ua.cost(m, shape(instr)) or Cost((ua.load_ports,), ua.load_latency_gpr)
+    cost = chosen_cost(instr, ua)
+    assert cost is not None
     regs = [o for o in instr.operands if isinstance(o, RegOp)]
     mem = next(o for o in instr.operands if isinstance(o, MemOp))
     srcs = [r for o in regs if (r := _reg(o)) is not None] + [r for r in mem.address_regs if r != ZERO_REGISTER]
     out = _reg(regs[_ATOMIC_RESULT[m]])
     uop = Uop(UopKind.EXEC, cost.ports[0], cost.latency, srcs, writes=[out] if out else [], serial=cost.serial)
     return LoweredInstr([instr], [uop], 1, ["atomique LSE", cost.note] if cost.note else ["atomique LSE"], True, False)
+
+
+def is_memory(instr: IrInstr) -> bool:
+    """A load, a store or a prefetch: lowered by the access (_memory), no Cost looked up."""
+    m = instr.mnemonic
+    return m not in _ATOMIC_RESULT and (m == "prfm" or m.startswith(MEMORY))
+
+
+MEMORY = ("ldr", "ldp", "str", "stp", "ldar", "ldapr", "stlr")
+
+
+def chosen_cost(instr: IrInstr, ua: Uarch) -> Cost | None:
+    """The Cost the lowering charges for an instruction that is not a memory access (is_memory);
+    None: unknown to the model (one ALU uop of latency 1 assumed)."""
+    m = instr.mnemonic
+    if m in _ATOMIC_RESULT:
+        return ua.cost(m, shape(instr)) or Cost((ua.load_ports,), ua.load_latency_gpr)
+    lanes = _lanes(instr)
+    if lanes is not None:  # NEON: fadd.4s, then fadd.v:<shape> (dup.v:vr from a w register), then fadd.v
+        return ua.costs.get(f"{m}.{lanes}") or ua.costs.get(f"{m}.v:{shape(instr)}") or ua.costs.get(f"{m}.v")
+    return ua.cost(m, shape(instr), _width(instr))
 
 
 def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
@@ -142,13 +164,9 @@ def _lower_one(instr: IrInstr, ua: Uarch) -> LoweredInstr:
         address = [r for r in mem.address_regs if r != ZERO_REGISTER]
         uop = Uop(UopKind.LOAD, ua.load_ports, ua.load_latency_gpr, address)
         return LoweredInstr([instr], [uop], 1, ["préchargement : aucun registre écrit"], True, False)
-    if m.startswith(("ldr", "ldp", "str", "stp", "ldar", "ldapr", "stlr")):
+    if is_memory(instr):
         return _memory(instr, ua)
-    lanes = _lanes(instr)
-    if lanes is not None:  # NEON: fadd.4s, then fadd.v:<shape> (dup.v:vr from a w register), then fadd.v
-        cost = ua.costs.get(f"{m}.{lanes}") or ua.costs.get(f"{m}.v:{shape(instr)}") or ua.costs.get(f"{m}.v")
-    else:
-        cost = ua.cost(m, shape(instr), _width(instr))
+    cost = chosen_cost(instr, ua)
     notes: list[str] = []
     modeled = cost is not None
     if cost is None:
