@@ -9739,6 +9739,25 @@ avec des poids synthétiques (0,5, 1,0, 1,5 tour à tour, la moitié des branche
 itération sur deux les entrées paires seulement), pour vérifier les sommes pondérées. Flottants en
 `repr`. `--set sim` de l'oracle compare les deux textes, `--uops` et `--bounds`.
 
+Troisième marche (P3) : `pipeline.simulate`, porté dans `bootstrap/sim_pipeline.cl`, avec ses
+défauts : 200 itérations, le corps entier à chaque itération (une boucle droite, sans prédicteur),
+le cache d'uops (les décodeurs en grappes sur Gracemont, qui n'en a pas), chaque chargement servi
+par le L1 avec la latence de son uop. Le renommage, le départ du plus ancien prêt, les ports non
+pipelinés, les opérations verrouillées, les adds repliés au renommage et le retrait y sont ceux de
+Python, cycle pour cycle.
+
+```sh
+./sim_dump --pipeline prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --pipeline prog.ir)
+```
+
+Le texte : `cpu-lang-sim-pipeline 1`, les mêmes en-têtes, puis pour chaque boucle et chaque cœur
+`S iterations=N cycles=N cpi=X fetch_stall=N rob_full=N miss_cycles=N miss_load=N`, `E [..]` (le
+cycle où se retire la dernière instruction de chaque itération), `P {port: X, ...}` et `D {..}`
+(l'occupation et les uops partis de chaque port par itération, sur la moitié stable), `Q K {..}`
+pour chaque entrée du corps, puis les enregistrements des deux dernières itérations :
+`I it idx renommage départ fin retrait [ports] [uops]` (`None` : aucun uop d'exécution). `--set sim`
+compare aussi ce texte.
+
 ## Développement
 
 ```sh

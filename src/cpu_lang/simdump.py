@@ -23,6 +23,16 @@ each followed by the bounds of the lowered loop, once with the defaults of analy
 `G {"reg": X, ...}` (the growth of dependency_bound, in its order), `R merges=X false=X
 eliminated=X` (rename_traits), `C ["name" ...]` (carried_variables, without forwards). Floats in
 repr.
+
+    python -m cpu_lang.simdump --pipeline FILE.ir  # pipeline.simulate, straight loop (P3)
+
+`--pipeline` writes `cpu-lang-sim-pipeline 1`, the same headers, then for each lowered loop the
+result of pipeline.simulate with its defaults (200 iterations, the whole body each iteration,
+the uop cache, every load an L1 hit): `S iterations=N cycles=N cpi=X fetch_stall=N rob_full=N
+miss_cycles=N miss_load=N`, `E [..]` (the cycle the last instruction of each iteration retires),
+`P {port: X, ...}` (port_totals), `D {..}` (port_uops), `Q K {..}` for each body entry
+(port_usage), port dicts sorted, then the records of the last two iterations:
+`I it idx rename dispatch complete retire [ports] [uops]` (dispatch None: no execution uop).
 """
 
 from __future__ import annotations
@@ -37,11 +47,14 @@ from cpu_lang.ir import IrFunction
 from cpu_lang.sim import frontend
 from cpu_lang.sim.analysis import carried_variables, dependency_bound, frontend_bound, port_bound, rename_traits
 from cpu_lang.sim.lower import LoweredInstr, Uop, lower_body
+from cpu_lang.sim.pipeline import simulate
 from cpu_lang.uarch.model import Uarch
 from cpu_lang.uarchdump import quoted
 
 UOPS_VERSION = 1
 BOUNDS_VERSION = 1
+PIPELINE_VERSION = 1
+RECORDED = 2  # the records of the last RECORDED iterations are written
 
 
 def _names(xs: list[str]) -> str:
@@ -132,16 +145,54 @@ def bounds_of(text: str) -> str:
     return _loops(text, f"cpu-lang-sim-bounds {BOUNDS_VERSION}", bounds_lines)
 
 
+def _dict(d: dict[int, float]) -> str:
+    return "{" + ", ".join(f"{p}: {d[p]!r}" for p in sorted(d)) + "}"
+
+
+def _ints(xs: tuple[int, ...] | list[int]) -> str:
+    return "[" + " ".join(str(x) for x in xs) + "]"
+
+
+def pipeline_lines(_fn: IrFunction, body: list[LoweredInstr], ua: Uarch) -> list[str]:
+    r = simulate(body, ua)
+    ends: dict[int, int] = {}
+    for rec in r.records:
+        ends[rec.it] = max(ends.get(rec.it, 0), rec.retire)
+    out = [
+        f"S iterations={r.iterations} cycles={r.total_cycles} cpi={r.cycles_per_iter!r} "
+        f"fetch_stall={r.fetch_stall_cycles} rob_full={r.rob_full_cycles} miss_cycles={r.miss_cycles} "
+        f"miss_load={r.miss_load}",
+        f"E {_ints([ends[it] for it in sorted(ends)])}",
+        f"P {_dict(r.port_totals)}",
+        f"D {_dict(r.port_uops)}",
+    ]
+    out.extend(f"Q {k} {_dict(u)}" for k, u in enumerate(r.port_usage))
+    out.extend(
+        f"I {rec.it} {rec.idx} {rec.rename} {rec.dispatch} {rec.complete} {rec.retire} {_ints(rec.ports)} "
+        f"{_ints(rec.uops)}"
+        for rec in r.records
+        if rec.it >= r.iterations - RECORDED
+    )
+    return out
+
+
+def pipeline_of(text: str) -> str:
+    return _loops(text, f"cpu-lang-sim-pipeline {PIPELINE_VERSION}", pipeline_lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m cpu_lang.simdump", description=__doc__.splitlines()[0])
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--uops", metavar="FILE", help="les uops de chaque boucle de ce texte d'IR")
     mode.add_argument("--bounds", metavar="FILE", help="les bornes statiques de chaque boucle (analysis.py)")
+    mode.add_argument("--pipeline", metavar="FILE", help="pipeline.simulate sur chaque boucle (boucle droite)")
     a = ap.parse_args(argv)
     if a.uops is not None:
         sys.stdout.write(uops_of(Path(a.uops).read_text()))
-    else:
+    elif a.bounds is not None:
         sys.stdout.write(bounds_of(Path(a.bounds).read_text()))
+    else:
+        sys.stdout.write(pipeline_of(Path(a.pipeline).read_text()))
     return 0
 
 
