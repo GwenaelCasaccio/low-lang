@@ -127,6 +127,16 @@ def test_the_cli_through_ir_cl_writes_python_s_text(tmp_path: Path, command: str
 
 
 @needs_ircl
+def test_a_parse_error_through_ir_cl_keeps_its_code(tmp_path: Path) -> None:
+    """A pass's ParseError (nulls.check) through ir.cl: code 2, as Python's CLI (#1030), not 1."""
+    path = tmp_path / "f.cl"
+    path.write_text("fn f(p: ?ptr<u64>) -> u64 {\n    return p[0]\n}\n")
+    want = _cli("asm", str(path), "--compiler", "python")
+    got = _cli("asm", str(path), "--compiler", "ircl")
+    assert want.exit_code == got.exit_code == 2, got.output
+
+
+@needs_ircl
 def test_what_ir_cl_refuses_is_compiled_by_python_and_told(tmp_path: Path) -> None:
     """A form ir.cl does not lower yet: Python's assembly, after a note that says why."""
     path = tmp_path / "f.cl"
