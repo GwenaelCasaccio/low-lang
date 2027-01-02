@@ -16,10 +16,12 @@
 // Les champs suivent l'ordre des dataclasses de model.py, que bootstrap/uarchdump.cl écrit.
 
 import std.alloc
+// std.json avant tout module qui importe std.float (std.io) : sinon le hachage du profil de
+// _json_tape (json.profile) change avec l'ordre des imports et la compilation est refusée (#992)
+import std.json
 import std.array
 import std.hash
 import std.io
-import std.json
 import std.map
 import std.option
 import std.sys
@@ -317,6 +319,33 @@ fn ua_class(m: ptr<UaModel>, v: ptr<Vec<UaClass>>) -> ptr<UaClass> {
 // Une place de plus à la fin de v, à remplir (valable jusqu'au prochain ajout dans v)
 fn ua_pair_slot(m: ptr<UaModel>, v: ptr<Vec<UaPair>>) -> ptr<UaPair> {
     var o: Option<ptr<UaPair>> = vec_grow(UaPair, v, m[0].h, 1)
+    if (o.tag == Option.None) {
+        ua_no_memory()
+    }
+    return o.Some
+}
+
+// Une place de plus à la fin de v, à remplir (valable jusqu'au prochain ajout dans v)
+fn ua_latency_slot(m: ptr<UaModel>, v: ptr<Vec<UaLatency>>) -> ptr<UaLatency> {
+    var o: Option<ptr<UaLatency>> = vec_grow(UaLatency, v, m[0].h, 1)
+    if (o.tag == Option.None) {
+        ua_no_memory()
+    }
+    return o.Some
+}
+
+// Une place de plus à la fin de v, à remplir (valable jusqu'au prochain ajout dans v)
+fn ua_variant_slot(m: ptr<UaModel>, v: ptr<Vec<UaVariant>>) -> ptr<UaVariant> {
+    var o: Option<ptr<UaVariant>> = vec_grow(UaVariant, v, m[0].h, 1)
+    if (o.tag == Option.None) {
+        ua_no_memory()
+    }
+    return o.Some
+}
+
+// Une place de plus à la fin de v, à remplir (valable jusqu'au prochain ajout dans v)
+fn ua_mnem_slot(m: ptr<UaModel>, v: ptr<Vec<UaMnem>>) -> ptr<UaMnem> {
+    var o: Option<ptr<UaMnem>> = vec_grow(UaMnem, v, m[0].h, 1)
     if (o.tag == Option.None) {
         ua_no_memory()
     }

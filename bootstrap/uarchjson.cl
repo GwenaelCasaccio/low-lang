@@ -11,11 +11,13 @@
 // clé de latence inconnue) est refusé, code 3. Un fichier absent : code 2, avec son chemin.
 
 import std.alloc
-import std.array
+// std.json avant tout module qui importe std.float (std.io) : sinon le hachage du profil de
+// _json_tape (json.profile) change avec l'ordre des imports et la compilation est refusée (#992)
 import std.file
+import std.json
+import std.array
 import std.hash
 import std.io
-import std.json
 import std.map
 import std.option
 import std.sys
@@ -306,7 +308,7 @@ fn uj_latencies(m: ptr<UaModel>, x: ptr<UaUops>, k: u64, v: ptr<UaVariant>) {
     var end: u64 = uj_after(x, k) - 1
     var e: u64 = k + 1
     while (e < end) {
-        var l: ptr<UaLatency> = ua_push(UaLatency, m, &v[0].latency)
+        var l: ptr<UaLatency> = ua_latency_slot(m, &v[0].latency)
         uj_latency(m, x, e, l)
         e = uj_after(x, e)
     }
@@ -362,7 +364,7 @@ fn uj_variant(m: ptr<UaModel>, x: ptr<UaUops>, k: u64) {
     if (uj_kind(x, k) != '{') {
         uj_refuse("une variante qui n'est pas un objet")
     }
-    var v: ptr<UaVariant> = ua_push(UaVariant, m, &x[0].variants)
+    var v: ptr<UaVariant> = ua_variant_slot(m, &x[0].variants)
     uj_variant_init(v)
     var seen: u64 = 0
     var end: u64 = uj_after(x, k) - 1
@@ -410,7 +412,7 @@ fn uj_instructions(m: ptr<UaModel>, x: ptr<UaUops>, k: u64) {
             uj_variant(m, x, j)
             j = uj_after(x, j)
         }
-        var n: ptr<UaMnem> = ua_push(UaMnem, m, &x[0].names)
+        var n: ptr<UaMnem> = ua_mnem_slot(m, &x[0].names)
         n[0].name = ua_text(m, name)
         n[0].first = first
         n[0].count = x[0].variants.len - first
@@ -443,7 +445,7 @@ fn uj_root(m: ptr<UaModel>, x: ptr<UaUops>) {
                     uj_refuse("une clé de l'en-tête deux fois")
                 }
             }
-            var p: ptr<UaPair> = ua_push(UaPair, m, &x[0].info)
+            var p: ptr<UaPair> = ua_pair_slot(m, &x[0].info)
             p[0].key = t
             p[0].value = uj_text(m, x, e + 1)
         }

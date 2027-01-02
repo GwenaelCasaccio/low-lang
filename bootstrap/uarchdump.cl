@@ -18,6 +18,9 @@
 // faux.
 
 import std.alloc
+// std.json avant tout module qui importe std.float (std.io) : sinon le hachage du profil de
+// _json_tape (json.profile) change avec l'ordre des imports et la compilation est refusée (#992)
+import std.json
 import std.args
 import std.array
 import std.float

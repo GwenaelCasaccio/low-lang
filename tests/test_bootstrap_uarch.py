@@ -1,6 +1,7 @@
 """The microarchitecture models in cpu-lang (#947): bootstrap/uarchtab.cl is generated from the Uarch
 objects of src/cpu_lang/uarch, and bootstrap/uarchdump.cl writes them as `python -m cpu_lang.uarchdump`
-does, byte for byte, on both targets."""
+does, byte for byte, on both targets; with --variants, the uops.info measurements read by std.json
+(bootstrap/uarchjson.cl) from the data directory next to --lib, as costs.load reads them."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from cpu_lang.target import AARCH64, X86_64
 from cpu_lang.uarch import GOLDEN_COVE
 
 ROOT = Path(__file__).parent.parent
+LIB = ROOT / "src" / "cpu_lang" / "lib"
 needs_cc = pytest.mark.skipif(shutil.which("cc") is None, reason="cc absent")
 needs_qemu = pytest.mark.skipif(
     shutil.which(AARCH64.cc) is None or shutil.which(AARCH64.runner[0]) is None,
@@ -44,6 +46,14 @@ def test_the_dump_has_every_field() -> None:
         assert f"\n{f.name}=" in text or f"\n{f.name}." in text, f.name
 
 
+def test_the_variants_dump_keeps_the_json_order() -> None:
+    text = uarchdump.variants()
+    assert text.startswith('cpu-lang-uarch-variants 1\n(Variants golden_cove "adl-p.json")\ninfo=#6\n')
+    assert '(Variants gracemont "adl-e.json")\n' in text
+    assert "neoverse_n2" not in text
+    assert 'instructions["adc"][0].latency[0]["from"]=1\n' in text
+
+
 def test_a_value_the_generator_cannot_write_is_refused() -> None:
     with pytest.raises(ValueError, match="float"):
         uarchtab._scalar(float, 3, "x")
@@ -64,3 +74,13 @@ def test_the_dump_comes_out_byte_for_byte(tmp_path: Path, target: str) -> None:
     got = subprocess.run([*runner, str(exe)], capture_output=True, text=True, check=False, timeout=120)
     assert got.returncode == 0, got.stderr
     assert got.stdout == uarchdump.dump()
+    variants = [*runner, str(exe), "--variants", "--lib", str(LIB)]
+    got = subprocess.run(variants, capture_output=True, text=True, check=False, timeout=120)
+    assert got.returncode == 0, got.stderr
+    assert got.stdout == uarchdump.variants()
+    # the data directory missing: said, with its path (code 2)
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    got = subprocess.run([*variants[:-1], str(lib)], capture_output=True, text=True, check=False, timeout=120)
+    assert got.returncode == 2
+    assert "adl-p.json : fichier absent" in got.stderr
