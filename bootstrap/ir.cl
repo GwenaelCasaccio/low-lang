@@ -573,6 +573,32 @@ fn unsupported(what: slice<u8>) {
     sys_exit_group(3)
 }
 
+// une forme que parser.cl lit (astdump l'écrit comme Python) et que les passes ne portent pas
+// encore (#971) : un refus, pas un abaissement faux
+fn refuse_unported_forms() {
+    if (UNPORTED == 1) {
+        unsupported("un paramètre copy (pas encore)")
+    }
+    if (UNPORTED == 2) {
+        unsupported("un paramètre aligné, align N (pas encore)")
+    }
+    if (UNPORTED == 3) {
+        unsupported("un paramètre dans un registre nommé, in r (pas encore)")
+    }
+    if (UNPORTED == 4) {
+        unsupported("une variable dans un registre nommé, in r (pas encore)")
+    }
+    if (UNPORTED == 5) {
+        unsupported("match assume (pas encore)")
+    }
+    if (UNPORTED == 6) {
+        unsupported("un @expect devant une struct (pas encore)")
+    }
+    if (UNPORTED == 7) {
+        unsupported("un type distinct (pas encore)")
+    }
+}
+
 // la sortie, vidée à la fin : un refus du noyau (disque plein) n'est pas un refus d'ir.cl (rc=3),
 // la sortie serait tronquée (#893)
 fn ir_flush_or_exit(w: ptr<Writer>) {
@@ -70949,6 +70975,7 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
     prof_map(text_of(p, path))
     var target: u64 = p[0].target
     parse_more(p, text_of(p, path), slice(src, u64(n)))
+    refuse_unported_forms()
     p[0].target = target
     return gather_module(p, l, path)
 }
@@ -71106,6 +71133,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (JC_DIFF == 1) {
         return 4
     }
+    refuse_unported_forms()
     for (var kc: u64 = 2; kc < u64(argc) && checks == 1; kc += 1) {
         if (arg_is(argv[kc], "--overflow-check")) {
             checked_from_start(&p, "OverflowMode")

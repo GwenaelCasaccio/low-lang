@@ -288,6 +288,18 @@ fn quoted_repr(w: ptr<Writer>, s: slice<u8>) {
 
 // une forme que Python lit et que parser.cl ne lit pas encore (#971) : un refus (code 3), pas une
 // erreur de syntaxe, sinon un programme juste serait rapporté faux
+global UNPORTED: u64 = 0                  // ir.cl : une forme lue ici que ses passes ne portent pas encore (#971), son code
+global DISTINCTS: u64 = 0                 // type Meters = distinct f32 : des N_PAIR (nom, base), NIL
+const MORE_KEY = 4611686018427387904      // 1 << 62 : la clé de p.extra pour le reste d'un nœud (pin, align, copy, assume)
+
+fn put_more(p: ptr<P>, id: u64, v: u64) {
+    put_extra(p, id + MORE_KEY, v)
+}
+
+fn more_of(p: ptr<P>, id: u64) -> u64 {
+    return extra_of(p, id + MORE_KEY)
+}
+
 fn unported(what: slice<u8>) {
     eprint("ir : ")
     eprint(what)
@@ -295,9 +307,8 @@ fn unported(what: slice<u8>) {
     sys_exit_group(3)
 }
 
-// le lexème où la syntaxe s'arrête : une forme pas encore portée ? n: u64 copy, var q: u64 in rdx,
-// a: ptr<f32> align 32, match assume, size_of(S) dans une const ; @expect(...) devant une struct et
-// type X = ... : dans module
+// le lexème où la syntaxe s'arrête : une forme pas encore portée ? i: index<0..64> check,
+// p: ptr<S> layout(soa), size_of(S) dans une const ; une taille de tableau calculée : dans kind_text
 fn refuse_unported(p: ptr<P>) {
     var k: u64 = p[0].at
     if (k == 0 || kind_at(p, k) != T_NAME) {
@@ -307,17 +318,11 @@ fn refuse_unported(p: ptr<P>) {
     if (kind_at(p, k - 1) == T_NAME || is_at(p, k - 1, ">") || is_at(p, k - 1, "]")) {
         after_kind = 1
     }
-    if (after_kind == 1 && is(p, "copy")) {
-        unported("un paramètre copy")
+    if (after_kind == 1 && is(p, "check")) {
+        unported("un paramètre check")
     }
-    if (after_kind == 1 && is(p, "in")) {
-        unported("une variable dans un registre nommé")
-    }
-    if (after_kind == 1 && is(p, "align")) {
-        unported("un paramètre aligné")
-    }
-    if (is_at(p, k - 1, "match") && is(p, "assume")) {
-        unported("match assume")
+    if (after_kind == 1 && is(p, "layout")) {
+        unported("un paramètre layout(...)")
     }
     if (is(p, "size_of")) {
         unported("size_of dans une constante")
@@ -780,9 +785,9 @@ fn kind_text(p: ptr<P>) {
             next(p)
         } else {
             dotted(p)                          // écrit à la suite
-            if (is(p, "*") || is(p, "+") || is(p, "-") || is(p, "/")) {
-                unported("une taille de tableau calculée")
-            }
+        }
+        if (is(p, "*") || is(p, "+") || is(p, "-") || is(p, "/") || is(p, "<<") || is(p, ">>")) {
+            unported("une taille de tableau calculée")   // [u64; M_N * 2] : str(expr) de Python, pas encore
         }
         expect(p, "]")
         put_str(p, "]")
@@ -1812,6 +1817,11 @@ fn var_decl(p: ptr<P>, ln: u64) -> u64 {
         return append(p, out, assign(p, node(p, N_NAME, 0, sname, 0, 0, 0, 0), "", alloc, ln))
     }
     var k: u64 = parse_kind(p)
+    var vpin: u64 = NONE
+    if (accept(p, "in")) {                     // var s: f32x8 in ymm3 : son registre
+        vpin = dotted(p)
+        UNPORTED = 4
+    }
     var init: u64 = NIL
     if (accept(p, "=")) {
         if (accept(p, "await")) {              // var v: u64 = await g(x) : déclarée, puis reçue
@@ -1825,9 +1835,16 @@ fn var_decl(p: ptr<P>, ln: u64) -> u64 {
     if (init != NIL && get(p, init, 0) == N_ATOMIC) {  // var old: u64 = atomic_add(c[i], 1) : déclarée, puis reçue
         var decl: u64 = node(p, N_VARDECL, ln, declared, k, NIL, 0, 0)
         var target: u64 = node(p, N_NAME, 0, declared, 0, 0, 0, 0)
+        if (vpin != NONE) {
+            put_more(p, decl, vpin)
+        }
         return append(p, decl, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, target, init, 0))
     }
-    return node(p, N_VARDECL, ln, declared, k, init, 0, 0)
+    var vd: u64 = node(p, N_VARDECL, ln, declared, k, init, 0, 0)
+    if (vpin != NONE) {
+        put_more(p, vd, vpin)
+    }
+    return vd
 }
 
 // [T; n] suivi de on stack
@@ -2854,6 +2871,11 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         return 1
     }
     if (accept(p, "match")) {
+        var assume: u64 = 0
+        if (accept(p, "assume")) {             // match assume (op) : une hypothèse écrite, aucune borne testée
+            assume = 1
+            UNPORTED = 5
+        }
         expect(p, "(")
         var v: u64 = expr(p)
         expect(p, ")")
@@ -2876,6 +2898,9 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         }
         next(p)
         out[0] = node(p, N_MATCH, ln, 0, 0, v, arms, 0)
+        if (assume == 1) {
+            put_more(p, out[0], 1)
+        }
         return 1
     }
     if (is(p, "assert") && is_at(p, p[0].at + 1, "(")) {
@@ -3829,12 +3854,34 @@ fn function(p: ptr<P>, ln: u64, attrs: u64, extern_fn: u64) -> u64 {
                 refined = conjuncts(p, bcond(p))
                 expect(p, "}")
             }
+            var pin: u64 = NONE
+            var palign: u64 = NONE
+            if (generic == 0 && accept(p, "in")) {   // n: i64 in rsi : son registre
+                pin = dotted(p)
+                UNPORTED = 3
+            }
+            if (generic == 0 && accept(p, "align")) {  // a: ptr<f32> align 32 : une hypothèse sur l'adresse
+                if (kind(p) != T_INT) {
+                    fail(p)
+                }
+                palign = int_value(p)
+                next(p)
+                UNPORTED = 2
+            }
             if (generic == 0 && accept(p, "noalias")) {  // b: ptr<u64> noalias
                 generic = 2
+            }
+            var pcopy: u64 = 0
+            if (generic == 0 && accept(p, "copy")) {   // v: Big copy : recopiée à l'entrée, exprès
+                pcopy = 1
+                UNPORTED = 1
             }
             var param: u64 = node(p, N_PARAM, pln, pname, k, generic, mutable, refined)
             if (length != NONE) {
                 put_extra(p, param, length)
+            }
+            if (pin != NONE || palign != NONE || pcopy != 0) {
+                put_more(p, param, node(p, N_PAIR, 0, pin, palign, pcopy, 0, 0))
             }
             params = append(p, params, param)
             if (!accept(p, ",")) {
@@ -6213,6 +6260,23 @@ fn test_decl(p: ptr<P>, ln: u64) {
     vec_push_or_exit(u64, &p[0].tests, &p[0].heap, node(p, N_TEST, ln, name, 0, 0, body, 0))
 }
 
+// @expect(...) sur chaque ligne, puis struct : les contrats de disposition d'une struct (exprs._check_layout)
+fn expects_then_struct(p: ptr<P>) -> bool {
+    var k: u64 = p[0].at
+    var seen: u64 = 0
+    while (is_at(p, k, "@") && is_at(p, k + 1, "expect")) {
+        while (kind_at(p, k) != T_NL && kind_at(p, k) != T_END) {
+            k += 1
+        }
+        if (kind_at(p, k) == T_END) {
+            return 0
+        }
+        k += 1
+        seen = 1
+    }
+    return seen == 1 && is_at(p, k, "struct")
+}
+
 fn module(p: ptr<P>) {
     if (kind(p) == T_NL) {
         next(p)
@@ -6240,6 +6304,31 @@ fn module(p: ptr<P>) {
             }
             end_line(p)
             vec_push_or_exit(u64, &p[0].imports, &p[0].heap, node(p, N_IMPORT, ln, name, alias, 0, 0, 0))
+        } else if (expects_then_struct(p)) {   // @expect(padding == 0) puis struct Item { ... }
+            var sexp: u64 = NIL
+            while (is(p, "@")) {
+                var sln: u64 = line(p)
+                next(p)
+                sexp = append(p, sexp, expectation(p, sln))
+                end_line(p)
+            }
+            expect(p, "struct")
+            var st: u64 = struct_decl(p, ln)   // la ligne du premier @expect, comme Python
+            attach(p, st, sexp)
+            vec_push_or_exit(u64, &p[0].structs, &p[0].heap, st)
+            UNPORTED = 6
+        } else if (is(p, "type") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, "=")) {
+            next(p)                            // type Meters = distinct f32
+            var dname: u64 = dotted(p)
+            expect(p, "=")
+            expect(p, "distinct")
+            if (kind(p) != T_NAME) {
+                fail(p)
+            }
+            var dbase: u64 = dotted(p)
+            end_line(p)
+            DISTINCTS = append(p, DISTINCTS, node(p, N_PAIR, ln, dname, dbase, 0, 0, 0))
+            UNPORTED = 7
         } else {
             var attrs: u64 = NIL
             if (is(p, "@")) {
@@ -6265,8 +6354,8 @@ fn module(p: ptr<P>) {
                 expect(p, "fn")
                 vec_push_or_exit(u64, &p[0].externs, &p[0].heap, function(p, ln, attrs, 1))
             } else if (attrs != NIL) {
-                if (is(p, "struct")) {
-                    unported("un attribut devant une struct")
+                if (is(p, "union")) {
+                    unported("un @expect devant une union")
                 }
                 fail(p)
             } else if (is(p, "target") || is(p, "uarch")) {  // target x86_64 [uarch golden_cove], uarch golden_cove
@@ -6312,9 +6401,6 @@ fn module(p: ptr<P>) {
                                     if (accept(p, "test")) {
                                         test_decl(p, ln)
                                     } else {
-                                        if (is(p, "type") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, "=")) {
-                                            unported("un alias de type")
-                                        }
                                         fail(p)
                                     }
                                 }
@@ -6363,6 +6449,8 @@ fn parse_source(p: ptr<P>, path: slice<u8>, src: slice<u8>) -> u64 {
     p[0].extra = NIL
     vec_init(u64, &p[0].impls)
     p[0].uarch = NONE
+    UNPORTED = 0
+    DISTINCTS = NIL
     vec_init(u64, &p[0].functions)
     vec_init(u64, &p[0].taken)
     vec_init(u64, &p[0].visible)

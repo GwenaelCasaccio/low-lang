@@ -901,8 +901,9 @@ UNPORTED_SYNTAX = {
 def test_a_form_python_reads_is_refused_not_a_syntax_error(
     tmp_path: Path, x86_ir: list[str], form: str, target: str
 ) -> None:
-    """#971: parser.cl does not read these forms yet. Python accepts them, so ir.cl refuses them
-    (code 3) instead of reporting a syntax error on a valid program."""
+    """#971: Python accepts these forms and ir.cl does not lower them yet: it refuses them (code 3),
+    never a syntax error on a valid program. parser.cl reads the first six (parse.cl writes them as
+    Python does, forms.cl); a computed array size and size_of in a const are refused while read."""
     path = tmp_path / "f.cl"
     path.write_text(UNPORTED_SYNTAX[form])
     (tmp_path / "m.cl").write_text("const M_N = 4\n")

@@ -68,6 +68,22 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
         write_str(&w, "]\n")
     }
+    if (DISTINCTS != NIL) {                    // type Meters = distinct f32 (#971)
+        write_str(&w, "distincts=[")
+        for (var dk: u64 = DISTINCTS; dk != NIL; dk = get(&p, dk, 7)) {
+            if (dk != DISTINCTS) {
+                write_byte(&w, ' ')
+            }
+            write_str(&w, "(Distinct ")
+            text(&p, &w, get(&p, dk, 2))
+            write_byte(&w, ' ')
+            text(&p, &w, get(&p, dk, 3))
+            write_byte(&w, ' ')
+            write_u64(&w, get(&p, dk, 1))
+            write_byte(&w, ')')
+        }
+        write_str(&w, "]\n")
+    }
     tail_items(&p, &w, &p.interfaces, "interfaces=[")
     tail_items(&p, &w, &p.impls, "impls=[")
     if (p.generics != NIL) {
