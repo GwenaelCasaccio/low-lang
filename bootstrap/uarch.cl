@@ -17,6 +17,7 @@ import std.alloc
 import std.array
 import std.hash
 import std.io
+import std.json
 import std.map
 import std.option
 import std.sys
@@ -160,7 +161,71 @@ struct Uarch {
     cost_index: Map<Str, u64>
 }
 
-// Les modèles : les textes, les cœurs dans l'ordre d'UARCHS, DEFAULT et DEFAULTS
+// --- les coûts mesurés (uops.info), lus par bootstrap/uarchjson.cl -------------------------------
+
+// Les clés d'une latence (un dict du JSON), numérotées dans UaLatency.order
+const UA_LAT_FROM = 1
+const UA_LAT_TO = 2
+const UA_LAT_REG = 3
+const UA_LAT_MEM = 4
+const UA_LAT_ADDR = 5
+const UA_LAT_SAME_REG = 6
+const UA_LAT_UPPER_BOUND = 7
+
+// Une latence d'une variante : ses clés dans l'ordre du JSON (4 bits chacune, la première en bas),
+// leurs valeurs ; une clé absente n'est pas dans order
+struct UaLatency {
+    order: u64
+    count: u64
+    from_op: u64
+    to_op: u64
+    reg: u64
+    mem: u64
+    addr: u64
+    same_reg: u64
+    upper_bound: Vec<u64>
+}
+
+// Une variante mesurée d'une instruction : Variant de costs.py, un champ X | None en has_<champ>
+struct UaVariant {
+    form: u64
+    operands: Vec<u64>
+    operand_idx: Vec<u64>
+    flags_idx: Vec<u64>
+    ports: u64
+    has_ports_indexed: bool
+    ports_indexed: u64
+    has_uops: bool
+    uops: u64
+    has_slots: bool
+    slots: u64
+    has_slots_indexed: bool
+    slots_indexed: u64
+    latency: Vec<UaLatency>
+    has_throughput: bool
+    throughput: u64          // les bits du f64
+}
+
+// Un mnémonique : ses variantes, variants[first .. first + count]
+struct UaMnem {
+    name: u64
+    first: u64
+    count: u64
+}
+
+// Un fichier de uops.info lu (costs.load) : son en-tête (data_info), ses mnémoniques dans l'ordre du
+// JSON, indexés par nom (index : nom -> rang dans names). Les textes restent dans doc.text
+struct UaUops {
+    file: u64
+    info: Vec<UaPair>
+    names: Vec<UaMnem>
+    variants: Vec<UaVariant>
+    index: Map<Str, u64>
+    doc: JsonDoc
+}
+
+// Les modèles : les textes, les cœurs dans l'ordre d'UARCHS, DEFAULT et DEFAULTS, les fichiers de
+// uops.info déjà lus
 struct UaModel {
     h: ptr<Heap>
     texts: Vec<Str>
@@ -168,6 +233,7 @@ struct UaModel {
     uarchs: Vec<ptr<Uarch>>
     default_key: u64
     defaults: Vec<UaPair>
+    uops: Vec<ptr<UaUops>>
 }
 
 fn ua_init(m: ptr<UaModel>, h: ptr<Heap>) {
@@ -177,6 +243,7 @@ fn ua_init(m: ptr<UaModel>, h: ptr<Heap>) {
     vec_init(ptr<Uarch>, &m[0].uarchs)
     m[0].default_key = 0
     vec_init(UaPair, &m[0].defaults)
+    vec_init(ptr<UaUops>, &m[0].uops)
     var e: slice<u8> = ""
     var k: Str
     k.ptr = e.ptr
