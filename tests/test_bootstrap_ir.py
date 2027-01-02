@@ -216,7 +216,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     its refusals (break leaving, address kept or whole copy outside, declared inside used outside);
     opt_motion.cl: @opt(licm) and @opt(cse), their new variables licm.N and cse.N, their refusals;
     opt_alias.cl: what they move past a store to another base (alias.may_alias) or a call
-    (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr)."""
+    (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr); opt_loops.cl:
+    @opt(if_convert), @opt(fuse), @opt(fission)."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -394,6 +395,7 @@ FRONT_FILES = [
             "opt_motion.cl",
             "opt_alias.cl",
             "opt_induct.cl",
+            "opt_loops.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -414,7 +416,8 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     opt_scope.cl: the scopes inside a function, innermost first, their entry and exit; opt_motion.cl:
     what @opt(licm) moves before a loop, what @opt(cse) computes once; opt_alias.cl: past a store to
     another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone, also when the bound
-    is a variable that intervals.Ranges bounds."""
+    is a variable that intervals.Ranges bounds; opt_loops.cl: an if as selections, two loops as one, one
+    as several."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(

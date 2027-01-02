@@ -9031,6 +9031,13 @@ calcul qui en sortirait, un type `index<lo..hi>`, un `while` ou un `for` pas aba
 (code 3), mais seulement si lftr a besoin de la borne. `n * k` est alors calculé avant la boucle
 (`ix_fin`).
 
+`if_convert`, `fuse` et `fission` suivent (#261, PR 6), avec les textes d'`optloops.py` : un if dont
+chaque bras n'affecte que des variables entières ou des pointeurs devient des variables `pick`
+calculées toujours et un `select` ; deux boucles comptées à la suite sur les mêmes tours n'en font
+qu'une, une boucle se coupe en autant de boucles que ses instructions ont de groupes qui ne se
+touchent pas (`Motion.reaches` pour les accès). Une copie d'un `if` (`il_copy`) garde ses contrats
+`@branch(...)`.
+
 `inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
 par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
 générique comprises), les appels de la portée, la récursion et la profondeur, avec les messages de
