@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import subprocess
 import types
 from collections.abc import Callable
@@ -29,6 +30,7 @@ from .conftest import built_ir_cl
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "tests" / "data" / "bootstrap"
+SECONDS = re.compile(r"^seconds=\[.*\]\n", re.MULTILINE)  # the time of each pass (IR version 9): measured
 
 
 def python_trace(source: str, f: str, g: str, tmp: Path, turns: int = optproof.TURNS) -> tuple[str, bool | None]:
@@ -859,11 +861,20 @@ def ir_cl(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
 
 
 def _validated(path: Path, turns: int = optproof.TURNS) -> str:
-    """`cpu-lang ir` with each pass of @opt checked (asm --validate): applied=[...] with the proofs."""
+    """`cpu-lang ir` with each pass of @opt checked (asm --validate): applied=[...] with the proofs,
+    without seconds=[...] (the times: measured, never the same twice)."""
     with optproof.validated(turns):
         res = CliRunner().invoke(app, ["ir", str(path)])
     assert res.exit_code == 0, res.output
-    return res.output
+    assert "\nseconds=[" in res.output
+    return SECONDS.sub("", res.output)
+
+
+def _said(got: subprocess.CompletedProcess[bytes]) -> str:
+    """What ir.cl --validate wrote, without its seconds=[...]."""
+    text = got.stderr.decode() + got.stdout.decode()
+    assert "\nseconds=[" in text
+    return SECONDS.sub("", text)
 
 
 @pytest.mark.parametrize("turns", [None, 5])
@@ -877,7 +888,10 @@ def test_ir_cl_validates_the_passes_like_python(ir_cl: list[str], turns: int | N
     want = _validated(path, turns or optproof.TURNS)
     assert want.count("proof=") == 4
     assert f"jusqu'à {turns or optproof.TURNS} tours" in want
-    assert got.stderr.decode() + got.stdout.decode() == want
+    assert _said(got) == want
+    plain = subprocess.run([*ir_cl, str(path), *extra], capture_output=True, check=False, timeout=300)
+    assert plain.returncode == 0, plain.stderr[:300]
+    assert b"\nseconds=" not in plain.stdout  # the times: under --validate only, the IR the same text
 
 
 def test_ir_cl_validates_the_memory_like_python(ir_cl: list[str]) -> None:
@@ -888,7 +902,7 @@ def test_ir_cl_validates_the_memory_like_python(ir_cl: list[str]) -> None:
     assert got.returncode == 0, got.stderr[:300]
     want = _validated(path)
     assert want.count('proof="prouvée') == 3
-    assert got.stderr.decode() + got.stdout.decode() == want
+    assert _said(got) == want
 
 
 def test_ir_cl_validates_a_recursion_as_not_checked(ir_cl: list[str]) -> None:
@@ -899,7 +913,7 @@ def test_ir_cl_validates_a_recursion_as_not_checked(ir_cl: list[str]) -> None:
     assert got.returncode == 0, got.stderr[:300]
     want = _validated(path)
     assert "appels imbriqués" in want
-    assert got.stderr.decode() + got.stdout.decode() == want
+    assert _said(got) == want
 
 
 @pytest.mark.parametrize("name", ["ir/opt_sroa", "ir/opt_scope", "ir/opt_motion", "proof/vectors", "proof/mulhi"])
@@ -911,7 +925,7 @@ def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> N
     assert got.returncode == 0, got.stderr[:300]
     want = _validated(path)
     assert "tours par boucle" in want
-    assert got.stderr.decode() + got.stdout.decode() == want
+    assert _said(got) == want
 
 
 def test_ir_cl_stops_where_it_does_not_follow(ir_cl: list[str]) -> None:

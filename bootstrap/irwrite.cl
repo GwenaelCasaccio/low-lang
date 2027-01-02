@@ -5,8 +5,9 @@
 // repr, une liste ou un tuple entre crochets, un dict [[clé valeur] ...], un range [début fin]),
 // un objet `(Classe champ ...)` : un champ égal à son défaut est sauté et ceux qui le suivent sont
 // nommés (`nom=valeur`) ; ceux d'IrFunction le sont tous à partir de vs_c (xs_named). Le programme
-// en version 8 : l'en-tête, une fonction par ligne, une globale par ligne, puis externs=, applied=
-// (le temps des passes mis à 0), structs= quand ils ne sont pas vides, et target=.
+// en version 9 : l'en-tête, une fonction par ligne, une globale par ligne, puis externs=, applied=
+// (le temps des passes mis à 0), seconds= (ce temps, sous --validate : quand une passe a une
+// preuve), structs= quand ils ne sont pas vides, et target=.
 
 import std.float
 import std.io
@@ -154,15 +155,15 @@ fn xw_truthy(n: ptr<IrNodes>, h: u64) -> bool {
     return xn_count(n, h) > 0
 }
 
-// Le programme en texte, version 8 (irdump.dump)
+// Le programme en texte, version 9 (irdump.dump)
 fn xw_program(n: ptr<IrNodes>, w: ptr<Writer>, prog: u64) {
-    write_str(w, "cpu-lang-ir 8\n")
+    write_str(w, "cpu-lang-ir 9\n")
     xw_lines(n, w, xw_get(n, prog, "functions"))
     xw_program_end(n, w, prog)
 }
 
 // la suite, après les fonctions (ir.cl écrit chacune dès qu'elle est construite) : les globales,
-// externs=, applied=, structs=, target=
+// externs=, applied=, seconds=, structs=, target=
 fn xw_program_end(n: ptr<IrNodes>, w: ptr<Writer>, prog: u64) {
     xw_lines(n, w, xw_get(n, prog, "globals"))
     var ext: u64 = xw_get(n, prog, "externs")
@@ -182,6 +183,7 @@ fn xw_program_end(n: ptr<IrNodes>, w: ptr<Writer>, prog: u64) {
             xw_object(n, w, a, xw_rank(n, xn_aux(n, a), "seconds"))
         }
         write_str(w, "]\n")
+        xw_seconds(n, w, applied)
     }
     var structs: u64 = xw_get(n, prog, "structs")
     if (xw_truthy(n, structs)) {
@@ -192,6 +194,36 @@ fn xw_program_end(n: ptr<IrNodes>, w: ptr<Writer>, prog: u64) {
     write_str(w, "target=")
     xw_value(n, w, xw_get(n, prog, "target"))
     write_byte(w, '\n')
+}
+
+// seconds=[...] (version 9) : le temps de chaque passe, seulement quand l'une a une preuve
+// (--validate) ; sans, l'IR reste le même texte à chaque fois
+fn xw_seconds(n: ptr<IrNodes>, w: ptr<Writer>, applied: u64) {
+    var proved: u64 = 0
+    for (var i: u64 = 0; i < xn_aux(n, applied); i += 1) {
+        var a: u64 = xn_word(n, applied, 1 + i)
+        var proof: u64 = xn_word(n, a, 1 + xw_rank(n, xn_aux(n, a), "proof"))
+        if (proof != 0 && xw_truthy(n, proof)) {
+            proved = 1
+        }
+    }
+    if (proved == 0) {
+        return
+    }
+    write_str(w, "seconds=[")
+    for (var i: u64 = 0; i < xn_aux(n, applied); i += 1) {
+        if (i > 0) {
+            write_byte(w, ' ')
+        }
+        var a: u64 = xn_word(n, applied, 1 + i)
+        var t: u64 = xn_word(n, a, 1 + xw_rank(n, xn_aux(n, a), "seconds"))
+        if (t == 0) {
+            write_str(w, "\"0.0\"")           // à son défaut
+        } else {
+            xw_value(n, w, t)
+        }
+    }
+    write_str(w, "]\n")
 }
 
 // un texte de l'arène tel quel (un nom de classe, de champ)
