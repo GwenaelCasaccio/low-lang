@@ -198,6 +198,7 @@ struct MX {
     alias: ptr<u64>         // aarch64 : views.aliases de la fonction (N_PAIR a nom, b racine, c suivant), NIL
     sraw: ptr<u64>          // 1 : écrite en instructions (prepare s'arrête là)
     finst: ptr<u64>         // instance="sum(T = u32)" (generics), ou NONE
+    fx: NIx                 // fn_index : fnode[0..ne] par leur nom (#946)
     posv: Vec<u64>          // C.pos et C.loop_end de toutes les fonctions : un seul tampon, pas un
     endv: Vec<u64>          // par fonction de la taille de tous les nœuds ; NONE hors de ptouch
     ptouch: Vec<u64>        // les nœuds écrits par la fonction en cours : remis à NONE à la suivante
@@ -263,6 +264,7 @@ struct C {
     me: u64                 // la fonction abaissée (son indice dans M)
     f: u64                  // la fonction (N_FUNCTION)
     nv: u64                 // ses variables : paramètres puis déclarations, dans l'ordre
+    vgen: u64               // son numéro d'abaissement : le propriétaire de vname pour VNIX
     vname: [u64; 384]        // leur nom (texte)
     vreg: [u64; 384]         // leur registre, ou NONE
     vparam: [u64; 384]       // 1 : un paramètre
@@ -449,12 +451,15 @@ fn fn_index(m: ptr<M>, p: ptr<P>, name: u64) -> u64 {
             return vg
         }
     }
-    for (var j: u64 = 0; j < m[0].ne; j += 1) {
-        if (same_text(p, get(p, m[0].fnode[j], 2), name)) {
-            return j
-        }
+    return ni_node_find(p, &m[0].x[0].fx, u64(m), m[0].fnode, m[0].ne, name)
+}
+
+// fnode[j] = f : l'index de fn_index refait si une position déjà lue change
+fn fnode_set(m: ptr<M>, j: u64, f: u64) {
+    if (j < m[0].x[0].fx.n && m[0].fnode[j] != f) {
+        m[0].x[0].fx.src = 0
     }
-    return NONE
+    m[0].fnode[j] = f
 }
 
 // ce qu'un appel à g écrit : connu si g est abaissée avant la fonction, sinon tous les caller-saved
@@ -708,16 +713,27 @@ fn check_in_register(c: ptr<C>) {
     }
 }
 
+global VNIX: u64 = 0                           // ptr<NIx> : l'index de C.vname (vindex), pris au premier usage
+global VX_GEN: u64 = 0                         // les fonctions abaissées (C.vgen)
+
+// la variable name de la fonction, NONE ; au-delà de 8 variables par l'index (#946)
 fn vindex(c: ptr<C>, name: u64) -> u64 {
     var p: ptr<P> = c[0].p
     var nl: u64 = name & 0xFFFFFF              // la longueur du texte (text_of) : comparée d'abord (#879)
-    for (var k: u64 = 0; k < c[0].nv; k += 1) {
-        var vn: u64 = c[0].vname[k]
-        if (vn == name) {
+    if (c[0].nv > 8) {
+        var k: u64 = vx_find(c, name)
+        if (k != NONE) {
             return k
         }
-        if ((vn & 0xFFFFFF) == nl && same_text(p, vn, name)) {
-            return k
+    } else {
+        for (var k: u64 = 0; k < c[0].nv; k += 1) {
+            var vn: u64 = c[0].vname[k]
+            if (vn == name) {
+                return k
+            }
+            if ((vn & 0xFFFFFF) == nl && same_text(p, vn, name)) {
+                return k
+            }
         }
     }
     var a: u64 = c[0].m[0].x[0].alias[c[0].me]     // aarch64 : un alias (views.aliases) est sa racine
@@ -728,6 +744,36 @@ fn vindex(c: ptr<C>, name: u64) -> u64 {
         a = get(p, a, 4)
     }
     return NONE
+}
+
+fn vx_find(c: ptr<C>, name: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    if (VNIX == 0) {
+        var x: ptr<NIx> = alloc_or_exit(NIx, &p[0].heap, 1)
+        ni_init(x)
+        VNIX = u64(x)
+    }
+    var ix: ptr<NIx> = ptr<NIx>(VNIX)
+    ni_follow(p, ix, c[0].vgen, u64(c), c[0].nv)
+    while (ix[0].n < c[0].nv) {
+        ni_put(p, ix, c[0].vname[ix[0].n], ix[0].n)
+        ix[0].n += 1
+    }
+    var k: u64 = ni_find(p, ix, name)
+    if (k != NONE && !same_text(p, c[0].vname[k], name)) {      // renommée sur place : refaite
+        ix[0].src = 0
+        return vx_find(c, name)
+    }
+    if (NI_CHECK == 1) {
+        var j: u64 = 0
+        while (j < c[0].nv && !same_text(p, c[0].vname[j], name)) {
+            j += 1
+        }
+        if ((j == c[0].nv && k != NONE) || (j < c[0].nv && k != j)) {
+            ni_diverged(p, name)
+        }
+    }
+    return k
 }
 
 // vindex sans les alias : exprs.usage compte un alias sous son propre nom, que l'allocation ignore
@@ -1105,6 +1151,152 @@ fn vput(v: ptr<Vec<u64>>, k: u64, x: u64) {
     s[k] = x
 }
 
+// --- les index par nom (#946) ----------------------------------------------------------------
+//
+// Une recherche linéaire par nom (global_named, fn_index, pk_sig, vindex) remplacée par une table
+// ouverte (une puissance de 2) de paires (nom, position) : la première position d'un nom gagne,
+// comme la recherche qu'elle remplace. La table est prise sur le tas au premier usage (pas de
+// grande table statique : ir.cl est près de la limite de 2 Gio), et suit sa source : refaite si
+// la source a bougé (src), changé de propriétaire (own) ou raccourci, complétée si elle a grandi.
+// Une position trouvée est relue dans la source : un nom changé sur place refait la table.
+struct NIx {
+    tab: u64                // ptr<u64> : 2 * cap mots, le nom (NONE : libre) puis la position
+    cap: u64                // 0 : rien d'alloué
+    used: u64
+    n: u64                  // les positions 0..n de la source sont dans la table
+    own: u64                // le propriétaire de la source (un P, un L, une fonction abaissée)
+    src: u64                // l'adresse de ses données
+    heap: u64               // le P dont le tas tient tab
+}
+
+const NI_CHECK = 0          // 1 : chaque recherche refaite linéairement, un écart arrête (rc 97)
+
+fn ni_init(ix: ptr<NIx>) {
+    ix[0].tab = 0
+    ix[0].cap = 0
+    ix[0].used = 0
+    ix[0].n = 0
+    ix[0].own = 0
+    ix[0].src = 0
+    ix[0].heap = 0
+}
+
+fn ni_empty(ix: ptr<NIx>) {
+    var t: ptr<u64> = ptr<u64>(ix[0].tab)
+    for (var j: u64 = 0; j < 2 * ix[0].cap; j += 2) {
+        t[j] = NONE
+    }
+    ix[0].used = 0
+    ix[0].n = 0
+}
+
+// la source de ix est (own, src) avec len positions : la table refaite si elle a changé
+fn ni_follow(p: ptr<P>, ix: ptr<NIx>, own: u64, src: u64, len: u64) {
+    if (ix[0].heap != u64(p)) {                // un autre tas : l'ancienne table reste où elle est
+        ix[0].tab = 0
+        ix[0].cap = 0
+        ix[0].heap = u64(p)
+        ix[0].used = 0
+        ix[0].n = 0
+    }
+    if (ix[0].own != own || ix[0].src != src || ix[0].n > len) {
+        ni_empty(ix)
+        ix[0].own = own
+        ix[0].src = src
+    }
+}
+
+fn ni_grow(p: ptr<P>, ix: ptr<NIx>) {
+    var old: ptr<u64> = ptr<u64>(ix[0].tab)
+    var ocap: u64 = ix[0].cap
+    var cap: u64 = 64
+    if (ocap != 0) {
+        cap = 2 * ocap
+    }
+    var t: ptr<u64> = alloc_or_exit(u64, &p[0].heap, 2 * cap)
+    ix[0].tab = u64(t)
+    ix[0].cap = cap
+    ix[0].used = 0
+    for (var j: u64 = 0; j < 2 * cap; j += 2) {
+        t[j] = NONE
+    }
+    for (var j: u64 = 0; j < 2 * ocap; j += 2) {
+        if (old[j] != NONE) {
+            ni_put(p, ix, old[j], old[j + 1])
+        }
+    }
+    if (ocap != 0) {
+        dealloc(u64, &p[0].heap, old, 2 * ocap)
+    }
+}
+
+// name à la position k, sauf s'il y est déjà (la première gagne)
+fn ni_put(p: ptr<P>, ix: ptr<NIx>, name: u64, k: u64) {
+    if (2 * (ix[0].used + 1) > ix[0].cap) {
+        ni_grow(p, ix)
+    }
+    var t: ptr<u64> = ptr<u64>(ix[0].tab)
+    var mask: u64 = ix[0].cap - 1
+    var h: u64 = text_hash(p, name) & mask
+    while (t[2 * h] != NONE) {
+        if ((t[2 * h] & 0xFFFFFF) == (name & 0xFFFFFF) && same_text(p, t[2 * h], name)) {
+            return
+        }
+        h = (h + 1) & mask
+    }
+    t[2 * h] = name
+    t[2 * h + 1] = k
+    ix[0].used += 1
+}
+
+// la première position de name, NONE
+fn ni_find(p: ptr<P>, ix: ptr<NIx>, name: u64) -> u64 {
+    if (ix[0].cap == 0) {
+        return NONE
+    }
+    var t: ptr<u64> = ptr<u64>(ix[0].tab)
+    var mask: u64 = ix[0].cap - 1
+    var h: u64 = text_hash(p, name) & mask
+    while (t[2 * h] != NONE) {
+        if ((t[2 * h] & 0xFFFFFF) == (name & 0xFFFFFF) && same_text(p, t[2 * h], name)) {
+            return t[2 * h + 1]
+        }
+        h = (h + 1) & mask
+    }
+    return NONE
+}
+
+// l'index des nœuds a[0..len] par leur nom (champ 2), à jour ; la position de name, NONE
+fn ni_node_find(p: ptr<P>, ix: ptr<NIx>, own: u64, a: ptr<u64>, len: u64, name: u64) -> u64 {
+    ni_follow(p, ix, own, u64(a), len)
+    while (ix[0].n < len) {
+        ni_put(p, ix, get(p, a[ix[0].n], 2), ix[0].n)
+        ix[0].n += 1
+    }
+    var k: u64 = ni_find(p, ix, name)
+    if (k != NONE && !same_text(p, get(p, a[k], 2), name)) {    // renommé sur place : refaite
+        ix[0].src = 0
+        return ni_node_find(p, ix, own, a, len, name)
+    }
+    if (NI_CHECK == 1) {
+        var j: u64 = 0
+        while (j < len && !same_text(p, get(p, a[j], 2), name)) {
+            j += 1
+        }
+        if ((j == len && k != NONE) || (j < len && k != j)) {
+            ni_diverged(p, name)
+        }
+    }
+    return k
+}
+
+fn ni_diverged(p: ptr<P>, name: u64) {
+    eprint("ir : index par nom (#946) en écart sur ")
+    eprint(text_of(p, name))
+    eprint("\n")
+    sys_exit_group(97)
+}
+
 // --- les constantes repliées (comptime._expr) ---------------------------------------------------
 //
 // Un entier comme Python le tient : v en complément à deux, neg s'il est négatif ; repli exact,
@@ -1206,14 +1398,19 @@ fn fold_op(p: ptr<P>, op: slice<u8>, a: u64, b: u64) -> u64 {
 // --- les globales : les const entières remplacées par leur nombre, les autres écrites --------------
 
 // la globale de ce nom, NONE sans
+global GNIX: u64 = 0                           // ptr<NIx> : l'index de p.globals, pris au premier usage
+
 fn global_named(p: ptr<P>, name: u64) -> u64 {
-    var gs: slice<u64> = vec_slice(u64, &p[0].globals)
-    for (var k: u64 = 0; k < gs.len; k += 1) {
-        if (same_text(p, get(p, gs[k], 2), name)) {
-            return gs[k]
-        }
+    if (GNIX == 0) {
+        var x: ptr<NIx> = alloc_or_exit(NIx, &p[0].heap, 1)
+        ni_init(x)
+        GNIX = u64(x)
     }
-    return NONE
+    var k: u64 = ni_node_find(p, ptr<NIx>(GNIX), u64(p), p[0].globals.data, p[0].globals.len, name)
+    if (k == NONE) {
+        return NONE
+    }
+    return vget(&p[0].globals, k)
 }
 
 // une const entière, sans taille (comptime.constants) : son nœud N_IMM, NIL sinon
@@ -9417,15 +9614,13 @@ fn sl_add_slice(s: ptr<SL>, name: u64, e: u64) {
 
 // la signature d'une fonction ou d'un extern du module (module.signatures), ou NIL
 fn sl_sig(p: ptr<P>, l: ptr<L>, name: u64) -> u64 {
-    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
-        if (same_text(p, get(p, vget(&l[0].fns, j), 2), name)) {
-            return vget(&l[0].fns, j)
-        }
+    var k: u64 = ni_node_find(p, &l[0].pkfx, u64(l), l[0].fns.data, l[0].fns.len, name)    // #946
+    if (k != NONE) {
+        return vget(&l[0].fns, k)
     }
-    for (var j: u64 = 0; j < l[0].exs.len; j += 1) {
-        if (same_text(p, get(p, vget(&l[0].exs, j), 2), name)) {
-            return vget(&l[0].exs, j)
-        }
+    k = ni_node_find(p, &l[0].pkex, u64(l), l[0].exs.data, l[0].exs.len, name)
+    if (k != NONE) {
+        return vget(&l[0].exs, k)
     }
     return NIL
 }
@@ -20995,17 +21190,22 @@ fn kind_bits(p: ptr<P>, kind: u64) -> u64 {
 // la largeur d'un entier (8 à 64), d'un pointeur (64), 0 pour un autre type
 // --- les structs (exprs.layout_structs : chaque champ aligné sur sa taille, comme en C) ----------
 
+global SNIX: u64 = 0                           // ptr<NIx> : l'index de p.structs (struct_named)
+
 fn struct_named(p: ptr<P>, name: u64) -> u64 {
     if (name == NONE) {
         return NONE
     }
-    var ss: slice<u64> = vec_slice(u64, &p[0].structs)
-    for (var j: u64 = 0; j < ss.len; j += 1) {
-        if (same_text(p, get(p, ss[j], 2), name)) {
-            return ss[j]
-        }
+    if (SNIX == 0) {
+        var x: ptr<NIx> = alloc_or_exit(NIx, &p[0].heap, 1)
+        ni_init(x)
+        SNIX = u64(x)
     }
-    return NONE
+    var k: u64 = ni_node_find(p, ptr<NIx>(SNIX), u64(p), p[0].structs.data, p[0].structs.len, name)    // #946
+    if (k == NONE) {
+        return NONE
+    }
+    return vget(&p[0].structs, k)
 }
 
 // enums._with_niche : deux variantes, une seule valeur, un pointeur, une slice, un bool ou une enum
@@ -21533,12 +21733,11 @@ fn fn_node(p: ptr<P>, m: ptr<M>, name: u64) -> u64 {
     if (vg != NONE) {
         return m[0].fnode[vg]
     }
-    for (var j: u64 = 0; j < m[0].ne; j += 1) {
-        if (same_text(p, get(p, m[0].fnode[j], 2), name)) {
-            return m[0].fnode[j]
-        }
+    var j: u64 = ni_node_find(p, &m[0].x[0].fx, u64(m), m[0].fnode, m[0].ne, name)     // #946
+    if (j == NONE) {
+        return NIL
     }
-    return NIL
+    return m[0].fnode[j]
 }
 
 // le type de l'argument k d'un appel à name, ou NONE
@@ -45600,6 +45799,8 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
     c[0].spare = 0
     c[0].f = f
     c[0].nv = 0
+    VX_GEN += 1
+    c[0].vgen = VX_GEN
     c[0].nla = 0
     c[0].cpbody = NONE
     c[0].wrbody = NONE
@@ -46176,7 +46377,7 @@ fn dump_function(c: ptr<C>, w: ptr<Writer>, ir: u64) {
 
 // une fonction du module : son corps récrit une fois pour toutes (while, conditions finies par ||)
 fn prepare(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
-    m[0].fnode[j] = f
+    fnode_set(m, j, f)
     m[0].x[0].alias[j] = NIL
     m[0].x[0].scalls[j] = NONE                      // pas encore lue (stack_info) : inconnue
     m[0].x[0].sown[j] = 0
@@ -56956,7 +57157,7 @@ fn opt_inline(p: ptr<P>, m: ptr<M>, jf: u64, nf: u64, ps: u64, body: u64, effect
 
 // un extern : ses paramètres et son résultat ; un appel écrit tous les caller-saved
 fn prepare_extern(p: ptr<P>, m: ptr<M>, j: u64, f: u64) {
-    m[0].fnode[j] = f
+    fnode_set(m, j, f)
     m[0].x[0].alias[j] = NIL
     m[0].x[0].scalls[j] = NONE
     m[0].x[0].sown[j] = 0
@@ -64191,6 +64392,8 @@ struct L {
     pkf: u64                // la fonction dont pkk/pkv tiennent les déclarations, + 1 (0 : aucune)
     pkk: Vec<u64>           // une table ouverte : le nom (texte) de chaque déclaration de son corps, NONE libre
     pkv: Vec<u64>           // son type (la dernière déclaration rencontrée, comme pk_decl)
+    pkfx: NIx               // pk_sig pendant pointers_all : fns par leur nom (#946)
+    pkex: NIx               //   et exs
     ns: u64
     sps: Vec<u64>           // les spawns récrits (threads.rewrite : module.spawns) : N_PAIR a fonction, b stack, c ligne
     core: u64               // le cœur de la machine (variant_bit : 4 golden_cove, 8 gracemont, 16 neoverse_n2)
@@ -66969,6 +67172,17 @@ fn pk_pointee(p: ptr<P>, l: ptr<L>, f: u64, e: u64) -> u64 {
 
 // la signature d'une fonction ou d'un extern de ce nom, NONE
 fn pk_sig(p: ptr<P>, l: ptr<L>, name: u64) -> u64 {
+    if (l[0].pkon == 1) {                      // fns et exs ne changent pas pendant pointers_all
+        var k: u64 = ni_node_find(p, &l[0].pkfx, u64(l), l[0].fns.data, l[0].fns.len, name)
+        if (k != NONE) {
+            return vget(&l[0].fns, k)
+        }
+        k = ni_node_find(p, &l[0].pkex, u64(l), l[0].exs.data, l[0].exs.len, name)
+        if (k != NONE) {
+            return vget(&l[0].exs, k)
+        }
+        return NONE
+    }
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
         if (same_text(p, get(p, vget(&l[0].fns, j), 2), name)) {
             return vget(&l[0].fns, j)
@@ -67557,6 +67771,8 @@ fn pk_arith_error(p: ptr<P>, l: ptr<L>, f: u64, e: u64, left: u64, right: u64, l
 fn pointers_all(p: ptr<P>, l: ptr<L>) {
     l[0].pkf = 0
     l[0].pkon = 1
+    l[0].pkfx.src = 0                          // refaites : fns et exs ont pu changer depuis
+    l[0].pkex.src = 0
     for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
         var f: u64 = vget(&l[0].fns, j)
         if (generic_fn(p, f)) {
@@ -72071,6 +72287,8 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     vec_init(u64, &ld.fns)
     vec_init(u64, &ld.pkk)
+    ni_init(&ld.pkfx)
+    ni_init(&ld.pkex)
     vec_init(u64, &ld.pkv)
     ld.vias = NIL
     vec_init(u64, &ld.fmod)
@@ -72310,6 +72528,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     mx.alias = &ftab[12 * FMAX]
     mx.sraw = &ftab[13 * FMAX]
     mx.finst = &ftab[14 * FMAX]
+    ni_init(&mx.fx)
     vec_init(u64, &mx.posv)
     vec_init(u64, &mx.endv)
     vec_init(u64, &mx.ptouch)
@@ -72321,6 +72540,9 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     m[0].n = fns.len
     m[0].ne = fns.len + exs.len
+    for (var j: u64 = 0; j < fns.len; j += 1) {  // fn_index les lit dès syscall, plus bas
+        m[0].fnode[j] = fns[j]
+    }
     m[0].nmw = 0
     for (var j: u64 = 0; j < ld.sfw.len; j += 1) {     // sema.front : avant ceux des fonctions
         var sw: u64 = vget(&ld.sfw, j)
@@ -72410,7 +72632,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     for (var j: u64 = 0; j < fns.len; j += 1) {  // les signatures, connues de chaque fonction (Kinds)
-        m[0].fnode[j] = fns[j]
+        fnode_set(m, j, fns[j])
         m[0].fmod[j] = vget(&fmods, j)
         m[0].x[0].finst[j] = inst_shown(&p, &ld, fns[j])
     }
