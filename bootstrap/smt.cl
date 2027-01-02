@@ -59,16 +59,16 @@ const SM_STORE = 29
 const SM_APP = 30
 const SM_APPM = 31
 
-const SM_NR = 1048576                  // lignes
-const SM_NA = 4194304                  // arguments, à la suite
-const SM_NH = 4194304                  // la table de hachage des lignes (puissance de 2)
-const SM_NSTK = 4194304                // la pile des opérandes
-const SM_NTX = 4194304                 // le texte des noms
-const SM_NN = 262144                   // les noms
-const SM_NNH = 524288
-const SM_NMK = 4194304                 // les clés des valeurs (octets lus, appels)
-const SM_NME = 1048576
-const SM_NMH = 2097152
+const SM_NR = 262144                   // lignes
+const SM_NA = 1048576                  // arguments, à la suite
+const SM_NH = 1048576                  // la table de hachage des lignes (puissance de 2)
+const SM_NSTK = 1048576                // la pile des opérandes
+const SM_NTX = 1048576                 // le texte des noms
+const SM_NN = 65536                    // les noms
+const SM_NNH = 131072
+const SM_NMK = 1048576                 // les clés des valeurs (octets lus, appels)
+const SM_NME = 262144
+const SM_NMH = 524288
 
 global SM_OP: [u64; SM_NR]
 global SM_W: [u64; SM_NR]

@@ -3033,6 +3033,39 @@ des questions (une factorisation `x * y = c` pour que le CDCL ait des conflits, 
 interrogés tour à tour). Une table pleine est une erreur (« trop de clauses »), jamais une autre
 réponse.
 
+Puis l'exécution symbolique (#931, P4) : `bootstrap/optproof.cl` est optproof.py ligne à ligne, sur
+les nœuds du parseur de `bootstrap/parser.cl` : chaque chemin de l'ancienne fonction seul, la nouvelle
+sous ses conditions, les mêmes termes dans le même ordre que Python, donc les mêmes questions, les mêmes
+réponses et le même contre-exemple. P4 suit les scalaires : `var`, `=`, `if`, `match`, `return`, les
+appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (la mémoire, les
+boucles, les étiquettes, les flottants, les vecteurs, les externes) arrête ir.cl (code 3, « ir :
+--validate : une boucle (pas encore) »), jamais un autre verdict. `bootstrap/proofcheck.cl` prouve f
+contre f avec le corps de g, deux fonctions d'un fichier, et écrit la trace de la preuve (celle de
+`CPU_LANG_PROOF_TRACE`) ; `tests/test_bootstrap_proof.py` la compare octet pour octet à celle de Python,
+sur des paires écrites et des paires tirées au hasard.
+
+ir.cl le branche sur `@opt` : `ir.cl FICHIER --validate [--turns N]` (N de 1 à 16, 3 par défaut)
+prouve chaque passe qui change sa portée, comme `opt._Runner.one` : la fonction avec la portée d'avant
+contre la même avec celle d'après, et écrit la preuve dans `applied=[...]` (`proof="prouvée pour toutes
+les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme est une erreur, ligne de
+la marque. Une passe qui rend la portée telle quelle (le même texte) n'est pas prouvée. Sans
+`--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI (`cpu-lang asm --validate`)
+reste celle de Python jusqu'à P7.
+
+Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
+adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio
+du code, et ir.cl en porte déjà environ 1 Gio (les tables de l'assembleur, `bootstrap/elf.cl`). Les
+tailles de smt.cl, smtsat.cl et smtblast.cl sont le quart de celles de P3, sauf trois que les tests de
+boucles remplissent (les littéraux des clauses du CDCL, 8 388 608 ; les variables de tous les circuits,
+1 048 576, et la table des portes, deux fois plus grande) : 421 Mio en tout. Les scripts de
+`tests/test_opt_proof.py` et des tests de boucles n'en remplissent aucune ; une preuve plus longue
+(beaucoup de chemins, des produits sur 64 bits) peut en remplir une, et ir.cl s'arrête alors. Les tables
+de hachage de smtblast.cl (portes, mots des termes, paires) restent pleines à moitié au plus : au-delà,
+« trop de portes » (« mots », « paires »), plutôt qu'une recherche sans fin. Les grandes tables
+d'optproof.cl (les paires de ses dict, la trace, les réponses connues) sont projetées (mmap) à la
+première preuve : une compilation sans `--validate` ne les touche pas. Une table pleine reste une
+erreur, « trop de … », et ir.cl s'arrête.
+
 #### Chercher les passes : `explore --opt`
 
 ```
@@ -7060,6 +7093,7 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.sstack` | `sstack { … }` (bloc), `sstack_alloc(T, n)` (→ `Option<ptr<T>>`), `sstack_alloc_or_exit`, `sstack_bytes(n, align)`, `sstack_mark`, `sstack_release`, `sstack_used`, `sstack_trim(keep)` : la seconde pile du thread (#370) | une douzaine d'instructions, sans appel | idem |
 | `std.array` | `Vec<T>` (`data`, `len`, `cap`), `vec_init(T, &v)`, `vec_push(T, &v, &h, x)` (→ `bool`), `vec_push_or_exit`, `vec_reserve(T, &v, &h, n)`, `vec_push_reserved(T, &v, x)`, `vec_grow(T, &v, &h, n)` (→ `Option<ptr<T>>`, n places à écrire), `vec_extend(T, &v, &h, xs)`, `vec_pop`, `vec_at(T, &v, i)` (→ `Option<T>`), `vec_ptr` (→ `Option<ptr<T>>`), `vec_slice` (→ `slice<T>`), `vec_truncate`, `vec_free(T, &v, &h)` : tableau qui grandit, sur un tas de `std.alloc` passé à l'appel, sans la libc | `vec_push` sur un `Vec` local : 1 c simulé | 2 |
 | `std.num` | `num_write_u64(out, x)`, `num_write_i64` (→ nombre d'octets ; 24 inscriptibles à `out`), `num_parse_u64(s)` (→ `(valeur, octets lus)`, 0 lu : pas de chiffre ou trop grand), `num_parse_i64` : 8 chiffres à la fois dans un registre, sans libc | [contre C++](std-contre-c.md) | idem |
+| `std.args` | `Args`, `args_init`, `args_next` (→ `ARG_POS`, `ARG_LONG`, `ARG_SHORT`, `ARG_END`), `args_is`, `args_value`, `args_u64`, `argv_text` : la ligne de commande dans les formes de click (#947) | quelques comparaisons par argument | idem |
 | `std.float` | `float_parse(s)` (→ `(f64, octets lus)`, 0 lu : pas de nombre) : le `f64` le plus proche, exact, sans libc ; `inf` et `nan` compris. `float_parse_f32(s)` : le `f32` le plus proche, arrondi une seule fois. `float_write(out, x)` (→ nombre d'octets ; 32 inscriptibles à `out`) : le texte le plus court qui se relit exactement ; `float_write_f32(out, x)` : celui d'un `f32`. `float_write_repr(out, x)` : `repr(x)` de Python ; `float_fixed`, `float_exp`, `float_general(out, x, n)` : `.nf`, `.ne`, `.ng` de Python, arrondis comme lui (#947). Une table de 10 Ko, présente dès qu'on appelle l'une d'elles | [contre C++](std-contre-c.md) | idem |
 | `std.string` | `String` (toujours sur le tas) et `SmallString` (23 octets dans la struct), 24 octets chacune : `string_init`, `string_push(&s, &h, c)` (→ `bool`), `string_append(&s, &h, texte)`, `string_insert(&s, &h, i, texte)`, `string_write_u64`, `string_write_i64`, `string_write_f64`, `string_write_f32`, `string_reserve`, `string_clear`, `string_as_slice` (→ `slice<u8>`, sans copie), `string_append_or_exit`, `string_free` ; `small_init`, `small_push`, `small_append`, `small_write_u64`, `small_write_i64`, `small_write_f64`, `small_write_f32`, `small_clear`, `small_as_slice`, `small_on_heap`, `small_free` | un octet poussé : 2,7 c simulés | 6 c |
 | `std.hash` | `interface Hash { hash(k: Self) -> u64, eq(a: Self, b: Self) -> bool }` : les entiers, et `Str` (`ptr`, `len`) pour les chaînes ; `fields_hash`, `fields_eq` : une struct comme clé, champ par champ ; `hash_bytes(s)` (wyhash) | `hash_bytes` : 48 octets en 6,2 c simulés | 48 octets en 5,2 c |
@@ -7350,6 +7384,14 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
   (`str_parse_u64` suit la même règle). `bench/num.cl` mesure contre `std::to_chars` et
   `std::from_chars` : de 0,61 à 1,02 sur Golden Cove, de 0,75 à 1,29 sur Gracemont, où lire des
   nombres de 1 à 4 chiffres reste plus lent.
+- **La ligne de commande** (`std.args`, #947) : `args_next(&a)` lit les arguments un par un, dans
+  les formes de click (les outils Python de cpu-lang) : `--nom`, `--nom=valeur`, `-x`, un groupe
+  `-xyz`, `-ovaleur`, `--` (la suite est positionnelle), `-` seul (un positionnel). Il rend
+  `ARG_POS` (`a.value`), `ARG_LONG` ou `ARG_SHORT` (`a.name`), puis `ARG_END`. `args_is(&a, "nom")`
+  compare le nom lu ; `args_value(&a)` prend la valeur (après `=`, le reste d'un groupe, ou
+  l'argument suivant même s'il commence par `-`), 0 s'il n'y en a pas ; `args_u64(&a)` la lit en
+  entier, tout le texte ou rien. Aucune table d'options ni message : l'appelant décide et écrit
+  ses erreurs. `args_init(&a, argc, argv)` saute `argv[0]`.
 - **Lire un flottant** (`std.float`, #286) : `float_parse` rend le `f64` le plus proche du nombre
   écrit, quel que soit le nombre de chiffres. Trois chemins : une opération sur deux `f64` exacts ;
   l'algorithme d'Eisel et Lemire (un produit par une puissance de 5 sur 128 bits) ; et, au-delà de
