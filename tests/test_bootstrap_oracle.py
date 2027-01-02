@@ -130,8 +130,9 @@ def _validating(tmp_path: Path, body: str) -> str:
         "from cpu_lang.cli import app\n"
         "assert '--validate' in sys.argv\n"
         "args = sys.argv[1:]\n"
+        "command = ['ir', args[0], '--target', args[args.index('--target') + 1], '--compiler', 'python']\n"
         "with optproof.validated():\n"
-        "    res = CliRunner().invoke(app, ['ir', args[0], '--target', args[args.index('--target') + 1]])\n"
+        "    res = CliRunner().invoke(app, command)\n"
         "out = res.stderr + res.stdout\n" + body
     )
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)

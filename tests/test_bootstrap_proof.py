@@ -864,7 +864,7 @@ def _validated(path: Path, turns: int = optproof.TURNS) -> str:
     """`cpu-lang ir` with each pass of @opt checked (asm --validate): applied=[...] with the proofs,
     without seconds=[...] (the times: measured, never the same twice)."""
     with optproof.validated(turns):
-        res = CliRunner().invoke(app, ["ir", str(path)])
+        res = CliRunner().invoke(app, ["ir", str(path), "--compiler", "python"])  # the oracle
     assert res.exit_code == 0, res.output
     assert "\nseconds=[" in res.output
     return SECONDS.sub("", res.output)

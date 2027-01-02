@@ -260,7 +260,7 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
         FRONT: ["ir", job.path, "--front"],
         IRLOAD: ["ir", job.path],
         UARCHCOST: ["ir", job.path],
-        VALIDATE: ["ir", job.path],
+        VALIDATE: ["ir", job.path, "--compiler", "python"],  # optproof.py, under CPU_LANG_COMPILER=ircl too
     }.get(job.mode, [job.mode, job.path])
     if job.mode == VALIDATE:  # the proofs asm --validate asks, in applied=[...]
         from cpu_lang import optproof  # noqa: PLC0415
