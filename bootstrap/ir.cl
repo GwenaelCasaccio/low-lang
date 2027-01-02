@@ -49459,12 +49459,12 @@ fn opt_visit(p: ptr<P>, e: u64, v: u64, st: u64, line: u64, used: ptr<u64>, chai
             OPT_ERR = since(p, m1)
             return 1
         } else if (kd == N_INDEX && same_text(p, get(p, k, 2), v)) {
-            var fl: u64 = opt_field(p, st, get(p, k, 3))
+            var fl: u64 = opt_leaf(p, st, get(p, k, 3))    // exprs.STRUCTS : les champs aplatis (inner.x)
             var simple: u64 = 1
             if (!imm_is(p, get(p, k, 4), 0) || fl == NONE) {
                 simple = 0
             } else {
-                var fk: slice<u8> = text_of(p, get(p, fl, 3))
+                var fk: slice<u8> = text_of(p, fl)
                 if (fk.len > 0 && fk[0] == '[') {
                     simple = 0
                 }
@@ -49536,7 +49536,7 @@ fn opt_only_fields(p: ptr<P>, head: u64, v: u64, st: u64, used: ptr<u64>) -> boo
     for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
         var kd: u64 = get(p, k, 0)
         var line: u64 = get(p, k, 1)
-        if (kd == N_INSTR || kd == N_GOTO || kd == N_LABEL) {
+        if (kd == N_GOTO) {
             unsupported("sroa : une instruction ou un saut écrit à la main (optscope.jumps_inside, pas encore)")
         }
         if (kd == N_VARDECL && same_text(p, get(p, k, 2), v)) {
@@ -49580,8 +49580,8 @@ fn opt_scalar(p: ptr<P>, head: u64, v: u64, st: u64, used: u64, news: u64) -> u6
         if (get(p, k, 0) == N_VARDECL && same_text(p, get(p, k, 2), v)) {
             var nn: u64 = news
             for (var u: u64 = used; u != NIL; u = get(p, u, 7)) {
-                var fl: u64 = opt_field(p, st, get(p, u, 2))
-                var d: u64 = node(p, N_VARDECL, get(p, k, 1), get(p, nn, 2), get(p, fl, 3), NIL, 0, 0)
+                var fl: u64 = opt_leaf(p, st, get(p, u, 2))
+                var d: u64 = node(p, N_VARDECL, get(p, k, 1), get(p, nn, 2), fl, NIL, 0, 0)
                 set(p, d, 7, NIL)
                 out = append(p, out, d)
                 nn = get(p, nn, 7)
@@ -49865,9 +49865,7 @@ fn opt_sroa(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body0: u64, effect: ptr<u64>,
         OPT_ERR = since(p, m2)
         return NIL
     }
-    if (il_has(p, body, 1, N_INSTR) || il_has(p, body, 1, N_GOTO) || il_has(p, body, 1, N_LABEL)) {
-        unsupported("sroa : une instruction ou un saut écrit à la main (optscope.jumps_inside, pas encore)")
-    }
+    of_jumps_inside(p, body)                   // optscope.jumps_inside : les jmp vers une étiquette du corps suivis
     var outside: u64 = opt_names_of(p, OPT_REST)
     var fsv: FS
     opt_fs(p, &fsv, m, v, held, lent)
@@ -49897,8 +49895,8 @@ fn opt_sroa(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body0: u64, effect: ptr<u64>,
     if (opt_only_fields(p, body, v, held, &used)) {
         return NIL
     }
-    if (get(p, held, 3) == 1 && used != NIL && get(p, used, 7) != NIL) {
-        unsupported("sroa : deux champs d'une union (opt._apart), pas encore")
+    if (get(p, held, 3) == 1 && used != NIL && get(p, used, 7) != NIL && opt_apart(p, v, held, used)) {
+        return NIL
     }
     var written: u64 = NIL
     opt_written(p, body, v, &written)
@@ -49930,9 +49928,9 @@ fn opt_sroa(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body0: u64, effect: ptr<u64>,
         var back: u64 = NIL
         var nb: u64 = news
         for (var u2: u64 = used; u2 != NIL; u2 = get(p, u2, 7)) {
-            var fl: u64 = opt_field(p, held, get(p, u2, 2))
+            var fl: u64 = opt_leaf(p, held, get(p, u2, 2))
             var at: u64 = node(p, N_INDEX, OPT_LINE, v, get(p, u2, 2), imm_node(p, 0, 0), 0, 0)
-            entry = append(p, entry, node(p, N_VARDECL, OPT_LINE, get(p, nb, 2), get(p, fl, 3), at, 0, 0))
+            entry = append(p, entry, node(p, N_VARDECL, OPT_LINE, get(p, nb, 2), fl, at, 0, 0))
             if (opt_listed(p, written, get(p, u2, 2))) {
                 var tgt: u64 = node(p, N_INDEX, OPT_LINE, v, get(p, u2, 2), imm_node(p, 0, 0), 0, 0)
                 var val: u64 = node(p, N_NAME, OPT_LINE, get(p, nb, 2), 0, 0, 0, 0)
@@ -53755,6 +53753,3947 @@ fn opt_lftr(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>, 
     return work
 }
 
+// --- if_convert, fuse, fission (optloops.py) : un if sans branchement, deux boucles en une, une en
+// plusieurs. Sur Motion (mo_*) ; un refus met OPT_ERR et rend NIL.
+
+// _Selection : l'if converti, ce qui le remplace, ce que son test a lu (N_PAIR côté, nom)
+struct ICV {
+    mo: ptr<MO>
+    st: u64
+    out: u64
+    seen: u64
+}
+
+fn lp_name(p: ptr<P>, n: u64) -> u64 {
+    return node(p, N_NAME, 0, n, 0, 0, 0, 0)
+}
+
+// _Selection.no, son début : « if ligne L : ligne l, » (la suite écrite par l'appelant)
+fn ic_no(p: ptr<P>, ic: ptr<ICV>, ln: u64) -> u64 {
+    var m0: u64 = mark(p)
+    put_str(p, "if ligne ")
+    put_number(p, get(p, ic[0].st, 1))
+    put_str(p, " : ")
+    if (ln != 0) {
+        put_str(p, "ligne ")
+        put_number(p, ln)
+        put_str(p, ", ")
+    }
+    return m0
+}
+
+fn ic_refuse(p: ptr<P>, ic: ptr<ICV>, ln: u64, why: slice<u8>) -> u64 {
+    var m0: u64 = ic_no(p, ic, ln)
+    put_str(p, why)
+    OPT_ERR = since(p, m0)
+    return NIL
+}
+
+// la première ligne de str(st) (une instruction d'un bras)
+fn ic_put_stmt(p: ptr<P>, st: u64) {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_ASSIGN) {
+        var t: u64 = get(p, st, 4)
+        var op: slice<u8> = text_of(p, get(p, st, 2))
+        if (get(p, t, 0) == N_VALUES) {
+            unsupported("if_convert : le texte d'une affectation à plusieurs cibles, pas encore")
+        }
+        if (word_is(op, "copy")) {
+            put_str(p, "@copy ")
+            put_expr(p, t)
+            put_str(p, " = ")
+            put_expr(p, get(p, st, 5))
+            return
+        }
+        if (word_is(op, "max") || word_is(op, "min") || word_is(op, "mulhi") || word_is(op, "add_overflow") || word_is(op, "sub_overflow") || word_is(op, "mul_overflow")) {
+            put_expr(p, t)
+            put_str(p, " = ")
+            put_str(p, op)
+            put_byte(p, '(')
+            put_expr(p, t)
+            put_str(p, ", ")
+            put_expr(p, get(p, st, 5))
+            put_byte(p, ')')
+            return
+        }
+        put_expr(p, t)
+        put_byte(p, ' ')
+        put_str(p, op)
+        put_str(p, "= ")
+        put_expr(p, get(p, st, 5))
+        return
+    }
+    if (kd == N_VARDECL && get(p, st, 5) == 0) {
+        put_str(p, "var ")
+        put_ref(p, get(p, st, 2))
+        put_str(p, ": ")
+        put_ref(p, get(p, st, 3))
+        if (get(p, st, 4) != NIL) {
+            put_str(p, " = ")
+            put_expr(p, get(p, st, 4))
+        }
+        return
+    }
+    if (kd == N_BREAK) {
+        put_str(p, "break")
+        return
+    }
+    if (kd == N_CONTINUE) {
+        put_str(p, "continue")
+        return
+    }
+    if (kd == N_RETURN) {
+        put_str(p, "return")
+        if (get(p, st, 4) != NIL) {
+            put_byte(p, ' ')
+            put_expr(p, get(p, st, 4))
+        }
+        return
+    }
+    if (kd == N_CALLSTMT) {
+        put_expr(p, get(p, st, 4))
+        return
+    }
+    unsupported("if_convert : le texte d'une instruction de cette forme dans un bras, pas encore")
+}
+
+// _Selection.variable : une variable neuve pick tenant init, déclarée avant l'if ; son nom
+fn ic_variable(p: ptr<P>, ic: ptr<ICV>, kind: u64, init: u64, ln: u64) -> u64 {
+    var name: u64 = opt_fresh_stem(p, "pick")
+    mo_new(p, ic[0].mo, name, kind)
+    ic[0].out = append(p, ic[0].out, node(p, N_VARDECL, ln, name, kind, init, 0, 0))
+    return name
+}
+
+// _Selection.assigned : les noms des cibles des affectations du bras
+fn ic_assigned(p: ptr<P>, head: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        if (get(p, k, 0) == N_ASSIGN) {
+            var ns: u64 = opt_names_of_one(p, get(p, k, 4))
+            out[0] = append(p, ns, out[0])
+        }
+    }
+}
+
+fn ic_short(p: ptr<P>, e: u64) -> bool {
+    if (get(p, e, 0) != N_IMM) {
+        return 0
+    }
+    var v: u64 = get(p, e, 2)
+    if (get(p, e, 3) != 0) {
+        return v >= 0xFFFFFFFF80000000
+    }
+    return v < 0x80000000
+}
+
+// _Selection.test : la condition sur des variables que les sélections ne changent pas
+fn ic_test(p: ptr<P>, ic: ptr<ICV>, written: u64) -> u64 {
+    var cond: u64 = get(p, ic[0].st, 4)
+    var ln: u64 = get(p, ic[0].st, 1)
+    if (get(p, cond, 0) != N_COND || get(p, cond, 6) != 0) {
+        return ic_refuse(p, ic, 0, "une condition composée (&&, ||, !) ; une seule comparaison se convertit")
+    }
+    var mo: ptr<MO> = ic[0].mo
+    var kinds: [u64; 2]
+    var sides: [u64; 2]
+    kinds[0] = mo_type(p, mo, get(p, cond, 4))
+    kinds[1] = mo_type(p, mo, get(p, cond, 5))
+    var kind: u64 = kinds[0]
+    if (kind == NONE) {
+        kind = kinds[1]
+    }
+    for (var j: u64 = 0; j < 2; j += 1) {
+        var side: u64 = get(p, cond, 4 + j)
+        var sk: u64 = get(p, side, 0)
+        var fixed: u64 = 0
+        if (ic_short(p, side) || (sk == N_NAME && opt_listed(p, mo[0].local, get(p, side, 2)))) {
+            fixed = 1
+        }
+        if (fixed == 1 && !(sk == N_NAME && opt_listed(p, written, get(p, side, 2)))) {
+            sides[j] = il_copy(p, side, 0)
+            continue
+        }
+        var held: u64 = kinds[j]
+        if (held == NONE && (sk == N_IMM || sk == N_FLOAT)) {
+            held = kind
+        }
+        if (held == NONE) {
+            var m0: u64 = ic_no(p, ic, 0)
+            put_str(p, "le type de ")
+            put_expr(p, side)
+            put_str(p, " n'est pas simple")
+            OPT_ERR = since(p, m0)
+            return NIL
+        }
+        var found: u64 = ic_variable(p, ic, held, il_copy(p, side, 0), ln)
+        var sq: u64 = ic[0].seen                // un dict : la même clé prend la dernière variable
+        while (sq != NIL && !mo_same(p, get(p, sq, 2), side)) {
+            sq = get(p, sq, 7)
+        }
+        if (sq != NIL) {
+            set(p, sq, 3, found)
+        } else {
+            ic[0].seen = append(p, ic[0].seen, node(p, N_PAIR, 0, side, found, 0, 0, 0))
+        }
+        sides[j] = lp_name(p, found)
+    }
+    if (get(p, sides[0], 0) == N_IMM && get(p, sides[1], 0) == N_IMM) {
+        return ic_refuse(p, ic, 0, "une condition constante")
+    }
+    var test: u64 = node(p, N_BINOP, 0, get(p, cond, 2), 0, sides[0], sides[1], 0)
+    if (kind != NONE && mo_float(p, kind)) {   // un NaN a ses drapeaux : la comparaison d'abord, un bool
+        var b: u64 = ic_variable(p, ic, word_ref(p, "bool"), test, ln)
+        return node(p, N_BINOP, 0, word_ref(p, "!="), 0, lp_name(p, b), node(p, N_IMM, 0, 0, 0, 0, 0, 0), 0)
+    }
+    return test
+}
+
+// la valeur de now (N_PAIR nom, expression) pour x, NIL sans
+fn ic_now(p: ptr<P>, now: u64, x: u64) -> u64 {
+    for (var q: u64 = now; q != NIL; q = get(p, q, 7)) {
+        if (same_text(p, get(p, q, 2), x)) {
+            return q
+        }
+    }
+    return NIL
+}
+
+fn ic_set(p: ptr<P>, now: ptr<u64>, x: u64, e: u64) {
+    var q: u64 = ic_now(p, now[0], x)
+    if (q != NIL) {
+        set(p, q, 3, e)
+        return
+    }
+    now[0] = append(p, now[0], node(p, N_PAIR, 0, x, e, 0, 0, 0))
+}
+
+// _Selection.value : e calculé à la fin du bras jusqu'ici ; NIL et OPT_ERR au refus
+fn ic_value(p: ptr<P>, ic: ptr<ICV>, e: u64, now: u64, ln: u64) -> u64 {
+    for (var q: u64 = ic[0].seen; q != NIL; q = get(p, q, 7)) {
+        if (mo_same(p, get(p, q, 2), e)) {
+            var hit: u64 = 0
+            for (var n: u64 = opt_names_of_one(p, e); n != NIL; n = get(p, n, 7)) {
+                if (ic_now(p, now, get(p, n, 2)) != NIL) {
+                    hit = 1
+                }
+            }
+            if (hit == 0) {
+                return lp_name(p, get(p, q, 3))
+            }
+            break
+        }
+    }
+    var mo: ptr<MO> = ic[0].mo
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME && opt_listed(p, mo[0].local, get(p, e, 2))) {
+        var q2: u64 = ic_now(p, now, get(p, e, 2))
+        if (q2 != NIL) {
+            return il_copy(p, get(p, q2, 3), 0)
+        }
+        return il_copy(p, e, 0)
+    }
+    if (kd == N_IMM || kd == N_FLOAT) {
+        return il_copy(p, e, 0)
+    }
+    if (kd == N_BINOP) {
+        var op: u64 = get(p, e, 2)
+        var ot: slice<u8> = text_of(p, op)
+        if (mo_moved(p, op) || word_is(ot, "keep") || word_is(ot, "select") || word_is(ot, "pick") || is_cmp_text(ot)) {
+            if (mo[0].checked == 1 && (word_is(ot, "+") || word_is(ot, "-") || word_is(ot, "*"))) {
+                var m0: u64 = ic_no(p, ic, ln)
+                put_byte(p, '`')
+                put_expr(p, e)
+                put_str(p, "` sous overflow(check) arrêterait le programme")
+                OPT_ERR = since(p, m0)
+                return NIL
+            }
+            var a: u64 = ic_value(p, ic, get(p, e, 4), now, ln)
+            if (OPT_ERR != 0) {
+                return NIL
+            }
+            var b: u64 = ic_value(p, ic, get(p, e, 5), now, ln)
+            if (OPT_ERR != 0) {
+                return NIL
+            }
+            return node(p, N_BINOP, 0, op, get(p, e, 3), a, b, get(p, e, 6))
+        }
+    }
+    if (kd == N_CONVERT) {
+        var arg: u64 = ic_value(p, ic, get(p, e, 4), now, ln)
+        if (OPT_ERR != 0) {
+            return NIL
+        }
+        var c: u64 = node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), get(p, e, 3), arg, get(p, e, 5), get(p, e, 6))
+        return c
+    }
+    var m1: u64 = ic_no(p, ic, ln)
+    put_byte(p, '`')
+    put_expr(p, e)
+    put_str(p, "` ne peut pas toujours être calculé")
+    OPT_ERR = since(p, m1)
+    return NIL
+}
+
+// _Selection.arm : chaque instruction du bras dans une variable neuve ; N_PAIR (nom, ce qu'il tient
+// à la fin du bras), dans l'ordre de leur première écriture
+fn ic_arm(p: ptr<P>, ic: ptr<ICV>, head: u64) -> u64 {
+    var mo: ptr<MO> = ic[0].mo
+    var now: u64 = NIL
+    for (var st: u64 = head; st != NIL; st = get(p, st, 7)) {
+        var kd: u64 = get(p, st, 0)
+        var ln: u64 = get(p, st, 1)
+        var t: u64 = NIL
+        if (kd == N_ASSIGN) {
+            t = get(p, st, 4)
+        }
+        var inarr: u64 = 0
+        if (kd == N_VARDECL) {
+            var vk: slice<u8> = text_of(p, get(p, st, 3))
+            if (vk.len > 0 && vk[0] == '[') {
+                inarr = 1
+            }
+        }
+        if (kd == N_VARDECL && inarr == 0) {
+            var name: u64 = get(p, st, 2)
+            if (opt_listed(p, opt_names_of(p, OPT_REST), name)) {
+                var m0: u64 = ic_no(p, ic, ln)
+                put_ref(p, name)
+                put_str(p, ", déclarée dans le bras, sert aussi en dehors")
+                OPT_ERR = since(p, m0)
+                return NIL
+            }
+            var init: u64 = NIL
+            if (get(p, st, 4) != NIL) {
+                init = ic_value(p, ic, get(p, st, 4), now, ln)
+                if (OPT_ERR != 0) {
+                    return NIL
+                }
+            }
+            var vn: u64 = ic_variable(p, ic, get(p, st, 3), init, ln)
+            ic_set(p, &now, name, lp_name(p, vn))
+        } else if (kd == N_ASSIGN && get(p, t, 0) == N_NAME && opt_listed(p, mo[0].local, get(p, t, 2))) {
+            var x: u64 = get(p, t, 2)
+            var kind: u64 = mo_var(p, mo, x)
+            var kt: slice<u8> = text_of(p, kind)
+            if (mo_int_bits(kt) == 0 && !mo_is_ptr(p, kind)) {
+                var m1: u64 = ic_no(p, ic, ln)
+                put_ref(p, x)
+                put_str(p, " est un ")
+                put_ref(p, kind)
+                put_str(p, " ; seuls un entier ou un pointeur se choisissent")
+                OPT_ERR = since(p, m1)
+                return NIL
+            }
+            var op: u64 = get(p, st, 2)
+            var e: u64 = get(p, st, 5)
+            var opt_t: slice<u8> = text_of(p, op)
+            if (opt_t.len > 0) {
+                if (!mo_moved(p, op)) {
+                    var m2: u64 = ic_no(p, ic, ln)
+                    put_byte(p, '`')
+                    ic_put_stmt(p, st)
+                    put_str(p, "` ne peut pas toujours être calculé")
+                    OPT_ERR = since(p, m2)
+                    return NIL
+                }
+                e = node(p, N_BINOP, 0, op, 0, lp_name(p, x), e, 0)
+            }
+            var nw: u64 = ic_value(p, ic, e, now, ln)
+            if (OPT_ERR != 0) {
+                return NIL
+            }
+            var same: u64 = 0
+            if (get(p, nw, 0) == N_NAME && opt_listed(p, mo[0].made, get(p, nw, 2)) && same_text(p, mo_var(p, mo, get(p, nw, 2)), kind)) {
+                same = 1
+            }
+            if (same == 1 || get(p, nw, 0) == N_IMM) {
+                ic_set(p, &now, x, nw)
+            } else {
+                ic_set(p, &now, x, lp_name(p, ic_variable(p, ic, kind, nw, ln)))
+            }
+        } else {
+            var m3: u64 = ic_no(p, ic, ln)
+            put_byte(p, '`')
+            ic_put_stmt(p, st)
+            put_str(p, "` : seules des affectations de variables")
+            OPT_ERR = since(p, m3)
+            return NIL
+        }
+    }
+    return now
+}
+
+// exprs.walk, les VarDecl : leurs noms ajoutés à out
+fn lp_declared(p: ptr<P>, head: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            out[0] = fs_name_list(p, get(p, k, 2), out[0])
+        } else if (kd == N_IF || kd == N_LOOP) {
+            lp_declared(p, get(p, k, 5), out)
+            lp_declared(p, get(p, k, 6), out)
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                lp_declared(p, get(p, am, 5), out)
+            }
+        }
+    }
+}
+
+// _Selection.statements : les instructions qui remplacent l'if ; NIL et OPT_ERR au refus
+fn ic_statements(p: ptr<P>, ic: ptr<ICV>) -> u64 {
+    var st: u64 = ic[0].st
+    if (expects_of(p, st) != NIL) {
+        return ic_refuse(p, ic, 0, "un contrat porte sur son branchement")
+    }
+    if (get(p, st, 3) != 0) {
+        return ic_refuse(p, ic, 0, "@cold, il garde son branchement")
+    }
+    var written: u64 = NIL
+    ic_assigned(p, get(p, st, 5), &written)
+    ic_assigned(p, get(p, st, 6), &written)
+    var test: u64 = ic_test(p, ic, written)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    var v1: u64 = ic_arm(p, ic, get(p, st, 5))
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    var v2: u64 = ic_arm(p, ic, get(p, st, 6))
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    var decl: u64 = NIL
+    lp_declared(p, get(p, st, 5), &decl)
+    lp_declared(p, get(p, st, 6), &decl)
+    var keys: u64 = NIL                        // dict.fromkeys : ceux de then, puis ceux de orelse
+    for (var q: u64 = v1; q != NIL; q = get(p, q, 7)) {
+        keys = append(p, keys, lp_name(p, get(p, q, 2)))
+    }
+    for (var q2: u64 = v2; q2 != NIL; q2 = get(p, q2, 7)) {
+        if (ic_now(p, v1, get(p, q2, 2)) == NIL) {
+            keys = append(p, keys, lp_name(p, get(p, q2, 2)))
+        }
+    }
+    for (var kx: u64 = keys; kx != NIL; kx = get(p, kx, 7)) {
+        var x: u64 = get(p, kx, 2)
+        if (opt_listed(p, decl, x)) {
+            continue                           // une variable du bras
+        }
+        var taken: u64 = lp_name(p, x)
+        var left: u64 = lp_name(p, x)
+        var a1: u64 = ic_now(p, v1, x)
+        if (a1 != NIL) {
+            taken = il_copy(p, get(p, a1, 3), 0)
+        }
+        var a2: u64 = ic_now(p, v2, x)
+        if (a2 != NIL) {
+            left = il_copy(p, get(p, a2, 3), 0)
+        }
+        var pick: u64 = node(p, N_BINOP, 0, word_ref(p, "pick"), 0, taken, left, 0)
+        var chosen: u64 = node(p, N_BINOP, 0, word_ref(p, "select"), 0, il_copy(p, test, 0), pick, 0)
+        ic[0].out = append(p, ic[0].out, node(p, N_ASSIGN, get(p, st, 1), word_ref(p, ""), 0, lp_name(p, x), chosen, 0))
+    }
+    return ic[0].out
+}
+
+// optloops._converted : les if des corps d'abord ; done, les if convertis (N_PAIR condition, ligne)
+fn ic_block(p: ptr<P>, mo: ptr<MO>, head: u64, done: ptr<u64>) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var next: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            set(p, k, 5, ic_block(p, mo, get(p, k, 5), done))
+            if (OPT_ERR != 0) {
+                return NIL
+            }
+            set(p, k, 6, ic_block(p, mo, get(p, k, 6), done))
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL && OPT_ERR == 0; am = get(p, am, 7)) {
+                set(p, am, 5, ic_block(p, mo, get(p, am, 5), done))
+            }
+        }
+        if (OPT_ERR != 0) {
+            return NIL
+        }
+        set(p, k, 7, NIL)
+        if (kd == N_IF && !mo_any_loop(p, get(p, k, 5)) && !mo_any_loop(p, get(p, k, 6))) {
+            var icv: ICV
+            icv.mo = mo
+            icv.st = k
+            icv.out = NIL
+            icv.seen = NIL
+            var made: u64 = ic_statements(p, &icv)
+            if (OPT_ERR != 0) {
+                return NIL
+            }
+            if (made != NIL) {
+                out = append(p, out, made)
+            }
+            done[0] = append(p, done[0], node(p, N_PAIR, 0, get(p, k, 4), get(p, k, 1), 0, 0, 0))
+        } else {
+            out = append(p, out, k)
+        }
+        k = next
+    }
+    return out
+}
+
+// optloops.if_convert ; NIL et OPT_ERR au refus
+fn opt_ifconv(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
+    if (!mo_no_args(p, ps)) {
+        return NIL
+    }
+    var mov: MO
+    var mo: ptr<MO> = &mov
+    mo_start(p, m, mo, f, body)
+    var work: u64 = il_copy(p, body, 1)
+    var done: u64 = NIL
+    var out: u64 = ic_block(p, mo, work, &done)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    if (done == NIL) {
+        return ind_error(p, "aucun if à convertir dans la portée")
+    }
+    var m2: u64 = mark(p)
+    put_str(p, "sans branchement : ")
+    for (var q: u64 = done; q != NIL; q = get(p, q, 7)) {
+        put_str(p, "if (")
+        put_expr(p, get(p, q, 2))
+        put_str(p, ") ligne ")
+        put_number(p, get(p, q, 3))
+        if (get(p, q, 7) != NIL) {
+            put_str(p, ", ")
+        }
+    }
+    effect[0] = since(p, m2)
+    return out
+}
+
+// --- fuse, fission : les boucles comptées
+
+// nodes(e), dans l'ordre des champs de syntax.py (une boucle : son corps, sa condition, son latch) :
+// what 1 les noms écrits (VarDecl, cible Name), 2 les cibles Index des affectations, 3 les Index,
+// 4 le premier nœud dont l'ordre avec les autres tours compte, 5 une division (DIVLIKE)
+fn lp_nodes(p: ptr<P>, e: u64, chain: u64, what: u64, out: ptr<u64>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if ((what == 4 || what == 5) && out[0] != NIL) {
+            return
+        }
+        if (kd == N_CHAINED) {
+            unsupported("fuse, fission : un accès enchaîné (Chained) dans la boucle, pas encore")
+        }
+        if (what == 1 && kd == N_VARDECL) {
+            out[0] = fs_name_list(p, get(p, k, 2), out[0])
+        }
+        if ((what == 1 || what == 2) && kd == N_ASSIGN) {
+            var t: u64 = get(p, k, 4)
+            var more: u64 = 0
+            if (get(p, t, 0) == N_VALUES) {
+                t = get(p, t, 4)
+                more = 1
+            }
+            while (t != NIL) {
+                if (what == 1 && get(p, t, 0) == N_NAME) {
+                    out[0] = fs_name_list(p, get(p, t, 2), out[0])
+                }
+                if (what == 2 && get(p, t, 0) == N_INDEX) {
+                    out[0] = append(p, out[0], node(p, N_PAIR, 0, t, 0, 0, 0, 0))
+                }
+                if (more == 0) {
+                    break
+                }
+                t = get(p, t, 7)
+            }
+        }
+        if (what == 3 && kd == N_INDEX) {
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, k, 0, 0, 0, 0))
+        }
+        if (what == 4 && (kd == N_FNCALL || kd == N_BUILTIN || kd == N_ATOMIC || kd == N_RETURN || kd == N_MEM || kd == N_MASKED || kd == N_REF || (kd == N_MODE && mo_ref_is(p, get(p, k, 2), "OverflowMode")))) {
+            out[0] = k
+            return
+        }
+        if (what == 5 && kd == N_BINOP && (mo_div(p, get(p, k, 2)) || mo_ref_is(p, get(p, k, 2), "mulhi"))) {
+            out[0] = k
+            return
+        }
+        var rr: u64 = child_roles(kd)
+        if (rr == NONE) {
+            if (kd != N_MODE && kd != N_LABEL && kd != N_CLET && kd != N_PROFILE) {
+                refuse_kind(p, "fuse, fission : un nœud que nodes ne parcourt pas encore", kd)
+            }
+            rr = 0
+        }
+        if (kd == N_LOOP) {
+            lp_nodes(p, get(p, k, 5), 1, what, out)
+            lp_nodes(p, get(p, k, 4), 0, what, out)
+            lp_nodes(p, get(p, k, 6), 1, what, out)
+        } else {
+            for (var fd: u64 = 2; fd < 7; fd += 1) {
+                if (((rr >> fd) & 1) != 0) {
+                    lp_nodes(p, get(p, k, fd), 0, what, out)
+                } else if (((rr >> (fd + 8)) & 1) != 0) {
+                    lp_nodes(p, get(p, k, fd), 1, what, out)
+                }
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+fn lp_collect(p: ptr<P>, e: u64, chain: u64, what: u64) -> u64 {
+    var out: u64 = NIL
+    lp_nodes(p, e, chain, what, &out)
+    return out
+}
+
+// mo_div : / et % ; DIVLIKE y ajoute mulhi
+// l'égalité de deux conditions (Cond, BoolOp, Not)
+fn lp_same_cond(p: ptr<P>, a: u64, b: u64) -> bool {
+    var kd: u64 = get(p, a, 0)
+    if (kd != get(p, b, 0)) {
+        return 0
+    }
+    if (kd == N_COND) {
+        return same_text(p, get(p, a, 2), get(p, b, 2)) && get(p, a, 6) == get(p, b, 6) && mo_same(p, get(p, a, 4), get(p, b, 4)) && mo_same(p, get(p, a, 5), get(p, b, 5))
+    }
+    if (kd == N_BOOLOP) {
+        return same_text(p, get(p, a, 2), get(p, b, 2)) && lp_same_cond(p, get(p, a, 4), get(p, b, 4)) && lp_same_cond(p, get(p, a, 5), get(p, b, 5))
+    }
+    if (kd == N_NOT) {
+        return lp_same_cond(p, get(p, a, 4), get(p, b, 4))
+    }
+    return mo_same(p, a, b)
+}
+
+// un nom de names qui est aussi dans other (ou, si other vaut NONE, pas dans mo.local) : le plus petit, NONE sans
+fn lp_min_common(p: ptr<P>, names: u64, other: u64, local: u64) -> u64 {
+    var best: u64 = NONE
+    for (var q: u64 = names; q != NIL; q = get(p, q, 7)) {
+        var n: u64 = get(p, q, 2)
+        var hit: u64 = 0
+        if (other != NONE && opt_listed(p, other, n)) {
+            hit = 1
+        }
+        if (other == NONE && !opt_listed(p, local, n)) {
+            hit = 1
+        }
+        if (hit == 1 && (best == NONE || text_before(p, n, best))) {
+            best = n
+        }
+    }
+    return best
+}
+
+fn lp_error_at(p: ptr<P>, ln: u64, why: slice<u8>) -> u64 {
+    var m0: u64 = mark(p)
+    put_str(p, "boucle ligne ")
+    put_number(p, ln)
+    put_str(p, " : ")
+    put_str(p, why)
+    OPT_ERR = since(p, m0)
+    return NIL
+}
+
+// _own_level : un break ou un continue du corps, pas de ses boucles
+fn lp_breaks(p: ptr<P>, head: u64) -> bool {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_BREAK || kd == N_CONTINUE) {
+            return 1
+        }
+        if (kd == N_IF && (lp_breaks(p, get(p, k, 5)) || lp_breaks(p, get(p, k, 6)))) {
+            return 1
+        }
+        if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                if (lp_breaks(p, get(p, am, 5))) {
+                    return 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+// _Counted : N_PAIR a compteur, b lo, c start, d guard, e N_PAIR (a k, b corps sans le pas, une copie,
+// c latch) ; loop = le seul then de guard
+fn lp_loop(p: ptr<P>, x: u64) -> u64 {
+    return get(p, get(p, x, 5), 5)
+}
+
+fn lp_k(p: ptr<P>, x: u64) -> u64 {
+    return get(p, get(p, x, 6), 2)
+}
+
+fn lp_body(p: ptr<P>, x: u64) -> u64 {
+    return get(p, get(p, x, 6), 3)
+}
+
+// optloops._counted : les boucles de la portée elle-même ; NIL et OPT_ERR quand l'une n'est pas comptée
+fn lp_counted(p: ptr<P>, mo: ptr<MO>, stmts: u64) -> u64 {
+    var found: u64 = NIL
+    var prev: u64 = NIL
+    var kk: u64 = 0
+    for (var st: u64 = stmts; st != NIL; st = get(p, st, 7)) {
+        var here: u64 = kk
+        var before: u64 = prev
+        kk += 1
+        prev = st
+        var kd: u64 = get(p, st, 0)
+        var has: u64 = 0
+        if (kd == N_LOOP || (kd == N_IF && (mo_any_loop(p, get(p, st, 5)) || mo_any_loop(p, get(p, st, 6))))) {
+            has = 1
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, st, 5); am != NIL; am = get(p, am, 7)) {
+                if (mo_any_loop(p, get(p, am, 5))) {
+                    has = 1
+                }
+            }
+        }
+        if (has == 0) {
+            continue
+        }
+        var lp: u64 = NIL
+        if (kd == N_IF) {
+            var th: u64 = get(p, st, 5)
+            if (th != NIL && get(p, th, 7) == NIL && get(p, st, 6) == NIL) {
+                lp = th
+            }
+        }
+        if (lp == NIL || get(p, lp, 0) != N_LOOP || !lp_same_cond(p, get(p, lp, 4), get(p, st, 4))) {
+            var m0: u64 = mark(p)
+            put_str(p, "ligne ")
+            put_number(p, get(p, st, 1))
+            put_str(p, " : pas une boucle simple, while (i < n) ou for")
+            OPT_ERR = since(p, m0)
+            return NIL
+        }
+        var ln: u64 = get(p, lp, 1)
+        var cond: u64 = get(p, lp, 4)
+        var latch: u64 = get(p, lp, 6)
+        var step: u64 = latch
+        if (step == NIL) {
+            step = get(p, lp, 5)
+        }
+        if (step != NIL) {
+            step = last_of(p, step)
+        }
+        var fits: u64 = 0
+        var i: u64 = NONE
+        var n: u64 = NIL
+        if (get(p, cond, 0) == N_COND && mo_ref_is(p, get(p, cond, 2), "<") && get(p, cond, 6) == 0 && get(p, get(p, cond, 4), 0) == N_NAME) {
+            i = get(p, get(p, cond, 4), 2)
+            n = get(p, cond, 5)
+            if ((get(p, n, 0) == N_NAME || get(p, n, 0) == N_IMM) && step != NIL && get(p, step, 0) == N_ASSIGN && op_is(p, step, "+")) {
+                var t: u64 = get(p, step, 4)
+                var v: u64 = get(p, step, 5)
+                if (get(p, t, 0) == N_NAME && same_text(p, get(p, t, 2), i) && get(p, v, 0) == N_IMM && get(p, v, 2) == 1 && get(p, v, 3) == 0 && (latch == NIL || get(p, latch, 7) == NIL)) {
+                    fits = 1
+                }
+            }
+        }
+        if (fits == 0) {
+            return lp_error_at(p, ln, "pas de la forme i < n, i += 1, n une variable ou une constante")
+        }
+        var body: u64 = NIL                    // une copie, sans le pas d'un while
+        for (var b: u64 = get(p, lp, 5); b != NIL; b = get(p, b, 7)) {
+            if (latch == NIL && get(p, b, 7) == NIL) {
+                break
+            }
+            body = append(p, body, il_copy(p, b, 0))
+        }
+        var lo: u64 = NIL
+        if (before != NIL) {
+            var bk: u64 = get(p, before, 0)
+            if (bk == N_VARDECL && same_text(p, get(p, before, 2), i)) {
+                lo = get(p, before, 4)
+            } else if (bk == N_ASSIGN && op_is(p, before, "") && get(p, get(p, before, 4), 0) == N_NAME && same_text(p, get(p, get(p, before, 4), 2), i)) {
+                lo = get(p, before, 5)
+            }
+            if (lo != NIL && get(p, lo, 0) != N_IMM && get(p, lo, 0) != N_NAME) {
+                lo = NIL
+            }
+        }
+        if (lo == NIL) {
+            var m3: u64 = mark(p)
+            put_str(p, "boucle ligne ")
+            put_number(p, ln)
+            put_str(p, " : sa première valeur, ")
+            put_ref(p, i)
+            put_str(p, " = 0, doit être juste avant, dans la portée : opt(...) { ... }")
+            OPT_ERR = since(p, m3)
+            return NIL
+        }
+        var changed: u64 = lp_collect(p, body, 1, 1)
+        var watch: u64 = fs_name_list(p, i, NIL)
+        watch = append(p, opt_names_of_one(p, n), watch)
+        var both: u64 = watch
+        watch = append(p, opt_names_of_one(p, lo), watch)
+        var bad: u64 = lp_min_common(p, watch, changed, NIL)
+        if (bad == NONE) {
+            bad = lp_min_common(p, both, NONE, mo[0].local)
+        }
+        if (bad != NONE) {
+            var m1: u64 = mark(p)
+            put_str(p, "boucle ligne ")
+            put_number(p, ln)
+            put_str(p, " : ")
+            put_ref(p, bad)
+            put_str(p, " n'est pas que le compteur ou la borne, ou change dans la boucle")
+            OPT_ERR = since(p, m1)
+            return NIL
+        }
+        var odd: u64 = lp_collect(p, body, 1, 4)
+        if (odd != NIL) {
+            var m2: u64 = mark(p)
+            put_str(p, "boucle ligne ")
+            put_number(p, ln)
+            put_str(p, " : `")
+            var ok: u64 = get(p, odd, 0)
+            if (ok == N_FNCALL || ok == N_REF) {
+                put_expr(p, odd)
+            } else if (ok == N_RETURN) {
+                ic_put_stmt(p, odd)
+            } else {
+                unsupported("fuse, fission : le texte d'un nœud de cette forme, pas encore")
+            }
+            put_str(p, "`, dont l'ordre avec les autres tours compte peut-être")
+            OPT_ERR = since(p, m2)
+            return NIL
+        }
+        if (lp_breaks(p, body)) {
+            return lp_error_at(p, ln, "un break ou un continue")
+        }
+        if (lp_collect(p, body, 1, 5) != NIL || mo[0].checked == 1) {
+            return lp_error_at(p, ln, "une division ou overflow(check) peut arrêter le programme, au même endroit ensuite")
+        }
+        var latched: u64 = 0
+        if (latch != NIL) {
+            latched = 1
+        }
+        var aux: u64 = node(p, N_PAIR, 0, here, body, latched, 0, 0)
+        found = append(p, found, node(p, N_PAIR, 0, i, lo, before, st, aux))
+    }
+    return found
+}
+
+// _Counted.around : la boucle refaite sur body (le pas ajouté), sa garde ; reuse : les nœuds de x
+// repris (sinon des copies), expects : ceux de la boucle neuve (NIL : ceux de x)
+fn lp_around(p: ptr<P>, x: u64, body: u64, reuse: u64, expects: u64) -> u64 {
+    var guard: u64 = get(p, x, 5)
+    var lp: u64 = lp_loop(p, x)
+    var ln: u64 = get(p, lp, 1)
+    var step: u64 = node(p, N_ASSIGN, ln, word_ref(p, "+"), 0, lp_name(p, get(p, x, 2)), node(p, N_IMM, 0, 1, 0, 0, 0, 0), 0)
+    var latch: u64 = NIL
+    var inside: u64 = body
+    if (get(p, get(p, x, 6), 4) == 1) {
+        latch = step
+    } else {
+        inside = append(p, body, step)
+    }
+    if (reuse == 0) {
+        var nl: u64 = node(p, N_LOOP, ln, get(p, lp, 2), get(p, lp, 3), il_copy(p, get(p, lp, 4), 0), NIL, NIL)
+        copy_expects(p, lp, nl)
+        var ng: u64 = node(p, N_IF, get(p, guard, 1), get(p, guard, 2), get(p, guard, 3), il_copy(p, get(p, guard, 4), 0), nl, NIL)
+        copy_expects(p, guard, ng)
+        if (expects_of(p, guard) != NIL) {
+            attach(p, ng, expects_of(p, guard))
+        }
+        guard = ng
+        lp = nl
+    }
+    set(p, lp, 5, inside)
+    set(p, lp, 6, latch)
+    if (expects != NIL) {
+        attach(p, lp, expects)
+    }
+    set(p, guard, 5, lp)
+    set(p, guard, 7, NIL)
+    return guard
+}
+
+fn lp_bound(p: ptr<P>, x: u64) -> u64 {
+    return get(p, get(p, lp_loop(p, x), 4), 5)
+}
+
+fn lp_put_range(p: ptr<P>, x: u64) {
+    put_expr(p, get(p, x, 3))
+    put_str(p, "..")
+    put_expr(p, lp_bound(p, x))
+}
+
+fn lp_at(p: ptr<P>, one: u64, two: u64) {
+    put_str(p, "boucles lignes ")
+    put_number(p, get(p, lp_loop(p, one), 1))
+    put_str(p, " et ")
+    put_number(p, get(p, lp_loop(p, two), 1))
+    put_str(p, " : ")
+}
+
+fn lp_together_error(p: ptr<P>, one: u64, two: u64, why: slice<u8>) -> u64 {
+    var m0: u64 = mark(p)
+    lp_at(p, one, two)
+    put_str(p, why)
+    OPT_ERR = since(p, m0)
+    return NIL
+}
+
+// a ∩ b non vide
+fn lp_meets(p: ptr<P>, a: u64, b: u64) -> bool {
+    for (var q: u64 = a; q != NIL; q = get(p, q, 7)) {
+        if (opt_listed(p, b, get(p, q, 2))) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// les noms de a qui sont dans b, ajoutés à out
+fn lp_common(p: ptr<P>, a: u64, b: u64, out: u64) -> u64 {
+    var o: u64 = out
+    for (var q: u64 = a; q != NIL; q = get(p, q, 7)) {
+        if (opt_listed(p, b, get(p, q, 2))) {
+            o = fs_name_list(p, get(p, q, 2), o)
+        }
+    }
+    return o
+}
+
+// les expects de la boucle de one puis ceux de two, des nœuds neufs ; NIL si two n'en a pas
+fn lp_expects_join(p: ptr<P>, one: u64, two: u64) -> u64 {
+    var e2: u64 = loop_expects(p, lp_loop(p, two))
+    if (e2 == NIL) {
+        return NIL
+    }
+    var out: u64 = NIL
+    for (var side: u64 = 0; side < 2; side += 1) {
+        var x: u64 = one
+        if (side == 1) {
+            x = two
+        }
+        for (var q: u64 = loop_expects(p, lp_loop(p, x)); q != NIL; q = get(p, q, 7)) {
+            out = append(p, out, node(p, get(p, q, 0), get(p, q, 1), get(p, q, 2), get(p, q, 3), get(p, q, 4), get(p, q, 5), get(p, q, 6)))
+        }
+    }
+    return out
+}
+
+// optloops._together : stmts où les boucles one et two ne font qu'une
+fn lp_together(p: ptr<P>, mo: ptr<MO>, stmts: u64, one: u64, two: u64) -> u64 {
+    var lp1: u64 = lp_loop(p, one)
+    var i1: u64 = get(p, one, 2)
+    var i2: u64 = get(p, two, 2)
+    if (lp_k(p, two) != lp_k(p, one) + 2) {
+        return lp_together_error(p, one, two, "quelque chose entre les deux")
+    }
+    if (!mo_same(p, get(p, one, 3), get(p, two, 3)) || !mo_same(p, lp_bound(p, one), lp_bound(p, two)) || !same_text(p, mo_var(p, mo, i1), mo_var(p, mo, i2))) {
+        var m0: u64 = mark(p)
+        lp_at(p, one, two)
+        put_str(p, "pas les mêmes tours, ")
+        lp_put_range(p, one)
+        put_str(p, " et ")
+        lp_put_range(p, two)
+        OPT_ERR = since(p, m0)
+        return NIL
+    }
+    var b1: u64 = lp_body(p, one)
+    var second: u64 = lp_body(p, two)
+    var differ: u64 = 0
+    if (!same_text(p, i1, i2)) {
+        differ = 1
+        if (opt_listed(p, opt_names_of(p, b1), i2) || opt_listed(p, opt_names_of(p, second), i1)) {
+            return lp_together_error(p, one, two, "le compteur de l'une sert dans l'autre")
+        }
+        var rn: IR
+        rn.n = 1
+        rn.tag = NONE
+        rn.names[0] = i2
+        rn.to[0] = i1
+        il_rename(p, &rn, second, 1)
+    }
+    var d1: u64 = NIL
+    var d2: u64 = NIL
+    lp_declared(p, b1, &d1)
+    lp_declared(p, second, &d2)
+    var twice: u64 = lp_common(p, d1, d2, NIL)
+    if (twice != NIL) {
+        var rn2: IR
+        rn2.n = 0
+        rn2.tag = NONE
+        for (var q: u64 = twice; q != NIL; q = get(p, q, 7)) {
+            if (opt_listed_n(p, &rn2, get(p, q, 2))) {
+                continue
+            }
+            if (rn2.n >= 128) {
+                unsupported("fuse : plus de 128 variables déclarées dans les deux boucles")
+            }
+            rn2.names[rn2.n] = get(p, q, 2)
+            rn2.to[rn2.n] = opt_fresh_stem(p, text_of(p, get(p, q, 2)))
+            rn2.n += 1
+        }
+        il_rename(p, &rn2, second, 1)
+    }
+    var w1: u64 = lp_collect(p, b1, 1, 1)
+    var w2: u64 = lp_collect(p, second, 1, 1)
+    var n1: u64 = opt_names_of(p, b1)
+    var n2: u64 = opt_names_of(p, second)
+    var shared: u64 = lp_common(p, w1, append(p, n2, w2), NIL)
+    shared = lp_common(p, w2, n1, shared)
+    if (shared != NIL) {
+        var m1: u64 = mark(p)
+        lp_at(p, one, two)
+        put_ref(p, lp_min_common(p, shared, shared, NIL))
+        put_str(p, ", que l'une calcule et que l'autre utilise")
+        OPT_ERR = since(p, m1)
+        return NIL
+    }
+    for (var side: u64 = 0; side < 2; side += 1) {
+        var mine: u64 = b1
+        var others: u64 = second
+        if (side == 1) {
+            mine = second
+            others = b1
+        }
+        var touched: u64 = lp_collect(p, others, 1, 3)
+        for (var sq: u64 = lp_collect(p, mine, 1, 2); sq != NIL; sq = get(p, sq, 7)) {
+            var store: u64 = get(p, sq, 2)
+            for (var oq: u64 = touched; oq != NIL; oq = get(p, oq, 7)) {
+                var other: u64 = get(p, oq, 2)
+                var sx: u64 = get(p, store, 4)
+                var ox: u64 = get(p, other, 4)
+                if (same_text(p, get(p, store, 2), get(p, other, 2)) && get(p, sx, 0) == N_NAME && get(p, ox, 0) == N_NAME && same_text(p, get(p, sx, 2), i1) && same_text(p, get(p, ox, 2), i1)) {
+                    continue                   // le même élément, au même tour
+                }
+                if (mo_reaches(p, store, other)) {
+                    var m2: u64 = mark(p)
+                    lp_at(p, one, two)
+                    put_expr(p, store)
+                    put_str(p, " écrit peut-être ")
+                    put_expr(p, other)
+                    put_str(p, ", lu ou écrit à un autre tour par l'autre")
+                    OPT_ERR = since(p, m2)
+                    return NIL
+                }
+            }
+        }
+    }
+    var expects: u64 = lp_expects_join(p, one, two)
+    var joined: u64 = lp_around(p, one, append(p, b1, second), 1, expects)
+    var start2: u64 = get(p, two, 4)
+    var after: u64 = get(p, get(p, two, 5), 7)
+    var out: u64 = NIL
+    var k: u64 = stmts
+    while (k != get(p, one, 5)) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        out = append(p, out, k)
+        k = next
+    }
+    out = append(p, out, joined)
+    if (differ == 1) {                         // son compteur finit où il finissait
+        if (get(p, start2, 0) == N_VARDECL) {
+            set(p, start2, 4, lp_name(p, i1))
+            set(p, start2, 7, NIL)
+            out = append(p, out, start2)
+        } else {
+            out = append(p, out, node(p, N_ASSIGN, get(p, lp_loop(p, two), 1), word_ref(p, ""), 0, lp_name(p, i2), lp_name(p, i1), 0))
+        }
+    }
+    if (after != NIL) {
+        out = append(p, out, after)
+    }
+    return out
+}
+
+fn opt_listed_n(p: ptr<P>, rn: ptr<IR>, n: u64) -> bool {
+    for (var i: u64 = 0; i < rn[0].n; i += 1) {
+        if (same_text(p, rn[0].names[i], n)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn lp_lines(p: ptr<P>, loops: u64) {
+    for (var q: u64 = loops; q != NIL; q = get(p, q, 7)) {
+        put_number(p, get(p, lp_loop(p, q), 1))
+        if (get(p, q, 7) != NIL) {
+            put_str(p, ", ")
+        }
+    }
+}
+
+// optloops.fuse ; NIL et OPT_ERR au refus
+fn opt_fuse(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
+    if (!mo_no_args(p, ps)) {
+        return NIL
+    }
+    var mov: MO
+    var mo: ptr<MO> = &mov
+    mo_start(p, m, mo, f, body)
+    var work: u64 = il_copy(p, body, 1)
+    var loops: u64 = lp_counted(p, mo, work)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    if (loops == NIL || get(p, loops, 7) == NIL) {
+        return ind_error(p, "il faut au moins deux boucles à la suite dans la portée")
+    }
+    var m0: u64 = mark(p)                      // les lignes, avant que les boucles changent
+    lp_lines(p, loops)
+    var lines: u64 = since(p, m0)
+    while (loops != NIL && get(p, loops, 7) != NIL) {
+        work = lp_together(p, mo, work, loops, get(p, loops, 7))
+        if (OPT_ERR != 0) {
+            return NIL
+        }
+        loops = lp_counted(p, mo, work)
+        if (OPT_ERR != 0) {
+            return NIL
+        }
+    }
+    var m1: u64 = mark(p)
+    put_str(p, "les boucles lignes ")
+    put_ref(p, lines)
+    put_str(p, " en une seule")
+    effect[0] = since(p, m1)
+    return work
+}
+
+// optloops._linked : a et b se tiennent (l'une écrit ce que l'autre touche)
+fn lp_linked(p: ptr<P>, a: u64, b: u64) -> bool {
+    var w1: u64 = lp_collect(p, a, 0, 1)
+    var w2: u64 = lp_collect(p, b, 0, 1)
+    var na: u64 = opt_names_of_one(p, a)
+    var nb: u64 = opt_names_of_one(p, b)
+    if (lp_meets(p, w1, nb) || lp_meets(p, w1, w2) || lp_meets(p, w2, na)) {
+        return 1
+    }
+    for (var side: u64 = 0; side < 2; side += 1) {
+        var mine: u64 = a
+        var others: u64 = b
+        if (side == 1) {
+            mine = b
+            others = a
+        }
+        var touched: u64 = lp_collect(p, others, 0, 3)
+        for (var sq: u64 = lp_collect(p, mine, 0, 2); sq != NIL; sq = get(p, sq, 7)) {
+            var store: u64 = get(p, sq, 2)
+            for (var oq: u64 = touched; oq != NIL; oq = get(p, oq, 7)) {
+                var other: u64 = get(p, oq, 2)
+                if (same_text(p, get(p, store, 2), get(p, other, 2)) || mo_reaches(p, store, other)) {
+                    return 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+// optloops.fission ; NIL et OPT_ERR au refus
+fn opt_fission(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -> u64 {
+    if (!mo_no_args(p, ps)) {
+        return NIL
+    }
+    var mov: MO
+    var mo: ptr<MO> = &mov
+    mo_start(p, m, mo, f, body)
+    var work: u64 = il_copy(p, body, 1)
+    var loops: u64 = lp_counted(p, mo, work)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    var nl: u64 = count(p, loops)
+    if (nl != 1) {
+        var m0: u64 = mark(p)
+        put_str(p, "une boucle à couper, ")
+        put_number(p, nl)
+        put_str(p, " dans la portée")
+        OPT_ERR = since(p, m0)
+        return NIL
+    }
+    var one: u64 = loops
+    var ln: u64 = get(p, lp_loop(p, one), 1)
+    var stmts: u64 = lp_body(p, one)
+    var n: u64 = count(p, stmts)
+    var group: ptr<u64> = alloc_or_exit(u64, &p[0].heap, n + 1)
+    var at: ptr<u64> = alloc_or_exit(u64, &p[0].heap, n + 1)
+    var j: u64 = 0
+    for (var s1: u64 = stmts; s1 != NIL; s1 = get(p, s1, 7)) {
+        group[j] = j
+        at[j] = s1
+        j += 1
+    }
+    for (var b: u64 = 0; b < n; b += 1) {
+        for (var a: u64 = 0; a < b; a += 1) {
+            if (lp_linked(p, at[a], at[b])) {
+                var old: u64 = group[b]
+                var nw: u64 = group[a]
+                for (var g: u64 = 0; g < n; g += 1) {
+                    if (group[g] == old) {
+                        group[g] = nw
+                    }
+                }
+            }
+        }
+    }
+    var ngroups: u64 = 0                       // dict.fromkeys(group) : les groupes dans l'ordre
+    var firsts: ptr<u64> = alloc_or_exit(u64, &p[0].heap, n + 1)
+    for (var g2: u64 = 0; g2 < n; g2 += 1) {
+        var seen: u64 = 0
+        for (var h: u64 = 0; h < ngroups; h += 1) {
+            if (firsts[h] == group[g2]) {
+                seen = 1
+            }
+        }
+        if (seen == 0) {
+            firsts[ngroups] = group[g2]
+            ngroups += 1
+        }
+    }
+    if (ngroups < 2) {
+        return lp_error_at(p, ln, "toutes ses instructions se tiennent, rien à séparer")
+    }
+    for (var s2: u64 = 0; s2 < n; s2 += 1) {
+        set(p, at[s2], 7, NIL)
+    }
+    var out: u64 = NIL
+    var k: u64 = work
+    while (k != get(p, one, 5)) {
+        var next: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        out = append(p, out, k)
+        k = next
+    }
+    var after: u64 = get(p, get(p, one, 5), 7)
+    var sizes: ptr<u64> = alloc_or_exit(u64, &p[0].heap, n + 1)
+    var made: u64 = NIL
+    for (var gi: u64 = 0; gi < ngroups; gi += 1) {
+        var gbody: u64 = NIL
+        sizes[gi] = 0
+        for (var s3: u64 = 0; s3 < n; s3 += 1) {
+            if (group[s3] == firsts[gi]) {
+                gbody = append(p, gbody, at[s3])
+                sizes[gi] += 1
+            }
+        }
+        if (gi > 0) {
+            made = append(p, made, node(p, N_ASSIGN, ln, word_ref(p, ""), 0, lp_name(p, get(p, one, 2)), il_copy(p, get(p, one, 3), 0), 0))
+        }
+        var reuse: u64 = 0
+        if (gi + 1 == ngroups) {
+            reuse = 1                          // la dernière reprend la boucle elle-même
+        }
+        made = append(p, made, lp_around(p, one, gbody, reuse, NIL))
+    }
+    var m1: u64 = mark(p)
+    put_str(p, "la boucle ligne ")
+    put_number(p, ln)
+    put_str(p, " en ")
+    put_number(p, ngroups)
+    put_str(p, " : ")
+    for (var g3: u64 = 0; g3 < ngroups; g3 += 1) {
+        if (g3 > 0) {
+            put_str(p, " et ")
+        }
+        put_number(p, sizes[g3])
+    }
+    put_str(p, " instructions")
+    effect[0] = since(p, m1)
+    out = append(p, out, made)
+    if (after != NIL) {
+        out = append(p, out, after)
+    }
+    return out
+}
+
+// --- optflat.py : @opt(flatten(it)), un itérateur externe recopié dans la boucle qui le lit (#359) ---
+//
+// while (var x = next(&it)) { ... } : le corps de next recopié en tête de la boucle, chaque return
+// mène où le test l'aurait mené (x = e et un saut au corps, ou la sortie) ; puis sroa(it), puis
+// tidy (les copies qui restent ôtées). Les résultats en struct (ret_out) : tested_struct, built_in et
+// by_field. Refusé (code 3) : une instruction écrite à la main, un generator, un nom de registre.
+
+struct FL {
+    m: ptr<M>
+    v: u64                  // l'itérateur
+    copied: u64             // les fonctions recopiées, dans l'ordre (N_NAME)
+    kinds: u64              // les types des variables (N_PAIR a nom, b type), la dernière déclaration d'abord
+    outside: u64            // names_in(scope.rest)
+    whole: u64              // la portée, ou le corps de la fonction en cours de copie
+    path: u64               // les fonctions en cours de copie (N_NAME)
+    out: u64                // où la fonction en cours de copie écrit son résultat (N_PAIR base, chemin ou NONE), NIL
+    held: u64               // results_held (N_NAME)
+}
+
+const FX_TESTED = 1     // tested : a noms, b libres, c lus, d condition, e (N_PAIR a boucle, b at, c on, d off)
+const FX_STRUCT = 2     // tested_struct : a boucle, b libre, c condition, d o.tag, e (N_PAIR a on, b off)
+const FX_STMT = 3       // statement : a l'appel, b l'étiquette de fin
+const FX_DEEPER = 4     // _deeper : a la sortie, b inside
+
+global OPT_BEFORE: u64 = 0                     // names_in(scope.f) : les noms de la fonction avant la portée (flatten)
+
+fn of_name(p: ptr<P>, r: u64) -> u64 {
+    return node(p, N_NAME, 0, r, 0, 0, 0, 0)
+}
+
+fn of_jump(p: ptr<P>, label: u64, ln: u64) -> u64 {
+    return node(p, N_INSTR, ln, word_ref(p, "jmp"), 0, of_name(p, label), 0, 0)
+}
+
+fn of_label(p: ptr<P>, label: u64, ln: u64) -> u64 {
+    return node(p, N_LABEL, ln, label, 0, 0, 0, 0)
+}
+
+fn of_add_name(p: ptr<P>, r: u64) {
+    var nm: u64 = node(p, N_NAME, 0, r, 0, 0, 0, 0)
+    set(p, nm, 7, OPT_NAMES)
+    OPT_NAMES = nm
+}
+
+// r suivi de sfx, un texte neuf
+fn of_suffixed(p: ptr<P>, r: u64, sfx: slice<u8>) -> u64 {
+    var m0: u64 = mark(p)
+    put_ref(p, r)
+    put_str(p, sfx)
+    return since(p, m0)
+}
+
+// Scope.fresh sur un texte de l'arène : stem, stem.2, stem.3...
+fn of_fresh(p: ptr<P>, stem: u64) -> u64 {
+    var out: u64 = stem
+    var k: u64 = 1
+    while (opt_taken(p, out)) {
+        k += 1
+        var m2: u64 = mark(p)
+        put_ref(p, stem)
+        put_byte(p, '.')
+        put_number(p, k)
+        out = since(p, m2)
+    }
+    of_add_name(p, out)
+    return out
+}
+
+// les rôles des enfants (il_roles), les étiquettes et les modes sans enfant
+fn of_roles(kd: u64) -> u64 {
+    if (kd == N_LABEL || kd == N_MODE) {
+        return 0
+    }
+    var rr: u64 = il_roles(kd)
+    if (rr == NONE) {
+        unsupported("flatten : un nœud que la passe ne parcourt pas encore")
+    }
+    return rr
+}
+
+// une copie neuve de e (et de la suite de sa liste si chain) : il_copy, les étiquettes comprises
+fn of_copy(p: ptr<P>, e: u64, chain: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        var rr: u64 = of_roles(kd)
+        var n: u64 = node(p, kd, get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
+        copy_expects(p, k, n)
+        if (kd == N_IF && expects_of(p, k) != NIL) {
+            attach(p, n, expects_of(p, k))
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                set(p, n, fd, of_copy(p, get(p, k, fd), 0))
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                set(p, n, fd, of_copy(p, get(p, k, fd), 1))
+            }
+        }
+        out = append(p, out, n)
+        if (chain == 0) {
+            return out
+        }
+        k = get(p, k, 7)
+    }
+    return out
+}
+
+// le nœud seul, ses enfants partagés (ses blocs à remplacer)
+fn of_shallow(p: ptr<P>, k: u64) -> u64 {
+    var n: u64 = node(p, get(p, k, 0), get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
+    copy_expects(p, k, n)
+    if (get(p, k, 0) == N_IF && expects_of(p, k) != NIL) {
+        attach(p, n, expects_of(p, k))
+    }
+    return n
+}
+
+// un champ texte du genre kd (comparé par son texte)
+fn of_text_field(kd: u64, fd: u64) -> bool {
+    if (fd == 2) {
+        return kd == N_NAME || kd == N_INDEX || kd == N_FNCALL || kd == N_ASSIGN || kd == N_COND || kd == N_BINOP || kd == N_VARDECL || kd == N_INSTR || kd == N_LABEL || kd == N_CONVERT || kd == N_RANGE || kd == N_BOOLOP
+    }
+    if (fd == 3) {
+        return kd == N_INDEX || kd == N_FNCALL || kd == N_VARDECL || kd == N_INSTR
+    }
+    return 0
+}
+
+fn of_absent(r: u64) -> bool {
+    return r == 0 || r == NONE
+}
+
+// l'égalité des dataclasses de syntax.py : la ligne des instructions et des conditions comprise
+fn of_eq(p: ptr<P>, a: u64, b: u64) -> bool {
+    if (a == b) {
+        return 1
+    }
+    if (a == NIL || b == NIL || a == NONE || b == NONE) {
+        return 0
+    }
+    var kd: u64 = get(p, a, 0)
+    if (kd != get(p, b, 0)) {
+        return 0
+    }
+    var expr: u64 = 0
+    if (kd == N_NAME || kd == N_IMM || kd == N_INDEX || kd == N_FNCALL || kd == N_REF || kd == N_VALUES || kd == N_BINOP || kd == N_CONVERT || kd == N_RANGE || kd == N_STR || kd == N_FLOAT) {
+        expr = 1
+    }
+    if (expr == 0 && get(p, a, 1) != get(p, b, 1)) {
+        return 0
+    }
+    if (kd == N_IF || kd == N_LOOP || kd == N_MATCH || kd == N_ARM) {
+        unsupported("flatten : l'égalité de deux blocs")
+    }
+    var rr: u64 = of_roles(kd)
+    for (var fd: u64 = 2; fd < 7; fd += 1) {
+        var x: u64 = get(p, a, fd)
+        var y: u64 = get(p, b, fd)
+        if (((rr >> fd) & 1) != 0) {
+            if (!of_eq(p, x, y)) {
+                return 0
+            }
+        } else if (((rr >> (fd + 8)) & 1) != 0) {
+            while (x != NIL && y != NIL) {
+                if (!of_eq(p, x, y)) {
+                    return 0
+                }
+                x = get(p, x, 7)
+                y = get(p, y, 7)
+            }
+            if (x != y) {
+                return 0
+            }
+        } else if (x != y) {
+            if (!of_text_field(kd, fd)) {
+                return 0
+            }
+            if (of_absent(x) || of_absent(y)) {
+                if (!(of_absent(x) && of_absent(y))) {
+                    return 0
+                }
+            } else if (!same_text(p, x, y)) {
+                return 0
+            }
+        }
+    }
+    return 1
+}
+
+// _mentions : les Name, bases d'Index et de Range, MemTerm nommés name (sa déclaration à part)
+fn of_mentions(p: ptr<P>, e: u64, chain: u64, name: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if ((kd == N_NAME || kd == N_INDEX || kd == N_RANGE) && same_text(p, get(p, k, 2), name)) {
+            n += 1
+        } else if (kd == N_MTERM && get(p, k, 2) != NONE && same_text(p, get(p, k, 2), name)) {
+            n += 1
+        }
+        var rr: u64 = of_roles(kd)
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                n += of_mentions(p, get(p, k, fd), 0, name)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                n += of_mentions(p, get(p, k, fd), 1, name)
+            }
+        }
+        if (chain == 0) {
+            return n
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+// les noms x de &x (Ref(Name)) dans e
+fn of_addressed(p: ptr<P>, e: u64, chain: u64, out: ptr<u64>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_REF && get(p, get(p, k, 4), 0) == N_NAME) {
+            out[0] = append(p, out[0], of_name(p, get(p, get(p, k, 4), 2)))
+        }
+        var rr: u64 = of_roles(kd)
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                of_addressed(p, get(p, k, fd), 0, out)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                of_addressed(p, get(p, k, fd), 1, out)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// declared : les noms des VarDecl de la liste (exprs.walk)
+fn of_declared(p: ptr<P>, head: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            out[0] = append(p, out[0], of_name(p, get(p, k, 2)))
+        }
+        of_bodies_do(p, k, 1, out)
+    }
+}
+
+// les blocs de k (Loop : corps, latch ; If : alors, sinon ; Match : ses bras) passés à fl_declared
+fn of_bodies_do(p: ptr<P>, k: u64, what: u64, out: ptr<u64>) {
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_IF || kd == N_LOOP) {
+        of_declared(p, get(p, k, 5), out)
+        of_declared(p, get(p, k, 6), out)
+    } else if (kd == N_MATCH) {
+        for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+            of_declared(p, get(p, am, 5), out)
+        }
+    }
+}
+
+// les types des variables déclarées dans la liste (exprs.walk), la dernière d'abord
+fn of_kinds_add(p: ptr<P>, fl: ptr<FL>, head: u64) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var pr: u64 = node(p, N_PAIR, 0, get(p, k, 2), get(p, k, 3), 0, 0, 0)
+            set(p, pr, 7, fl[0].kinds)
+            fl[0].kinds = pr
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            of_kinds_add(p, fl, get(p, k, 5))
+            of_kinds_add(p, fl, get(p, k, 6))
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                of_kinds_add(p, fl, get(p, am, 5))
+            }
+        }
+    }
+}
+
+fn of_kinds_params(p: ptr<P>, fl: ptr<FL>, f: u64) {
+    for (var q: u64 = get(p, f, 4); q != NIL; q = get(p, q, 7)) {
+        var pr: u64 = node(p, N_PAIR, 0, get(p, q, 2), get(p, q, 3), 0, 0, 0)
+        set(p, pr, 7, fl[0].kinds)
+        fl[0].kinds = pr
+    }
+}
+
+fn of_kind(p: ptr<P>, fl: ptr<FL>, name: u64) -> u64 {
+    for (var q: u64 = fl[0].kinds; q != NIL; q = get(p, q, 7)) {
+        if (same_text(p, get(p, q, 2), name)) {
+            return get(p, q, 3)
+        }
+    }
+    return NONE
+}
+
+// kinds.get(a) == kinds.get(b), aucun des deux absent
+fn of_same_kind(p: ptr<P>, fl: ptr<FL>, a: u64, b: u64) -> bool {
+    var ka: u64 = of_kind(p, fl, a)
+    var kb: u64 = of_kind(p, fl, b)
+    return ka != NONE && kb != NONE && same_text(p, ka, kb)
+}
+
+// la struct (N_STRUCT) qu'une variable locale tient par valeur ([S; 1]), NONE
+fn of_struct(p: ptr<P>, fl: ptr<FL>, name: u64) -> u64 {
+    var kr: u64 = of_kind(p, fl, name)
+    if (kr == NONE) {
+        return NONE
+    }
+    var t: slice<u8> = text_of(p, kr)
+    if (t.len <= 5 || t[0] != '[' || t[t.len - 4] != ';' || t[t.len - 3] != ' ' || t[t.len - 2] != '1' || t[t.len - 1] != ']') {
+        return NONE
+    }
+    var inner: u64 = text_ref((kr >> 24) + 1, t.len - 5)
+    return struct_named(p, inner)
+}
+
+// _Flat.place : l'adresse d'une struct locale, ou d'une partie (N_PAIR a base, b chemin ou NONE), NIL
+fn of_place(p: ptr<P>, fl: ptr<FL>, e: u64) -> u64 {
+    if (e == NIL || get(p, e, 0) != N_REF) {
+        return NIL
+    }
+    var t: u64 = get(p, e, 4)
+    if (get(p, t, 0) == N_NAME && of_struct(p, fl, get(p, t, 2)) != NONE) {
+        return node(p, N_PAIR, 0, get(p, t, 2), NONE, 0, 0, 0)
+    }
+    if (get(p, t, 0) == N_INDEX && imm_is(p, get(p, t, 4), 0) && of_struct(p, fl, get(p, t, 2)) != NONE) {
+        var path: u64 = get(p, t, 3)
+        if (of_absent(path)) {
+            path = NONE
+        }
+        return node(p, N_PAIR, 0, get(p, t, 2), path, 0, 0, 0)
+    }
+    return NIL
+}
+
+fn of_same_place(p: ptr<P>, a: u64, b: u64) -> bool {
+    if (a == NIL || b == NIL) {
+        return a == b
+    }
+    if (!same_text(p, get(p, a, 2), get(p, b, 2))) {
+        return 0
+    }
+    var x: u64 = get(p, a, 3)
+    var y: u64 = get(p, b, 3)
+    if (x == NONE || y == NONE) {
+        return x == y
+    }
+    return same_text(p, x, y)
+}
+
+// _field : base[0].chemin.nom
+fn of_field(p: ptr<P>, place: u64, name: slice<u8>) -> u64 {
+    var m0: u64 = mark(p)
+    if (get(p, place, 3) != NONE) {
+        put_ref(p, get(p, place, 3))
+        put_byte(p, '.')
+    }
+    put_str(p, name)
+    var fld: u64 = since(p, m0)
+    return node(p, N_INDEX, 0, get(p, place, 2), fld, imm_node(p, 0, 0), 0, 0)
+}
+
+fn of_reaches(p: ptr<P>, fl: ptr<FL>, call: u64) -> bool {
+    if (mo_via(p, call)) {
+        return 0
+    }
+    for (var a: u64 = get(p, call, 4); a != NIL; a = get(p, a, 7)) {
+        var at: u64 = of_place(p, fl, a)
+        if (at != NIL && same_text(p, get(p, at, 2), fl[0].v)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// exprs.STRUCTS : le type de la feuille path de st (un champ aplati : inner.seen, Some.a), NONE
+fn opt_leaf(p: ptr<P>, st: u64, path: u64) -> u64 {
+    if (of_absent(path)) {
+        return NONE
+    }
+    if (of_niche(p, st)) {
+        unsupported("sroa : les champs d'une union à niche (exprs._register_union), pas encore")
+    }
+    for (var f: u64 = get(p, st, 4); f != NIL; f = get(p, f, 7)) {
+        var fk: u64 = get(p, f, 3)
+        if (sl_elem(p, fk) != NONE) {
+            unsupported("sroa : un champ slice<T> dans une struct (exprs.STRUCTS), pas encore")
+        }
+        var inner: u64 = struct_named(p, fk)
+        if (same_text(p, get(p, f, 2), path)) {
+            if (inner != NONE) {
+                return NONE                    // une struct par valeur : ses champs, pas elle
+            }
+            return fk
+        }
+        if (inner != NONE && inner != st) {
+            var rest: u64 = dotted_rest(p, path, get(p, f, 2))
+            if (rest != NONE) {
+                return opt_leaf(p, inner, rest)
+            }
+        }
+    }
+    return NONE
+}
+
+fn of_niche(p: ptr<P>, st: u64) -> bool {
+    return get(p, st, 3) == 1 && (get(p, st, 6) & (NICHE_BIT | NICHE_BAD)) != 0
+}
+
+// _Flat.union : place.tag est un champ de la struct de la base
+fn of_union(p: ptr<P>, fl: ptr<FL>, place: u64) -> bool {
+    var st: u64 = of_struct(p, fl, get(p, place, 2))
+    if (st == NONE) {
+        return 0
+    }
+    var m0: u64 = mark(p)
+    if (get(p, place, 3) != NONE) {
+        put_ref(p, get(p, place, 3))
+        put_byte(p, '.')
+    }
+    put_str(p, "tag")
+    var tg: u64 = since(p, m0)
+    return opt_leaf(p, st, tg) != NONE
+}
+
+// la k-ième valeur de la liste (0 d'abord), NIL
+fn of_nth(p: ptr<P>, head: u64, k: u64) -> u64 {
+    var q: u64 = head
+    for (var j: u64 = 0; j < k && q != NIL; j += 1) {
+        q = get(p, q, 7)
+    }
+    return q
+}
+
+// des copies des valeurs de la liste vals, chaînées
+fn of_vals(p: ptr<P>, head: u64) -> u64 {
+    var out: u64 = NIL
+    for (var q: u64 = head; q != NIL; q = get(p, q, 7)) {
+        out = append(p, out, of_copy(p, q, 0))
+    }
+    return out
+}
+
+fn of_assign(p: ptr<P>, target: u64, value: u64, ln: u64) -> u64 {
+    return node(p, N_ASSIGN, ln, word_ref(p, ""), 0, target, value, 0)
+}
+
+fn of_deeper(p: ptr<P>, lv: u64, inside: u64) -> u64 {
+    return node(p, N_PAIR, FX_DEEPER, lv, inside, 0, 0, 0)
+}
+
+// (valeur, rhs) deux Imm : 1 si le test (== ou !=) passe, 0 sinon ; NONE : pas connu ici
+fn of_known(p: ptr<P>, value: u64, cond: u64) -> u64 {
+    var rhs: u64 = get(p, cond, 5)
+    if (get(p, value, 0) != N_IMM || get(p, rhs, 0) != N_IMM) {
+        return NONE
+    }
+    var eq: u64 = 0
+    if (get(p, value, 2) == get(p, rhs, 2) && get(p, value, 3) == get(p, rhs, 3)) {
+        eq = 1
+    }
+    var want: u64 = 0
+    if (op_is(p, cond, "==")) {
+        want = 1
+    }
+    if (eq == want) {
+        return 1
+    }
+    return 0
+}
+
+// ce qu'un return devient dans la copie d'une fonction (l'Exit de optflat.py)
+fn of_leave(p: ptr<P>, fl: ptr<FL>, x: u64, vals: u64, ln: u64, deep: u64) -> u64 {
+    var kind: u64 = get(p, x, 1)
+    if (kind == FX_DEEPER) {
+        var d2: u64 = deep
+        if (get(p, x, 3) == 1) {
+            d2 = 1
+        }
+        return of_leave(p, fl, get(p, x, 2), vals, ln, d2)
+    }
+    if (kind == FX_STMT) {
+        var call: u64 = get(p, x, 2)
+        var at: u64 = NIL
+        if (get(p, call, 4) != NIL) {
+            at = of_place(p, fl, get(p, call, 4))
+        }
+        var out: u64 = NIL
+        if (at != NIL && vals != NIL && get(p, vals, 0) == N_IMM && of_union(p, fl, at)) {
+            out = of_assign(p, of_field(p, at, "tag"), of_copy(p, vals, 0), ln)
+        }
+        return append(p, out, of_jump(p, get(p, x, 3), ln))
+    }
+    if (kind == FX_TESTED) {
+        var aux: u64 = get(p, x, 6)
+        var cond: u64 = get(p, x, 5)
+        var value: u64 = of_nth(p, vals, get(p, aux, 3))
+        if (value == NIL || count(p, vals) != count(p, get(p, x, 2))) {
+            unsupported("flatten : un return d'autant de valeurs que de noms (zip strict)")
+        }
+        var known: u64 = of_known(p, value, cond)
+        var out: u64 = NIL
+        var e: u64 = vals
+        for (var n: u64 = get(p, x, 2); n != NIL; n = get(p, n, 7)) {
+            var nm: u64 = get(p, n, 2)
+            if (known == NONE || !opt_listed(p, get(p, x, 3), nm) || (known == 1 && opt_listed(p, get(p, x, 4), nm))) {
+                out = append(p, out, of_assign(p, of_name(p, nm), of_copy(p, e, 0), ln))
+            }
+            e = get(p, e, 7)
+        }
+        var nothing: u64 = NIL
+        if (get(p, aux, 2) == 1 && deep == 0) {
+            nothing = node(p, N_BREAK, ln, 0, 0, 0, 0, 0)
+        } else {
+            nothing = of_jump(p, get(p, aux, 5), ln)
+        }
+        if (known == NONE) {
+            out = append(p, out, node(p, N_IF, ln, NIL, 0, of_copy(p, cond, 0), of_jump(p, get(p, aux, 4), ln), NIL))
+            return append(p, out, nothing)
+        }
+        if (known == 1) {
+            return append(p, out, of_jump(p, get(p, aux, 4), ln))
+        }
+        return append(p, out, nothing)
+    }
+    // FX_STRUCT
+    var aux2: u64 = get(p, x, 6)
+    var cond2: u64 = get(p, x, 4)
+    var nothing2: u64 = NIL
+    if (get(p, x, 2) == 1 && deep == 0) {
+        nothing2 = node(p, N_BREAK, ln, 0, 0, 0, 0, 0)
+    } else {
+        nothing2 = of_jump(p, get(p, aux2, 3), ln)
+    }
+    if (vals == NIL) {
+        unsupported("flatten : un return sans valeur d'un résultat en struct")
+    }
+    var known2: u64 = of_known(p, vals, cond2)
+    if (known2 != NONE) {
+        var stored: u64 = NIL
+        if (get(p, x, 3) == 0) {
+            stored = of_assign(p, of_copy(p, get(p, x, 5), 0), of_copy(p, vals, 0), ln)
+        }
+        if (known2 == 1) {
+            return append(p, stored, of_jump(p, get(p, aux2, 2), ln))
+        }
+        return append(p, stored, nothing2)
+    }
+    var out2: u64 = node(p, N_IF, ln, NIL, 0, of_copy(p, cond2, 0), of_jump(p, get(p, aux2, 2), ln), NIL)
+    return append(p, out2, nothing2)
+}
+
+// la liste sans son dernier élément
+fn of_but_last(p: ptr<P>, head: u64) -> u64 {
+    if (head == NIL || get(p, head, 7) == NIL) {
+        return NIL
+    }
+    var k: u64 = head
+    while (get(p, get(p, k, 7), 7) != NIL) {
+        k = get(p, k, 7)
+    }
+    set(p, k, 7, NIL)
+    return head
+}
+
+// _Flat.block : les instructions, chaque next(&it) recopié ; lv : ce qu'un return devient (NIL :
+// la portée elle-même), inside : dans une boucle de la copie
+fn of_block(p: ptr<P>, fl: ptr<FL>, head: u64, lv: u64, inside: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nx: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        var reach: u64 = 0
+        if (kd == N_ASSIGN && get(p, get(p, k, 5), 0) == N_FNCALL && of_reaches(p, fl, get(p, k, 5))) {
+            reach = 1
+        }
+        if (reach == 1 && nx != NIL && get(p, nx, 0) == N_IF) {
+            var made: u64 = of_tested(p, fl, k, nx, lv, inside)
+            if (OPT_ERR != 0) {
+                return NIL
+            }
+            if (made != NONE) {
+                out = append(p, out, made)
+                k = get(p, nx, 7)
+                continue
+            }
+        }
+        if (lv != NIL && reach == 1 && nx != NIL && get(p, nx, 0) == N_RETURN && of_eq(p, get(p, nx, 4), get(p, k, 4))) {
+            out = append(p, out, of_returned(p, fl, get(p, k, 5), get(p, nx, 1), lv, inside))
+            if (OPT_ERR != 0) {
+                return NIL
+            }
+            k = get(p, nx, 7)
+            continue
+        }
+        if (kd == N_CALLSTMT && of_reaches(p, fl, get(p, k, 4))) {
+            var call: u64 = get(p, k, 4)
+            var last: u64 = 0
+            if (nx != NIL && get(p, nx, 0) == N_RETURN && get(p, nx, 4) == NIL) {
+                last = 1
+            }
+            if (nx != NIL && get(p, nx, 0) == N_IF) {
+                var made2: u64 = of_tested_struct(p, fl, k, nx, lv, inside)
+                if (OPT_ERR != 0) {
+                    return NIL
+                }
+                if (made2 != NONE && made2 != NIL) {
+                    out = append(p, out, made2)
+                    k = get(p, nx, 7)
+                    continue
+                }
+            }
+            if (lv != NIL && last == 1 && fl[0].out != NIL && of_same_place(p, of_place(p, fl, get(p, call, 4)), fl[0].out)) {
+                out = append(p, out, of_copy_fn(p, fl, call, get(p, k, 1), of_deeper(p, lv, inside)))
+                if (OPT_ERR != 0) {
+                    return NIL
+                }
+                k = get(p, nx, 7)
+                continue
+            }
+            out = append(p, out, of_statement(p, fl, k))
+            if (OPT_ERR != 0) {
+                return NIL
+            }
+            k = nx
+            continue
+        }
+        if (kd == N_RETURN && lv != NIL) {
+            if (get(p, k, 4) == NIL && fl[0].out != NIL) {
+                var tag: u64 = of_field(p, fl[0].out, "tag")
+                var value: u64 = tag
+                var lo: u64 = last_of(p, out)
+                if (out != NIL && get(p, lo, 0) == N_ASSIGN && of_eq(p, get(p, lo, 4), tag) && op_is(p, lo, "")) {
+                    value = get(p, lo, 5)
+                    out = of_but_last(p, out)
+                }
+                out = append(p, out, of_leave(p, fl, lv, of_copy(p, value, 0), get(p, k, 1), inside))
+            } else {
+                out = append(p, out, of_returned(p, fl, get(p, k, 4), get(p, k, 1), lv, inside))
+                if (OPT_ERR != 0) {
+                    return NIL
+                }
+            }
+        } else {
+            var deeper: u64 = inside
+            if (kd == N_LOOP) {
+                deeper = 1
+            }
+            var n: u64 = of_shallow(p, k)
+            if (kd == N_IF || kd == N_LOOP) {
+                set(p, n, 5, of_block(p, fl, get(p, k, 5), lv, deeper))
+                if (OPT_ERR != 0) {
+                    return NIL
+                }
+                set(p, n, 6, of_block(p, fl, get(p, k, 6), lv, deeper))
+                if (OPT_ERR != 0) {
+                    return NIL
+                }
+            } else if (kd == N_MATCH) {
+                var arms: u64 = NIL
+                for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                    var na: u64 = of_shallow(p, am)
+                    set(p, na, 5, of_block(p, fl, get(p, am, 5), lv, deeper))
+                    if (OPT_ERR != 0) {
+                        return NIL
+                    }
+                    arms = append(p, arms, na)
+                }
+                set(p, n, 5, arms)
+            }
+            out = append(p, out, n)
+        }
+        k = nx
+    }
+    return out
+}
+
+// _Flat.returned : return e, dans la copie d'une fonction
+fn of_returned(p: ptr<P>, fl: ptr<FL>, value: u64, ln: u64, lv: u64, inside: u64) -> u64 {
+    if (value != NIL && get(p, value, 0) == N_FNCALL) {
+        if (of_reaches(p, fl, value)) {        // return next(&it[0].inner) : ses returns sont les nôtres
+            return of_copy_fn(p, fl, value, ln, of_deeper(p, lv, inside))
+        }
+        var j: u64 = il_index(p, fl[0].m, get(p, value, 2))
+        var ret: u64 = NONE
+        if (j != NONE) {
+            ret = get(p, fl[0].m[0].fnode[j], 3)
+        }
+        if (of_absent(ret)) {
+            unsupported("flatten : return f(x), f sans corps ou sans résultat")
+        }
+        var t: slice<u8> = text_of(p, ret)
+        var kinds: u64 = NIL                   // les types des résultats (N_NAME)
+        if (t.len > 1 && t[0] == '(') {
+            var start: u64 = (ret >> 24) + 1
+            var a: u64 = 1
+            for (var j2: u64 = 1; j2 < t.len; j2 += 1) {
+                if (t[j2] == ',' || j2 == t.len - 1) {
+                    var b: u64 = j2
+                    var tt: slice<u8> = text_of(p, ret)
+                    while (a < b && tt[a] == ' ') {
+                        a += 1
+                    }
+                    while (b > a && tt[b - 1] == ' ') {
+                        b -= 1
+                    }
+                    kinds = append(p, kinds, of_name(p, text_ref(start + a - 1, b - a)))
+                    a = j2 + 1
+                }
+            }
+        } else {
+            kinds = of_name(p, ret)
+        }
+        var held: u64 = NIL
+        var stem: u64 = of_suffixed(p, get(p, value, 2), ".r")
+        for (var q: u64 = kinds; q != NIL; q = get(p, q, 7)) {
+            held = append(p, held, of_name(p, of_fresh(p, stem)))
+        }
+        var out: u64 = NIL
+        var h: u64 = held
+        for (var q2: u64 = kinds; q2 != NIL; q2 = get(p, q2, 7)) {
+            out = append(p, out, node(p, N_VARDECL, ln, get(p, h, 2), get(p, q2, 2), NIL, 0, 0))
+            h = get(p, h, 7)
+        }
+        var target: u64 = NIL
+        if (get(p, held, 7) != NIL) {
+            target = node(p, N_VALUES, 0, 0, 0, of_vals(p, held), 0, 0)
+        } else {
+            target = of_name(p, get(p, held, 2))
+        }
+        out = append(p, out, of_assign(p, target, of_copy(p, value, 0), ln))
+        return append(p, out, of_leave(p, fl, lv, of_vals(p, held), ln, inside))
+    }
+    if (value == NIL) {
+        return of_leave(p, fl, lv, NIL, ln, inside)
+    }
+    if (get(p, value, 0) == N_VALUES) {
+        return of_leave(p, fl, lv, of_vals(p, get(p, value, 4)), ln, inside)
+    }
+    return of_leave(p, fl, lv, of_copy(p, value, 0), ln, inside)
+}
+
+// name = prefix.reste : le reste (un texte dans name, sans copie), NONE sinon
+fn of_dotted_rest(p: ptr<P>, name: u64, prefix: u64) -> u64 {
+    var nt: slice<u8> = text_of(p, name)
+    var pt: slice<u8> = text_of(p, prefix)
+    if (nt.len <= pt.len + 1 || nt[pt.len] != '.') {
+        return NONE
+    }
+    for (var j: u64 = 0; j < pt.len; j += 1) {
+        if (nt[j] != pt[j]) {
+            return NONE
+        }
+    }
+    return text_ref((name >> 24) + pt.len + 1, nt.len - pt.len - 1)
+}
+
+// la liste des cibles d'une affectation (les éléments de (a, b) = ..., sinon la cible seule)
+fn of_targets(p: ptr<P>, st: u64) -> u64 {
+    var t: u64 = get(p, st, 4)
+    if (get(p, t, 0) == N_VALUES) {
+        return of_vals(p, get(p, t, 4))
+    }
+    return of_copy(p, t, 0)
+}
+
+// une boucle for ... { } ou while faite d'un test : if (c) { loop } avec la condition et le latch got
+fn of_loop_of(p: ptr<P>, test: u64, cond: u64, got: u64) -> u64 {
+    var then: u64 = get(p, test, 5)
+    if (then == NIL || get(p, then, 7) != NIL || get(p, test, 6) != NIL) {
+        return NIL
+    }
+    if (get(p, then, 0) != N_LOOP || !of_eq(p, get(p, then, 4), cond)) {
+        return NIL
+    }
+    var latch: u64 = get(p, then, 6)
+    if (latch == NIL || get(p, latch, 7) != NIL || !of_eq(p, latch, got)) {
+        return NIL
+    }
+    return then
+}
+
+// _Flat.tested : o = next(&it), puis le test de o ; NONE : un autre test
+fn of_tested(p: ptr<P>, fl: ptr<FL>, got: u64, test: u64, lv: u64, inside: u64) -> u64 {
+    var targets: u64 = of_targets(p, got)
+    var names: u64 = NIL
+    for (var t: u64 = targets; t != NIL; t = get(p, t, 7)) {
+        if (get(p, t, 0) != N_NAME) {
+            return NONE
+        }
+        names = append(p, names, of_name(p, get(p, t, 2)))
+    }
+    var cond: u64 = get(p, test, 4)
+    if (get(p, cond, 0) != N_COND || get(p, get(p, cond, 5), 0) != N_IMM) {
+        return NONE
+    }
+    var at: u64 = NONE
+    var j: u64 = 0
+    for (var t2: u64 = targets; t2 != NIL; t2 = get(p, t2, 7)) {
+        if (at == NONE && of_eq(p, get(p, cond, 4), t2)) {
+            at = j
+        }
+        j += 1
+    }
+    if (at == NONE || !(op_is(p, cond, "==") || op_is(p, cond, "!="))) {
+        return NONE
+    }
+    var loop: u64 = of_loop_of(p, test, cond, got)
+    var used: u64 = NIL
+    if (loop != NIL) {
+        used = opt_names_of(p, get(p, loop, 5))
+    } else {
+        var kept: u64 = OPT_NAMES
+        OPT_NAMES = NIL
+        opt_names_in(p, get(p, test, 5), 1)
+        opt_names_in(p, get(p, test, 6), 1)
+        used = OPT_NAMES
+        OPT_NAMES = kept
+    }
+    var free: u64 = NIL
+    for (var n: u64 = names; n != NIL; n = get(p, n, 7)) {
+        var nm: u64 = get(p, n, 2)
+        var here: u64 = of_mentions(p, got, 0, nm) + of_mentions(p, test, 0, nm)
+        if (!opt_listed(p, fl[0].outside, nm) && of_mentions(p, fl[0].whole, 1, nm) == here) {
+            free = append(p, free, of_name(p, nm))
+        }
+    }
+    var call: u64 = get(p, got, 5)
+    var tag: u64 = of_fresh(p, get(p, call, 2))
+    var on: u64 = of_suffixed(p, tag, ".valeur")
+    var off: u64 = of_suffixed(p, tag, ".rien")
+    var end: u64 = of_suffixed(p, tag, ".fin")
+    of_add_name(p, on)
+    of_add_name(p, off)
+    of_add_name(p, end)
+    var isloop: u64 = 0
+    if (loop != NIL) {
+        isloop = 1
+    }
+    var aux: u64 = node(p, N_PAIR, 0, isloop, at, on, off, 0)
+    var x: u64 = node(p, N_PAIR, FX_TESTED, names, free, used, cond, aux)
+    var copy: u64 = of_copy_fn(p, fl, call, get(p, got, 1), x)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    for (var n2: u64 = names; n2 != NIL; n2 = get(p, n2, 7)) {
+        copy = of_computed_in(p, fl, copy, get(p, n2, 2), on)
+    }
+    var marks: [u64; 4]
+    marks[0] = on
+    marks[1] = off
+    marks[2] = end
+    marks[3] = get(p, got, 1)
+    return of_joined(p, fl, copy, test, loop, &marks[0], lv, inside)
+}
+
+// _Flat.tested_struct : next(&o, &it), puis o.tag ; NONE : un autre test
+fn of_tested_struct(p: ptr<P>, fl: ptr<FL>, got: u64, test: u64, lv: u64, inside: u64) -> u64 {
+    var call: u64 = get(p, got, 4)
+    if (get(p, call, 4) == NIL) {
+        return NONE
+    }
+    var o: u64 = of_place(p, fl, get(p, call, 4))
+    var cond: u64 = get(p, test, 4)
+    if (o == NIL || get(p, o, 3) != NONE || same_text(p, get(p, o, 2), fl[0].v)) {
+        return NONE
+    }
+    if (get(p, cond, 0) != N_COND || get(p, get(p, cond, 5), 0) != N_IMM) {
+        return NONE
+    }
+    var tag: u64 = of_field(p, o, "tag")
+    if (!of_eq(p, get(p, cond, 4), tag) || !(op_is(p, cond, "==") || op_is(p, cond, "!="))) {
+        return NONE
+    }
+    var loop: u64 = of_loop_of(p, test, cond, got)
+    var name: u64 = of_fresh(p, get(p, call, 2))
+    var on: u64 = of_suffixed(p, name, ".valeur")
+    var off: u64 = of_suffixed(p, name, ".rien")
+    var end: u64 = of_suffixed(p, name, ".fin")
+    of_add_name(p, on)
+    of_add_name(p, off)
+    of_add_name(p, end)
+    var ob: u64 = get(p, o, 2)
+    if (!opt_listed(p, fl[0].held, ob)) {
+        fl[0].held = append(p, fl[0].held, of_name(p, ob))
+    }
+    var tests: u64 = of_count_eq(p, got, 0, tag) + of_count_eq(p, test, 0, tag)
+    var free: u64 = 0
+    if (!opt_listed(p, fl[0].outside, ob) && tests == of_count_eq(p, fl[0].whole, 1, tag)) {
+        free = 1
+    }
+    var isloop: u64 = 0
+    if (loop != NIL) {
+        isloop = 1
+    }
+    var aux: u64 = node(p, N_PAIR, 0, on, off, 0, 0, 0)
+    var x: u64 = node(p, N_PAIR, FX_STRUCT, isloop, free, cond, tag, aux)
+    var copy: u64 = of_copy_fn(p, fl, call, get(p, got, 1), x)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    copy = of_built_in(p, fl, copy, ob, on)
+    var marks: [u64; 4]
+    marks[0] = on
+    marks[1] = off
+    marks[2] = end
+    marks[3] = get(p, got, 1)
+    return of_joined(p, fl, copy, test, loop, &marks[0], lv, inside)
+}
+
+// les nœuds de e égaux à what (n == tag : un Index)
+fn of_count_eq(p: ptr<P>, e: u64, chain: u64, what: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_INDEX && of_eq(p, k, what)) {
+            n += 1
+        }
+        var rr: u64 = of_roles(kd)
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                n += of_count_eq(p, get(p, k, fd), 0, what)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                n += of_count_eq(p, get(p, k, fd), 1, what)
+            }
+        }
+        if (chain == 0) {
+            return n
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+// _Flat.statement : un appel sans résultat testé, it = lexer(text) ; ses returns juste après lui
+fn of_statement(p: ptr<P>, fl: ptr<FL>, st: u64) -> u64 {
+    var call: u64 = get(p, st, 4)
+    var end: u64 = of_fresh(p, of_suffixed(p, get(p, call, 2), ".fin"))
+    var x: u64 = node(p, N_PAIR, FX_STMT, call, end, 0, 0, 0)
+    var copy: u64 = of_copy_fn(p, fl, call, get(p, st, 1), x)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    var at: u64 = NIL
+    if (get(p, call, 4) != NIL) {
+        at = of_place(p, fl, get(p, call, 4))
+    }
+    if (at != NIL && get(p, at, 3) == NONE) {
+        copy = of_built_in(p, fl, copy, get(p, at, 2), end)
+    } else {
+        copy = of_by_field(p, fl, copy)
+    }
+    return append(p, copy, of_label(p, end, get(p, st, 1)))
+}
+
+// _Flat.joined : la copie, puis ce que le test choisit (le corps de la boucle, ou les deux branches)
+// ≤ 8 paramètres (bootstrap) : les étiquettes on, off, end et la ligne dans marks[0..4]
+fn of_joined(p: ptr<P>, fl: ptr<FL>, copy: u64, test: u64, loop: u64, marks: ptr<u64>, lv: u64, inside: u64) -> u64 {
+    var on: u64 = marks[0]
+    var off: u64 = marks[1]
+    var end: u64 = marks[2]
+    var ln: u64 = marks[3]
+    if (loop != NIL) {
+        var inner: u64 = of_block(p, fl, get(p, loop, 5), lv, 1)
+        if (OPT_ERR != 0) {
+            return NIL
+        }
+        var body: u64 = append(p, copy, of_label(p, on, ln))
+        body = append(p, body, inner)
+        var whole: u64 = of_shallow(p, loop)
+        set(p, whole, 5, body)
+        set(p, whole, 6, NIL)
+        var lln: u64 = get(p, loop, 1)
+        set(p, whole, 4, node(p, N_COND, lln, word_ref(p, "=="), 0, imm_node(p, 1, 0), imm_node(p, 1, 0), 0))
+        return append(p, whole, of_label(p, off, ln))
+    }
+    var then: u64 = of_block(p, fl, get(p, test, 5), lv, inside)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    var orelse: u64 = of_block(p, fl, get(p, test, 6), lv, inside)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    var out: u64 = append(p, copy, of_label(p, on, ln))
+    if (orelse == NIL) {
+        out = append(p, out, then)
+        return append(p, out, of_label(p, off, ln))
+    }
+    var ends: u64 = 0
+    if (of_ends(p, then)) {
+        ends = 1
+    }
+    out = append(p, out, then)
+    if (ends == 0) {
+        out = append(p, out, of_jump(p, end, ln))
+    }
+    out = append(p, out, of_label(p, off, ln))
+    out = append(p, out, orelse)
+    return append(p, out, of_label(p, end, ln))
+}
+
+// _ends : rien après le corps n'est atteint depuis sa fin
+fn of_ends(p: ptr<P>, head: u64) -> bool {
+    if (head == NIL) {
+        return 0
+    }
+    return of_ends_one(p, last_of(p, head))
+}
+
+fn of_ends_one(p: ptr<P>, st: u64) -> bool {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_RETURN || kd == N_BREAK || kd == N_CONTINUE) {
+        return 1
+    }
+    if (kd == N_INSTR && mnemonic_is(p, st, "jmp")) {
+        return 1
+    }
+    if (kd == N_IF) {
+        return of_ends(p, get(p, st, 5)) && of_ends(p, get(p, st, 6))
+    }
+    return 0
+}
+
+// les étiquettes de la liste (exprs.walk)
+fn of_labels(p: ptr<P>, head: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_LABEL) {
+            out[0] = append(p, out[0], of_name(p, get(p, k, 2)))
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            of_labels(p, get(p, k, 5), out)
+            of_labels(p, get(p, k, 6), out)
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                of_labels(p, get(p, am, 5), out)
+            }
+        }
+    }
+}
+
+// jmp l, une seule opérande, un nom : l ; NONE sinon
+fn of_jump_to(p: ptr<P>, st: u64) -> u64 {
+    if (get(p, st, 0) != N_INSTR || !mnemonic_is(p, st, "jmp")) {
+        return NONE
+    }
+    var ops: u64 = get(p, st, 4)
+    if (ops == NIL || get(p, ops, 7) != NIL || get(p, ops, 0) != N_NAME) {
+        return NONE
+    }
+    return get(p, ops, 2)
+}
+
+// une instruction écrite à la main dans la liste (exprs.walk), hors des jmp vers une étiquette de labels : 1
+fn of_by_hand(p: ptr<P>, head: u64, labels: u64) -> bool {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_GOTO) {
+            return 1
+        }
+        if (kd == N_INSTR) {
+            var to: u64 = of_jump_to(p, k)
+            if (to == NONE || !opt_listed(p, labels, to)) {
+                return 1
+            }
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            if (of_by_hand(p, get(p, k, 5), labels) || of_by_hand(p, get(p, k, 6), labels)) {
+                return 1
+            }
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                if (of_by_hand(p, get(p, am, 5), labels)) {
+                    return 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+// optscope.jumps_inside : les jmp vers une étiquette du corps suivis ; le reste refusé (code 3 : son
+// message écrit l'instruction)
+fn of_jumps_inside(p: ptr<P>, body: u64) {
+    var labels: u64 = NIL
+    of_labels(p, body, &labels)
+    if (of_by_hand(p, body, labels)) {
+        unsupported("@opt : une instruction ou un saut écrit à la main (optscope.by_hand, pas encore)")
+    }
+}
+
+// une affectation de la liste (exprs.walk) dont la cible est le nom name : 1
+fn of_assigns(p: ptr<P>, head: u64, name: u64) -> bool {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), name)) {
+            return 1
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            if (of_assigns(p, get(p, k, 5), name) || of_assigns(p, get(p, k, 6), name)) {
+                return 1
+            }
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                if (of_assigns(p, get(p, am, 5), name)) {
+                    return 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+// _Flat.copy : le corps de la fonction appelée, renommé, ses paramètres qui désignent une struct
+// locale vus à travers elle ; ses returns passés à lv
+fn of_copy_fn(p: ptr<P>, fl: ptr<FL>, call: u64, ln: u64, lv: u64) -> u64 {
+    var fname: u64 = get(p, call, 2)
+    var j: u64 = il_index(p, fl[0].m, fname)
+    if (j == NONE) {
+        var m0: u64 = mark(p)
+        put_ref(p, fname)
+        put_str(p, " : fonction externe, sans corps à recopier")
+        OPT_ERR = since(p, m0)
+        return NIL
+    }
+    var f: u64 = fl[0].m[0].fnode[j]
+    if (opt_listed(p, fl[0].path, fname)) {
+        var m1: u64 = mark(p)
+        for (var q: u64 = fl[0].path; q != NIL; q = get(p, q, 7)) {
+            put_ref(p, get(p, q, 2))
+            put_str(p, " → ")
+        }
+        put_ref(p, get(p, f, 2))
+        put_str(p, " : récursif, son corps ne se recopie pas sans fin")
+        OPT_ERR = since(p, m1)
+        return NIL
+    }
+    for (var prm: u64 = get(p, f, 4); prm != NIL; prm = get(p, prm, 7)) {
+        var pt: slice<u8> = text_of(p, get(p, prm, 2))
+        if (x86_reg(pt) != NONE || a64_reg_name(pt)) {
+            unsupported("flatten : un paramètre au nom de registre (inline._REGISTERS), pas encore")
+        }
+    }
+    if (il_mode(p, call) == 2) {
+        var m2: u64 = mark(p)
+        put_ref(p, fname)
+        put_str(p, " : ne se recopie pas (noinline, ou écrite en registres)")
+        OPT_ERR = since(p, m2)
+        return NIL
+    }
+    var src: u64 = NIL                         // le corps sans ses marques @opt
+    for (var s0: u64 = get(p, f, 5); s0 != NIL; s0 = get(p, s0, 7)) {
+        if (get(p, s0, 0) != N_OPTMODE) {
+            src = append(p, src, of_copy(p, s0, 0))
+        }
+    }
+    var labels: u64 = NIL
+    of_labels(p, src, &labels)
+    if (of_by_hand(p, src, labels)) {
+        unsupported("flatten : une instruction écrite à la main, ou un goto, dans la fonction recopiée (pas encore)")
+    }
+    var tag: u64 = of_fresh(p, get(p, f, 2))
+    var rn: IR
+    rn.n = 0
+    rn.tag = tag
+    il_declared(p, &rn, src, 1)
+    for (var prm2: u64 = get(p, f, 4); prm2 != NIL; prm2 = get(p, prm2, 7)) {
+        il_add(p, &rn, get(p, prm2, 2))
+    }
+    il_rename(p, &rn, src, 1)
+    var before: u64 = NIL
+    var views: u64 = NIL                       // N_PAIR a nom, b base, c chemin ou NONE
+    var a: u64 = get(p, call, 4)
+    for (var prm3: u64 = get(p, f, 4); prm3 != NIL; prm3 = get(p, prm3, 7)) {
+        if (a == NIL) {
+            unsupported("flatten : un appel d'autant d'arguments que de paramètres (zip strict)")
+        }
+        var newn: u64 = il_renamed(p, &rn, get(p, prm3, 2))
+        var at: u64 = of_place(p, fl, a)
+        if (at != NIL) {
+            if (of_assigns(p, src, newn)) {
+                var m3: u64 = mark(p)
+                put_ref(p, get(p, f, 2))
+                put_str(p, " change son paramètre ")
+                put_ref(p, get(p, prm3, 2))
+                put_str(p, ", qui ne désigne plus ")
+                put_ref(p, get(p, at, 2))
+                OPT_ERR = since(p, m3)
+                return NIL
+            }
+            views = append(p, views, node(p, N_PAIR, 0, newn, get(p, at, 2), get(p, at, 3), 0, 0))
+        } else {
+            before = append(p, before, node(p, N_VARDECL, ln, newn, get(p, prm3, 3), of_copy(p, a, 0), 0, 0))
+        }
+        a = get(p, a, 7)
+    }
+    if (a != NIL) {
+        unsupported("flatten : un appel d'autant d'arguments que de paramètres (zip strict)")
+    }
+    if (views != NIL) {
+        of_seen_through(p, src, 1, views)
+    }
+    opt_names_in(p, src, 1)
+    for (var i: u64 = 0; i < rn.n; i += 1) {
+        of_add_name(p, il_renamed(p, &rn, rn.names[i]))
+    }
+    of_kinds_add(p, fl, before)
+    of_kinds_add(p, fl, src)
+    fl[0].copied = append(p, fl[0].copied, of_name(p, get(p, f, 2)))
+    var kpath: u64 = fl[0].path
+    var kwhole: u64 = fl[0].whole
+    var kout: u64 = fl[0].out
+    fl[0].path = append(p, of_vals(p, kpath), of_name(p, get(p, f, 2)))
+    fl[0].whole = src
+    fl[0].out = NIL
+    var first: u64 = get(p, f, 4)
+    var ret_o: u64 = 0
+    if (first != NIL) {
+        var rt: slice<u8> = text_of(p, get(p, first, 2))
+        if (word_is(rt, "ret_out")) {
+            ret_o = 1
+        }
+    }
+    if (ret_o == 1) {
+        fl[0].out = of_place(p, fl, get(p, call, 4))
+    }
+    var out: u64 = of_block(p, fl, src, lv, 0)
+    fl[0].path = kpath
+    fl[0].whole = kwhole
+    fl[0].out = kout
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    return il_closed(p, append(p, before, out))
+}
+
+// _seen_through : p[0].x, p l'adresse de v.inner : v[0].inner.x ; p seul : &v[0].inner (sur place)
+fn of_seen_through(p: ptr<P>, e: u64, chain: u64, views: u64) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_NAME) {
+            for (var q: u64 = views; q != NIL; q = get(p, q, 7)) {
+                if (same_text(p, get(p, q, 2), get(p, k, 2))) {
+                    var target: u64 = NIL
+                    if (get(p, q, 4) == NONE) {
+                        target = of_name(p, get(p, q, 3))
+                    } else {
+                        target = node(p, N_INDEX, 0, get(p, q, 3), get(p, q, 4), imm_node(p, 0, 0), 0, 0)
+                    }
+                    set(p, k, 0, N_REF)
+                    set(p, k, 2, 0)
+                    set(p, k, 3, 0)
+                    set(p, k, 4, target)
+                    set(p, k, 5, 0)
+                    set(p, k, 6, 0)
+                    break
+                }
+            }
+        } else if (kd == N_INDEX) {
+            for (var q2: u64 = views; q2 != NIL; q2 = get(p, q2, 7)) {
+                if (same_text(p, get(p, q2, 2), get(p, k, 2))) {
+                    if (!imm_is(p, get(p, k, 4), 0)) {
+                        unsupported("flatten : p[i], i pas 0, p l'adresse d'une struct (une erreur pour optflat.py)")
+                    }
+                    var path: u64 = get(p, q2, 4)
+                    var fld: u64 = get(p, k, 3)
+                    var nf: u64 = NONE
+                    if (path != NONE && !of_absent(fld)) {
+                        var m0: u64 = mark(p)
+                        put_ref(p, path)
+                        put_byte(p, '.')
+                        put_ref(p, fld)
+                        nf = since(p, m0)
+                    } else if (path != NONE) {
+                        nf = path
+                    } else if (!of_absent(fld)) {
+                        nf = fld
+                    }
+                    set(p, k, 2, get(p, q2, 3))
+                    set(p, k, 3, nf)
+                    break
+                }
+            }
+        }
+        var rr: u64 = of_roles(get(p, k, 0))
+        if (get(p, k, 0) == N_REF && kd == N_NAME) {
+            rr = 0                             // la vue elle-même, déjà vue
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                of_seen_through(p, get(p, k, fd), 0, views)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                of_seen_through(p, get(p, k, fd), 1, views)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// _then_jumps : st, dans body, est suivie (ses affectations passées) d'un jmp on
+fn of_then_jumps(p: ptr<P>, head: u64, st: u64, on: u64) -> bool {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        if (k == st) {
+            var r: u64 = get(p, k, 7)
+            while (r != NIL && get(p, r, 0) == N_ASSIGN) {
+                r = get(p, r, 7)
+            }
+            if (r == NIL || get(p, r, 0) != N_INSTR) {
+                return 0
+            }
+            var ops: u64 = get(p, r, 4)
+            return ops != NIL && get(p, ops, 7) == NIL && get(p, ops, 0) == N_NAME && same_text(p, get(p, ops, 2), on)
+        }
+    }
+    for (var k2: u64 = head; k2 != NIL; k2 = get(p, k2, 7)) {
+        var kd: u64 = get(p, k2, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            if (of_then_jumps(p, get(p, k2, 5), st, on) || of_then_jumps(p, get(p, k2, 6), st, on)) {
+                return 1
+            }
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k2, 5); am != NIL; am = get(p, am, 7)) {
+                if (of_then_jumps(p, get(p, am, 5), st, on)) {
+                    return 1
+                }
+            }
+        }
+    }
+    return 0
+}
+
+// les affectations de la liste (exprs.walk) à name (Name) : N_PAIR a l'instruction
+fn of_sets(p: ptr<P>, head: u64, name: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), name)) {
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, k, 0, 0, 0, 0))
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            of_sets(p, get(p, k, 5), name, out)
+            of_sets(p, get(p, k, 6), name, out)
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                of_sets(p, get(p, am, 5), name, out)
+            }
+        }
+    }
+}
+
+// _renamed(body, {x: y}), sur place
+fn of_rename(p: ptr<P>, head: u64, x: u64, y: u64) {
+    var rn: IR
+    rn.n = 1
+    rn.tag = 0
+    rn.names[0] = x
+    rn.to[0] = y
+    il_rename(p, &rn, head, 1)
+}
+
+// _computed_in : var x = a[i] ; ... ; o = x ; jmp on : o lui-même, à la place de x
+fn of_computed_in(p: ptr<P>, fl: ptr<FL>, copy: u64, name: u64, on: u64) -> u64 {
+    var kind: u64 = of_kind(p, fl, name)
+    if (kind == NONE) {
+        return copy
+    }
+    var sets: u64 = NIL
+    of_sets(p, copy, name, &sets)
+    if (sets == NIL) {
+        return copy
+    }
+    var nsets: u64 = 0
+    for (var q: u64 = sets; q != NIL; q = get(p, q, 7)) {
+        if (!of_then_jumps(p, copy, get(p, q, 2), on)) {
+            return copy
+        }
+        nsets += 1
+    }
+    if (of_mentions(p, copy, 1, name) != nsets) {
+        return copy
+    }
+    var mine: u64 = NIL
+    of_declared(p, copy, &mine)
+    var addressed: u64 = NIL
+    of_addressed(p, copy, 1, &addressed)
+    for (var q2: u64 = sets; q2 != NIL; q2 = get(p, q2, 7)) {
+        var val: u64 = get(p, get(p, q2, 2), 5)
+        if (get(p, val, 0) == N_NAME) {
+            var xn: u64 = get(p, val, 2)
+            var kx: u64 = of_kind(p, fl, xn)
+            if (opt_listed(p, mine, xn) && !opt_listed(p, addressed, xn) && kx != NONE && same_text(p, kx, kind)) {
+                of_rename(p, copy, xn, name)
+                return of_without_self(p, copy, name)
+            }
+        }
+    }
+    return copy
+}
+
+// _without_self : var o = e devient o = e (o est déclarée avant la boucle), o = o rien
+fn of_without_self(p: ptr<P>, head: u64, name: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nx: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        set(p, k, 7, NIL)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), name)) {
+            if (get(p, k, 4) != NIL) {
+                out = append(p, out, of_assign(p, of_name(p, name), get(p, k, 4), get(p, k, 1)))
+            }
+        } else if (kd == N_ASSIGN && op_is(p, k, "") && get(p, get(p, k, 4), 0) == N_NAME && get(p, get(p, k, 5), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), name) && same_text(p, get(p, get(p, k, 5), 2), name)) {
+            k = nx
+            continue
+        } else {
+            of_each_body(p, k, 1, name)
+            out = append(p, out, k)
+        }
+        k = nx
+    }
+    return out
+}
+
+// fields_changed(k, f) sur place : 1 _without_self(name), 2 _without_self_copy, 3 _stepped
+fn of_each_body(p: ptr<P>, k: u64, what: u64, name: u64) {
+    var kd: u64 = get(p, k, 0)
+    if (kd == N_IF || kd == N_LOOP) {
+        set(p, k, 5, of_body_do(p, get(p, k, 5), what, name))
+        set(p, k, 6, of_body_do(p, get(p, k, 6), what, name))
+    } else if (kd == N_MATCH) {
+        for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+            set(p, am, 5, of_body_do(p, get(p, am, 5), what, name))
+        }
+    }
+}
+
+fn of_body_do(p: ptr<P>, head: u64, what: u64, name: u64) -> u64 {
+    if (what == 1) {
+        return of_without_self(p, head, name)
+    }
+    if (what == 2) {
+        return of_without_self_copy(p, head)
+    }
+    of_stepped(p, head)
+    return head
+}
+
+// _without_self_copy : a = a (ou @copy a = a) ôtée
+fn of_without_self_copy(p: ptr<P>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nx: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        if (get(p, k, 0) == N_ASSIGN && (op_is(p, k, "") || op_is(p, k, "copy")) && of_eq(p, get(p, k, 4), get(p, k, 5))) {
+            k = nx
+            continue
+        }
+        of_each_body(p, k, 2, 0)
+        out = append(p, out, k)
+        k = nx
+    }
+    return out
+}
+
+// _stepped : it.i = it.i + 1 devient it.i += 1 (sur place)
+fn of_stepped(p: ptr<P>, head: u64) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        if (get(p, k, 0) == N_ASSIGN && op_is(p, k, "") && get(p, get(p, k, 4), 0) == N_NAME) {
+            var v: u64 = get(p, k, 5)
+            if (get(p, v, 0) == N_BINOP && (op_is(p, v, "+") || op_is(p, v, "-")) && get(p, get(p, v, 4), 0) == N_NAME && same_text(p, get(p, get(p, v, 4), 2), get(p, get(p, k, 4), 2))) {
+                set(p, k, 2, get(p, v, 2))
+                set(p, k, 5, get(p, v, 5))
+                continue
+            }
+        }
+        of_each_body(p, k, 3, 0)
+    }
+}
+
+// _dropped : la liste sans la déclaration de name (à toute profondeur, sur place)
+fn of_dropped(p: ptr<P>, head: u64, name: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nx: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL && same_text(p, get(p, k, 2), name)) {
+            k = nx
+            continue
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            set(p, k, 5, of_dropped(p, get(p, k, 5), name))
+            set(p, k, 6, of_dropped(p, get(p, k, 6), name))
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                set(p, am, 5, of_dropped(p, get(p, am, 5), name))
+            }
+        }
+        out = append(p, out, k)
+        k = nx
+    }
+    return out
+}
+
+// les affectations de la liste (exprs.walk) dont la cible est un Index de base o : N_PAIR a l'instruction
+fn of_sets_in(p: ptr<P>, head: u64, o: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN && get(p, get(p, k, 4), 0) == N_INDEX && same_text(p, get(p, get(p, k, 4), 2), o)) {
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, k, 0, 0, 0, 0))
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            of_sets_in(p, get(p, k, 5), o, out)
+            of_sets_in(p, get(p, k, 6), o, out)
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                of_sets_in(p, get(p, am, 5), o, out)
+            }
+        }
+    }
+}
+
+// &t (Ref(Name(t))) dans e : 1
+fn of_ref_of(p: ptr<P>, e: u64, t: u64) -> bool {
+    var a: u64 = NIL
+    of_addressed(p, e, 1, &a)
+    return opt_listed(p, a, t)
+}
+
+// _Flat.built_in : var t: Token ; ... ; @copy o.Some = t ; jmp on : t est o.Some dès le début
+fn of_built_in(p: ptr<P>, fl: ptr<FL>, copy0: u64, o: u64, on: u64) -> u64 {
+    var copy: u64 = copy0
+    var sets: u64 = NIL
+    of_sets_in(p, copy, o, &sets)
+    var mine: u64 = NIL
+    of_declared(p, copy, &mine)
+    var all: u64 = 1
+    var n: u64 = 0
+    for (var q: u64 = sets; q != NIL; q = get(p, q, 7)) {
+        n += 1
+        if (!of_then_jumps(p, copy, get(p, q, 2), on)) {
+            all = 0
+        }
+    }
+    if (of_mentions(p, copy, 1, o) == n && all == 1) {
+        for (var q2: u64 = sets; q2 != NIL; q2 = get(p, q2, 7)) {
+            var st: u64 = get(p, q2, 2)
+            var val: u64 = get(p, st, 5)
+            if (!op_is(p, st, "copy") || get(p, val, 0) != N_INDEX || !of_absent(get(p, val, 3))) {
+                continue
+            }
+            var t: u64 = get(p, val, 2)
+            var ts: u64 = of_struct(p, fl, t)
+            if (opt_listed(p, mine, t) && ts != NONE && get(p, ts, 4) != NIL && !of_ref_of(p, copy, t)) {
+                var path: u64 = get(p, get(p, st, 4), 3)
+                if (of_absent(path)) {
+                    path = NONE
+                }
+                copy = of_dropped(p, copy, t)
+                of_seen_through(p, copy, 1, node(p, N_PAIR, 0, t, o, path, 0, 0))
+                copy = of_without_self_copy(p, copy)
+                break
+            }
+        }
+    }
+    return of_by_field(p, fl, copy)
+}
+
+// exprs.STRUCTS[st] : ses champs aplatis dans l'ordre (N_PAIR a chemin, b type), prefix NONE au départ
+fn of_leaves(p: ptr<P>, st: u64, prefix: u64, out: ptr<u64>) {
+    if (of_niche(p, st)) {
+        unsupported("flatten : les champs d'une union à niche (exprs._register_union), pas encore")
+    }
+    for (var f: u64 = get(p, st, 4); f != NIL; f = get(p, f, 7)) {
+        var fname: u64 = get(p, f, 2)
+        var fk: u64 = get(p, f, 3)
+        if (sl_elem(p, fk) != NONE) {
+            unsupported("flatten : un champ slice<T> dans une struct (exprs.STRUCTS), pas encore")
+        }
+        var path: u64 = fname
+        if (prefix != NONE) {
+            var m0: u64 = mark(p)
+            put_ref(p, prefix)
+            put_byte(p, '.')
+            put_ref(p, fname)
+            path = since(p, m0)
+        }
+        var inner: u64 = struct_named(p, fk)
+        if (inner != NONE && inner != st) {
+            of_leaves(p, inner, path, out)
+        } else {
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, path, fk, 0, 0, 0))
+        }
+    }
+}
+
+// le texte de r commence par celui de pre
+fn of_starts(p: ptr<P>, r: u64, pre: u64) -> bool {
+    var a: slice<u8> = text_of(p, r)
+    var b: slice<u8> = text_of(p, pre)
+    if (a.len < b.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < b.len; j += 1) {
+        if (a[j] != b[j]) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// _Flat.by_field : ce qui reste de @copy a = b, a une struct locale : une affectation par champ
+fn of_by_field(p: ptr<P>, fl: ptr<FL>, head: u64) -> u64 {
+    var out: u64 = NIL
+    var k: u64 = head
+    while (k != NIL) {
+        var nx: u64 = get(p, k, 7)
+        set(p, k, 7, NIL)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_ASSIGN && op_is(p, k, "copy")) {
+            var tg: u64 = get(p, k, 4)
+            var val: u64 = get(p, k, 5)
+            var st: u64 = NONE
+            if (get(p, tg, 0) == N_INDEX && imm_is(p, get(p, tg, 4), 0) && get(p, val, 0) == N_INDEX) {
+                st = of_struct(p, fl, get(p, tg, 2))
+            }
+            if (st != NONE && !il_has(p, get(p, val, 4), 0, N_FNCALL)) {
+                var into: u64 = get(p, tg, 3)
+                var start: u64 = NONE
+                if (!of_absent(into)) {
+                    start = of_suffixed(p, into, ".")
+                }
+                var leaves: u64 = NIL
+                of_leaves(p, st, NONE, &leaves)
+                var names: u64 = NIL
+                var arrays: u64 = 0
+                for (var q: u64 = leaves; q != NIL; q = get(p, q, 7)) {
+                    if (start == NONE || of_starts(p, get(p, q, 2), start)) {
+                        names = append(p, names, node(p, N_PAIR, 0, get(p, q, 2), get(p, q, 3), 0, 0, 0))
+                        var kt: slice<u8> = text_of(p, get(p, q, 3))
+                        if (kt.len > 0 && kt[0] == '[') {
+                            arrays = 1
+                        }
+                    }
+                }
+                if (names != NIL && arrays == 0) {
+                    var of: u64 = get(p, val, 3)
+                    var skip: u64 = 0
+                    if (start != NONE) {
+                        skip = start & 0xFFFFFF
+                    }
+                    for (var q2: u64 = names; q2 != NIL; q2 = get(p, q2, 7)) {
+                        var leaf: u64 = get(p, q2, 2)
+                        var rest: u64 = text_ref((leaf >> 24) + skip, (leaf & 0xFFFFFF) - skip)
+                        var from: u64 = rest
+                        if (!of_absent(of)) {
+                            var m0: u64 = mark(p)
+                            put_ref(p, of)
+                            put_byte(p, '.')
+                            put_ref(p, rest)
+                            from = since(p, m0)
+                        }
+                        var tgt: u64 = node(p, N_INDEX, 0, get(p, tg, 2), leaf, imm_node(p, 0, 0), 0, 0)
+                        var src: u64 = node(p, N_INDEX, 0, get(p, val, 2), from, of_copy(p, get(p, val, 4), 0), 0, 0)
+                        out = append(p, out, of_assign(p, tgt, src, get(p, k, 1)))
+                    }
+                    k = nx
+                    continue
+                }
+            }
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            set(p, k, 5, of_by_field(p, fl, get(p, k, 5)))
+            set(p, k, 6, of_by_field(p, fl, get(p, k, 6)))
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                set(p, am, 5, of_by_field(p, fl, get(p, am, 5)))
+            }
+        }
+        out = append(p, out, k)
+        k = nx
+    }
+    return out
+}
+
+// le nom est dans la liste de N_NAME, ou déclaré struct : les déclarations de new (exprs.walk) qui
+// tiennent une struct, v à part, sans doublon
+fn of_held_decls(p: ptr<P>, fl: ptr<FL>, head: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            var nm: u64 = get(p, k, 2)
+            if (!same_text(p, nm, fl[0].v) && of_struct(p, fl, nm) != NONE && !opt_listed(p, out[0], nm)) {
+                out[0] = append(p, out[0], of_name(p, nm))
+            }
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            of_held_decls(p, fl, get(p, k, 5), out)
+            of_held_decls(p, fl, get(p, k, 6), out)
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                of_held_decls(p, fl, get(p, am, 5), out)
+            }
+        }
+    }
+}
+
+// la passe nomme-t-elle flatten (try(flatten(...)) compris) : 1
+fn of_wanted(p: ptr<P>, mk: u64) -> bool {
+    for (var ps: u64 = get(p, mk, 4); ps != NIL; ps = get(p, ps, 7)) {
+        var one: u64 = ps
+        var pn: slice<u8> = text_of(p, get(p, ps, 2))
+        if (word_is(pn, "try") && get(p, ps, 4) != NIL && get(p, get(p, ps, 4), 0) == N_OPTPASS) {
+            one = get(p, ps, 4)
+        }
+        var on: slice<u8> = text_of(p, get(p, one, 2))
+        if (word_is(on, "flatten")) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// opt._flatten ; NIL et OPT_ERR au refus
+fn opt_flatten(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>, lent: ptr<Vec<u64>>) -> u64 {
+    var a: u64 = get(p, ps, 4)
+    if (a == NIL || get(p, a, 7) != NIL || get(p, a, 0) != N_NAME || get(p, ps, 5) != NIL) {
+        return ind_error(p, "le nom d'un itérateur, une struct locale, flatten(it)")
+    }
+    var flv: FL
+    var fl: ptr<FL> = &flv
+    fl[0].m = m
+    fl[0].v = get(p, a, 2)
+    fl[0].copied = NIL
+    fl[0].kinds = NIL
+    fl[0].path = NIL
+    fl[0].out = NIL
+    fl[0].held = NIL
+    of_kinds_params(p, fl, f)
+    of_kinds_add(p, fl, OPT_REST)
+    of_kinds_add(p, fl, body)
+    fl[0].outside = opt_names_of(p, OPT_REST)
+    var work: u64 = of_copy(p, body, 1)
+    fl[0].whole = work
+    var before: u64 = OPT_NAMES               // set(scope.names), avant les copies
+    var new: u64 = of_block(p, fl, work, NIL, 0)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    var held: u64 = NIL
+    of_held_decls(p, fl, new, &held)
+    var others: u64 = NIL
+    for (var q: u64 = held; q != NIL; q = get(p, q, 7)) {
+        if (opt_listed(p, fl[0].held, get(p, q, 2)) || !opt_listed(p, before, get(p, q, 2))) {
+            others = append(p, others, of_name(p, get(p, q, 2)))
+        }
+    }
+    if (fl[0].copied == NIL) {
+        var m0: u64 = mark(p)
+        put_str(p, "aucune boucle while (var x = next(&")
+        put_ref(p, fl[0].v)
+        put_str(p, ")) dans la portée, ni if (var x = next(&")
+        put_ref(p, fl[0].v)
+        put_str(p, "))")
+        OPT_ERR = since(p, m0)
+        return NIL
+    }
+    var sroa_effect: u64 = 0
+    new = opt_sroa(p, m, f, ps, new, &sroa_effect, lent)
+    if (OPT_ERR != 0) {
+        return NIL
+    }
+    for (var q2: u64 = others; q2 != NIL; q2 = get(p, q2, 7)) {
+        var one: u64 = node(p, N_OPTPASS, get(p, ps, 1), word_ref(p, "sroa"), 0, of_name(p, get(p, q2, 2)), NIL, 0)
+        var e2: u64 = 0
+        var tried: u64 = opt_sroa(p, m, f, one, new, &e2, lent)
+        if (OPT_ERR != 0) {
+            OPT_ERR = 0                        // en mémoire quand autre chose veut son adresse
+        } else {
+            new = tried
+        }
+    }
+    new = of_tidy(p, fl, f, new)
+    var shown: u64 = NIL                       // collections.Counter : l'ordre de la première copie
+    for (var c: u64 = fl[0].copied; c != NIL; c = get(p, c, 7)) {
+        if (!opt_listed(p, shown, get(p, c, 2))) {
+            shown = append(p, shown, of_name(p, get(p, c, 2)))
+        }
+    }
+    var m2: u64 = mark(p)
+    for (var sw: u64 = shown; sw != NIL; sw = get(p, sw, 7)) {
+        var times: u64 = 0
+        for (var c2: u64 = fl[0].copied; c2 != NIL; c2 = get(p, c2, 7)) {
+            if (same_text(p, get(p, c2, 2), get(p, sw, 2))) {
+                times += 1
+            }
+        }
+        if (sw != shown) {
+            put_str(p, ", ")
+        }
+        put_ref(p, get(p, sw, 2))
+        put_str(p, " recopiée ")
+        put_number(p, times)
+        put_str(p, " fois")
+    }
+    put_str(p, " ; ")
+    put_ref(p, sroa_effect)
+    effect[0] = since(p, m2)
+    return new
+}
+
+// --- optflat.tidy : ce que les copies laissent (seules les variables et étiquettes des copies) -----
+
+// _written : les noms qu'une instruction écrit (var x = e, x = e, (a, b) = e)
+fn of_writes_one(p: ptr<P>, st: u64, name: u64) -> u64 {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_VARDECL) {
+        if (get(p, st, 4) != NIL && same_text(p, get(p, st, 2), name)) {
+            return 1
+        }
+        return 0
+    }
+    if (kd != N_ASSIGN) {
+        return 0
+    }
+    var t: u64 = get(p, st, 4)
+    if (get(p, t, 0) == N_NAME) {
+        if (same_text(p, get(p, t, 2), name)) {
+            return 1
+        }
+        return 0
+    }
+    var n: u64 = 0
+    if (get(p, t, 0) == N_VALUES) {
+        for (var q: u64 = get(p, t, 4); q != NIL; q = get(p, q, 7)) {
+            if (get(p, q, 0) == N_NAME && same_text(p, get(p, q, 2), name)) {
+                n += 1
+            }
+        }
+    }
+    return n
+}
+
+// le nombre d'écritures de name dans la liste (exprs.walk), st compris
+fn of_writes(p: ptr<P>, head: u64, chain: u64, name: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = head
+    while (k != NIL) {
+        n += of_writes_one(p, k, name)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            n += of_writes(p, get(p, k, 5), 1, name) + of_writes(p, get(p, k, 6), 1, name)
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                n += of_writes(p, get(p, am, 5), 1, name)
+            }
+        }
+        if (chain == 0) {
+            return n
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+// _stores : y = x
+fn of_stores(p: ptr<P>, st: u64, x: u64, y: u64) -> bool {
+    if (get(p, st, 0) != N_ASSIGN || !op_is(p, st, "")) {
+        return 0
+    }
+    var t: u64 = get(p, st, 4)
+    var v: u64 = get(p, st, 5)
+    return get(p, t, 0) == N_NAME && get(p, v, 0) == N_NAME && same_text(p, get(p, t, 2), y) && same_text(p, get(p, v, 2), x)
+}
+
+fn of_count_stores(p: ptr<P>, head: u64, chain: u64, x: u64, y: u64) -> u64 {
+    var n: u64 = 0
+    var k: u64 = head
+    while (k != NIL) {
+        if (of_stores(p, k, x, y)) {
+            n += 1
+        }
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            n += of_count_stores(p, get(p, k, 5), 1, x, y) + of_count_stores(p, get(p, k, 6), 1, x, y)
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                n += of_count_stores(p, get(p, am, 5), 1, x, y)
+            }
+        }
+        if (chain == 0) {
+            return n
+        }
+        k = get(p, k, 7)
+    }
+    return n
+}
+
+// names_in de ce que l'instruction tient elle-même (optscope.own) : name y est
+fn of_own_names(p: ptr<P>, st: u64, name: u64) -> bool {
+    var kd: u64 = get(p, st, 0)
+    var part: u64 = st
+    if (kd == N_IF || kd == N_LOOP || kd == N_MATCH) {
+        part = get(p, st, 4)
+    }
+    return opt_listed(p, opt_names_of_one(p, part), name)
+}
+
+// _clean : (x jamais lue une fois y changée, y peut avoir changé à la fin) ; dirty_out le second
+fn of_clean(p: ptr<P>, head: u64, x: u64, y: u64, dirty0: u64, dirty_out: ptr<u64>) -> bool {
+    var dirty: u64 = dirty0
+    var changed: u64 = dirty0
+    for (var st: u64 = head; st != NIL; st = get(p, st, 7)) {
+        var kd: u64 = get(p, st, 0)
+        if (kd == N_LABEL) {
+            if (changed == 1) {
+                dirty = 1
+            }
+            continue
+        }
+        if (kd == N_LOOP) {
+            var writes: u64 = 0
+            if (of_writes(p, st, 0, y) > 0) {
+                writes = 1
+            }
+            if (opt_listed(p, opt_names_of_one(p, st), x) && (dirty == 1 || writes == 1)) {
+                dirty_out[0] = 1
+                return 0
+            }
+            if (writes == 1) {
+                dirty = 1
+                changed = 1
+            }
+            continue
+        }
+        if (dirty == 1 && of_own_names(p, st, x)) {
+            dirty_out[0] = 1
+            return 0
+        }
+        var has_ends: u64 = 0
+        var ends_any: u64 = 0
+        for (var side: u64 = 0; side < 64; side += 1) {
+            var inner: u64 = of_body_at(p, st, side)
+            if (inner == NONE) {
+                break
+            }
+            var after: u64 = 0
+            if (!of_clean(p, inner, x, y, dirty, &after)) {
+                dirty_out[0] = 1
+                return 0
+            }
+            if (after == 1 || of_writes(p, inner, 1, y) > 0) {
+                changed = 1
+            }
+            if (!of_ends(p, inner)) {
+                has_ends = 1
+                if (after == 1) {
+                    ends_any = 1
+                }
+            }
+        }
+        if (has_ends == 1 && ends_any == 1) {
+            dirty = 1
+        }
+        if (of_writes_one(p, st, y) > 0) {
+            dirty = 1
+            changed = 1
+        }
+    }
+    dirty_out[0] = dirty
+    return 1
+}
+
+// _bodies(st)[side] : Loop (corps, latch), If (alors, sinon), Match (ses bras) ; NONE après le dernier
+fn of_body_at(p: ptr<P>, st: u64, side: u64) -> u64 {
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_IF || kd == N_LOOP) {
+        if (side < 2) {
+            return get(p, st, 5 + side)
+        }
+        return NONE
+    }
+    if (kd == N_MATCH) {
+        var am: u64 = of_nth(p, get(p, st, 5), side)
+        if (am == NIL) {
+            return NONE
+        }
+        return get(p, am, 5)
+    }
+    return NONE
+}
+
+// _copy_of : (x, y), var x = y d'une fonction recopiée, x lue seulement tant que y garde sa valeur
+fn of_look(p: ptr<P>, fl: ptr<FL>, stmts: u64, body: u64, before: u64, addressed: u64, found: ptr<u64>) -> bool {
+    for (var st: u64 = stmts; st != NIL; st = get(p, st, 7)) {
+        if (get(p, st, 0) == N_VARDECL && get(p, st, 4) != NIL && get(p, get(p, st, 4), 0) == N_NAME && !opt_listed(p, before, get(p, st, 2))) {
+            var x: u64 = get(p, st, 2)
+            var y: u64 = get(p, get(p, st, 4), 2)
+            var rest: u64 = get(p, st, 7)
+            if (of_same_kind(p, fl, x, y) && of_writes(p, body, 1, x) == 1 && of_mentions(p, rest, 1, x) == of_mentions(p, body, 1, x) && !opt_listed(p, addressed, x) && !opt_listed(p, addressed, y)) {
+                var d: u64 = 0
+                if (of_clean(p, rest, x, y, 0, &d)) {
+                    found[0] = x
+                    found[1] = y
+                    return 1
+                }
+            }
+        }
+        for (var side: u64 = 0; side < 64; side += 1) {
+            var inner: u64 = of_body_at(p, st, side)
+            if (inner == NONE) {
+                break
+            }
+            if (of_look(p, fl, inner, body, before, addressed, found)) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+struct OFS {
+    x: u64
+    y: u64
+    arriving: u64           // N_PAIR a étiquette, b 1 : périmée à l'un des sauts vers elle
+    seen: u64               // les étiquettes passées (N_NAME)
+    fine: u64
+}
+
+fn of_arriving(p: ptr<P>, sl: ptr<OFS>, name: u64) -> u64 {
+    for (var q: u64 = sl[0].arriving; q != NIL; q = get(p, q, 7)) {
+        if (same_text(p, get(p, q, 2), name)) {
+            return get(p, q, 3)
+        }
+    }
+    return 0
+}
+
+fn of_arrive(p: ptr<P>, sl: ptr<OFS>, name: u64, v: u64) {
+    for (var q: u64 = sl[0].arriving; q != NIL; q = get(p, q, 7)) {
+        if (same_text(p, get(p, q, 2), name)) {
+            if (v == 1) {
+                set(p, q, 3, 1)
+            }
+            return
+        }
+    }
+    var pr: u64 = node(p, N_PAIR, 0, name, v, 0, 0, 0)
+    set(p, pr, 7, sl[0].arriving)
+    sl[0].arriving = pr
+}
+
+// une instruction (exprs.walk, st compris) écrit x, ou stocke y = x (what 1), écrit x seulement (what 2),
+// est une instruction ou une étiquette (what 3) : 1
+fn of_any(p: ptr<P>, sl: ptr<OFS>, head: u64, chain: u64, what: u64) -> bool {
+    var k: u64 = head
+    while (k != NIL) {
+        var kd: u64 = get(p, k, 0)
+        if (what == 3 && (kd == N_INSTR || kd == N_LABEL)) {
+            return 1
+        }
+        if (what != 3 && of_writes_one(p, k, sl[0].x) > 0) {
+            return 1
+        }
+        if (what == 1 && of_stores(p, k, sl[0].x, sl[0].y)) {
+            return 1
+        }
+        for (var side: u64 = 0; side < 64; side += 1) {
+            var inner: u64 = of_body_at(p, k, side)
+            if (inner == NONE) {
+                break
+            }
+            if (of_any(p, sl, inner, 1, what)) {
+                return 1
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// _Stale.after : périmée à la fin des instructions (un chemin qui les quitte ne compte plus)
+fn of_after(p: ptr<P>, sl: ptr<OFS>, head: u64, stale0: u64) -> u64 {
+    var live: u64 = 1
+    var stale: u64 = stale0
+    for (var st: u64 = head; st != NIL; st = get(p, st, 7)) {
+        var kd: u64 = get(p, st, 0)
+        if (kd == N_LABEL) {
+            var arr: u64 = of_arriving(p, sl, get(p, st, 2))
+            if ((live == 1 && stale == 1) || arr == 1) {
+                stale = 1
+            } else {
+                stale = 0
+            }
+            live = 1
+            sl[0].seen = append(p, of_name(p, get(p, st, 2)), sl[0].seen)
+        } else if (kd == N_CONTINUE) {
+            if (live == 1 && stale == 1) {
+                sl[0].fine = 0
+            }
+            live = 0
+        } else if (kd == N_BREAK || kd == N_RETURN) {
+            live = 0
+        } else if (of_jump_to(p, st) != NONE) {
+            var to: u64 = of_jump_to(p, st)
+            if (opt_listed(p, sl[0].seen, to)) {
+                sl[0].fine = 0                 // en arrière : pas suivi
+            }
+            var v: u64 = 0
+            if (live == 1 && stale == 1) {
+                v = 1
+            }
+            of_arrive(p, sl, to, v)
+            live = 0
+        } else if (kd == N_LOOP) {
+            var writes: u64 = 0
+            if (of_any(p, sl, st, 0, 1)) {
+                writes = 1
+            }
+            if (of_any(p, sl, st, 0, 3) && writes == 1) {
+                sl[0].fine = 0
+            }
+            if (writes == 1) {
+                stale = 1
+            }
+        } else if (kd == N_IF) {
+            var then: u64 = get(p, st, 5)
+            var orelse: u64 = get(p, st, 6)
+            var nends: u64 = 0
+            var any: u64 = 0
+            if (!of_ends(p, then)) {
+                nends += 1
+                if (of_after(p, sl, then, stale) == 1) {
+                    any = 1
+                }
+            }
+            if (!of_ends(p, orelse)) {
+                nends += 1
+                if (of_after(p, sl, orelse, stale) == 1) {
+                    any = 1
+                }
+            }
+            if (of_ends(p, then)) {
+                of_after(p, sl, then, stale)
+            }
+            if (of_ends(p, orelse)) {
+                of_after(p, sl, orelse, stale)
+            }
+            stale = any
+            if (nends == 0) {
+                live = 0
+            }
+        } else if (kd == N_MATCH) {
+            if (of_any(p, sl, st, 0, 2)) {
+                sl[0].fine = 0
+            }
+        } else if (of_stores(p, st, sl[0].x, sl[0].y)) {
+            stale = 0
+        } else if (of_writes_one(p, st, sl[0].x) > 0) {
+            stale = 1
+        }
+    }
+    if (live == 1 && stale == 1) {
+        return 1
+    }
+    return 0
+}
+
+// les instructions de body avant loop quand loop en est une (_until) : les affectations à y
+fn of_inits(p: ptr<P>, body: u64, loop: u64, y: u64) -> u64 {
+    var n: u64 = 0
+    for (var k: u64 = body; k != NIL; k = get(p, k, 7)) {
+        if (k == loop) {
+            return n
+        }
+        if (get(p, k, 0) == N_ASSIGN && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), y)) {
+            n += 1
+        }
+    }
+    return 0
+}
+
+// _round_trip : (x, y), une boucle qui part de var x = y, change x et finit par y = x
+fn of_round_trip(p: ptr<P>, fl: ptr<FL>, stmts: u64, body: u64, before: u64, outside: u64, found: ptr<u64>) -> bool {
+    for (var st: u64 = stmts; st != NIL; st = get(p, st, 7)) {
+        if (get(p, st, 0) == N_LOOP && get(p, st, 6) == NIL) {
+            for (var d: u64 = get(p, st, 5); d != NIL; d = get(p, d, 7)) {
+                if (get(p, d, 0) != N_VARDECL || get(p, d, 4) == NIL || get(p, get(p, d, 4), 0) != N_NAME || opt_listed(p, before, get(p, d, 2))) {
+                    continue
+                }
+                var x: u64 = get(p, d, 2)
+                var y: u64 = get(p, get(p, d, 4), 2)
+                var rest: u64 = get(p, d, 7)
+                var stores: u64 = of_count_stores(p, rest, 1, x, y)
+                var refs: u64 = NIL
+                of_addressed(p, body, 1, &refs)
+                var inits: u64 = of_inits(p, body, st, y)
+                if (!of_same_kind(p, fl, x, y) || opt_listed(p, refs, x) || opt_listed(p, refs, y) || opt_listed(p, outside, x) || opt_listed(p, outside, y)) {
+                    continue
+                }
+                if (of_mentions(p, rest, 1, x) != of_mentions(p, body, 1, x) || of_mentions(p, body, 1, y) != stores + 1 + inits) {
+                    continue
+                }
+                var slv: OFS
+                slv.x = x
+                slv.y = y
+                slv.arriving = NIL
+                slv.seen = NIL
+                slv.fine = 1
+                if (of_after(p, &slv, rest, 0) == 0 && slv.fine == 1) {
+                    found[0] = x
+                    found[1] = y
+                    return 1
+                }
+            }
+        }
+        for (var side: u64 = 0; side < 64; side += 1) {
+            var inner: u64 = of_body_at(p, st, side)
+            if (inner == NONE) {
+                break
+            }
+            if (of_round_trip(p, fl, inner, body, before, outside, found)) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+// _later : it.i = i + 1 ; x = a[i] : x d'abord
+fn of_plain(p: ptr<P>, st: u64) -> u64 {
+    if (il_has(p, st, 0, N_FNCALL) || il_has(p, st, 0, N_ATOMIC) || il_has(p, st, 0, N_REF)) {
+        return NONE
+    }
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_VARDECL && get(p, st, 4) != NIL) {
+        return get(p, st, 2)
+    }
+    if (kd == N_ASSIGN && !op_is(p, st, "copy") && get(p, get(p, st, 4), 0) == N_NAME) {
+        return get(p, get(p, st, 4), 2)
+    }
+    return NONE
+}
+
+// deux listes de N_NAME se rencontrent
+fn of_meet(p: ptr<P>, a: u64, b: u64) -> bool {
+    for (var q: u64 = a; q != NIL; q = get(p, q, 7)) {
+        if (opt_listed(p, b, get(p, q, 2))) {
+            return 1
+        }
+    }
+    return 0
+}
+
+fn of_later(p: ptr<P>, head: u64) -> u64 {
+    var arr: Vec<u64>
+    vec_init(u64, &arr)
+    var k0: u64 = head
+    while (k0 != NIL) {
+        var nx: u64 = get(p, k0, 7)
+        var kd: u64 = get(p, k0, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            set(p, k0, 5, of_later(p, get(p, k0, 5)))
+            set(p, k0, 6, of_later(p, get(p, k0, 6)))
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k0, 5); am != NIL; am = get(p, am, 7)) {
+                set(p, am, 5, of_later(p, get(p, am, 5)))
+            }
+        }
+        vec_push_or_exit(u64, &arr, &p[0].heap, k0)
+        k0 = nx
+    }
+    var n: u64 = arr.len
+    var k: u64 = n
+    while (k >= 2) {
+        k -= 1
+        var at: u64 = k - 1
+        var st: u64 = vget(&arr, at)
+        var name: u64 = of_plain(p, st)
+        if (name == NONE || get(p, st, 0) != N_ASSIGN) {
+            continue
+        }
+        var reads: u64 = opt_names_of_one(p, get(p, st, 5))
+        var end: u64 = at + 1
+        while (end < n) {
+            var other: u64 = of_plain(p, vget(&arr, end))
+            if (other == NONE) {
+                break
+            }
+            if (opt_listed(p, reads, other) || same_text(p, other, name) || opt_listed(p, opt_names_of_one(p, vget(&arr, end)), name)) {
+                break
+            }
+            end += 1
+        }
+        while (end > at + 1 && !of_meet(p, reads, opt_names_of_one(p, vget(&arr, end - 1)))) {
+            end -= 1
+        }
+        if (end > at + 1) {
+            for (var j: u64 = at; j + 1 < end; j += 1) {
+                vput(&arr, j, vget(&arr, j + 1))
+            }
+            vput(&arr, end - 1, st)
+        }
+    }
+    return of_relink(p, &arr)
+}
+
+fn of_relink(p: ptr<P>, arr: ptr<Vec<u64>>) -> u64 {
+    var out: u64 = NIL
+    var tail: u64 = NIL
+    for (var j: u64 = 0; j < arr[0].len; j += 1) {
+        var x: u64 = vget(arr, j)
+        set(p, x, 7, NIL)
+        if (tail == NIL) {
+            out = x
+        } else {
+            set(p, tail, 7, x)
+        }
+        tail = x
+    }
+    return out
+}
+
+// _relays : here: jmp there, (here, there) (le dernier d'abord)
+fn of_relays(p: ptr<P>, head: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        if (get(p, k, 0) == N_LABEL) {
+            var after: u64 = get(p, k, 7)
+            while (after != NIL && get(p, after, 0) == N_LABEL) {
+                after = get(p, after, 7)
+            }
+            if (after != NIL && get(p, after, 0) == N_INSTR && mnemonic_is(p, after, "jmp")) {
+                var ops: u64 = get(p, after, 4)
+                if (ops != NIL && get(p, ops, 0) == N_NAME && !same_text(p, get(p, ops, 2), get(p, k, 2))) {
+                    var pr: u64 = node(p, N_PAIR, 0, get(p, k, 2), get(p, ops, 2), 0, 0, 0)
+                    set(p, pr, 7, out[0])
+                    out[0] = pr
+                }
+            }
+        }
+        for (var side: u64 = 0; side < 64; side += 1) {
+            var inner: u64 = of_body_at(p, k, side)
+            if (inner == NONE) {
+                break
+            }
+            of_relays(p, inner, out)
+        }
+    }
+}
+
+fn of_relay(p: ptr<P>, relays: u64, name: u64) -> u64 {
+    for (var q: u64 = relays; q != NIL; q = get(p, q, 7)) {
+        if (same_text(p, get(p, q, 2), name)) {
+            return get(p, q, 3)
+        }
+    }
+    return NONE
+}
+
+// _shortened : un saut vers un saut va au bout (sur place)
+fn of_shortened(p: ptr<P>, head: u64, relays: u64) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        if (get(p, k, 0) == N_INSTR && mnemonic_is(p, k, "jmp")) {
+            var ops: u64 = get(p, k, 4)
+            if (ops != NIL && get(p, ops, 0) == N_NAME) {
+                var to: u64 = get(p, ops, 2)
+                var seen: u64 = of_name(p, to)
+                var further: u64 = of_relay(p, relays, to)
+                while (further != NONE && !opt_listed(p, seen, further)) {
+                    seen = append(p, of_name(p, further), seen)
+                    to = further
+                    further = of_relay(p, relays, to)
+                }
+                var nn: u64 = of_name(p, to)
+                set(p, k, 4, nn)
+            }
+        }
+        for (var side: u64 = 0; side < 64; side += 1) {
+            var inner: u64 = of_body_at(p, k, side)
+            if (inner == NONE) {
+                break
+            }
+            of_shortened(p, inner, relays)
+        }
+    }
+}
+
+// les cibles nommées des jmp (exprs.walk)
+fn of_wanted_jumps(p: ptr<P>, head: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        if (get(p, k, 0) == N_INSTR && mnemonic_is(p, k, "jmp")) {
+            var ops: u64 = get(p, k, 4)
+            if (ops != NIL && get(p, ops, 0) == N_NAME) {
+                out[0] = append(p, out[0], of_name(p, get(p, ops, 2)))
+            }
+        }
+        for (var side: u64 = 0; side < 64; side += 1) {
+            var inner: u64 = of_body_at(p, k, side)
+            if (inner == NONE) {
+                break
+            }
+            of_wanted_jumps(p, inner, out)
+        }
+    }
+}
+
+fn of_opposite(p: ptr<P>, c: u64) -> u64 {
+    if (get(p, c, 0) == N_NOT) {
+        return get(p, c, 4)
+    }
+    return node(p, N_NOT, 0, 0, 0, c, 0, 0)
+}
+
+// _straight_once ; changed[0] = 1 si quelque chose change (new != body)
+fn of_straight_once(p: ptr<P>, head: u64, wanted: u64, changed: ptr<u64>) -> u64 {
+    var arr: Vec<u64>
+    vec_init(u64, &arr)
+    var k: u64 = head
+    while (k != NIL) {
+        var nx: u64 = get(p, k, 7)
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_IF || kd == N_LOOP) {
+            set(p, k, 5, of_straight_once(p, get(p, k, 5), wanted, changed))
+            set(p, k, 6, of_straight_once(p, get(p, k, 6), wanted, changed))
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                set(p, am, 5, of_straight_once(p, get(p, am, 5), wanted, changed))
+            }
+        }
+        if (kd == N_LABEL) {
+            var here: u64 = get(p, k, 2)
+            if (!opt_listed(p, wanted, here)) {
+                changed[0] = 1
+                k = nx
+                continue
+            }
+            var at: u64 = arr.len              // les étiquettes juste avant sont au même endroit
+            while (at > 0 && get(p, vget(&arr, at - 1), 0) == N_LABEL) {
+                at -= 1
+            }
+            if (at > 0) {
+                var to: u64 = of_jump_to(p, vget(&arr, at - 1))
+                if (to != NONE && same_text(p, to, here)) {
+                    for (var j: u64 = at - 1; j + 1 < arr.len; j += 1) {
+                        vput(&arr, j, vget(&arr, j + 1))
+                    }
+                    vec_truncate(u64, &arr, arr.len - 1)
+                    at -= 1
+                    changed[0] = 1
+                }
+            }
+            if (at == arr.len && at > 1) {
+                var test: u64 = vget(&arr, at - 2)
+                var brk: u64 = vget(&arr, at - 1)
+                var bk: u64 = get(p, brk, 0)
+                if (get(p, test, 0) == N_IF && get(p, test, 6) == NIL && (bk == N_BREAK || bk == N_INSTR) && of_ends_one(p, brk) && get(p, test, 5) != NIL) {
+                    var then: u64 = get(p, test, 5)
+                    var to2: u64 = of_jump_to(p, last_of(p, then))
+                    if (to2 != NONE && same_text(p, to2, here)) {   // if (c) { ... ; jmp here } ; break ; here:
+                        var rest: u64 = of_but_last(p, then)
+                        set(p, brk, 7, NIL)
+                        set(p, test, 4, of_opposite(p, get(p, test, 4)))
+                        set(p, test, 5, brk)
+                        set(p, test, 2, NIL)
+                        vec_truncate(u64, &arr, at - 1)
+                        var r: u64 = rest
+                        while (r != NIL) {
+                            var rn: u64 = get(p, r, 7)
+                            vec_push_or_exit(u64, &arr, &p[0].heap, r)
+                            r = rn
+                        }
+                        changed[0] = 1
+                    }
+                }
+            }
+        } else if (arr.len > 0 && of_ends_one(p, vget(&arr, arr.len - 1))) {
+            changed[0] = 1
+            if (kd == N_VARDECL) {             // jamais atteinte : ce qui suit un saut, jusqu'à une étiquette
+                set(p, k, 4, NIL)
+                vec_push_or_exit(u64, &arr, &p[0].heap, 0)
+                var j2: u64 = arr.len - 1
+                while (j2 > 0) {
+                    vput(&arr, j2, vget(&arr, j2 - 1))
+                    j2 -= 1
+                }
+                vput(&arr, 0, k)
+            }
+            k = nx
+            continue
+        }
+        vec_push_or_exit(u64, &arr, &p[0].heap, k)
+        k = nx
+    }
+    return of_relink(p, &arr)
+}
+
+// _straight : les sauts à la ligne d'après ôtés, et les étiquettes vers lesquelles rien ne saute
+fn of_straight(p: ptr<P>, head: u64) -> u64 {
+    var body: u64 = head
+    while (1 == 1) {
+        var relays: u64 = NIL
+        of_relays(p, body, &relays)
+        if (relays != NIL) {
+            of_shortened(p, body, relays)
+        }
+        var wanted: u64 = NIL
+        of_wanted_jumps(p, body, &wanted)
+        var changed: u64 = 0
+        body = of_straight_once(p, body, wanted, &changed)
+        if (changed == 0) {
+            return body
+        }
+    }
+    return body
+}
+
+// les noms que tidy garde : ceux des parties propres des instructions hors déclarations, ceux des
+// déclarations avec valeur (leur nom compris)
+fn of_left(p: ptr<P>, head: u64, out: ptr<u64>) {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd == N_VARDECL) {
+            if (get(p, k, 4) != NIL) {
+                out[0] = append(p, out[0], opt_names_of_one(p, k))
+            }
+        } else if (kd == N_IF || kd == N_LOOP || kd == N_MATCH) {
+            out[0] = append(p, out[0], opt_names_of_one(p, get(p, k, 4)))
+        } else {
+            out[0] = append(p, out[0], opt_names_of_one(p, k))
+        }
+        for (var side: u64 = 0; side < 64; side += 1) {
+            var inner: u64 = of_body_at(p, k, side)
+            if (inner == NONE) {
+                break
+            }
+            of_left(p, inner, out)
+        }
+    }
+}
+
+// optflat.tidy
+fn of_tidy(p: ptr<P>, fl: ptr<FL>, f: u64, body0: u64) -> u64 {
+    var before: u64 = OPT_BEFORE
+    fl[0].kinds = NIL
+    of_kinds_params(p, fl, f)
+    of_kinds_add(p, fl, OPT_REST)
+    of_kinds_add(p, fl, body0)
+    var body: u64 = of_straight(p, body0)
+    body = of_later(p, body)
+    var found: [u64; 2]
+    while (1 == 1) {
+        var addressed: u64 = NIL
+        of_addressed(p, body, 1, &addressed)
+        if (!of_look(p, fl, body, body, before, addressed, &found[0])) {
+            break
+        }
+        body = of_dropped(p, body, found[0])
+        of_rename(p, body, found[0], found[1])
+    }
+    var outside: u64 = opt_names_of(p, OPT_REST)
+    while (of_round_trip(p, fl, body, body, before, outside, &found[0])) {
+        body = of_dropped(p, body, found[0])
+        of_rename(p, body, found[0], found[1])
+        body = of_without_self_copy(p, body)
+    }
+    of_stepped(p, body)
+    var left: u64 = NIL
+    of_left(p, body, &left)
+    left = append(p, left, outside)
+    var decls: u64 = NIL
+    of_declared(p, body, &decls)
+    for (var d: u64 = decls; d != NIL; d = get(p, d, 7)) {
+        if (!opt_listed(p, left, get(p, d, 2))) {
+            body = of_dropped(p, body, get(p, d, 2))
+        }
+    }
+    return body
+}
+
+// le texte a avant le texte b (l'ordre de Python sur les str, octet par octet)
+fn of_text_less(p: ptr<P>, a: u64, b: u64) -> bool {
+    var x: slice<u8> = text_of(p, a)
+    var y: slice<u8> = text_of(p, b)
+    for (var j: u64 = 0; j < x.len && j < y.len; j += 1) {
+        if (x[j] != y[j]) {
+            return x[j] < y[j]
+        }
+    }
+    return x.len < y.len
+}
+
+// ELEM_SIZE.get(kind, 8) d'un champ simple
+fn of_elem_size(p: ptr<P>, kind: u64) -> u64 {
+    var t: slice<u8> = text_of(p, kind)
+    if (t.len > 4 && t[0] == 'p' && t[1] == 't' && t[2] == 'r' && t[3] == '<') {
+        return 8
+    }
+    if (int_bits(p, kind) == 0 && float_bits(p, kind) == 0) {
+        unsupported("sroa : la taille d'un champ d'union hors des entiers, flottants et pointeurs (opt._apart)")
+    }
+    return field_size(p, kind)
+}
+
+// opt._apart : deux champs lus de v qui partagent leur mémoire (les membres d'une union) ; 1 au refus
+fn opt_apart(p: ptr<P>, v: u64, held: u64, used: u64) -> bool {
+    var n: u64 = count(p, used)
+    var start: ptr<u64> = alloc_or_exit(u64, &p[0].heap, n + 1)
+    var stop: ptr<u64> = alloc_or_exit(u64, &p[0].heap, n + 1)
+    var nm: ptr<u64> = alloc_or_exit(u64, &p[0].heap, n + 1)
+    var j: u64 = 0
+    for (var u: u64 = used; u != NIL; u = get(p, u, 7)) {
+        var off: u64 = 0
+        var kind: u64 = field_of(p, held, get(p, u, 2), &off)
+        if (kind == NONE) {
+            unsupported("sroa : le déplacement d'un champ d'union (opt._apart)")
+        }
+        start[j] = off
+        stop[j] = off + of_elem_size(p, kind)
+        nm[j] = get(p, u, 2)
+        j += 1
+    }
+    for (var a: u64 = 0; a < n; a += 1) {      // sorted : (début, fin, nom)
+        for (var b: u64 = a + 1; b < n; b += 1) {
+            var less: u64 = 0
+            if (start[b] < start[a] || (start[b] == start[a] && stop[b] < stop[a])) {
+                less = 1
+            } else if (start[b] == start[a] && stop[b] == stop[a] && of_text_less(p, nm[b], nm[a])) {
+                less = 1
+            }
+            if (less == 1) {
+                var t0: u64 = start[a]
+                start[a] = start[b]
+                start[b] = t0
+                var t1: u64 = stop[a]
+                stop[a] = stop[b]
+                stop[b] = t1
+                var t2: u64 = nm[a]
+                nm[a] = nm[b]
+                nm[b] = t2
+            }
+        }
+    }
+    for (var c: u64 = 0; c + 1 < n; c += 1) {
+        if (start[c + 1] < stop[c]) {
+            var m0: u64 = mark(p)
+            put_ref(p, v)
+            put_byte(p, '.')
+            put_ref(p, nm[c])
+            put_str(p, " et ")
+            put_ref(p, v)
+            put_byte(p, '.')
+            put_ref(p, nm[c + 1])
+            put_str(p, " partagent leur mémoire (une union)")
+            OPT_ERR = since(p, m0)
+            return 1
+        }
+    }
+    return 0
+}
+
 // opt._innermost : la première portée qui n'en contient aucune ; found[0] sa marque, found[1] celle
 // qui la ferme (NIL : @opt en tête, jusqu'à la fin)
 fn opt_innermost(p: ptr<P>, head: u64, found: ptr<u64>) -> bool {
@@ -53981,8 +57920,8 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
             one = ta
         }
         var on: slice<u8> = text_of(p, get(p, one, 2))
-        if (!word_is(on, "sroa") && !word_is(on, "inline") && !word_is(on, "licm") && !word_is(on, "cse") && !word_is(on, "strength_reduce") && !word_is(on, "lftr")) {
-            unsupported("@opt : une passe autre que sroa, inline, licm, cse, strength_reduce et lftr, pas encore")
+        if (!word_is(on, "sroa") && !word_is(on, "inline") && !word_is(on, "licm") && !word_is(on, "cse") && !word_is(on, "strength_reduce") && !word_is(on, "lftr") && !word_is(on, "if_convert") && !word_is(on, "fuse") && !word_is(on, "fission") && !word_is(on, "flatten")) {
+            unsupported("@opt : une passe autre que sroa, inline, licm, cse, strength_reduce, lftr, if_convert, fuse, fission et flatten, pas encore")
         }
         OPT_ERR = 0
         var effect: u64 = 0
@@ -54001,6 +57940,14 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
             after = opt_strength(p, m, f, one, inside, &effect)
         } else if (word_is(on, "lftr")) {
             after = opt_lftr(p, m, f, one, inside, &effect, mk)
+        } else if (word_is(on, "if_convert")) {
+            after = opt_ifconv(p, m, f, one, inside, &effect)
+        } else if (word_is(on, "fuse")) {
+            after = opt_fuse(p, m, f, one, inside, &effect)
+        } else if (word_is(on, "fission")) {
+            after = opt_fission(p, m, f, one, inside, &effect)
+        } else if (word_is(on, "flatten")) {
+            after = opt_flatten(p, m, f, one, inside, &effect, lent)
         } else {
             after = opt_sroa(p, m, f, one, inside, &effect, lent)
         }
@@ -54071,6 +58018,10 @@ fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
         while (opt_innermost(p, get(p, f, 5), &found[0])) {
             var mk: u64 = found[0]
             var closer: u64 = found[1]
+            OPT_BEFORE = NIL
+            if (of_wanted(p, mk)) {            // names_in(scope.f) : la fonction, la portée encore dedans
+                OPT_BEFORE = append(p, opt_names_of(p, get(p, f, 4)), opt_names_of(p, get(p, f, 5)))
+            }
             var inside: u64 = NIL
             if (get(p, mk, 7) != closer) {     // la portée détachée : le corps de f en devient rest
                 inside = get(p, mk, 7)
@@ -54394,6 +58345,9 @@ fn il_copy(p: ptr<P>, e: u64, chain: u64) -> u64 {
         }
         var n: u64 = node(p, kd, get(p, k, 1), get(p, k, 2), get(p, k, 3), get(p, k, 4), get(p, k, 5), get(p, k, 6))
         copy_expects(p, k, n)
+        if (kd == N_IF && expects_of(p, k) != NIL) {
+            attach(p, n, expects_of(p, k))     // @branch(...) : ses contrats (la copie d'un If les garde)
+        }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
             if (((rr >> fd) & 1) != 0) {
                 set(p, n, fd, il_copy(p, get(p, k, fd), 0))
