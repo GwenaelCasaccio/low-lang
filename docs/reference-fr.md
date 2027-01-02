@@ -8774,6 +8774,20 @@ plus un nombre sur un pointeur typé, un `ptr<A>` donné, rendu, déclaré ou mi
 `ptr<B>` est voulu ; ses erreurs écrites comme la CLI de Python, sur stderr, coupées à 80 colonnes,
 code 2. Refusé : un message qui nommerait une instance générique, une adresse donnée par une
 variable `fn(...)`.
+`narrow.check` (après `unsafes.mark`, avant `generators.fuse`) : un calcul étroit qui peut déborder
+et dont les bits perdus sont relus (`(x + x) >> 1`, `min(x * y, y)`, le test d'un `select`, une
+comparaison, une conversion plus large, un paramètre étroit) ; les intervalles d'`intervals.Ranges`
+(les `rg_*` de lftr, ici avec les types des globales, des paramètres et des déclarations, les `while`
+et les `for`, les accumulateurs d'une boucle comptée). Ses erreurs écrites comme la CLI de Python
+(stderr, 80 colonnes, code 2), dans les fonctions, les tests, les instances et les closures.
+Un `for each`, une réduction ou un `while` `@vectorize` qu'`ir.cl` déplie plus tôt que Python sont lus
+tels qu'écrits (une copie prise avant `comptime.reduction`). Refusés : un intervalle dont la décision
+dépend dans une fonction au `comptime for` déjà déplié, une analyse qui
+échoue (un calcul de plus de 255 bits, une boucle qui ne se stabilise pas), une erreur dans un
+programme sans struct ni type étroit (Python la voit selon ses instances génériques), une closure
+qui lit un nom sans le capturer. Sur x86-64, une constante hors de son type étroit (`y - 5000000000`
+pour un `u32`, l'erreur d'abaissement de `exprs.check`) est refusée : l'instruction abandonnée et la
+suite de l'abaissement ne sont pas encore écrites ; aarch64 la prend, comme Python.
 Refusé aussi : un pointeur qui ne nomme qu'une place d'un autre (`var d: ptr<u64> = p`,
 `var d: ptr<u64> = &p[i]`, `var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)`, chacun écrit une fois) :
 Python le replie dans les accès (`views.fold`, `views.aliases` sur aarch64), pas encore `ir.cl`. Sur x86-64, un
@@ -9641,8 +9655,32 @@ type, une clé de latence inconnue, un texte que std.json refuse) est refusé, c
 ```
 
 std.json lit les deux fichiers en ~3,5 ms (200 lectures : 0,31 à 0,44 s, un cœur fixé), contre
-22,5 ms pour `json.loads` de Python ; tout `uarchdump --variants` (3 Mo écrits) prend 20 ms. Le
-choix d'un coût pour une instruction (`costs.lookup`) vient dans la PR suivante.
+22,5 ms pour `json.loads` de Python ; tout `uarchdump --variants` (3 Mo écrits) prend 20 ms.
+
+Le coût qu'une instruction reçoit du simulateur est choisi par `bootstrap/uacost.cl`, comme
+`sim/lower.py` (`costs.lookup(ua, instr, shape(instr))`) et `sim/lower_a64.py` (`chosen_cost`), sur
+l'IR relue par `irread.cl`. D'abord la table manuelle (`mov:rr`, `div:32`, `mov`), gardée pour un
+diviseur (`busy` > 1), une instruction sérialisante ou un `mov` éliminé au renommage ; sinon la
+variante d'uops.info dont les opérandes vont (`match` : registres, tailles mémoire, plages des
+immédiats, formes de `lea`, la forme r32 de `vmovmskps`), convertie comme `from_uops_info` (les uops
+des accès mémoire retirés, la latence des registres, les slots). Sans ports mesurés (Gracemont), le
+nombre de ports vient du débit : `round(uops / débit)`, calculé en arithmétique entière, exactement
+la division flottante arrondie de Python suivie de l'arrondi à l'entier pair. La sémantique des
+instructions (`isa.TABLE` et les ensembles d'isa.py) et les registres (`registers.py`) sont dans
+`bootstrap/isa.cl`, remplis par `bootstrap/isatab.cl`, **généré** comme uarchtab.cl
+(`python -m cpu_lang.isatab --write`, avec un test de fraîcheur).
+
+```sh
+cpu-lang ir prog.cl --target T > prog.ir
+./uarchdump --costs prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.uarchdump --costs prog.ir)
+```
+
+Le texte : `cpu-lang-uarch-costs 1`, puis pour chaque fonction `(IrFunction "nom")` et, pour chaque
+instruction (boucles aplaties) et chaque cœur de la cible, `I "mnémonique" CŒUR` suivi de `None`
+(inconnue du modèle), de `memory` (un accès aarch64, abaissé sans coût) ou de
+`ports=[{0 1} {5}] latency=L slots=S busy=B serial=K source="..." form="..." note="..."`. L'oracle du
+corpus : `python -m cpu_lang.bootstrap_oracle ./uarchdump --set uarchcost`. Ce que Python refuserait
+par une exception (un registre inconnu, un port hors de `PORT_DIGITS`) est refusé, code 3.
 
 ## Développement
 
