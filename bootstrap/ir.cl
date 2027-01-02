@@ -57277,13 +57277,38 @@ fn opt_leaf(p: ptr<P>, st: u64, path: u64) -> u64 {
     if (of_absent(path)) {
         return NONE
     }
-    if (of_niche(p, st)) {
-        unsupported("sroa : les champs d'une union à niche (exprs._register_union), pas encore")
+    if (of_niche(p, st)) {                     // exprs._register_union : sa charge seule, {fname: kind}
+        if ((get(p, st, 6) & NICHE_BAD) != 0) {
+            unsupported("sroa : les champs d'une union à niche d'un bool, d'une enum ou d'une slice, pas encore")
+        }
+        var nf: u64 = of_niche_field(p, st)
+        if (nf == NIL || struct_named(p, get(p, nf, 3)) != NONE || sl_elem(p, get(p, nf, 3)) != NONE) {
+            unsupported("sroa : une union à niche dont la charge est une struct, pas encore")
+        }
+        if (same_text(p, get(p, nf, 2), path)) {
+            return get(p, nf, 3)
+        }
+        return NONE
     }
     for (var f: u64 = get(p, st, 4); f != NIL; f = get(p, f, 7)) {
         var fk: u64 = get(p, f, 3)
-        if (sl_elem(p, fk) != NONE) {
-            unsupported("sroa : un champ slice<T> dans une struct (exprs.STRUCTS), pas encore")
+        var el: u64 = sl_elem(p, fk)
+        if (el != NONE) {                      // slices._laid_out : { ptr, len } (f.ptr, f.len)
+            if (same_text(p, get(p, f, 2), path)) {
+                return NONE
+            }
+            var part: u64 = dotted_rest(p, path, get(p, f, 2))
+            if (part == NONE) {
+                continue
+            }
+            var pt: slice<u8> = text_of(p, part)
+            if (word_is(pt, "ptr")) {
+                return of_slice_ptr(p, el)
+            }
+            if (word_is(pt, "len")) {
+                return word_ref(p, "u64")
+            }
+            continue
         }
         var inner: u64 = struct_named(p, fk)
         if (same_text(p, get(p, f, 2), path)) {
@@ -57300,6 +57325,28 @@ fn opt_leaf(p: ptr<P>, st: u64, path: u64) -> u64 {
         }
     }
     return NONE
+}
+
+// ptr<e> : le champ ptr d'une slice<e> dans une struct (slices._laid_out)
+fn of_slice_ptr(p: ptr<P>, el: u64) -> u64 {
+    var m: u64 = mark(p)
+    put_str(p, "ptr<")
+    put_ref(p, el)
+    put_byte(p, '>')
+    return since(p, m)
+}
+
+// le premier champ d'une union à niche hors de tag (exprs._register_union), NIL sans
+fn of_niche_field(p: ptr<P>, st: u64) -> u64 {
+    var f: u64 = get(p, st, 4)
+    if (f == NIL) {
+        return NIL
+    }
+    var ft: slice<u8> = text_of(p, get(p, f, 2))
+    if (word_is(ft, "tag")) {
+        f = get(p, f, 7)
+    }
+    return f
 }
 
 fn of_niche(p: ptr<P>, st: u64) -> bool {
@@ -58518,15 +58565,29 @@ fn of_built_in(p: ptr<P>, fl: ptr<FL>, copy0: u64, o: u64, on: u64) -> u64 {
 
 // exprs.STRUCTS[st] : ses champs aplatis dans l'ordre (N_PAIR a chemin, b type), prefix NONE au départ
 fn of_leaves(p: ptr<P>, st: u64, prefix: u64, out: ptr<u64>) {
-    if (of_niche(p, st)) {
-        unsupported("flatten : les champs d'une union à niche (exprs._register_union), pas encore")
+    if (of_niche(p, st)) {                     // exprs._register_union : sa charge seule, {fname: kind}
+        if ((get(p, st, 6) & NICHE_BAD) != 0) {
+            unsupported("flatten : les champs d'une union à niche d'un bool, d'une enum ou d'une slice, pas encore")
+        }
+        var nf: u64 = of_niche_field(p, st)
+        if (nf == NIL || struct_named(p, get(p, nf, 3)) != NONE || sl_elem(p, get(p, nf, 3)) != NONE) {
+            unsupported("flatten : une union à niche dont la charge est une struct, pas encore")
+        }
+        var npath: u64 = get(p, nf, 2)
+        if (prefix != NONE) {
+            var m3: u64 = mark(p)
+            put_ref(p, prefix)
+            put_byte(p, '.')
+            put_ref(p, npath)
+            npath = since(p, m3)
+        }
+        out[0] = append(p, out[0], node(p, N_PAIR, 0, npath, get(p, nf, 3), 0, 0, 0))
+        return
     }
     for (var f: u64 = get(p, st, 4); f != NIL; f = get(p, f, 7)) {
         var fname: u64 = get(p, f, 2)
         var fk: u64 = get(p, f, 3)
-        if (sl_elem(p, fk) != NONE) {
-            unsupported("flatten : un champ slice<T> dans une struct (exprs.STRUCTS), pas encore")
-        }
+        var el: u64 = sl_elem(p, fk)
         var path: u64 = fname
         if (prefix != NONE) {
             var m0: u64 = mark(p)
@@ -58536,7 +58597,20 @@ fn of_leaves(p: ptr<P>, st: u64, prefix: u64, out: ptr<u64>) {
             path = since(p, m0)
         }
         var inner: u64 = struct_named(p, fk)
-        if (inner != NONE && inner != st) {
+        if (el != NONE) {                      // slices._laid_out : { ptr, len }
+            var pk: u64 = of_slice_ptr(p, el)
+            var lk: u64 = word_ref(p, "u64")
+            var m1: u64 = mark(p)
+            put_ref(p, path)
+            put_str(p, ".ptr")
+            var pp: u64 = since(p, m1)
+            var m2: u64 = mark(p)
+            put_ref(p, path)
+            put_str(p, ".len")
+            var lp: u64 = since(p, m2)
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, pp, pk, 0, 0, 0))
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, lp, lk, 0, 0, 0))
+        } else if (inner != NONE && inner != st) {
             of_leaves(p, inner, path, out)
         } else {
             out[0] = append(p, out[0], node(p, N_PAIR, 0, path, fk, 0, 0, 0))
