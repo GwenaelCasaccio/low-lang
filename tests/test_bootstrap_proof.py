@@ -343,6 +343,93 @@ fn g(a: u32) -> u32 {
     return a + 1
 }
 """,
+    # P6: loops (do/while, for without init, break, continue), a jump forward, a constant count
+    """
+fn f(n: u8) -> u8 {
+    var s: u8 = 0
+    var i: u8 = 0
+    do {
+        s += i
+        i += 1
+    } while (i < n)
+    return s
+}
+fn g(n: u8) -> u8 {
+    var s: u8 = 0
+    var i: u8 = 0
+    do {
+        s = s + i
+        i += 1
+    } while (i < n)
+    return s
+}
+""",
+    """
+fn f(n: u8) -> u8 {
+    var s: u8 = 0
+    var i: u8 = 0
+    for (; i < n; i += 1) {
+        if (i == 5) {
+            break
+        }
+        if (i == 2) {
+            continue
+        }
+        s += 3
+    }
+    return s
+}
+fn g(n: u8) -> u8 {
+    var s: u8 = 0
+    var i: u8 = 0
+    for (; i < n; i += 1) {
+        if (i == 5) {
+            break
+        }
+        s += 3
+    }
+    return s
+}
+""",
+    """
+fn f(a: u16) -> u16 {
+    var x: u16 = a
+    if (a > 7) {
+        jmp out
+    }
+    x += 1
+out:
+    return x
+}
+fn g(a: u16) -> u16 {
+    if (a > 7) {
+        return a
+    }
+    return a + 1
+}
+""",
+    """
+fn f(a: u16) -> u16 {
+    var k: u16 = 0
+    do {
+        k += 1
+    } while (k < 4)
+    return a + k
+}
+fn g(a: u16) -> u16 {
+    return a + 4
+}
+""",
+    # the address of a scalar: « `&k` n'est pas suivi », a verdict
+    """
+fn f(k: u64) -> u64 {
+    var q: ptr<u64> = &k
+    return k + q[0]
+}
+fn g(k: u64) -> u64 {
+    return k + k
+}
+""",
     """
 global G: [u64; 4]
 extern fn touch(p: ptr<u64>)
@@ -386,11 +473,37 @@ class _Gen:
     """A random scalar function: variables, if/else, match, return, calls of h, division; with
     `memory`, loads and stores through two pointers and a local array."""
 
-    def __init__(self, rng: random.Random, memory: bool = False) -> None:
+    def __init__(self, rng: random.Random, memory: bool = False, loops: bool = False) -> None:
         self.rng = rng
         self.names = dict(PARAMS)
         self.count = 0
         self.memory = memory
+        self.loops = loops
+
+    def loop(self, ret: str, depth: int, pad: str) -> list[str]:
+        """do/while or for(; ; ) on a counter of its own, bounded by an input or a constant; break and
+        continue under an if."""
+        r = self.rng
+        self.count += 1
+        i = f"i{self.count}"
+        bound = r.choice(["3", "(c & 7)", "u8(a & 3)", "5"])
+        saved = dict(self.names)
+        inner = self.block(ret, depth + 1, r.randint(1, 2))
+        if r.random() < 0.5:
+            inner.insert(
+                r.randint(0, len(inner)),
+                f"{pad}    if ({self.cond()}) {{\n{pad}        {r.choice(['break', 'continue'])}\n{pad}    }}",
+            )
+        self.names = saved
+        if r.random() < 0.5:
+            return [
+                f"{pad}var {i}: u8 = 0",
+                f"{pad}do {{",
+                *inner,
+                f"{pad}    {i} += 1",
+                f"{pad}}} while ({i} < {bound})",
+            ]
+        return [f"{pad}var {i}: u8 = 0", f"{pad}for (; {i} < {bound}; {i} += 1) {{", *inner, f"{pad}}}"]
 
     def element(self, kind: str) -> str:
         return f"{self.rng.choice(MEMORY[kind])}[{self.rng.choice(INDICES)}]"
@@ -449,7 +562,9 @@ class _Gen:
         pad = "    " * (depth + 1)
         for _ in range(n):
             pick = r.random()
-            if self.memory and r.random() < 0.25:
+            if self.loops and depth < 2 and r.random() < 0.2:
+                out += self.loop(ret, depth, pad)
+            elif self.memory and r.random() < 0.25:
                 kind = r.choice(list(MEMORY))
                 out.append(f"{pad}{self.element(kind)} {r.choice(['', '', '+'])}= {self.expr(kind)}")
             elif pick < 0.3:
@@ -505,9 +620,9 @@ def _mutated(body: list[str], rng: random.Random) -> list[str]:
     return lines
 
 
-def random_pair(seed: int, memory: bool = False) -> str:
+def random_pair(seed: int, memory: bool = False, loops: bool = False) -> str:
     rng = random.Random(seed)
-    gen = _Gen(rng, memory)
+    gen = _Gen(rng, memory, loops)
     ret = rng.choice(["u16", "i8", "u8", "bool"])
     body = ["    var t: [u16; 4]"] if memory else []
     body += gen.block(ret, 0, rng.randint(2, 5))
@@ -523,6 +638,11 @@ def random_pair(seed: int, memory: bool = False) -> str:
 @pytest.mark.parametrize("seed", range(40))
 def test_random_pairs(seed: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]) -> None:
     _same(random_pair(seed), tmp_path, proofcheck)
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_random_loop_pairs(seed: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]) -> None:
+    _same(random_pair(seed, loops=True), tmp_path, proofcheck)
 
 
 @pytest.mark.parametrize("seed", range(30))
@@ -581,10 +701,21 @@ def test_ir_cl_validates_a_recursion_as_not_checked(ir_cl: list[str]) -> None:
     assert got.stderr.decode() + got.stdout.decode() == want
 
 
+@pytest.mark.parametrize("name", ["opt_sroa", "opt_scope"])  # opt_motion: floats (P7)
+def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> None:
+    """P6: loops, break/continue, labels; each pass proved (or « non vérifiée ») as Python writes it."""
+    path = DATA / "ir" / f"{name}.cl"
+    got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
+    assert got.returncode == 0, got.stderr[:300]
+    want = _validated(path)
+    assert "tours par boucle" in want
+    assert got.stderr.decode() + got.stdout.decode() == want
+
+
 def test_ir_cl_stops_where_it_does_not_follow(ir_cl: list[str]) -> None:
-    """A pass whose proof needs a loop: ir.cl --validate stops (code 3), never another verdict;
+    """A pass whose proof needs floats (P7): ir.cl --validate stops (code 3), never another verdict;
     without --validate, the same file compiles as before."""
-    path = DATA / "ir" / "opt_motion.cl"
+    path = DATA / "proof" / "stops.cl"
     got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
     assert got.returncode == 3, got.stderr[:300]
     assert b"--validate : " in got.stderr
