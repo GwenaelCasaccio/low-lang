@@ -3033,6 +3033,39 @@ des questions (une factorisation `x * y = c` pour que le CDCL ait des conflits, 
 interrogés tour à tour). Une table pleine est une erreur (« trop de clauses »), jamais une autre
 réponse.
 
+Puis l'exécution symbolique (#931, P4) : `bootstrap/optproof.cl` est optproof.py ligne à ligne, sur
+les nœuds du parseur de `bootstrap/parser.cl` : chaque chemin de l'ancienne fonction seul, la nouvelle
+sous ses conditions, les mêmes termes dans le même ordre que Python, donc les mêmes questions, les mêmes
+réponses et le même contre-exemple. P4 suit les scalaires : `var`, `=`, `if`, `match`, `return`, les
+appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (la mémoire, les
+boucles, les étiquettes, les flottants, les vecteurs, les externes) arrête ir.cl (code 3, « ir :
+--validate : une boucle (pas encore) »), jamais un autre verdict. `bootstrap/proofcheck.cl` prouve f
+contre f avec le corps de g, deux fonctions d'un fichier, et écrit la trace de la preuve (celle de
+`CPU_LANG_PROOF_TRACE`) ; `tests/test_bootstrap_proof.py` la compare octet pour octet à celle de Python,
+sur des paires écrites et des paires tirées au hasard.
+
+ir.cl le branche sur `@opt` : `ir.cl FICHIER --validate [--turns N]` (N de 1 à 16, 3 par défaut)
+prouve chaque passe qui change sa portée, comme `opt._Runner.one` : la fonction avec la portée d'avant
+contre la même avec celle d'après, et écrit la preuve dans `applied=[...]` (`proof="prouvée pour toutes
+les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme est une erreur, ligne de
+la marque. Une passe qui rend la portée telle quelle (le même texte) n'est pas prouvée. Sans
+`--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI (`cpu-lang asm --validate`)
+reste celle de Python jusqu'à P7.
+
+Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
+adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio
+du code, et ir.cl en porte déjà environ 1 Gio (les tables de l'assembleur, `bootstrap/elf.cl`). Les
+tailles de smt.cl, smtsat.cl et smtblast.cl sont le quart de celles de P3, sauf trois que les tests de
+boucles remplissent (les littéraux des clauses du CDCL, 8 388 608 ; les variables de tous les circuits,
+1 048 576, et la table des portes, deux fois plus grande) : 421 Mio en tout. Les scripts de
+`tests/test_opt_proof.py` et des tests de boucles n'en remplissent aucune ; une preuve plus longue
+(beaucoup de chemins, des produits sur 64 bits) peut en remplir une, et ir.cl s'arrête alors. Les tables
+de hachage de smtblast.cl (portes, mots des termes, paires) restent pleines à moitié au plus : au-delà,
+« trop de portes » (« mots », « paires »), plutôt qu'une recherche sans fin. Les grandes tables
+d'optproof.cl (les paires de ses dict, la trace, les réponses connues) sont projetées (mmap) à la
+première preuve : une compilation sans `--validate` ne les touche pas. Une table pleine reste une
+erreur, « trop de … », et ir.cl s'arrête.
+
 #### Chercher les passes : `explore --opt`
 
 ```
