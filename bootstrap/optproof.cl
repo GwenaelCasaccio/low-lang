@@ -36,6 +36,8 @@ const VD_NS = 131072                    // les états
 const VD_NR = 65536                      // les exécutions (_Run)
 const VD_NF = 65536                      // les cadres (_Frame)
 const VD_NTR = 4194304                  // la trace
+const VD_NM = 1048576                   // les mémoires (_Memory)
+const VD_HEAP = 0                       // la région des pointeurs qui peuvent se rencontrer : ""
 
 global VD_DKA: u64 = 0                   // les clés et les valeurs des paires (mmap au premier appel)
 global VD_DVA: u64 = 0
@@ -49,6 +51,7 @@ global VD_SNOW: [u64; VD_NS]             // un état : sa condition, ses variabl
 global VD_SVAL: [u64; VD_NS]
 global VD_SRET: [u64; VD_NS]
 global VD_SCOUNT: u64 = 0
+global VD_SMEM: [u64; VD_NS]             // sa mémoire : dict région -> _Memory
 
 // une exécution (_Run)
 global VD_RNOW: [u64; VD_NR]
@@ -69,6 +72,19 @@ global VD_R: u64 = 0                     // l'exécution en cours
 // l'objet Python de self.now : `self.now is not reached` de cond compare des objets, pas des termes ;
 // un terme neuf est un objet neuf, un état rendu garde le sien
 global VD_RNOWO: [u64; VD_NR]
+global VD_RLINE: [u64; VD_NR]            // self.line : la ligne de l'instruction en cours
+global VD_RMEM: [u64; VD_NR]             // self.memory : dict région -> _Memory
+global VD_RFIRST: [u64; VD_NR]           // self.first : chaque région telle que la fonction l'a trouvée
+global VD_RLOADED: [u64; VD_NR]          // self.loaded : dict (mémoire, adresse, taille) -> terme
+global VD_RREADS: [u64; VD_NR]           // self.reads : région, adresse, octets, condition (4 par lecture)
+global VD_RLOCALS: [u64; VD_NR]          // self.locals
+global VD_MA: u64 = 0                    // les _Memory : 6 colonnes de VD_NM (mmap)
+global VD_MCOUNT: u64 = 0
+global VD_SEENA: u64 = 0                 // [SM_NR] : objects, les termes déjà vus (une génération)
+global VD_SEENG: u64 = 0
+global VD_LAYA: u64 = 0                  // les structs du programme (vd_module) : 5 mots par ligne
+global VD_LAYN: u64 = 0
+global VD_STOPPED: u64 = 0                // 1 : self.stop(...) levée ; VD_SAID dit « ligne L : pourquoi »
 global VD_SNOWO: [u64; VD_NS]
 global VD_OBJ: u64 = 0
 global VD_NOO: u64 = 0                   // l'objet du second chemin de split
@@ -85,6 +101,7 @@ global VD_FF: [u64; VD_NF]               // la fonction (N_FUNCTION)
 global VD_FK: [u64; VD_NF]               // ses types : dict nom -> type
 global VD_FV: [u64; VD_NF]               // ses valeurs : dict nom -> terme
 global VD_FL: [u64; VD_NF]               // les états de ses return
+global VD_FR: [u64; VD_NF]               // regions : dict nom -> région (un tableau local)
 global VD_FCOUNT: u64 = 0
 
 global VD_FNA: u64 = 0                   // les fonctions du programme (vd_module)
@@ -109,6 +126,38 @@ fn vd_stop(what: slice<u8>) {
     eprint(what)
     eprint(" (pas encore)\n")
     sys_exit_group(3)
+}
+
+// self.stop(why) : la preuve finit là, « non vérifiée » (UnknownFormError attrapée par check) ;
+// why est dans VD_TB. La première gagne ; après elle, ni trace ni solveur, et chaque bloc, chaque
+// appel rend aussitôt la main.
+fn vd_halt() {
+    if (VD_STOPPED == 1) {
+        return
+    }
+    VD_STOPPED = 1
+    vd_say_reset()
+    vd_say("ligne ")
+    var why: [u8; 512]
+    var n: u64 = 0
+    for (var k: u64 = 0; k < VD_TBN && n < 512; k += 1) {
+        why[n] = VD_TB[k]
+        n += 1
+    }
+    vd_tb_reset()
+    vd_tb_u64(VD_RLINE[VD_R])
+    vd_say_tb()
+    vd_say(" : ")
+    vd_say(why[0..n])
+}
+
+// ce qu'un appel arrêté rend : des zéros, jamais lus
+fn vd_dummies(results: u64) -> u64 {
+    var out: u64 = vd_new()
+    for (var k: u64 = 0; k < vd_len(results); k += 1) {
+        vd_push(out, sm_const(0, vd_bits(vd_at(results, k))))
+    }
+    return out
 }
 
 fn vd_checked() {
@@ -142,6 +191,8 @@ fn vd_tables() {
         VD_KGA = vd_map(8 * SM_NR)
         VD_KVA = vd_map(8 * SM_NR)
         VD_TRA = vd_map(VD_NTR)
+        VD_MA = vd_map(8 * 6 * VD_NM)
+        VD_SEENA = vd_map(8 * SM_NR)
     }
 }
 
@@ -294,6 +345,9 @@ fn vd_same(a: slice<u8>, b: slice<u8>) -> bool {
 
 // la ligne en cours (VD_TB) ajoutée à la trace
 fn vd_note() {
+    if (VD_STOPPED == 1) {
+        return
+    }
     for (var k: u64 = 0; k < VD_TBN; k += 1) {
         if (VD_TRN < VD_NTR) {
             vd_tr_set(VD_TRN, VD_TB[k])
@@ -613,6 +667,12 @@ fn vd_run_new(choices: u64) -> u64 {
     VD_RABANDONED[r] = 0
     VD_RCOUNT[r] = 0
     VD_RDEPTH[r] = 0
+    VD_RLINE[r] = 0
+    VD_RMEM[r] = vd_new()
+    VD_RFIRST[r] = vd_new()
+    VD_RLOADED[r] = vd_new()
+    VD_RREADS[r] = vd_new()
+    VD_RLOCALS[r] = 0
     VD_KGEN += 1
     VD_RKNOWN[r] = VD_KGEN
     return r
@@ -632,12 +692,14 @@ fn vd_state(fr: u64, ret: u64) -> u64 {
     } else {
         VD_SRET[s] = ret
     }
+    VD_SMEM[s] = vd_copy(VD_RMEM[VD_R])
     return s
 }
 
 fn vd_back(s: u64, fr: u64) {
     vd_set_now_o(VD_SNOW[s], VD_SNOWO[s])
     VD_FV[fr] = vd_copy(VD_SVAL[s])
+    VD_RMEM[VD_R] = vd_copy(VD_SMEM[s])
 }
 
 // la fonction : son nom, en N_FUNCTION du module
@@ -664,7 +726,11 @@ fn vd_global(p: ptr<P>, name: u64) -> bool {
 
 // les fonctions et les globales du programme (module.functions, module.globals) : celles de p pour
 // proofcheck, celles de tous les modules (l.fns, l.gls) pour ir.cl
-fn vd_module(fns: slice<u64>, gls: slice<u64>) {
+fn vd_module(fns: slice<u64>, gls: slice<u64>, lay: slice<u64>) {
+    VD_LAYN = lay.len / 5
+    if (lay.len > 0) {
+        VD_LAYA = u64(&lay[0])
+    }
     VD_FNN = fns.len
     VD_GLN = gls.len
     if (fns.len > 0) {
@@ -704,7 +770,13 @@ fn vd_returned(p: ptr<P>, f: u64) -> u64 {
     }
     for (var k: u64 = 0; k < vd_len(out); k += 1) {
         if (vd_bits(vd_at(out, k)) == 0) {
-            vd_stop("le résultat d'une fonction")
+            vd_tb_reset()
+            vd_tb_str("le résultat ")
+            vd_tb_text(p, r)
+            vd_tb_str(" de ")
+            vd_tb_text(p, get(p, f, 2))
+            vd_halt()
+            return vd_new()
         }
     }
     return out
@@ -734,6 +806,7 @@ fn vd_join(p: ptr<P>, paths: u64, fr: u64) -> u64 {
     }
     var last: u64 = vd_at(kept, n - 1)
     var values: u64 = vd_copy(VD_SVAL[last])
+    var memory: u64 = vd_copy(VD_SMEM[last])
     var returned: u64 = vd_copy(VD_SRET[last])
     var now: u64 = VD_SNOW[last]
     var nowo: u64 = VD_SNOWO[last]
@@ -755,6 +828,31 @@ fn vd_join(p: ptr<P>, paths: u64, fr: u64) -> u64 {
                 vd_put(values, name, sm_ite(VD_SNOW[ps], v, old))
             }
         }
+        var pm: u64 = VD_SMEM[ps]               // {*p.memory, *memory} : chacune y est déjà (start)
+        var regions: u64 = vd_new()
+        for (var k: u64 = 0; k < vd_len(pm); k += 1) {
+            vd_push(regions, vd_key(pm, k))
+        }
+        for (var k: u64 = 0; k < vd_len(memory); k += 1) {
+            if (vd_get(pm, vd_key(memory, k)) == VD_NONE) {
+                vd_push(regions, vd_key(memory, k))
+            }
+        }
+        for (var k: u64 = 0; k < vd_len(regions); k += 1) {
+            var region: u64 = vd_at(regions, k)
+            var mine: u64 = vd_get(pm, region)
+            if (mine == VD_NONE) {
+                mine = vd_start(region)
+            }
+            var its: u64 = vd_get(memory, region)
+            if (its == VD_NONE) {
+                its = vd_start(region)
+            }
+            if (mine != its) {
+                mine = vd_memory(mine, VD_NONE, VD_NONE, VD_SNOW[ps], its, VD_NONE)
+            }
+            vd_put(memory, region, mine)
+        }
         var pr: u64 = VD_SRET[ps]
         var merged: u64 = vd_new()
         for (var k: u64 = 0; k < vd_len(pr); k += 1) {
@@ -770,6 +868,7 @@ fn vd_join(p: ptr<P>, paths: u64, fr: u64) -> u64 {
         now = sm_or2(VD_SNOW[ps], now)
     }
     VD_FV[fr] = values
+    VD_RMEM[VD_R] = memory
     vd_set_now_o(now, nowo)
     return returned
 }
@@ -777,7 +876,7 @@ fn vd_join(p: ptr<P>, paths: u64, fr: u64) -> u64 {
 // possible : c, ou faux quand aucune entrée ne le rend vrai
 fn vd_possible(c: u64, o: u64) -> u64 {
     VD_PO = o
-    if (sm_is_true(c) == 1 || sm_is_false(c) == 1) {
+    if (sm_is_true(c) == 1 || sm_is_false(c) == 1 || VD_STOPPED == 1) {
         return c
     }
     var r: u64 = VD_R
@@ -897,6 +996,570 @@ fn vd_nonzero(v: u64) -> u64 {
     return sm_ne(v, sm_const(0, SM_W[v]))
 }
 
+// --- la mémoire (P5) : _Memory, les régions, load et store ----------------------------------------
+
+// un _Memory : six colonnes de VD_NM (projetées au premier --validate) ; VD_NONE : None
+const VD_MB = 0                           // before : un store (value à at), ou la première de deux
+const VD_MAT = 1
+const VD_MV = 2
+const VD_MT = 3                           // test : If(test, before, other)
+const VD_MO = 4
+const VD_MARR = 5                         // le tableau qu'elle est, fait quand une question le veut
+
+fn vd_mg(c: u64, i: u64) -> u64 {
+    var a: ptr<u64> = ptr<u64>(VD_MA)
+    return a[c * VD_NM + i]
+}
+
+fn vd_ms(c: u64, i: u64, v: u64) {
+    var a: ptr<u64> = ptr<u64>(VD_MA)
+    a[c * VD_NM + i] = v
+}
+
+fn vd_memory(before: u64, at: u64, value: u64, test: u64, other: u64, array: u64) -> u64 {
+    if (VD_MCOUNT >= VD_NM) {
+        vd_stop("trop de mémoires")
+    }
+    var m: u64 = VD_MCOUNT
+    VD_MCOUNT += 1
+    vd_ms(VD_MB, m, before)
+    vd_ms(VD_MAT, m, at)
+    vd_ms(VD_MV, m, value)
+    vd_ms(VD_MT, m, test)
+    vd_ms(VD_MO, m, other)
+    vd_ms(VD_MARR, m, array)
+    return m
+}
+
+// une région « local N nom » : partie avec l'appel
+fn vd_local(region: u64) -> bool {
+    return vd_starts(sm_name_text(region), "local ")
+}
+
+// start : la région telle que la fonction l'a trouvée
+fn vd_start(region: u64) -> u64 {
+    var r: u64 = VD_R
+    var m: u64 = vd_get(VD_RFIRST[r], region)
+    if (m == VD_NONE) {
+        vd_tb_reset()
+        vd_tb_str("mémoire ")
+        vd_tb_name(region)
+        m = vd_memory(VD_NONE, VD_NONE, VD_NONE, VD_NONE, VD_NONE, sm_memory(vd_tb_intern()))
+        vd_put(VD_RFIRST[r], region, m)
+    }
+    return m
+}
+
+// self.memory.get(region) or self.start(region)
+fn vd_held(region: u64) -> u64 {
+    var m: u64 = vd_get(VD_RMEM[VD_R], region)
+    if (m == VD_NONE) {
+        return vd_start(region)
+    }
+    return m
+}
+
+fn vd_content(region: u64) -> u64 {
+    return vd_array(vd_held(region))
+}
+
+// array : les plus anciennes d'abord (une longue fonction est une longue chaîne)
+fn vd_array(m0: u64) -> u64 {
+    var todo: u64 = vd_new()
+    vd_push(todo, m0)
+    while (vd_len(todo) > 0) {
+        var m: u64 = vd_at(todo, vd_len(todo) - 1)
+        if (vd_mg(VD_MARR, m) != VD_NONE) {
+            VD_DN[todo] -= 1
+            continue
+        }
+        var b: u64 = vd_mg(VD_MB, m)
+        var o: u64 = vd_mg(VD_MO, m)
+        var missing: u64 = 0
+        if (b != VD_NONE && vd_mg(VD_MARR, b) == VD_NONE) {
+            vd_push(todo, b)
+            missing = 1
+        }
+        if (o != VD_NONE && vd_mg(VD_MARR, o) == VD_NONE) {
+            vd_push(todo, o)
+            missing = 1
+        }
+        if (missing == 1) {
+            continue
+        }
+        if (o != VD_NONE) {
+            var x: u64 = vd_mg(VD_MARR, b)
+            var y: u64 = vd_mg(VD_MARR, o)
+            if (x == y) {
+                vd_ms(VD_MARR, m, x)
+            } else {
+                vd_ms(VD_MARR, m, sm_ite(vd_mg(VD_MT, m), x, y))
+            }
+        } else {
+            var arr: u64 = vd_mg(VD_MARR, b)
+            var value: u64 = vd_mg(VD_MV, m)
+            var at: u64 = vd_mg(VD_MAT, m)
+            for (var k: u64 = 0; k < SM_W[value] / 8; k += 1) {
+                var cell: u64 = sm_extract(8 * k + 7, 8 * k, value)
+                var c: u64 = sm_const(k, 64)
+                arr = sm_store(arr, sm_add2(at, c), cell)
+            }
+            vd_ms(VD_MARR, m, arr)
+        }
+        vd_checked()
+    }
+    return vd_mg(VD_MARR, m0)
+}
+
+// fetch : size octets de m, la valeur écrite là en dernier quand elle se voit
+fn vd_fetch(m: u64, at: u64, size: u64) -> u64 {
+    var key: u64 = (m << 40) | (at << 8) | size
+    var loaded: u64 = VD_RLOADED[VD_R]
+    var v: u64 = vd_get(loaded, key)
+    if (v == VD_NONE) {
+        v = vd_found(m, at, size)
+        vd_put(loaded, key, v)
+    }
+    return v
+}
+
+fn vd_found(m0: u64, at: u64, size: u64) -> u64 {
+    var m: u64 = m0
+    while (vd_mg(VD_MV, m) != VD_NONE) {
+        var away: u64 = sm_sub(at, vd_mg(VD_MAT, m))
+        if (sm_is_const(away) == 0) {
+            break
+        }
+        var d: i64 = i64(sm_sx(SM_NUM[away], SM_W[away]))
+        var value: u64 = vd_mg(VD_MV, m)
+        var written: i64 = i64(SM_W[value] / 8)
+        if (d >= 0 && d + i64(size) <= written) {
+            return sm_extract(8 * (u64(d) + size) - 1, 8 * u64(d), value)
+        }
+        if (d < written && d + i64(size) > 0) {
+            break                               // une partie
+        }
+        m = vd_mg(VD_MB, m)
+    }
+    var b: u64 = vd_mg(VD_MB, m)
+    var o: u64 = vd_mg(VD_MO, m)
+    if (o != VD_NONE && b != VD_NONE) {
+        var x: u64 = vd_fetch(b, at, size)
+        var y: u64 = vd_fetch(o, at, size)
+        if (x == y) {
+            return x
+        }
+        return sm_ite(vd_mg(VD_MT, m), x, y)
+    }
+    var memory: u64 = vd_array(m)
+    var cells: u64 = vd_new()
+    var k: u64 = size
+    while (k > 0) {
+        k -= 1
+        var c: u64 = sm_const(k, 64)
+        vd_push(cells, sm_select(memory, sm_add2(at, c)))
+    }
+    if (size == 1) {
+        return vd_at(cells, 0)
+    }
+    var st: u64 = SM_SP
+    for (var j: u64 = 0; j < size; j += 1) {
+        sm_push(vd_at(cells, j))
+    }
+    var out: u64 = sm_concat(st, size)
+    SM_SP = st
+    return out
+}
+
+// objects : les objets dont l'adresse est faite (@x), pas ceux où elle a été lue ; un dict nom -> terme
+fn vd_objects(value: u64) -> u64 {
+    var found: u64 = vd_new()
+    VD_SEENG += 1
+    var seen: ptr<u64> = ptr<u64>(VD_SEENA)
+    var todo: u64 = vd_new()
+    vd_push(todo, value)
+    while (vd_len(todo) > 0) {
+        VD_DN[todo] -= 1
+        var e: u64 = vd_at(todo, vd_len(todo))
+        if (seen[e] == VD_SEENG) {
+            continue
+        }
+        seen[e] = VD_SEENG
+        var o: u64 = SM_OP[e]
+        if (o == SM_VAR) {
+            var s: slice<u8> = sm_name_text(SM_NM[e])
+            if (s.len > 0 && s[0] == '@') {
+                vd_put(found, sm_name(s[1..s.len]), e)
+            }
+        } else if (o != SM_SELECT && o != SM_APP) {
+            var from: u64 = 0
+            if (o == SM_ITE) {
+                from = 1
+            }
+            for (var k: u64 = from; k < SM_AN[e]; k += 1) {
+                vd_push(todo, sm_arg(e, k))
+            }
+        }
+    }
+    return found
+}
+
+fn vd_text_less(a: u64, b: u64) -> bool {
+    var x: slice<u8> = sm_name_text(a)
+    var y: slice<u8> = sm_name_text(b)
+    for (var k: u64 = 0; k < x.len && k < y.len; k += 1) {
+        if (x[k] != y[k]) {
+            if (x[k] < y[k]) {
+                return 1
+            }
+            return 0
+        }
+    }
+    if (x.len < y.len) {
+        return 1
+    }
+    return 0
+}
+
+// les clés d'un dict, triées comme sorted() (octets UTF-8 : l'ordre des points de code)
+fn vd_sorted_keys(d: u64) -> u64 {
+    var out: u64 = vd_new()
+    for (var k: u64 = 0; k < vd_len(d); k += 1) {
+        vd_push(out, vd_key(d, k))
+    }
+    var n: u64 = vd_len(out)
+    for (var i: u64 = 1; i < n; i += 1) {
+        var j: u64 = i
+        while (j > 0 && vd_text_less(vd_at(out, j), vd_at(out, j - 1))) {
+            var t: u64 = vd_at(out, j)
+            vd_dv_set(VD_DS[out] + j, vd_at(out, j - 1))
+            vd_dv_set(VD_DS[out] + j - 1, t)
+            j -= 1
+        }
+    }
+    return out
+}
+
+// region : la mémoire où est l'adresse, et où (VD_AT) : par le symbole de l'objet d'où elle vient
+global VD_AT: u64 = 0
+
+fn vd_region(address: u64) -> u64 {
+    var found: u64 = vd_objects(address)
+    if (vd_len(found) == 0) {
+        VD_AT = address
+        return VD_HEAP
+    }
+    if (vd_len(found) > 1) {
+        var names: u64 = vd_sorted_keys(found)
+        vd_tb_reset()
+        vd_tb_str("un pointeur vers ")
+        for (var k: u64 = 0; k < vd_len(names); k += 1) {
+            if (k > 0) {
+                vd_tb_str(" ou ")
+            }
+            vd_tb_name(vd_at(names, k))
+        }
+        vd_halt()
+        VD_AT = address
+        return VD_HEAP
+    }
+    var zero: u64 = sm_const(0, 64)
+    VD_AT = sm_substitute(address, vd_at(found, 0), zero)
+    return vd_key(found, 0)
+}
+
+fn vd_load(address: u64, size: u64) -> u64 {
+    var region: u64 = vd_region(address)
+    var at: u64 = VD_AT
+    var r: u64 = VD_R
+    if (!vd_local(region)) {
+        vd_push(VD_RREADS[r], region)
+        vd_push(VD_RREADS[r], at)
+        vd_push(VD_RREADS[r], size)
+        vd_push(VD_RREADS[r], vd_now())
+    }
+    return vd_fetch(vd_held(region), at, size)
+}
+
+fn vd_store(address: u64, value: u64) {
+    var region: u64 = vd_region(address)
+    var at: u64 = VD_AT
+    if (!vd_local(region)) {
+        var objs: u64 = vd_objects(value)
+        for (var k: u64 = 0; k < vd_len(objs); k += 1) {
+            if (vd_local(vd_key(objs, k))) {
+                vd_tb_reset()
+                vd_tb_str("l'adresse d'une variable locale est gardée en mémoire")
+                vd_halt()
+                return
+            }
+        }
+    }
+    var memory: u64 = vd_held(region)
+    vd_put(VD_RMEM[VD_R], region, vd_memory(memory, at, value, VD_NONE, VD_NONE, VD_NONE))
+}
+
+// --- les structs (exprs.STRUCTS, SUBSTRUCTS, ELEM_SIZE) : la table donnée par vd_module -------------
+
+// _element : T de ptr<T> et de [T; n] ; VD_NONE sinon
+fn vd_element(k: u64) -> u64 {
+    if (k == VD_NONE) {
+        return VD_NONE
+    }
+    var s: slice<u8> = sm_name_text(k)
+    if (s.len > 0 && s[0] == '[') {
+        var cut: u64 = VD_NONE
+        for (var j: u64 = 1; j + 1 < s.len; j += 1) {
+            if (s[j] == ';' && s[j + 1] == ' ') {
+                cut = j
+            }
+        }
+        if (cut == VD_NONE) {
+            return sm_name("")
+        }
+        return sm_name(s[1..cut])
+    }
+    if (vd_starts(s, "ptr<") && s.len > 4) {
+        return sm_name(s[4..s.len - 1])
+    }
+    return VD_NONE
+}
+
+fn vd_ptr_to(elem: u64) -> u64 {
+    vd_tb_reset()
+    vd_tb_str("ptr<")
+    vd_tb_name(elem)
+    vd_tb_str(">")
+    return vd_tb_intern()
+}
+
+// une ligne de la table : (genre, struct, champ, type ou taille, décalage) ; genre 0 STRUCTS,
+// 1 ELEM_SIZE (struct : son nom ; champ : VD_NONE ; type : la taille), 2 SUBSTRUCTS
+fn vd_lay(p: ptr<P>, tag: u64, st: u64, field: u64) -> u64 {
+    var rows: ptr<u64> = ptr<u64>(VD_LAYA)
+    for (var k: u64 = 0; k < VD_LAYN; k += 1) {
+        var row: u64 = 5 * k
+        if (rows[row] == tag && vd_text(p, rows[row + 1]) == st && (tag == 1 || vd_text(p, rows[row + 2]) == field)) {
+            return row
+        }
+    }
+    return VD_NONE
+}
+
+// ELEM_SIZE.get(kind, default)
+fn vd_elem_size(p: ptr<P>, k: u64, default: u64) -> u64 {
+    if (k == VD_NONE) {
+        return default
+    }
+    var s: slice<u8> = sm_name_text(k)
+    if (vd_same(s, "u8") || vd_same(s, "i8") || vd_same(s, "bool")) {
+        return 1
+    }
+    if (vd_same(s, "u16") || vd_same(s, "i16")) {
+        return 2
+    }
+    if (vd_same(s, "u32") || vd_same(s, "i32") || vd_same(s, "f32")) {
+        return 4
+    }
+    if (vd_same(s, "u64") || vd_same(s, "i64") || vd_same(s, "f64")) {
+        return 8
+    }
+    var row: u64 = vd_lay(p, 1, k, VD_NONE)
+    if (row == VD_NONE) {
+        return default
+    }
+    var rows: ptr<u64> = ptr<u64>(VD_LAYA)
+    return rows[row + 3]
+}
+
+// field_at : (type, décalage) d'un champ, d'une struct tenue (pos), d'un élément d'un tableau tenu
+// (data[]) ; VD_FTYPE, VD_FOFF ; 0 : aucun
+global VD_FTYPE: u64 = 0
+global VD_FOFF: u64 = 0
+
+fn vd_field_at(p: ptr<P>, st: u64, field: u64) -> bool {
+    var rows: ptr<u64> = ptr<u64>(VD_LAYA)
+    var s: slice<u8> = sm_name_text(field)
+    var inside: u64 = VD_NONE
+    for (var j: u64 = 0; j + 1 < s.len && inside == VD_NONE; j += 1) {
+        if (s[j] == '[' && s[j + 1] == ']') {
+            inside = j
+        }
+    }
+    if (inside != VD_NONE) {                   // array_field
+        var arow: u64 = vd_lay(p, 0, st, sm_name(s[0..inside]))
+        if (arow == VD_NONE) {
+            return 0
+        }
+        var held: u64 = vd_text(p, rows[arow + 3])
+        var hs: slice<u8> = sm_name_text(held)
+        if (hs.len == 0 || hs[0] != '[') {
+            return 0
+        }
+        var elem: u64 = vd_element(held)
+        var off: u64 = rows[arow + 4]
+        var rest: slice<u8> = s[inside + 2..s.len]
+        if (rest.len == 0) {
+            VD_FTYPE = elem
+            VD_FOFF = off
+            return 1
+        }
+        if (rest[0] == '.') {
+            rest = rest[1..rest.len]
+        }
+        if (!vd_field_at(p, elem, sm_name(rest))) {
+            return 0
+        }
+        VD_FOFF = off + VD_FOFF
+        return 1
+    }
+    var row: u64 = vd_lay(p, 0, st, field)
+    if (row == VD_NONE) {
+        row = vd_lay(p, 2, st, field)
+    }
+    if (row == VD_NONE) {
+        return 0
+    }
+    VD_FTYPE = vd_text(p, rows[row + 3])
+    VD_FOFF = rows[row + 4]
+    return 1
+}
+
+// la struct d'un champ tableau (STRUCTS[elem][inner][0]) : son élément ; VD_NONE sinon
+fn vd_inner_elem(p: ptr<P>, st: u64, inner: u64) -> u64 {
+    var row: u64 = vd_lay(p, 0, st, inner)
+    if (row == VD_NONE) {
+        vd_stop("un champ tableau hors de STRUCTS")
+    }
+    var rows: ptr<u64> = ptr<u64>(VD_LAYA)
+    return vd_element(vd_text(p, rows[row + 3]))
+}
+
+// --- les lieux ---------------------------------------------------------------------------------
+
+fn vd_global_kind(p: ptr<P>, name: u64) -> u64 {
+    var gs: ptr<u64> = ptr<u64>(VD_GLA)
+    for (var k: u64 = 0; k < VD_GLN; k += 1) {
+        if (vd_text(p, get(p, gs[k], 2)) == name) {
+            return vd_text(p, get(p, gs[k], 3))
+        }
+    }
+    return VD_NONE
+}
+
+// place : l'adresse d'un élément ; son type dans VD_ELEM
+global VD_ELEM: u64 = 0
+
+fn vd_place(p: ptr<P>, e: u64, fr: u64) -> u64 {
+    var base: u64 = vd_text(p, get(p, e, 2))
+    var kind: u64 = VD_NONE
+    var bv: u64 = vd_get(VD_FV[fr], base)
+    if (bv != VD_NONE) {
+        kind = vd_get(VD_FK[fr], base)
+    } else if (vd_global(p, base)) {
+        kind = vd_ptr_to(vd_global_kind(p, base))
+        vd_tb_reset()
+        vd_tb_byte('@')
+        vd_tb_name(base)
+        bv = sm_var(vd_tb_intern(), 64)
+    } else {
+        vd_tb_reset()
+        vd_tb_name(base)
+        vd_tb_str(" n'est pas une variable connue")
+        vd_halt()
+        VD_ELEM = vd_k("u64")
+        return sm_const(0, 64)
+    }
+    var elem: u64 = vd_element(kind)
+    if (elem == VD_NONE) {
+        vd_stop("un élément d'autre chose qu'un pointeur ou un tableau")
+    }
+    var stride: u64 = vd_elem_size(p, elem, 8)
+    var offset: u64 = 0
+    var field: u64 = get(p, e, 3)
+    if (field != NONE) {
+        var fname: u64 = vd_text(p, field)
+        var fs: slice<u8> = sm_name_text(fname)
+        if ((fs.len > 0 && fs[0] == '@') || !vd_field_at(p, elem, fname)) {
+            vd_stop("le champ d'un élément")
+        }
+        var held: u64 = VD_FTYPE
+        var hoff: u64 = VD_FOFF
+        for (var j: u64 = 0; j + 1 < fs.len; j += 1) {
+            if (fs[j] == '[' && fs[j + 1] == ']') {
+                var inner: u64 = vd_inner_elem(p, elem, sm_name(fs[0..j]))
+                stride = vd_elem_size(p, inner, 8)
+                break
+            }
+        }
+        elem = held
+        offset = hoff
+    }
+    var index: u64 = vd_value(p, get(p, e, 4), vd_k("u64"), fr)
+    var scaled: u64 = sm_mul(index, sm_const(stride, 64))
+    var sum: u64 = sm_add2(bv, scaled)
+    VD_ELEM = elem
+    return sm_add2(sum, sm_const(offset, 64))
+}
+
+// read : un élément
+fn vd_read(p: ptr<P>, e: u64, fr: u64) -> u64 {
+    var address: u64 = vd_place(p, e, fr)
+    var elem: u64 = VD_ELEM
+    var bits: u64 = vd_bits(elem)
+    if (bits == 0) {
+        vd_stop("un élément qui n'est pas un entier")
+    }
+    return vd_load(address, bits / 8)
+}
+
+// unknown_call : un extern lit et écrit la mémoire des pointeurs donnés, et la mémoire commune
+fn vd_unknown_call(p: ptr<P>, e: u64, fr: u64, results: u64) -> u64 {
+    if (results != 0 && results != VD_NONE) {
+        vd_stop("le résultat d'une fonction externe")
+    }
+    var args: u64 = vd_new()
+    for (var a: u64 = get(p, e, 4); a != NIL; a = get(p, a, 7)) {
+        var ak: u64 = vd_kind(p, a, fr)
+        if (ak == VD_NONE) {
+            ak = vd_k("u64")
+        }
+        vd_push(args, vd_value(p, a, ak, fr))
+    }
+    var reached: u64 = vd_new()               // un ensemble : région -> 1
+    vd_put(reached, VD_HEAP, 1)
+    for (var k: u64 = 0; k < vd_len(args); k += 1) {
+        if (SM_W[vd_at(args, k)] == 64) {
+            vd_put(reached, vd_region(vd_at(args, k)), 1)
+        }
+    }
+    var order: u64 = vd_sorted_keys(reached)
+    var before: u64 = vd_new()
+    for (var k: u64 = 0; k < vd_len(order); k += 1) {
+        vd_push(before, vd_content(vd_at(order, k)))
+    }
+    for (var k: u64 = 0; k < vd_len(order); k += 1) {
+        var region: u64 = vd_at(order, k)
+        vd_tb_reset()
+        vd_tb_text(p, get(p, e, 2))
+        vd_tb_str(" écrit ")
+        vd_tb_name(region)
+        var nm: u64 = vd_tb_intern()
+        var st: u64 = SM_SP
+        for (var j: u64 = 0; j < vd_len(args); j += 1) {
+            sm_push(vd_at(args, j))
+        }
+        for (var j: u64 = 0; j < vd_len(before); j += 1) {
+            sm_push(vd_at(before, j))
+        }
+        var app: u64 = sm_app_memory(nm, st, vd_len(args) + vd_len(before))
+        SM_SP = st
+        vd_checked()
+        vd_put(VD_RMEM[VD_R], region, vd_memory(VD_NONE, VD_NONE, VD_NONE, VD_NONE, VD_NONE, app))
+    }
+    return vd_new()
+}
+
 // --- les expressions -------------------------------------------------------------------------------
 
 fn vd_kind_of_name(p: ptr<P>, fr: u64, n: u64) -> u64 {
@@ -904,7 +1567,7 @@ fn vd_kind_of_name(p: ptr<P>, fr: u64, n: u64) -> u64 {
     if (k != VD_NONE) {
         var s: slice<u8> = sm_name_text(k)
         if (s.len > 0 && s[0] == '[') {
-            vd_stop("un tableau")
+            return vd_ptr_to(vd_element(k))
         }
     }
     return k
@@ -916,7 +1579,22 @@ fn vd_kind(p: ptr<P>, e: u64, fr: u64) -> u64 {
     if (kd == N_NAME) {
         return vd_kind_of_name(p, fr, vd_text(p, get(p, e, 2)))
     }
-    if (kd == N_INDEX || kd == N_CHAINED || kd == N_MASKED) {
+    if (kd == N_INDEX) {
+        var base: u64 = vd_text(p, get(p, e, 2))
+        var kind: u64 = vd_get(VD_FK[fr], base)
+        if (kind == VD_NONE && vd_global(p, base)) {
+            kind = vd_ptr_to(vd_global_kind(p, base))
+        }
+        var elem: u64 = vd_element(kind)
+        if (elem == VD_NONE || get(p, e, 3) == NONE) {
+            return elem
+        }
+        if (vd_field_at(p, elem, vd_text(p, get(p, e, 3)))) {
+            return VD_FTYPE
+        }
+        return VD_NONE
+    }
+    if (kd == N_CHAINED || kd == N_MASKED) {
         vd_stop("la mémoire")
     }
     if (kd == N_CONVERT) {
@@ -1043,6 +1721,23 @@ fn vd_computed(p: ptr<P>, e: u64, kind: u64, fr: u64) -> u64 {
         vd_tb_byte('@')
         vd_tb_text(p, get(p, e, 2))
         return sm_var(vd_tb_intern(), 64)
+    }
+    if (kd == N_INDEX) {
+        var held: u64 = vd_read(p, e, fr)
+        return vd_resize(held, bits, vd_signed(vd_kind(p, e, fr)))
+    }
+    if (kd == N_REF) {
+        var at: u64 = get(p, e, 4)
+        if (get(p, at, 0) == N_INDEX) {
+            return vd_place(p, at, fr)
+        }
+        if (get(p, at, 0) == N_NAME) {
+            var rn: u64 = vd_text(p, get(p, at, 2))
+            if (vd_get(VD_FR[fr], rn) != VD_NONE) {
+                return vd_get(VD_FV[fr], rn)
+            }
+        }
+        vd_stop("une adresse prise")
     }
     if (kd == N_CONVERT) {
         var to: u64 = vd_text(p, get(p, e, 2))
@@ -1285,7 +1980,7 @@ fn vd_call(p: ptr<P>, e: u64, fr: u64, results: u64) -> u64 {
     var name: u64 = vd_text(p, get(p, e, 2))
     var f: u64 = vd_function(p, name)
     if (f == NIL || (get(p, get(p, f, 6), 5) & F_EXTERN) != 0 || vd_get(VD_FV[fr], name) != VD_NONE) {
-        vd_stop("un appel d'une fonction externe")
+        return vd_unknown_call(p, e, fr, results)
     }
     var given: u64 = vd_new()
     var ps: u64 = get(p, f, 4)
@@ -1311,6 +2006,7 @@ fn vd_frame(f: u64) -> u64 {
     VD_FK[fr] = vd_new()
     VD_FV[fr] = vd_new()
     VD_FL[fr] = vd_new()
+    VD_FR[fr] = vd_new()
     return fr
 }
 
@@ -1325,16 +2021,33 @@ fn vd_run(p: ptr<P>, f: u64, given: u64) -> u64 {
         k += 1
     }
     var results: u64 = vd_returned(p, f)
+    if (VD_STOPPED == 1) {
+        return vd_dummies(results)
+    }
     var r: u64 = VD_R
     VD_RDEPTH[r] += 1
     if (VD_RDEPTH[r] > VD_MAX_DEPTH) {
-        vd_stop("trop d'appels imbriqués")
+        vd_tb_reset()
+        vd_tb_str("plus de ")
+        vd_tb_u64(VD_MAX_DEPTH)
+        vd_tb_str(" appels imbriqués (")
+        vd_tb_text(p, get(p, f, 2))
+        vd_tb_str(")")
+        vd_halt()
+        return vd_dummies(results)
     }
     vd_block(p, get(p, f, 5), fr)
     VD_RDEPTH[r] -= 1
+    if (VD_STOPPED == 1) {
+        return vd_dummies(results)
+    }
     if (sm_is_false(vd_now()) == 0) {
         if (vd_len(results) > 0) {
-            vd_stop("une fonction se termine sans return")
+            vd_tb_reset()
+            vd_tb_text(p, get(p, f, 2))
+            vd_tb_str(" se termine sans return")
+            vd_halt()
+            return vd_dummies(results)
         }
         vd_push(VD_FL[fr], vd_state(fr, VD_NONE))
     }
@@ -1348,7 +2061,13 @@ fn vd_function_run(p: ptr<P>, f: u64) -> u64 {
         var kind: u64 = vd_text(p, get(p, ps, 3))
         var bits: u64 = vd_bits(kind)
         if (bits == 0) {
-            vd_stop("un paramètre sans largeur")
+            vd_tb_reset()
+            vd_tb_str("le paramètre ")
+            vd_tb_text(p, get(p, ps, 2))
+            vd_tb_str(": ")
+            vd_tb_text(p, get(p, ps, 3))
+            vd_halt()
+            return vd_new()
         }
         vd_tb_reset()
         if ((get(p, ps, 4) == 2 || get(p, ps, 5) == 1) && vd_address(kind)) {
@@ -1372,14 +2091,25 @@ fn vd_block(p: ptr<P>, head: u64, fr: u64) {
         if (kd == N_LABEL) {
             vd_stop("une étiquette")
         }
+        if (VD_STOPPED == 1) {
+            return
+        }
         if (sm_is_false(vd_now()) == 1) {
             continue
         }
         var r: u64 = VD_R
+        if (get(p, st, 1) != 0) {
+            VD_RLINE[r] = get(p, st, 1)
+        }
         VD_RCOUNT[r] += 1
         VD_STATEMENTS += 1
         if (VD_RCOUNT[r] > VD_MAX_STATEMENTS) {
-            vd_stop("trop d'instructions à suivre")
+            vd_tb_reset()
+            vd_tb_str("plus de ")
+            vd_tb_u64(VD_MAX_STATEMENTS)
+            vd_tb_str(" instructions à suivre")
+            vd_halt()
+            return
         }
         vd_statement(p, st, fr)
         vd_checked()
@@ -1439,6 +2169,12 @@ fn vd_statement(p: ptr<P>, st: u64, fr: u64) {
     if (kd == N_MODE && vd_is(p, get(p, st, 2), "OverflowMode") && !vd_is(p, get(p, st, 3), "check")) {
         return
     }
+    if (kd == N_MODE && vd_is(p, get(p, st, 2), "OverflowMode")) {
+        vd_tb_reset()
+        vd_tb_str("overflow(check)")
+        vd_halt()
+        return
+    }
     if (kd == N_LOOP || kd == N_WHILE || kd == N_FOR || kd == N_BREAK || kd == N_CONTINUE) {
         vd_stop("une boucle")
     }
@@ -1450,7 +2186,26 @@ fn vd_declare(p: ptr<P>, st: u64, fr: u64) {
     var kind: u64 = vd_text(p, get(p, st, 3))
     var ks: slice<u8> = sm_name_text(kind)
     if (ks.len > 0 && ks[0] == '[') {
-        vd_stop("un tableau local")
+        if (vd_get(VD_FR[fr], name) == VD_NONE) {
+            var r: u64 = VD_R
+            VD_RLOCALS[r] += 1
+            vd_tb_reset()
+            vd_tb_str("local ")
+            vd_tb_u64(VD_RLOCALS[r])
+            vd_tb_byte(' ')
+            vd_tb_name(name)
+            var region: u64 = vd_tb_intern()
+            vd_put(VD_FR[fr], name, region)
+            vd_tb_reset()
+            vd_tb_byte('@')
+            vd_tb_name(region)
+            vd_put(VD_FV[fr], name, sm_var(vd_tb_intern(), 64))
+            vd_put(VD_FK[fr], name, kind)
+        }
+        if (get(p, st, 4) != NIL) {
+            vd_stop("un tableau local donné à sa déclaration")
+        }
+        return
     }
     var bits: u64 = vd_bits(kind)
     if (bits == 0 || get(p, st, 6) != 0) {
@@ -1481,11 +2236,15 @@ fn vd_assign(p: ptr<P>, st: u64, fr: u64) {
         vd_several(p, st, fr)
         return
     }
+    if (tk == N_INDEX) {
+        vd_written(p, st, fr)
+        return
+    }
     if (tk != N_NAME) {
         vd_stop("une écriture en mémoire")
     }
     var n: u64 = vd_text(p, get(p, target, 2))
-    if (vd_get(VD_FV[fr], n) == VD_NONE) {
+    if (vd_get(VD_FV[fr], n) == VD_NONE || vd_get(VD_FR[fr], n) != VD_NONE) {
         vd_stop("une variable inconnue")
     }
     var kind: u64 = vd_get(VD_FK[fr], n)
@@ -1513,6 +2272,35 @@ fn vd_assign(p: ptr<P>, st: u64, fr: u64) {
         new = vd_value(p, value, kind, fr)
     }
     vd_put(VD_FV[fr], n, new)
+}
+
+// assign : p[i] = v, p[i] += v, @copy p[i] = q[j]
+fn vd_written(p: ptr<P>, st: u64, fr: u64) {
+    var at: u64 = get(p, st, 4)
+    var value: u64 = get(p, st, 5)
+    var op: u64 = get(p, st, 2)
+    if (vd_is(p, op, "copy") && get(p, value, 0) == N_INDEX) {
+        var source: u64 = vd_place(p, value, fr)
+        var size: u64 = vd_elem_size(p, VD_ELEM, VD_NONE)
+        if (size == VD_NONE) {
+            vd_stop("une copie d'un élément sans taille")
+        }
+        var dest: u64 = vd_place(p, at, fr)
+        vd_store(dest, vd_load(source, size))
+        return
+    }
+    var address: u64 = vd_place(p, at, fr)
+    var elem: u64 = VD_ELEM
+    var own: u64 = vd_kind(p, value, fr)
+    if (own != VD_NONE) {
+        vd_bits(own)                           // un vecteur : pas encore
+    }
+    var e: u64 = value
+    var optext: slice<u8> = text_of(p, op)
+    if (optext.len > 0) {
+        e = node(p, N_BINOP, get(p, st, 1), op, 0, at, value, 0)
+    }
+    vd_store(address, vd_value(p, e, elem, fr))
 }
 
 fn vd_several(p: ptr<P>, st: u64, fr: u64) {
@@ -1727,7 +2515,71 @@ fn vd_compare(p: ptr<P>, f: u64, a: u64, b: u64, was: u64, now: u64) {
     if (VD_RTRAP[a] != VD_RTRAP[b]) {
         vd_push_kv(whats, vd_k("un arrêt du programme"), sm_ne(VD_RTRAP[a], VD_RTRAP[b]))
     }
-    sm_var(vd_k("adresse"), 64)
+    var anywhere: u64 = sm_var(vd_k("adresse"), 64)
+    var regions: u64 = vd_new()               // sorted({*a.memory, *b.memory})
+    for (var k: u64 = 0; k < vd_len(VD_RMEM[a]); k += 1) {
+        vd_put(regions, vd_key(VD_RMEM[a], k), 1)
+    }
+    for (var k: u64 = 0; k < vd_len(VD_RMEM[b]); k += 1) {
+        vd_put(regions, vd_key(VD_RMEM[b], k), 1)
+    }
+    var order: u64 = vd_sorted_keys(regions)
+    for (var k: u64 = 0; k < vd_len(order); k += 1) {
+        var region: u64 = vd_at(order, k)
+        if (vd_local(region)) {
+            continue                           // partie avec l'appel
+        }
+        VD_R = a
+        var x: u64 = vd_content(region)
+        VD_R = b
+        var y: u64 = vd_content(region)
+        if (x != y) {
+            vd_tb_reset()
+            vd_tb_str("la mémoire")
+            if (region != VD_HEAP) {
+                vd_tb_str(" de ")
+                vd_tb_name(region)
+            }
+            var label: u64 = vd_tb_intern()
+            var sx: u64 = sm_select(x, anywhere)
+            var other: u64 = sm_ne(sx, sm_select(y, anywhere))
+            var nt: u64 = sm_not(VD_RTRAP[a])
+            vd_push_kv(whats, label, sm_and2(nt, other))
+        }
+    }
+    var ra: u64 = VD_RREADS[a]
+    var rb: u64 = VD_RREADS[b]
+    for (var k: u64 = 0; k + 3 < vd_len(rb); k += 4) {
+        var r: u64 = vd_at(rb, k)
+        var where: u64 = vd_at(rb, k + 1)
+        var rn: u64 = vd_at(rb, k + 2)
+        var g: u64 = vd_at(rb, k + 3)
+        var seen: u64 = 0
+        for (var j: u64 = 0; j + 3 < vd_len(ra); j += 4) {
+            if (vd_at(ra, j) == r && vd_at(ra, j + 1) == where && vd_at(ra, j + 2) == rn && vd_at(ra, j + 3) == g) {
+                seen = 1
+            }
+        }
+        if (seen == 1) {
+            continue
+        }
+        var same: u64 = vd_new()
+        for (var j: u64 = 0; j + 3 < vd_len(ra); j += 4) {
+            if (vd_at(ra, j) == r && vd_at(ra, j + 2) >= rn) {
+                var eq: u64 = sm_eq(where, vd_at(ra, j + 1))
+                vd_push(same, sm_and2(vd_at(ra, j + 3), eq))
+            }
+        }
+        var st: u64 = SM_SP
+        for (var j: u64 = 0; j < vd_len(same); j += 1) {
+            sm_push(vd_at(same, j))
+        }
+        var some: u64 = sm_junction(SM_OR, st, vd_len(same))
+        SM_SP = st
+        var nothing: u64 = sm_not(some)
+        vd_push_kv(whats, vd_k("une lecture que la fonction ne faisait pas"), sm_and2(g, nothing))
+    }
+    VD_R = a
     var solver: u64 = sb_new(VD_QUESTION)
     for (var k: u64 = 0; k < vd_len(VD_RBEYOND[a]); k += 1) {
         sb_add(solver, sm_not(vd_at(VD_RBEYOND[a], k)))
@@ -1789,8 +2641,17 @@ fn vd_reason(s: u64) {
         vd_tb_str("pas de conclusion en ")
         vd_tb_u64(SB_BUDGET[s])
         vd_tb_str(" conflits")
-    } else if (SB_RKIND[s] == 2) {
-        vd_stop("deux appels d'un externe")
+    } else if (SB_RKIND[s] == 2) {              // bits.loose
+        vd_tb_str("deux appels de ")
+        var nm: slice<u8> = sm_name_text(SB_RNAME[s])
+        var cut: u64 = nm.len
+        for (var k: u64 = 0; k < nm.len && cut == nm.len; k += 1) {
+            if (nm[k] == ' ') {
+                cut = k
+            }
+        }
+        vd_tb_str(nm[0..cut])
+        vd_tb_str(" aux opérandes écrits autrement")
     }
     vd_say_tb()
 }
@@ -1799,6 +2660,9 @@ fn vd_reason(s: u64) {
 fn vd_against(p: ptr<P>, a: u64, old: u64, new: u64) {
     VD_R = a
     var was: u64 = vd_function_run(p, old)
+    if (VD_STOPPED == 1) {
+        return
+    }
     if (VD_RABANDONED[a] == 1) {
         VD_HOLDS = 1
         vd_say_reset()
@@ -1810,6 +2674,9 @@ fn vd_against(p: ptr<P>, a: u64, old: u64, new: u64) {
     }
     VD_R = b
     var now: u64 = vd_function_run(p, new)
+    if (VD_STOPPED == 1) {
+        return
+    }
     vd_compare(p, old, a, b, was, now)
 }
 
@@ -1851,7 +2718,7 @@ fn vd_by_paths(p: ptr<P>, old: u64, new: u64) {
         vd_note()
         var a: u64 = vd_run_new(choices)
         vd_against(p, a, old, new)
-        if (VD_HOLDS != 1) {
+        if (VD_STOPPED == 1 || VD_HOLDS != 1) {
             return
         }
         if (VD_RABANDONED[a] == 0) {
@@ -1883,10 +2750,12 @@ fn vd_check(p: ptr<P>, f: u64, before: u64, after: u64, line: u64) {
     var old: u64 = node(p, N_FUNCTION, get(p, f, 1), get(p, f, 2), get(p, f, 3), get(p, f, 4), before, get(p, f, 6))
     var new: u64 = node(p, N_FUNCTION, get(p, f, 1), get(p, f, 2), get(p, f, 3), get(p, f, 4), after, get(p, f, 6))
     vd_tables()
+    VD_STOPPED = 0
     sm_reset()
     sb_reset()
     VD_DTOP = 0
     VD_DCOUNT = 0
+    VD_MCOUNT = 0
     VD_SCOUNT = 0
     VD_RCOUNTN = 0
     VD_FCOUNT = 0
@@ -1898,6 +2767,10 @@ fn vd_check(p: ptr<P>, f: u64, before: u64, after: u64, line: u64) {
     vd_tb_u64(line)
     vd_note()
     vd_by_paths(p, old, new)
+    if (VD_STOPPED == 1) {                     // UnknownFormError : (None, str(e)), puis la trace reprend
+        VD_HOLDS = 2
+        VD_STOPPED = 0
+    }
     if (VD_HOLDS == 1) {
         vd_say_reset()
         vd_say("prouvée pour toutes les entrées, jusqu'à ")
