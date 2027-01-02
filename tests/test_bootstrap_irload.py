@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang import irdump, irload, irschema
+from cpu_lang import bootstrap_oracle, irdump, irload, irschema
 from cpu_lang.cli import app
 from cpu_lang.target import AARCH64, X86_64
 
@@ -120,15 +120,46 @@ REFUSED = {
     "a field of version 6 in version 5": 'cpu-lang-ir 5\n(IrFunction "f" 1 body=[] allocated=[["x" "rax"]])\n',
     "structs= in version 6": 'cpu-lang-ir 6\nstructs=[(Layout "S" 8 8)]\n',
     "an expression where a global is expected": 'cpu-lang-ir 8\n(Name "x")\n',
+    "a version written otherwise": 'cpu-lang-ir 08\ntarget="x86_64"\n',
+    "an enum value unknown": 'cpu-lang-ir 8\n(Diagnostic "x" 1 "m")\n',
+    "a list for an enum": 'cpu-lang-ir 8\n(Diagnostic [1] 1 "m")\n',
+    "a diagnostic for a function": 'cpu-lang-ir 8\n(Diagnostic "erreur" 1 "m")\n',
+    "two fields missing, in the order of __init__": 'cpu-lang-ir 8\n(IrFunction "f")\n',
+    "nil for an int": 'cpu-lang-ir 8\n(Global "g" "u64" nil [] 0 nil)\n',
+    "a text no float reads": 'cpu-lang-ir 8\n(Global "g" "f64" 1 ["a"] 0 3)\n',
+    "a list for an int or a float": 'cpu-lang-ir 8\n(Global "g" "f64" 1 [[1]] 0 3)\n',
+    "an object of another class": 'cpu-lang-ir 8\n(Global (Name "x") "u64" nil [] 0 3)\n',
+    "an object in a list for a bool": "cpu-lang-ir 8\n(Global \"g\" \"u64\" nil [] [(Name \"x\" k=1)] 3)\n",
+    "a range of one value": 'cpu-lang-ir 8\n(IrFunction "f" 1 body=[] frame_arrays=[[1]])\n',
+    "a dict without pairs": 'cpu-lang-ir 8\n(IrFunction "f" 1 body=[] params=[1])\n',
+    "an int for a class": 'cpu-lang-ir 8\n(IrFunction "f" 1 body=[] stack=1)\n',
+    "an int for a list": 'cpu-lang-ir 8\n(IrFunction "f" 1 body=[] cold=1)\n',
+    "an int for an alias of classes": 'cpu-lang-ir 8\n(IrFunction "f" 1 body=[1])\n',
+    "a pair of one value": 'cpu-lang-ir 8\n(IrFunction "f" 1 body=[] spans=[["a" [1]]])\n',
+    "a quote in a text": "cpu-lang-ir 8\n(Global \"g\" \"u64\" nil [] 0 \"it's\")\n",
+    "an escape of a letter beyond ASCII": 'cpu-lang-ir 8\n(Global "g\\é" "u64" nil [] 0 3)\n',
+    "a column after a letter beyond ASCII": 'cpu-lang-ir 8\n(Global "é" "u64" nil [] 0 3) x\n',
+    "a value expected, the text beyond ASCII": "cpu-lang-ir 8\n(Global \"g\" \"u64\" nil [] 0 [«é»])\n",
+    "a word unknown": 'cpu-lang-ir 8\n(Global "g" "u64" nil [] 0 0x3)\n',
+    "an empty line": 'cpu-lang-ir 8\n\ntarget="x86_64"\n',
 }
 
 
 @needs_cc
-def test_what_python_refuses_is_refused(tmp_path: Path) -> None:
-    runner = _build(tmp_path, "x86_64")
+@pytest.mark.parametrize("target", TARGETS)
+def test_what_python_refuses_is_refused_with_its_message(tmp_path: Path, target: str) -> None:
+    """Code 2 and the message of IrFormatError (or of the ValueError, TypeError), byte for byte."""
+    runner = _build(tmp_path, target)
     for why, text in REFUSED.items():
-        with pytest.raises((ValueError, TypeError, KeyError)):
+        with pytest.raises((ValueError, TypeError, KeyError)) as e:
             irload.load(text)
         got = _irload(runner, tmp_path, text)
-        assert got.returncode == 2, (why, got.stdout, got.stderr)
-        assert got.stderr.startswith("irload : "), (why, got.stderr)
+        assert (got.returncode, got.stderr, got.stdout) == (2, f"irload : {e.value}\n", ""), why
+
+
+@needs_cc
+def test_the_altered_texts_give_python_s_messages(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The oracle's altered texts (`--set irerrors`): what Python gives, or a refusal (code 3)."""
+    runner = _build(tmp_path, "x86_64")
+    assert bootstrap_oracle.main([" ".join(runner), "--set", "irerrors", "--count", "60", "--jobs", "4"]) == 0
+    assert "0 différent(s) sur 60 comparés" in capsys.readouterr().out

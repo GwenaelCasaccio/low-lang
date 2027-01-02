@@ -9466,13 +9466,25 @@ Plus tard (#975), `astdump.cl` construira ces nœuds lui-même, et `--front` pas
 
 Ce qu'`irload.cl` ne relit pas encore comme Python est refusé avec le code 3, jamais écrit
 autrement : un entier hors de 64 bits, un flottant qui n'est pas écrit par `repr` (`1_0.5`, ` inf`),
-un `frozenset`, une `source` absolue. Les messages d'erreur identiques à ceux d'`IrFormatError`
-viennent dans une seconde PR.
+un `frozenset`, une `source` absolue, un caractère au-delà de U+024F hors d'un texte, ou que `repr`
+écrirait peut-être échappé dans un message.
+
+Un texte que Python refuse est refusé avec le code 2 et le message d'`IrFormatError` (ou de la
+`ValueError`, de la `TypeError` que lève Python), octet pour octet : `irload : ligne 3, colonne 41 :
+IrFunction : IrFunction.__init__() missing 1 required positional argument: 'line'`. La colonne compte
+des caractères, comme Python ; une valeur lue s'écrit comme son `repr` (`'x'`, `[1, None]`,
+`_Obj(cls='Name', pos=['x'], named={})`), un type comme `str(type)` (`<class 'int'>`,
+`list[cpu_lang.ir.JumpTable]`, `<enum 'Level'>`). Pour ces noms, `irschema.cl` dit le module de chaque
+classe (`xs_module`) et l'ordre des champs sans défaut du `__init__` quand il n'est pas celui
+d'irdump (`xs_required`).
 
 L'oracle : `python -m cpu_lang.bootstrap_oracle ./irload --set irload [--count N] [--part K/N]`.
 Pour chaque fichier du corpus, pour `bootstrap/ir.cl` lui-même et pour les programmes du fuzz
 (graines `--seed`, `--count`), sur les deux cibles, le texte de `cpu-lang ir` relu par `irload.cl`
-doit revenir octet pour octet.
+doit revenir octet pour octet. Pour les refus, `--set irerrors [--seed S] [--count N]` : le texte IR
+de quelques programmes, chaque fois altéré une fois au hasard (un caractère retiré ou ajouté, une
+valeur remplacée, une ligne coupée, un champ donné deux fois ou retiré, l'en-tête changé), doit donner
+ce que donne Python : le même message et le code 2, ou le texte relu et le code 0.
 
 ## Développement
 

@@ -10,7 +10,10 @@
 // type s'écrit comme en Python (`str | nil`, `tuple[int, ...]`, une classe ou un alias par son
 // nom), le défaut comme irdump écrit cette valeur (`nil`, `0`, `"x86_64"`, `[]`, `(Imm 1)`), ""
 // quand le champ n'en a pas. IrFunction dit en plus à partir de quel champ tous sont nommés
-// (xs_named) et la version du format qui a apporté chaque groupe de champs (xs_version).
+// (xs_named) et la version du format qui a apporté chaque groupe de champs (xs_version). Pour les
+// messages d'irload.IrFormatError : xs_module donne le module des classes et des enums qui suivent,
+// xs_required les champs sans défaut dans l'ordre du __init__ de la classe, quand ce n'est pas
+// celui d'irdump.
 
 import irarena
 
@@ -597,6 +600,7 @@ const XO_Diagnostic_file = 3
 
 // les enums (leurs valeurs), les alias de types (IrNode, Expr...), puis chaque classe de irload.CLASSES
 fn irschema(n: ptr<IrNodes>) {
+    xs_module(n, "cpu_lang.ir")
     xs_enum(n, "Level", "[\"erreur\" \"avertissement\"]")
     xs_alias(n, "Expr", "Operand | BinOp | Index | Call | FnCall | Convert | AddrOf | FloatLit | StrLit | Masked | Values | Ref | Chained | Atomic | Range | Closure | Try")
     xs_alias(n, "Operand", "Name | Imm | Mem")
@@ -604,6 +608,7 @@ fn irschema(n: ptr<IrNodes>) {
     xs_alias(n, "Stmt", "VarDecl | Instr | Assign | Label | Loop | If | ComptimeFor | ComptimeLet | Reduction | ForEach | CallStmt | Return | While | For | Break | Continue | Yield | Await | GenFor | Assert | Match | Goto | LabelTable | Vectorized | OverflowMode | OptMode | BoundsMode | Defer | Scope | SStack | Spawn")
     xs_alias(n, "IrOperand", "RegOp | MemOp | ImmOp | LabelOp")
     xs_alias(n, "IrNode", "IrInstr | IrLoop | IrLabel")
+    xs_module(n, "cpu_lang.syntax")
     xs_class(n, "Name")
     xs_field(n, "ident", "str", "")
     xs_class(n, "Imm")
@@ -1061,6 +1066,7 @@ fn irschema(n: ptr<IrNodes>) {
     xs_field(n, "applied", "tuple[Applied, ...]", "[]")
     xs_field(n, "spawns", "tuple[SpawnSite, ...]", "[]")
     xs_field(n, "path", "str | nil", "nil")
+    xs_module(n, "cpu_lang.ir")
     xs_class(n, "RegOp")
     xs_field(n, "name", "str", "")
     xs_class(n, "MemOp")
@@ -1127,6 +1133,7 @@ fn irschema(n: ptr<IrNodes>) {
     xs_field(n, "slots", "list[StackSlot]", "")
     xs_field(n, "dynamic", "int", "0")
     xs_class(n, "IrFunction")
+    xs_required(n, "name body line")
     xs_field(n, "name", "str", "")
     xs_field(n, "line", "int", "")
     xs_field(n, "params", "dict[str, str]", "[]")
