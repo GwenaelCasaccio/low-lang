@@ -35,7 +35,7 @@ fn sd_quoted(w: ptr<Writer>, s: slice<u8>) {
     write_byte(w, '"')
     for (var i: u64 = 0; i < s.len; i += 1) {
         if (s[i] < 32 || s[i] == 127) {
-            sl_refuse("un caractère de contrôle dans un texte")
+            lw_refuse("un caractère de contrôle dans un texte")
         }
         if (s[i] == '\\' || s[i] == '"') {
             write_byte(w, '\\')
@@ -69,27 +69,27 @@ fn sd_ports(w: ptr<Writer>, mask: u64) {
 }
 
 // Une liste de textes internés : ["a" "b"]
-fn sd_names(w: ptr<Writer>, s: ptr<SlCtx>, xs: ptr<u64>, n: u64) {
+fn sd_names(w: ptr<Writer>, s: ptr<LwCtx>, xs: ptr<u64>, n: u64) {
     write_byte(w, '[')
     for (var i: u64 = 0; i < n; i += 1) {
         if (i > 0) {
             write_byte(w, ' ')
         }
         unsafe { var k: u64 = xs[i] }
-        var t: slice<u8> = sl_name(s, k)
+        var t: slice<u8> = lw_name(s, k)
         sd_quoted(w, t)
     }
     write_byte(w, ']')
 }
 
 fn sd_kind(w: ptr<Writer>, k: u64) {
-    if (k == SL_LOAD) {
+    if (k == LW_LOAD) {
         write_str(w, "load")
-    } else if (k == SL_EXEC) {
+    } else if (k == LW_EXEC) {
         write_str(w, "exec")
-    } else if (k == SL_STA) {
+    } else if (k == LW_STA) {
         write_str(w, "sta")
-    } else if (k == SL_STD) {
+    } else if (k == LW_STD) {
         write_str(w, "std")
     } else {
         write_str(w, "elim")
@@ -97,7 +97,7 @@ fn sd_kind(w: ptr<Writer>, k: u64) {
 }
 
 // simdump.uop_text
-fn sd_uop(w: ptr<Writer>, s: ptr<SlCtx>, u: ptr<SlUop>) {
+fn sd_uop(w: ptr<Writer>, s: ptr<LwCtx>, u: ptr<LwUop>) {
     write_str(w, "U ")
     sd_kind(w, u[0].kind)
     write_str(w, " ports=")
@@ -122,17 +122,17 @@ fn sd_uop(w: ptr<Writer>, s: ptr<SlCtx>, u: ptr<SlUop>) {
     write_str(w, " serial=")
     write_u64(w, u[0].serial)
     write_str(w, " late={")
-    if (u[0].late_reg != SL_NONE) {
-        var t: slice<u8> = sl_name(s, u[0].late_reg)
+    if (u[0].late_reg != LW_NONE) {
+        var t: slice<u8> = lw_name(s, u[0].late_reg)
         sd_quoted(w, t)
         write_str(w, ": ")
         write_u64(w, u[0].late_n)
     }
     write_str(w, "} after=")
-    if (u[0].after == SL_RENAMED) {
+    if (u[0].after == LW_RENAMED) {
         sd_quoted(w, "renamed store")
     } else {
-        var a: slice<u8> = sl_name(s, u[0].after)
+        var a: slice<u8> = lw_name(s, u[0].after)
         sd_quoted(w, a)
     }
     write_str(w, " folded=")
@@ -141,11 +141,11 @@ fn sd_uop(w: ptr<Writer>, s: ptr<SlCtx>, u: ptr<SlUop>) {
 }
 
 // simdump.lowered_lines : le corps abaissé dans s.out
-fn sd_body(w: ptr<Writer>, s: ptr<SlCtx>) {
-    var d: ptr<SlInstr> = s[0].out.data
-    var ud: ptr<SlUop> = s[0].uops.data
+fn sd_body(w: ptr<Writer>, s: ptr<LwCtx>) {
+    var d: ptr<LwInstr> = s[0].out.data
+    var ud: ptr<LwUop> = s[0].uops.data
     for (var i: u64 = 0; i < s[0].out.len; i += 1) {
-        unsafe { var li: ptr<SlInstr> = &d[i] }
+        unsafe { var li: ptr<LwInstr> = &d[i] }
         write_str(w, "L [")
         for (var k: u64 = 0; k < li[0].count; k += 1) {
             if (k > 0) {
@@ -164,12 +164,12 @@ fn sd_body(w: ptr<Writer>, s: ptr<SlCtx>) {
         write_byte(w, '\n')
         for (var k: u64 = 0; k < li[0].nnotes; k += 1) {
             write_str(w, "N ")
-            var t: slice<u8> = sl_name(s, li[0].notes[k])
+            var t: slice<u8> = lw_name(s, li[0].notes[k])
             sd_quoted(w, t)
             write_byte(w, '\n')
         }
         for (var k: u64 = 0; k < li[0].nuops; k += 1) {
-            unsafe { var u: ptr<SlUop> = &ud[li[0].uop0 + k] }
+            unsafe { var u: ptr<LwUop> = &ud[li[0].uop0 + k] }
             sd_uop(w, s, u)
         }
     }
@@ -180,7 +180,7 @@ fn sd_flatten(c: ptr<UcCtx>, n: ptr<IrNodes>, h: ptr<Heap>, lp: ptr<SdLoop>, l: 
     for (var k: u64 = 0; k < xn_aux(n, l); k += 1) {
         var x: u64 = xn_word(n, l, 1 + k)
         if (xn_kind(n, x) != VK_OBJ) {
-            sl_refuse("un nœud de boucle inconnu")
+            lw_refuse("un nœud de boucle inconnu")
         }
         var cls: u64 = xn_aux(n, x)
         if (cls == c[0].c_instr) {
@@ -193,7 +193,7 @@ fn sd_flatten(c: ptr<UcCtx>, n: ptr<IrNodes>, h: ptr<Heap>, lp: ptr<SdLoop>, l: 
                 sd_flatten(c, n, h, lp, xw_get(n, x, "body"))
             }
         } else {
-            sl_refuse("un nœud de boucle inconnu")
+            lw_refuse("un nœud de boucle inconnu")
         }
     }
 }
@@ -207,7 +207,7 @@ fn sd_target(lp: ptr<SdLoop>, h: ptr<Heap>) {
 
 // Les boucles de la liste de nœuds l, dans l'ordre d'IrFunction.loops (une boucle, puis celles
 // de son corps) ; k : le rang de la prochaine
-fn sd_loops(w: ptr<Writer>, s: ptr<SlCtx>, cores: ptr<Vec<u64>>, lp: ptr<SdLoop>, l: u64, k: u64) -> u64 {
+fn sd_loops(w: ptr<Writer>, s: ptr<LwCtx>, cores: ptr<Vec<u64>>, lp: ptr<SdLoop>, l: u64, k: u64) -> u64 {
     var c: ptr<UcCtx> = s[0].c
     var n: ptr<IrNodes> = s[0].n
     var m: ptr<UaModel> = c[0].m
@@ -232,7 +232,7 @@ fn sd_loops(w: ptr<Writer>, s: ptr<SlCtx>, cores: ptr<Vec<u64>>, lp: ptr<SdLoop>
                 write_byte(w, ' ')
                 write_str(w, ua_bytes(m, u[0].key))
                 write_str(w, ")\n")
-                sl_body(s, u, lp[0].hs.data, lp[0].targets.data, lp[0].hs.len)
+                lw_body(s, u, lp[0].hs.data, lp[0].targets.data, lp[0].hs.len)
                 sd_body(w, s)
             }
             at = sd_loops(w, s, cores, lp, body, at + 1)
@@ -256,8 +256,8 @@ fn sd_uops(w: ptr<Writer>, m: ptr<UaModel>, lib: slice<u8>, file: ptr<u8>) {
     isa_tables(&t)
     var c: UcCtx
     uc_init(&c, m, &t, n, lib)
-    var s: ptr<SlCtx> = alloc_or_exit(SlCtx, m[0].h, 1)
-    sl_init(s, &c, n)
+    var s: ptr<LwCtx> = alloc_or_exit(LwCtx, m[0].h, 1)
+    lw_init(s, &c, n)
     var lp: SdLoop
     vec_init(u64, &lp.hs)
     vec_init(u64, &lp.targets)
