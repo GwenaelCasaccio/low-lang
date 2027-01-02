@@ -71,7 +71,15 @@ app = typer.Typer(
 uarch_app = typer.Typer(help="Modèles de microarchitecture: inspection et import de mesures.", no_args_is_help=True)
 app.add_typer(uarch_app, name="uarch")
 console = Console()
-err = Console(stderr=True)
+err = Console(stderr=True, emoji=False)  # a diagnostic at line 100 is not :100: (#1022)
+
+
+def _parse_error(path: Path, e: parser.ParseError) -> None:
+    """FILE:L:C: erreur: message on stderr: the path and the message as written, neither markup
+    nor emoji codes for rich (#1022)."""
+    message = e.args[0].split(": ", 1)[-1]
+    err.print(f"[bold]{escape(str(path))}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(message)}")
+
 
 FileArg = Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True, help="fichier source .cl")]
 TargetOpt = Annotated[
@@ -258,7 +266,7 @@ def _through_ircl(
             try:
                 start = nolibc.entry_source(main, machine.name)
             except nolibc.EntryError as e:
-                err.print(f"[bold]{path}:[/] [bold red]erreur:[/] {escape(str(e))}")
+                err.print(f"[bold]{escape(str(path))}:[/] [bold red]erreur:[/] {escape(str(e))}")
                 raise typer.Exit(2) from e
             written = Path(work, "entry.cl")
             written.write_text(start)
@@ -314,7 +322,7 @@ def _expanded(
         if not overflow_check and not bounds_check:  # its X.profile (pgo.py): measured on the functions as written
             module = dataclasses.replace(module, path=str(path))
     except parser.ParseError as e:
-        err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(e.args[0].split(': ', 1)[-1])}")
+        _parse_error(path, e)
         raise typer.Exit(2) from e
     machine, ua = _machine(module, uarch_key, target)
     if variants.has_variants(module):
@@ -329,10 +337,10 @@ def _expanded(
             module = dataclasses.replace(module, functions=[*module.functions, *start])
         _LIBC[path] = (nolibc.libc_users(module), added)
     except nolibc.EntryError as e:
-        err.print(f"[bold]{path}:[/] [bold red]erreur:[/] {escape(str(e))}")
+        err.print(f"[bold]{escape(str(path))}:[/] [bold red]erreur:[/] {escape(str(e))}")
         raise typer.Exit(2) from e
     except parser.ParseError as e:
-        err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(e.args[0].split(': ', 1)[-1])}")
+        _parse_error(path, e)
         raise typer.Exit(2) from e
     return module, machine, ua, chosen
 
@@ -447,7 +455,7 @@ def _proofs(path: Path, target: str | None) -> None:
                 written = {f.name for f in parser.parse(path.read_text(), expand=False).functions}
                 aside[name if name in written else name.split("__")[0]] = said.split(": ", 1)[-1]  # f__T: f
                 continue
-            err.print(f"[bold]{path}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(said)}")
+            err.print(f"[bold]{escape(str(path))}:{e.line}:{e.column}:[/] [bold red]erreur:[/] {escape(said)}")
             raise typer.Exit(2) from e
     proven = tested = raw = 0
     for f in module.functions:
@@ -524,7 +532,7 @@ def expand_cmd(
     try:
         expansion = expand.Expansion(file)
     except parser.ParseError as e:
-        err.print(f"[bold red]erreur:[/] {file}:{escape(str(e))}")
+        err.print(f"[bold red]erreur:[/] {escape(str(file))}:{escape(str(e))}")
         raise typer.Exit(1) from e
     if any(d.level is Level.ERROR for d in expansion.diagnostics):
         print_diagnostics(err, expansion.diagnostics, str(file))
