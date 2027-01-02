@@ -1,7 +1,7 @@
 // bootstrap/irread.cl : le texte de l'IR relu dans l'arène (irarena.cl), comme src/cpu_lang/irload.py (#947).
 //
 // Une bibliothèque. xr_schema range les classes d'irschema.cl et lit leurs types et leurs défauts ;
-// xr_program lit un texte d'irdump (version 1 à 8) en un objet Program. Chaque ligne est lue en
+// xr_program lit un texte d'irdump (version 1 à 9) en un objet Program. Chaque ligne est lue en
 // deux temps, comme irload.py : ses valeurs brutes (r, rb : listes, objets `(Classe a b nom=c)`,
 // textes, entiers, nil), puis typées par le champ qu'elles remplissent (xv_value, irload._value) :
 // `[...]` une liste, un tuple ou un dict `[[clé valeur] ...]`, un flottant écrit entre guillemets,
@@ -1491,6 +1491,8 @@ fn xr_program(n: ptr<IrNodes>, text: slice<u8>) -> (u64, u64) {
     vec_init(u64, &gls)
     var any: u64 = xt_new(n, VT_ANY, 0)
     var version: u64 = 0
+    var sec: u64 = 0                           // seconds=[...] (version 9), posé après la boucle
+    var secline: u64 = 0
     var k: u64 = 0
     var lineno: u64 = 1
     var len: u64 = text.len
@@ -1521,6 +1523,11 @@ fn xr_program(n: ptr<IrNodes>, text: slice<u8>) -> (u64, u64) {
                 xm_w(n, xc_name(n, xn_aux(n, item)))
                 xm_fail(n)
             }
+        } else if (line.len > 8 && xn_same(line[0..8], "seconds=")) {
+            var sv: u64 = xt_new(n, VT_TUPLEV, 1)
+            xt_set_arg(n, sv, 0, xt_new(n, VT_FLOAT, 0))
+            sec = xv_value(n, xr_whole(n, line[8..line.len]), sv)
+            secline = lineno
         } else {
             xr_program_line(n, prog, line)
         }
@@ -1535,22 +1542,53 @@ fn xr_program(n: ptr<IrNodes>, text: slice<u8>) -> (u64, u64) {
     }
     xn_set(n, prog, 1 + xr_field_of(n, pc, "functions"), xr_listed(n, &fns))
     xn_set(n, prog, 1 + xr_field_of(n, pc, "globals"), xr_listed(n, &gls))
+    if (sec != 0) {
+        xr_seconds(n, prog, version, sec, secline)
+    }
     xr_versions(n, prog, version)
     return (prog, version)
 }
 
-// cpu-lang-ir N : N de 1 à 8
+// seconds=[...] (version 9, --validate) : le temps de chaque passe d'applied=, dans son
+// Applied.seconds (irload.load)
+fn xr_seconds(n: ptr<IrNodes>, prog: u64, version: u64, sec: u64, secline: u64) {
+    if (version < 9) {
+        xr_version_fail(n, version, "une ligne de la version 9 (seconds=)")
+    }
+    var applied: u64 = xn_word(n, prog, 1 + xr_field_of(n, xn_aux(n, prog), "applied"))
+    var na: u64 = 0
+    if (xr_nonempty(n, applied)) {
+        na = xn_aux(n, applied)
+    }
+    if (xn_aux(n, sec) != na) {
+        xm_reset(n)
+        xm_s(n, "ligne ")
+        xm_u(n, secline)
+        xm_s(n, " : seconds= : ")
+        xm_u(n, xn_aux(n, sec))
+        xm_s(n, " durées pour ")
+        xm_u(n, na)
+        xm_s(n, " passes")
+        xm_fail(n)
+    }
+    for (var i: u64 = 0; i < na; i += 1) {
+        var a: u64 = xn_word(n, applied, 1 + i)
+        xn_set(n, a, 1 + XO_Applied_seconds, xn_word(n, sec, 1 + i))
+    }
+}
+
+// cpu-lang-ir N : N de 1 à 9
 fn xr_header(n: ptr<IrNodes>, line: slice<u8>) -> u64 {
     var head: slice<u8> = "cpu-lang-ir "
     if (line.len < head.len || xn_same(line[0..head.len], head) == 0) {
         xr_no_header(n)
     }
     var v: slice<u8> = line[head.len..line.len]
-    if (v.len != 1 || v[0] < '1' || v[0] > '8') {
+    if (v.len != 1 || v[0] < '1' || v[0] > '9') {
         xm_reset(n)
         xm_s(n, "ligne 1 : version ")
         xm_s(n, v)
-        xm_s(n, " inconnue (ce cpu-lang lit de 1 à 8)")
+        xm_s(n, " inconnue (ce cpu-lang lit de 1 à 9)")
         xm_fail(n)
     }
     return u64(v[0] - '0')
