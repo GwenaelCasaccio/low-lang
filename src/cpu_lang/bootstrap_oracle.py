@@ -41,7 +41,8 @@ writes (the Cost of each instruction, for each core of the target).
 
 `--set sim` (#947, step 3) checks bootstrap/sim_dump.cl (EXE: it built by ir.cl) the same way:
 `EXE --uops FILE.ir --lib LIB` must write what `python -m cpu_lang.simdump --uops` writes (each
-loop lowered to uops, for each core of the target).
+loop lowered to uops, for each core of the target), and `EXE --bounds FILE.ir --lib LIB` what
+`python -m cpu_lang.simdump --bounds` writes (the static bounds of analysis.py).
 
 `--inject` changes the first output of the built compiler before it is compared: the run must then
 report a divergence (what shows the oracle can fail).
@@ -73,6 +74,7 @@ UARCHCOST = "uarchcost"  # --set uarchcost: the costs of Python's IR text, by bo
 VALIDATE = "validate"  # --set validate: the IR with each pass of @opt proved (#931)
 SECONDS = re.compile(r"^seconds=\[.*\]\n", re.MULTILINE)  # the time of each pass: measured, left out
 SIM = "sim"  # --set sim: the simulator on Python's IR text, by bootstrap/sim_dump.cl (#947)
+SIMBOUNDS = "simbounds"  # --set sim too: the static bounds of each loop (analysis.py)
 JIT_NOTE = "comptime jit : "
 REFUSALS = ("ir : ", "irload : ", "uarchdump : ", "simdump : ")  # what a tool that refuses (code 3) writes first
 
@@ -267,6 +269,7 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
         UARCHCOST: ["ir", job.path],
         VALIDATE: ["ir", job.path, "--compiler", "python"],  # optproof.py, under CPU_LANG_COMPILER=ircl too
         SIM: ["ir", job.path],
+        SIMBOUNDS: ["ir", job.path],
     }.get(job.mode, [job.mode, job.path])
     if job.mode == VALIDATE:  # the proofs asm --validate asks, in applied=[...]
         from cpu_lang import optproof  # noqa: PLC0415
@@ -289,6 +292,12 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
         from cpu_lang import simdump  # noqa: PLC0415
 
         return job, 0, res.stdout + "\0" + simdump.uops_of(res.stdout), ""
+    if job.mode == SIMBOUNDS:  # the IR text, then the bounds of each loop by Python
+        if res.exit_code != 0:
+            return job, res.exit_code, "", ""
+        from cpu_lang import simdump  # noqa: PLC0415
+
+        return job, 0, res.stdout + "\0" + simdump.bounds_of(res.stdout), ""
     return job, res.exit_code, res.stderr + res.stdout, _reloaded(res.stdout) if job.mode == "ir" else ""
 
 
@@ -318,7 +327,7 @@ def _reloaded(text: str) -> str:
 
 def _split(job: Job, text: str) -> tuple[str, str]:
     """What the built tool reads and what it must write."""
-    if job.mode in (UARCHCOST, SIM):
+    if job.mode in (UARCHCOST, SIM, SIMBOUNDS):
         ir, _, want = text.partition("\0")
         return ir, want
     return text, text
@@ -334,6 +343,8 @@ def _built(exe: list[str], job: Job, text: str = "") -> tuple[int, str]:
         return _irload(exe, text, ["--costs"], ["--lib", str(LIB)])
     if job.mode == SIM:
         return _irload(exe, text, ["--uops"], ["--lib", str(LIB)])
+    if job.mode == SIMBOUNDS:
+        return _irload(exe, text, ["--bounds"], ["--lib", str(LIB)])
     mode = {"asm": ["--asm"], FRONT: ["--front"], VALIDATE: ["--validate"]}.get(job.mode, [])
     args = [*exe, job.path, "--target", job.target, "--lib", str(LIB), *mode]
     args += ["--jit-check"] if job.comptime else []
@@ -407,7 +418,7 @@ def _refusal(got: str) -> str | None:
 def report(results: list[Result], out: Path | None) -> int:
     """The counts per target and mode, each divergence with the start of its diff; 1 if any."""
     for target in TARGETS:
-        for mode in (*MODES, FRONT, VALIDATE, IRLOAD, IRERRORS, UARCHCOST, SIM):
+        for mode in (*MODES, FRONT, VALIDATE, IRLOAD, IRERRORS, UARCHCOST, SIM, SIMBOUNDS):
             c = Counter(r.status for r in results if r.job.target == target and r.job.mode == mode)
             if c:
                 print(
@@ -427,6 +438,7 @@ def report(results: list[Result], out: Path | None) -> int:
             IRERRORS: " (irload, texte altéré)",
             UARCHCOST: " (uarchcost)",
             SIM: " (sim)",
+            SIMBOUNDS: " (sim, bornes)",
         }
         args = f"--target {r.job.target}" + extra.get(r.job.mode, "")
         print(f"DIFFÉRENT {r.job.path} {args} ({r.reason})")
@@ -488,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
             files = [Path(f).resolve() for f in a.only] if a.only else [*corpus(), ROOT / "bootstrap" / "ir.cl"]
             k, n = (int(x) for x in a.part.split("/"))
             files = files[k - 1 :: n]
-            modes = (a.set,)
+            modes = (SIM, SIMBOUNDS) if a.set == SIM else (a.set,)
         else:
             files = [Path(f).resolve() for f in a.only] if a.only else corpus()
             k, n = (int(x) for x in a.part.split("/"))

@@ -505,7 +505,7 @@ jobs:
           if [ "${{ matrix.set }}" = sim ]; then install -m 755 ir-cl-bin/sim_dump-x86_64 sim_dump; EXE=./sim_dump; fi
           uv run python -m cpu_lang.bootstrap_oracle "$EXE" --set ${{ matrix.set }} --part ${{ matrix.part }} --seed "$SEED" --count 40 --out divergences | tee oracle.txt
           status=${PIPESTATUS[0]}
-          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm|irload|sim|validate) |^ +refus|^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm|irload|sim|simbounds|validate) |^ +refus|^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
       - uses: actions/upload-artifact@v4
         if: failure()

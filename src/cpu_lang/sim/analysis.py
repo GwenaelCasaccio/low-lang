@@ -212,6 +212,7 @@ def variable_key(fn: IrFunction, name: str) -> str | None:
     where = fn.allocated.get(name) or fn.names.get(name)
     if where is None:
         return None
+    where = where.removesuffix(" (pile)")  # a spilled variable (sema): its slot, "[rsp + 8] (pile)"
     if where.startswith("[x29, #"):  # aarch64: a variable in the frame
         return f"mem:x29+{int(where.removeprefix('[x29, #').rstrip(']'))}"
     if where.startswith("[rsp"):
