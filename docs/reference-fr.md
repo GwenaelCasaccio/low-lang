@@ -8771,6 +8771,20 @@ plus un nombre sur un pointeur typé, un `ptr<A>` donné, rendu, déclaré ou mi
 `ptr<B>` est voulu ; ses erreurs écrites comme la CLI de Python, sur stderr, coupées à 80 colonnes,
 code 2. Refusé : un message qui nommerait une instance générique, une adresse donnée par une
 variable `fn(...)`.
+`narrow.check` (après `unsafes.mark`, avant `generators.fuse`) : un calcul étroit qui peut déborder
+et dont les bits perdus sont relus (`(x + x) >> 1`, `min(x * y, y)`, le test d'un `select`, une
+comparaison, une conversion plus large, un paramètre étroit) ; les intervalles d'`intervals.Ranges`
+(les `rg_*` de lftr, ici avec les types des globales, des paramètres et des déclarations, les `while`
+et les `for`, les accumulateurs d'une boucle comptée). Ses erreurs écrites comme la CLI de Python
+(stderr, 80 colonnes, code 2), dans les fonctions, les tests, les instances et les closures.
+Un `for each`, une réduction ou un `while` `@vectorize` qu'`ir.cl` déplie plus tôt que Python sont lus
+tels qu'écrits (une copie prise avant `comptime.reduction`). Refusés : un intervalle dont la décision
+dépend dans une fonction au `comptime for` déjà déplié, une analyse qui
+échoue (un calcul de plus de 255 bits, une boucle qui ne se stabilise pas), une erreur dans un
+programme sans struct ni type étroit (Python la voit selon ses instances génériques), une closure
+qui lit un nom sans le capturer. Sur x86-64, une constante hors de son type étroit (`y - 5000000000`
+pour un `u32`, l'erreur d'abaissement de `exprs.check`) est refusée : l'instruction abandonnée et la
+suite de l'abaissement ne sont pas encore écrites ; aarch64 la prend, comme Python.
 Refusé aussi : un pointeur qui ne nomme qu'une place d'un autre (`var d: ptr<u64> = p`,
 `var d: ptr<u64> = &p[i]`, `var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)`, chacun écrit une fois) :
 Python le replie dans les accès (`views.fold`, `views.aliases` sur aarch64), pas encore `ir.cl`. Sur x86-64, un
