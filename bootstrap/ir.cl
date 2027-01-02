@@ -49532,60 +49532,222 @@ fn opt_put_contract(p: ptr<P>, c: u64) {
     }
 }
 
-// f"{v:g}" d'un repr de float positif sans exposant : au plus six chiffres significatifs et un
-// exposant décimal dans [-4, 6) (sinon %g arrondit ou passe à 1e+06 : pas encore)
+// f"{v:g}" d'un repr de float (Expect.value) : six chiffres significatifs arrondis sur la valeur
+// exacte du f64 (à égalité, le pair), l'exposant X de la valeur arrondie ; -4 <= X < 6 : en
+// virgule fixe, sinon d.ddddde±XX ; les zéros de la fin ôtés
 fn opt_put_g(p: ptr<P>, r: slice<u8>) {
-    var all: [u8; 64]
-    var n: u64 = 0
-    var point: u64 = NONE
-    for (var j: u64 = 0; j < r.len; j += 1) {
-        if (r[j] == '.') {
-            point = n
-        } else if (r[j] >= '0' && r[j] <= '9' && n < 64) {
-            all[n] = r[j]
-            n += 1
-        } else {
-            unsupported("require : une valeur que f\"{v:g}\" écrit avec un exposant, pas encore")
-        }
+    var saved: u64 = FL_ERR
+    FL_ERR = 0
+    var bits: u64 = opt_g_bits(r)
+    if (FL_ERR != 0) {
+        unsupported("require : une valeur que floatlit ne lit pas (f\"{v:g}\"), pas encore")
     }
-    if (point == NONE) {
-        point = n
+    FL_ERR = saved
+    if ((bits >> 63) != 0) {
+        put_byte(p, '-')
     }
-    while (n > point && all[n - 1] == '0') {
-        n -= 1
-    }
-    var first: u64 = 0
-    while (first < n && all[first] == '0') {
-        first += 1
-    }
-    if (first == n) {
+    var be: u64 = (bits >> 52) & 0x7FF
+    if (be == 0) {
         put_byte(p, '0')
         return
     }
-    var last: u64 = n
-    while (all[last - 1] == '0') {
+    var mant: u64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    var e2: i64 = i64(be) - 1075               // la valeur : mant × 2^e2
+    var xe: i64 = ((e2 + 52) * 78913) >> 18     // floor(log10(2^(e2 + 52))), à un près
+    var q: u64 = 0
+    while (1 == 1) {
+        q = opt_g_digits(mant, e2, 5 - xe)
+        if (q >= 1000000) {
+            xe += 1
+        } else if (q < 100000) {
+            xe -= 1
+        } else {
+            break
+        }
+    }
+    var dig: [u8; 6]
+    for (var j: u64 = 6; j > 0; j -= 1) {
+        dig[j - 1] = u8(48 + q % 10)
+        q = q / 10
+    }
+    var last: u64 = 6                          // les chiffres gardés : dig[0..last]
+    while (last > 1 && dig[last - 1] == '0') {
         last -= 1
     }
-    var x: i64 = i64(point) - i64(first) - 1
-    if (last - first > 6 || x < -4 || x >= 6) {
-        unsupported("require : une valeur que f\"{v:g}\" arrondit ou écrit avec un exposant, pas encore")
-    }
-    if (first >= point) {
-        put_str(p, "0.")
-        for (var j: u64 = point; j < n; j += 1) {
-            put_byte(p, all[j])
+    if (xe >= -4 && xe < 6) {
+        if (xe < 0) {
+            put_str(p, "0.")
+            for (var z: i64 = -1; z > xe; z -= 1) {
+                put_byte(p, '0')
+            }
+            for (var j2: u64 = 0; j2 < last; j2 += 1) {
+                put_byte(p, dig[j2])
+            }
+            return
+        }
+        var whole: u64 = u64(xe) + 1
+        for (var j3: u64 = 0; j3 < whole; j3 += 1) {
+            put_byte(p, dig[j3])
+        }
+        if (last > whole) {
+            put_byte(p, '.')
+            for (var j4: u64 = whole; j4 < last; j4 += 1) {
+                put_byte(p, dig[j4])
+            }
         }
         return
     }
-    for (var j: u64 = first; j < point; j += 1) {
-        put_byte(p, all[j])
-    }
-    if (n > point) {
+    put_byte(p, dig[0])
+    if (last > 1) {
         put_byte(p, '.')
-        for (var j: u64 = point; j < n; j += 1) {
-            put_byte(p, all[j])
+        for (var j5: u64 = 1; j5 < last; j5 += 1) {
+            put_byte(p, dig[j5])
         }
     }
+    put_byte(p, 'e')
+    var absx: u64 = u64(xe)
+    if (xe < 0) {
+        put_byte(p, '-')
+        absx = u64(0 - xe)
+    } else {
+        put_byte(p, '+')
+    }
+    if (absx < 10) {
+        put_byte(p, '0')
+    }
+    put_number(p, absx)
+}
+
+// float(texte) : floatlit ; au-delà de 19 chiffres significatifs (parser.cl garde tous les
+// chiffres de la source : 947708942457.0056152344, 1.2345678901234567890123456789e+29), les 19 premiers D et D + 1 encadrent la valeur : le même f64 des deux
+// côtés, c'est le sien ; sinon refusé (code 3)
+fn opt_g_bits(r: slice<u8>) -> u64 {
+    var first: u64 = fl_f64_bits_of(r)
+    if (FL_ERR != 5) {
+        return first
+    }
+    FL_ERR = 0
+    var d: u64 = 0
+    var nd: u64 = 0
+    var e10: i64 = 0
+    var point: u64 = 0
+    var rest: u64 = 0
+    var j: u64 = 0
+    while (j < r.len && r[j] != 'e' && r[j] != 'E') {
+        var cc: u8 = r[j]
+        if (cc == '.') {
+            point = 1
+        } else if (cc >= '0' && cc <= '9') {
+            if (nd == 0 && cc == '0') {
+                if (point == 1) {
+                    e10 -= 1
+                }
+            } else if (nd < 19) {
+                d = d * 10 + u64(cc) - 48
+                nd += 1
+                if (point == 1) {
+                    e10 -= 1
+                }
+            } else {
+                if (cc != '0') {
+                    rest = 1
+                }
+                if (point == 0) {
+                    e10 += 1
+                }
+            }
+        } else if (cc != '_') {
+            unsupported("require : une valeur de plus de 19 chiffres d'une autre forme (f\"{v:g}\"), pas encore")
+        }
+        j += 1
+    }
+    if (j < r.len) {                           // le repr de parser.cl : 1.23...e+29
+        j += 1
+        var eneg: u64 = 0
+        if (j < r.len && (r[j] == '-' || r[j] == '+')) {
+            if (r[j] == '-') {
+                eneg = 1
+            }
+            j += 1
+        }
+        var xv: i64 = 0
+        while (j < r.len) {
+            if (r[j] < '0' || r[j] > '9' || xv > 10000) {
+                unsupported("require : une valeur de plus de 19 chiffres d'une autre forme (f\"{v:g}\"), pas encore")
+            }
+            xv = xv * 10 + i64(r[j]) - 48
+            j += 1
+        }
+        if (eneg == 1) {
+            xv = 0 - xv
+        }
+        e10 += xv
+    }
+    var lo: u64 = fl_f64_of(d, u64(e10), 0)
+    if (rest == 0 || FL_ERR != 0) {
+        return lo
+    }
+    var hi: u64 = fl_f64_of(d + 1, u64(e10), 0)
+    if (FL_ERR == 0 && hi != lo) {
+        unsupported("require : une valeur de plus de 19 chiffres entre deux f64 (f\"{v:g}\"), pas encore")
+    }
+    return lo
+}
+
+// round(mant × 2^e2 × 10^sc) à l'entier le plus proche (à égalité, le pair), sur de grands entiers
+// (floatlit) ; 2^31 au plus (au-delà : 2^31, l'exposant sera corrigé)
+fn opt_g_digits(mant: u64, e2: i64, sc: i64) -> u64 {
+    var num: [u64; 48]
+    var den: [u64; 48]
+    var tmp: [u64; 48]
+    num[0] = mant & 0xFFFFFFFF
+    num[1] = mant >> 32
+    var nn: u64 = 2
+    den[0] = 1
+    var dn: u64 = 1
+    if (e2 > 0) {
+        nn = fl_big_shl(&num[0], nn, u64(e2))
+    } else if (e2 < 0) {
+        dn = fl_big_shl(&den[0], dn, u64(0 - e2))
+    }
+    for (var j: i64 = 0; j < sc; j += 1) {
+        nn = fl_big_mul(&num[0], nn, 10)
+    }
+    for (var j2: i64 = sc; j2 < 0; j2 += 1) {
+        dn = fl_big_mul(&den[0], dn, 10)
+    }
+    if (FL_ERR != 0) {
+        unsupported("require : une valeur que f\"{v:g}\" écrit hors des grands entiers de floatlit, pas encore")
+    }
+    for (var k: u64 = 0; k < dn; k += 1) {
+        tmp[k] = den[k]
+    }
+    var tn: u64 = fl_big_shl(&tmp[0], dn, 31)
+    if (big_cmp(&num[0], nn, &tmp[0], tn) != 0) {
+        return 0x80000000
+    }
+    var q: u64 = 0
+    var bit: u64 = 31
+    while (bit > 0) {
+        bit -= 1
+        for (var k2: u64 = 0; k2 < dn; k2 += 1) {
+            tmp[k2] = den[k2]
+        }
+        tn = fl_big_shl(&tmp[0], dn, bit)
+        if (big_cmp(&num[0], nn, &tmp[0], tn) != 0) {
+            nn = big_sub(&num[0], nn, &tmp[0], tn)
+            q = q | (1 << bit)
+        }
+    }
+    nn = fl_big_shl(&num[0], nn, 1)            // 2 × le reste face au diviseur
+    if (FL_ERR != 0) {
+        unsupported("require : une valeur que f\"{v:g}\" écrit hors des grands entiers de floatlit, pas encore")
+    }
+    var c: u64 = big_cmp(&num[0], nn, &den[0], dn)
+    if (c == 2 || (c == 1 && (q & 1) == 1)) {
+        q += 1
+    }
+    return q
 }
 
 // optscope.names_in : Name, VarDecl et Param, la base d'un Index ou d'une Range (e, la suite si chain)
@@ -50177,7 +50339,9 @@ fn opt_sroa(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body0: u64, effect: ptr<u64>,
         OPT_ERR = since(p, m2)
         return NIL
     }
-    of_jumps_inside(p, body)                   // optscope.jumps_inside : les jmp vers une étiquette du corps suivis
+    if (opt_by_hand(p, body, 1)) {             // optscope.jumps_inside : les jmp vers une étiquette du corps suivis
+        return NIL
+    }
     var outside: u64 = opt_names_of(p, OPT_REST)
     var fsv: FS
     opt_fs(p, &fsv, m, v, held, lent)
@@ -51592,9 +51756,9 @@ fn mo_out_of_loops(p: ptr<P>, mo: ptr<MO>, head: u64, moved: ptr<u64>) -> u64 {
 }
 
 // Motion(scope, body) : les noms, les types et les écritures de la fonction
-fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) {
-    if (il_has(p, body, 1, N_INSTR) || il_has(p, body, 1, N_GOTO) || il_has(p, body, 1, N_LABEL)) {
-        unsupported("licm/cse : une instruction ou un saut écrit à la main (optscope.by_hand, pas encore)")
+fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) -> bool {
+    if (opt_by_hand(p, body, 0)) {
+        return 1
     }
     mo[0].f = f
     mo[0].m = m
@@ -51637,6 +51801,7 @@ fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) {
         }
         mo[0].local = fs_name_list(p, n, mo[0].local)
     }
+    return 0
 }
 
 // @overflow(check) dans les instructions de head
@@ -51751,7 +51916,9 @@ fn opt_licm(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) 
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     mo[0].mode = 1
     var work: u64 = il_copy(p, body, 1)      // un refus (rien à sortir) rend la portée telle quelle
     var moved: u64 = NIL
@@ -51896,7 +52063,9 @@ fn opt_cse(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var shared: u64 = NIL
     var out: u64 = mo_shared(p, mo, work, &shared)
@@ -52260,7 +52429,9 @@ fn opt_strength(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u6
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     if (mo[0].checked == 1) {
         return ind_error(p, "sous overflow(check), l'addition du dernier tour peut déborder, pas le produit")
     }
@@ -55355,7 +55526,9 @@ fn opt_lftr(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>, 
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     if (mo[0].checked == 1) {
         return ind_error(p, "sous overflow(check), le compteur fait partie de ce qui est vérifié")
     }
@@ -55898,7 +56071,9 @@ fn opt_ifconv(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var done: u64 = NIL
     var out: u64 = ic_block(p, mo, work, &done)
@@ -56489,7 +56664,9 @@ fn opt_fuse(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) 
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var loops: u64 = lp_counted(p, mo, work)
     if (OPT_ERR != 0) {
@@ -56556,7 +56733,9 @@ fn opt_fission(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var loops: u64 = lp_counted(p, mo, work)
     if (OPT_ERR != 0) {
@@ -57728,42 +57907,84 @@ fn of_jump_to(p: ptr<P>, st: u64) -> u64 {
     return get(p, ops, 2)
 }
 
-// une instruction écrite à la main dans la liste (exprs.walk), hors des jmp vers une étiquette de labels : 1
-fn of_by_hand(p: ptr<P>, head: u64, labels: u64) -> bool {
+// la première instruction écrite à la main de la liste (exprs.walk) : Instr, Label, Goto ; labels
+// NONE : optscope.by_hand ; sinon les étiquettes du corps (jumps_inside) : ni Label ni jmp vers
+// l'une d'elles ; NIL sans
+fn of_by_hand(p: ptr<P>, head: u64, labels: u64) -> u64 {
     for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_GOTO) {
-            return 1
+        if (kd == N_GOTO || (kd == N_LABEL && labels == NONE)) {
+            return k
         }
         if (kd == N_INSTR) {
-            var to: u64 = of_jump_to(p, k)
-            if (to == NONE || !opt_listed(p, labels, to)) {
-                return 1
+            if (labels == NONE) {
+                return k
+            }
+            var ops: u64 = get(p, k, 4)        // operands[0] in {Name(l)}
+            if (!mnemonic_is(p, k, "jmp") || ops == NIL || get(p, ops, 0) != N_NAME || !opt_listed(p, labels, get(p, ops, 2))) {
+                return k
             }
         }
+        var found: u64 = NIL
         if (kd == N_IF || kd == N_LOOP) {
-            if (of_by_hand(p, get(p, k, 5), labels) || of_by_hand(p, get(p, k, 6), labels)) {
-                return 1
+            found = of_by_hand(p, get(p, k, 5), labels)
+            if (found == NIL) {
+                found = of_by_hand(p, get(p, k, 6), labels)
             }
         } else if (kd == N_MATCH) {
-            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
-                if (of_by_hand(p, get(p, am, 5), labels)) {
-                    return 1
-                }
+            for (var am: u64 = get(p, k, 5); am != NIL && found == NIL; am = get(p, am, 7)) {
+                found = of_by_hand(p, get(p, am, 5), labels)
             }
         }
+        if (found != NIL) {
+            return found
+        }
     }
-    return 0
+    return NIL
 }
 
-// optscope.jumps_inside : les jmp vers une étiquette du corps suivis ; le reste refusé (code 3 : son
-// message écrit l'instruction)
-fn of_jumps_inside(p: ptr<P>, body: u64) {
-    var labels: u64 = NIL
-    of_labels(p, body, &labels)
-    if (of_by_hand(p, body, labels)) {
-        unsupported("@opt : une instruction ou un saut écrit à la main (optscope.by_hand, pas encore)")
+// optscope.by_hand (jumps 0) ou jumps_inside (jumps 1) : 1 et OPT_ERR, « ligne N, `st` : une
+// instruction ou un saut écrit à la main, que la passe ne suit pas » ; un goto refusé (code 3 : son
+// repr écrit la table que parser.cl ne garde pas)
+fn opt_by_hand(p: ptr<P>, body: u64, jumps: bool) -> bool {
+    var known: u64 = NONE
+    if (jumps) {
+        known = NIL
+        of_labels(p, body, &known)
     }
+    var st: u64 = of_by_hand(p, body, known)
+    if (st == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_GOTO) {
+        unsupported("@opt : un goto écrit à la main dans la portée (optscope.by_hand, son repr), pas encore")
+    }
+    var text: u64 = NONE
+    if (kd == N_INSTR) {
+        text = instr_text(p, st)               // avant la marque : instr_text écrit son propre texte
+    }
+    var m: u64 = mark(p)
+    put_str(p, "ligne ")
+    put_number(p, get(p, st, 1))
+    put_str(p, ", `")
+    if (kd == N_LABEL) {                       // repr(Label) : la dataclass sans __str__
+        put_str(p, "Label(name='")
+        put_ref(p, get(p, st, 2))
+        put_str(p, "', line=")
+        put_number(p, get(p, st, 1))
+        put_byte(p, ')')
+    } else {
+        var md: u64 = get(p, st, 3)
+        if (md != 0 && md != NONE) {           // inline call f
+            put_ref(p, md)
+            put_byte(p, ' ')
+        }
+        put_ref(p, text)
+    }
+    put_str(p, "` : une instruction ou un saut écrit à la main, que la passe ne suit pas")
+    OPT_ERR = since(p, m)
+    return 1
 }
 
 // une affectation de la liste (exprs.walk) dont la cible est le nom name : 1
@@ -57812,13 +58033,14 @@ fn of_copy_fn(p: ptr<P>, fl: ptr<FL>, call: u64, ln: u64, lv: u64) -> u64 {
         OPT_ERR = since(p, m1)
         return NIL
     }
+    var regs: u64 = 0                          // un paramètre au nom de registre (inline._REGISTERS)
     for (var prm: u64 = get(p, f, 4); prm != NIL; prm = get(p, prm, 7)) {
         var pt: slice<u8> = text_of(p, get(p, prm, 2))
-        if (x86_reg(pt) != NONE || a64_reg_name(pt)) {
-            unsupported("flatten : un paramètre au nom de registre (inline._REGISTERS), pas encore")
+        if (il_register(pt)) {
+            regs = 1
         }
     }
-    if (il_mode(p, call) == 2) {
+    if (il_mode(p, call) == 2 || regs == 1) {
         var m2: u64 = mark(p)
         put_ref(p, fname)
         put_str(p, " : ne se recopie pas (noinline, ou écrite en registres)")
@@ -60652,6 +60874,37 @@ fn il_raw_walk(p: ptr<P>, e: u64, chain: u64) -> bool {
         k = get(p, k, 7)
     }
     return 0
+}
+
+// inline._REGISTERS, exactement : registers.REGISTERS (en minuscules) et x|w|v|q|d|s|b 0..31, sp,
+// xzr, wzr, lr, fp
+fn il_register(t: slice<u8>) -> bool {
+    for (var j: u64 = 0; j < t.len; j += 1) {
+        if (t[j] >= 'A' && t[j] <= 'Z') {
+            return 0
+        }
+    }
+    if (x86_reg(t) != NONE) {
+        return 1
+    }
+    if (word_is(t, "sp") || word_is(t, "xzr") || word_is(t, "wzr") || word_is(t, "lr") || word_is(t, "fp")) {
+        return 1
+    }
+    if (t.len < 2 || t.len > 3 || (t.len == 3 && t[1] == '0')) {
+        return 0
+    }
+    var c0: u8 = t[0]
+    if (c0 != 'x' && c0 != 'w' && c0 != 'v' && c0 != 'q' && c0 != 'd' && c0 != 's' && c0 != 'b') {
+        return 0
+    }
+    var k: u64 = 0
+    for (var i: u64 = 1; i < t.len; i += 1) {
+        if (t[i] < '0' || t[i] > '9') {
+            return 0
+        }
+        k = k * 10 + (u64(t[i]) - 48)
+    }
+    return k < 32
 }
 
 // un nom de registre aarch64 (x0, w3, v1, q2, d5, s7, h0, b4, sp, xzr, wzr, lr, fp) : refusé par prudence

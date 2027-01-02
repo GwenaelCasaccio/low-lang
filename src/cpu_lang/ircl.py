@@ -88,6 +88,44 @@ def _build(exe: Path) -> None:
         made.replace(exe)
 
 
+FALLBACK = "compilé par Python"  # the note of `cpu-lang build --compiler ircl` when ir.cl refuses
+
+
+def build_tool(source: Path, exe: Path, target: str | None = None) -> None:
+    """A tool of bootstrap/ (subset.is_tool: sim_dump.cl...) built by ir.cl, never by Python: a
+    refusal of ir.cl (which `--compiler ircl` would hand to Python) is an IrclError."""
+    cli = "from cpu_lang.cli import app; app()"
+    cmd = [sys.executable, "-c", cli, "build", str(source), "-o", str(exe), "--no-debug", "--compiler", "ircl"]
+    cmd += ["--target", target or elfas.host().name]
+    binary()  # built once here (under its lock), found again by the command
+    done = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if done.returncode != 0 or FALLBACK in done.stderr or not exe.is_file():
+        raise IrclError(f"{source.name} ne se bâtit pas par ir.cl :\n{done.stdout}{done.stderr}")
+
+
+def tool(source: Path) -> Path:
+    """The tool for this machine: given ($CPU_LANG_IR_CL/<name>-<machine>, the CI's ir-cl job),
+    else built by ir.cl into the cache, under the hash of ir.cl and of the tool's sources."""
+    name = f"{source.stem}-{elfas.host().name}"
+    if (given := os.environ.get("CPU_LANG_IR_CL")) is not None and (Path(given) / name).is_file():
+        return Path(given) / name
+    h = hashlib.sha256(key().encode())
+    for path in elfas.reached(source):
+        h.update(path.relative_to(elfas.ROOT).as_posix().encode() + b"\0" + path.read_bytes())
+    exe = elfas.cache_dir() / f"{name}-{h.hexdigest()[:16]}"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    if exe.is_file():
+        return exe
+    with (exe.parent / f"{name}.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not exe.is_file():
+            with tempfile.TemporaryDirectory(dir=exe.parent) as work:
+                made = Path(work) / name
+                build_tool(source, made)
+                made.replace(exe)
+    return exe
+
+
 def run(source: Path, target: str | None, *extra: str) -> subprocess.CompletedProcess[str]:
     """ir.cl on a file: its IR on stdout (with --asm, its assembly). No target: the `target` line of
     the file, or x86-64 (a --target against that line is an error of ir.cl, as of Python)."""

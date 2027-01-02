@@ -9703,6 +9703,39 @@ instruction (boucles aplaties) et chaque cœur de la cible, `I "mnémonique" CŒ
 corpus : `python -m cpu_lang.bootstrap_oracle ./uarchdump --set uarchcost`. Ce que Python refuserait
 par une exception (un registre inconnu, un port hors de `PORT_DIGITS`) est refusé, code 3.
 
+### Le simulateur en cpu-lang (#947, étape 3)
+
+Les outils portés ne sont pas le compilateur : leurs sources sont dans `bootstrap/` pour importer
+ses modules (uarch.cl, uacost.cl, irread.cl...), sous le préfixe `sim_` (`subset.TOOL_PREFIXES`),
+**hors du sous-ensemble gelé** (les flottants y sont permis), et ils sont compilés par ir.cl, jamais
+par Python ni par la graine : la graine et le point fixe ne lisent qu'ir.cl, elfas.cl et ce qu'ils
+importent. La CI les bâtit dans le job `ir-cl` (`ircl.build_tool`, qui refuse le repli sur Python
+de `--compiler ircl`), pour x86-64 et aarch64, et les compare à Python dans le job `bootstrap`
+(`--set sim`).
+
+`bootstrap/sim_dump.cl` écrit ce qu'écrit `python -m cpu_lang.simdump`, octet pour octet ; ce qu'il
+ne sait pas encore simuler est refusé (code 3), jamais écrit autrement. Première marche (P1) :
+l'abaissement de chaque boucle en uops (`sim/lower.py`, `sim/lower_a64.py`, porté dans
+`bootstrap/sim_lower.cl` sur les coûts d'uacost.cl) : micro-fusion des charges, macro-fusion
+cmp + jcc, zero idiom, élimination des mov, repli des `add r, imm` au renommage, renommage mémoire,
+accès découpés ; sur aarch64 les accès nommés, l'index d'un registre q, la base mise à jour, les
+atomiques LSE, l'accumulateur de fmla lu tard. Registres canoniques, emplacements de pile
+(`mem:rsp-8`) et notes y sont des textes internés : un uop ne porte que des entiers.
+
+```sh
+cpu-lang ir prog.cl --target T > prog.ir
+./sim_dump --uops prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --uops prog.ir)
+python -m cpu_lang.bootstrap_oracle ./sim_dump --set sim     # le corpus, les deux cibles
+```
+
+Le texte : `cpu-lang-sim-uops 1`, puis pour chaque fonction `(IrFunction "nom")` et, pour chaque
+boucle (ordre d'`IrFunction.loops`) et chaque cœur de la cible, `(IrLoop K "label" CŒUR)` suivi du
+corps abaissé : pour chaque instruction abaissée `L [i j] fused=F modeled=B measured=B renamed=B`
+(ses instructions dans `IrLoop.instrs`, deux si fusionnées ; les cibles de saut sont celles
+d'`IrLoop.labels`), une ligne `N "note"` par note, puis une ligne par uop :
+`U genre ports={..} latency=L srcs=[..] uops=[..] writes=[..] secondary=B busy=N serial=N
+late={"reg": N} after="..." folded=B`.
+
 ## Développement
 
 ```sh

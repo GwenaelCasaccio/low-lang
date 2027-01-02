@@ -11,7 +11,7 @@ from cpu_lang import subset
 from cpu_lang.cli import app
 
 ROOT = Path(__file__).parent.parent
-SOURCES = sorted(ROOT.glob("bootstrap/*.cl"))
+SOURCES = sorted(p for p in ROOT.glob("bootstrap/*.cl") if not subset.is_tool(p))
 
 
 @pytest.mark.parametrize("path", SOURCES, ids=lambda p: p.name)
