@@ -70497,7 +70497,8 @@ fn c_path(p: ptr<P>, path: u64, buf: ptr<u8>) {
 // s'il a une fonction, une globale ou un test que modules.reached ôterait, et toute erreur l'est aussi
 // dès qu'un tel module est lu. Exemptés par leur chemin absolu, comme la bibliothèque : les modules de
 // <dépôt>/bootstrap/ et du sous-arbre <dépôt>/tests/data/bootstrap/ir/ (le dépôt de --lib,
-// <dépôt>/src/cpu_lang/lib) ; test_exempt_modules_pass_sema_alone vérifie qu'ils passent l'analyse seuls
+// <dépôt>/src/cpu_lang/lib ; sans --lib, ce qui précède /tests/data/bootstrap/ir/) ;
+// test_exempt_modules_pass_sema_alone vérifie qu'ils passent l'analyse seuls
 global USER_MODS: u64 = 0                      // NIL : (nom d'import) des modules locaux lus
 global REPO_DIR: u64 = 0                       // <dépôt>/, absolu ; NONE sans --lib de dépôt
 
@@ -70562,10 +70563,26 @@ fn under_repo(p: ptr<P>, s: slice<u8>, sub: slice<u8>, flat: bool) -> bool {
 
 // le chemin absolu abs est un module exempté : dans bootstrap/ du dépôt, ou sous tests/data/bootstrap/ir/
 fn in_boot(p: ptr<P>, abs: u64) -> bool {
+    var s: slice<u8> = text_of(p, abs)
+    if (repo_dir(p) == NONE && ERR_LIB_LEN == 0) {   // sans --lib (les fichiers des tests d'ir.cl) : le
+        var sub: slice<u8> = "/tests/data/bootstrap/ir/"  // dépôt est ce qui précède ce sous-arbre
+        for (var j: u64 = 0; j + sub.len <= s.len; j += 1) {
+            var same: bool = 1
+            for (var i: u64 = 0; i < sub.len; i += 1) {
+                if (s[j + i] != sub[i]) {
+                    same = 0
+                    break
+                }
+            }
+            if (same) {
+                REPO_DIR = text_ref(abs >> 24, j + 1)
+                return under_repo(p, s, "tests/data/bootstrap/ir/", 0)
+            }
+        }
+    }
     if (repo_dir(p) == NONE) {
         return 0
     }
-    var s: slice<u8> = text_of(p, abs)
     return under_repo(p, s, "bootstrap/", 1) || under_repo(p, s, "tests/data/bootstrap/ir/", 0)
 }
 
