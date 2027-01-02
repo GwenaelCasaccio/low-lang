@@ -9037,7 +9037,7 @@ en cache ou donnée par `$CPU_LANG_ELFAS`).
 
 L'étape 2 et l'étape 3 doivent être identiques octet pour octet, leur texte puis leur exécutable :
 le compilateur se compile en lui-même. Le texte de l'étape 2 doit aussi être celui de `cpu-lang asm
-bootstrap/ir.cl`. Un job de la CI le vérifie à chaque commit, sur x86-64 et sur aarch64 (natif, le
+bootstrap/ir.cl`. Un job de la CI le vérifie chaque nuit, sur x86-64 et sur aarch64 (natif, le
 runner Neoverse N2).
 
 `--ddc` est la double compilation de Wheeler contre « Trusting Trust » : le second compilateur,
@@ -9049,7 +9049,7 @@ lui-même. Leur égalité dit que ce binaire est ce que dit son source, rien de 
 assemble aussi elfas par lui-même : le texte d'elfas (celui que `cpu-lang build bootstrap/elfas.cl`
 assemble, `_start` compris), assemblé par elfas₁, donne elfas₂ ; le même texte assemblé par elfas₂
 donne elfas₃. Les deux objets et les deux exécutables doivent être identiques : une fois amorcé,
-l'assembleur se reproduit sans `as`. Le job de la CI la rejoue à chaque commit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
+l'assembleur se reproduit sans `as`. Le job de la CI la rejoue chaque nuit, sur les deux cibles. Pour la rejouer à la main sur un binaire :
 
 ```sh
 uv run python -m cpu_lang.bootstrap_fixpoint --target x86_64 --out /tmp/ddc --check ./ir-cl
@@ -9211,7 +9211,7 @@ uv run python -m cpu_lang.bootstrap_oracle ./ir-cl --mode front --out divergence
 
 `--part K/N` partage le corpus, `--out DOSSIER` y garde chaque divergence (source, deux sorties),
 `--inject` ajoute un octet à la première sortie d'ir.cl : le run doit alors échouer. La CI lance le
-job `bootstrap` à chaque commit (le corpus en trois parts, 40 graines de fuzz nouvelles par run,
+job `bootstrap` chaque nuit (le corpus en trois parts, 40 graines de fuzz nouvelles par run,
 ir.cl sur lui-même), après avoir vérifié qu'une divergence injectée est vue.
 
 ### L'objet ELF sans `as` (#257)
@@ -9545,8 +9545,9 @@ une commande : c'est ce qui reste à migrer. `--ircl-counts` écrit ces comptes 
 liste de ces tests et `reasons` : les refus et les erreurs groupés par cause, la première ligne de
 ce qu'a dit ir.cl sans le fichier, les noms cités (`'x'`, `` `x` ``, « x ») devenus X et les nombres
 devenus N (`ircl.reason`), du plus fréquent au plus rare. Le job « tests sous ir.cl » de la CI lance
-toute la suite ainsi, en six parts. Il ne bloque pas : il mesure la migration et publie ses comptes
-dans le résumé du run, avec les dix causes les plus fréquentes de chaque part.
+toute la suite ainsi, en six parts, la nuit seulement (ou à la main : `workflow_dispatch` avec
+`ircl`), pas sur les PR ni les branches d'essai. Il ne bloque pas : il mesure la migration et publie
+ses comptes dans le résumé du run, avec les dix causes les plus fréquentes de chaque part.
 
 `build`, `asm` et `ir` prennent aussi `--compiler python|ircl` (sinon `CPU_LANG_COMPILER`, sinon
 `python`). Avec `ircl`, le texte est celui d'ir.cl : `ir.cl --asm` (avec `--debug` pour build) pour
@@ -9748,6 +9749,24 @@ mise run check      # lint + mypy strict + tests (en parallèle, puis ceux qui m
 mise run fmt        # formatage ruff
 mise run demo       # simule les exemples
 ```
+
+La CI (`.github/workflows/ci.yml`) a quatre jeux. **Une PR** passe le jeu minimal : le job check
+(lint, formatage, mypy, les tests qui mesurent la machine), ir.cl bâti par le compilateur Python
+(x86-64 et aarch64 : un écart au sous-ensemble du bootstrap s'y voit) et les tests concernés par le
+diff ; un nouveau push annule le run précédent de la PR. **Une branche d'essai** (`train-*`, lancée
+par `workflow_dispatch`) passe ce qui bloque une fusion : ce jeu, plus la graine sur les deux cibles
+et le job arm64 natif (Neoverse N2). Les tests concernés : `pytest --concerned BASE --budget 1500`,
+BASE la base commune avec origin/master. `--budget S` ne garde, si les tests choisis pèsent plus de S secondes
+(`tests/durations.json`), que la première des parts les moins nombreuses qui tiennent dans S (6 à 10 min
+sur les quatre cœurs du runner). Un diff qui touche ce dont tout dépend (grammar.lark, parser.py,
+sema.py, codegen.py, aarch64.py, ci.yml, pyproject.toml, uv.lock) lance toute la suite sous le même
+budget : une part fixe, la première sur huit. **La nuit** (`schedule`, sur master) lance tout :
+la suite en six parts, le fuzz sur les deux cibles, le bootstrap octet pour octet (corpus, fuzz, self,
+comptime, irload, sim), le point fixe, la démo, la std contre C sur le N2 et les tests sous ir.cl (non
+bloquants). Une nuit rouge ouvre l'issue « CI de nuit rouge », ou la commente si elle est ouverte :
+les jobs rouges et le sha de master. `workflow_dispatch` avec `full` lance ce jeu à la main, et une
+release (un tag `v*`) aussi. **Un push sur master** ne suit qu'une fusion déjà passée par une
+branche d'essai : il ne lance que le job check.
 
 Structure :
 
