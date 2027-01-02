@@ -785,6 +785,23 @@ def test_a_constant_out_of_its_type_is_refused(tmp_path: Path, x86_ir: list[str]
     assert got.stdout == b""
 
 
+@pytest.mark.parametrize("body", ["z &= y", "z = z >> 1"])
+def test_a_checked_narrow_unsigned_operation_is_refused_on_aarch64(
+    tmp_path: Path, x86_ir: list[str], body: str
+) -> None:
+    """aarch64.turn asks self.checking("-", t) before its own tests: under overflow(check), any
+    unsigned 8 or 16-bit operation that reaches it is an error for Python, refused by ir.cl."""
+    path = tmp_path / "c.cl"
+    path.write_text(
+        "@overflow(check)\nfn f(b: u64) -> u64 {\n    var y: u16 = u16(b)\n    var z: u16 = 3\n"
+        f"    {body}\n    return u64(z)\n}}\n"
+    )
+    assert CliRunner().invoke(app, ["ir", str(path), "--target", "aarch64"]).exit_code == 1
+    got = subprocess.run([*x86_ir, str(path), "--target", "aarch64"], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[-400:]
+    assert got.stderr.startswith(b"ir : overflow(check) sur un entier de 8 ou 16 bits"), got.stderr
+
+
 VIEWS = [
     "fn f(p: ptr<u64>) -> u64 {\n    var d: ptr<u64> = p\n    return d[1]\n}\n",
     "fn f(p: ptr<u64>, i: u64) -> u64 {\n    var d: ptr<u64> = &p[i]\n    return d[1]\n}\n",

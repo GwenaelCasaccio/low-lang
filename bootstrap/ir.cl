@@ -63655,6 +63655,9 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
             }
         }
     }
+    if (!sgn) {                                // aarch64.turn : self.checking("-", t) avant tout test
+        a_checking(c, "-", t)
+    }
     var turns: u64 = 0
     if (word_is(o, "|") && !sgn && (width == 32 || width == 64)) {
         turns = 1
