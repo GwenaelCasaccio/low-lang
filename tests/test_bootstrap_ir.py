@@ -401,6 +401,7 @@ FRONT_FILES = [
             "opt_induct.cl",
             "opt_loops.cl",
             "front/opt_masked.cl",
+            "front/structvars_masked.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -423,7 +424,8 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone, also when the bound
     is a variable that intervals.Ranges bounds; opt_loops.cl: an if as selections, two loops as one, one
     as several; front/opt_masked.cl: masked(a[i], on) in those scopes, its index computed first
-    (conditions._Hoister), its read in raw= (front only: ir.cl does not lower masked yet)."""
+    (conditions._Hoister), its read in raw= (front only: ir.cl does not lower masked yet);
+    front/structvars_masked.cl: masked(a[i + v.a], m) with v held by value, its place rewritten."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(
