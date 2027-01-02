@@ -360,8 +360,15 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         text(p, w, b)
         space(w)
         write_u64(w, ln)
-        if (c != NIL) {
-            write_str(w, " init=")
+        var vpin: u64 = more_of(p, id)         // var q: u64 in rdx (#971)
+        if (vpin == NIL) {
+            vpin = NONE
+        }
+        var vnamed: u64 = 0
+        if (field(w, &vnamed, vpin, NONE, "pin")) {
+            text(p, w, vpin)
+        }
+        if (field(w, &vnamed, c, NIL, "init")) {
             dump(p, w, c)
         }
         if (e == 1) {                          // var it: Item devenu [Item; 1] (structvars, ir.cl seulement)
@@ -825,22 +832,48 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         text(p, w, b)
         space(w)
         write_u64(w, ln)
+        var pmore: u64 = more_of(p, id)        // pin, align, copy (#971)
+        var ppin: u64 = NONE
+        var palign: u64 = NONE
+        var pcopy: u64 = 0
+        if (pmore != NIL) {
+            ppin = get(p, pmore, 2)
+            palign = get(p, pmore, 3)
+            pcopy = get(p, pmore, 4)
+        }
+        var pnamed: u64 = 0                    // un champ à sa valeur par défaut est sauté, les suivants nommés
+        if (field(w, &pnamed, ppin, NONE, "pin")) {
+            text(p, w, ppin)
+        }
+        if (field(w, &pnamed, palign, NONE, "align")) {
+            write_u64(w, palign)
+        }
+        var pnoalias: u64 = 0
         if (c == 2) {
-            write_str(w, " noalias=1")
+            pnoalias = 1
         }
+        if (field(w, &pnamed, pnoalias, 0, "noalias")) {
+            write_byte(w, '1')
+        }
+        if (field(w, &pnamed, pcopy, 0, "copy")) {
+            write_byte(w, '1')
+        }
+        pnamed = 1                             // check, layout : pas lus (refusés)
+        var pgeneric: u64 = 0
         if (c == 1) {
-            write_str(w, " generic=1")
+            pgeneric = 1
         }
-        if (d == 1) {
-            write_str(w, " mut=1")
+        if (field(w, &pnamed, pgeneric, 0, "generic")) {
+            write_byte(w, '1')
+        }
+        if (field(w, &pnamed, d, 0, "mut")) {
+            write_byte(w, '1')
         }
         var plen: u64 = extra_of(p, id)
-        if (plen != NIL) {
-            write_str(w, " length=")
+        if (field(w, &pnamed, plen, NIL, "length")) {
             text(p, w, plen)
         }
-        if (e != NIL) {
-            write_str(w, " where=")
+        if (field(w, &pnamed, e, NIL, "where")) {
             list(p, w, e)
         }
     }
@@ -1190,6 +1223,9 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
                 names(p, w, gone)
             }
         }
+        if (more_of(p, id) == 1) {             // match assume (op) (#971) : après lower, toujours nommé
+            write_str(w, " assume=1")
+        }
     }
     if (kd == N_ARM) {
         open(w, "Arm ")
@@ -1308,6 +1344,11 @@ fn dump(p: ptr<P>, w: ptr<Writer>, id: u64) {
         }
         write_str(w, "] ")
         write_u64(w, ln)
+        var stx: u64 = expects_of(p, id)       // @expect(padding == 0) devant la struct (#971)
+        if (stx != NIL) {
+            space(w)
+            list(p, w, stx)
+        }
         if (b == 1) {
             write_str(w, " union=1")
         }

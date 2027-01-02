@@ -59,12 +59,32 @@ fn next_word() -> slice<u8> {
 }
 
 fn next_number() -> u64 {
+    return next_wide(0)
+}
+
+// un nombre décimal, d'une largeur w (0 : inconnue) : un large comme smt.cl l'écrit
+fn next_wide(w: u64) -> u64 {
     var s: slice<u8> = next_word()
-    var v: u64 = 0
-    for (var k: u64 = 0; k < s.len; k += 1) {
-        v = v * 10 + u64(s[k]) - 48
+    var a: [u64; 4]
+    for (var j: u64 = 0; j < 4; j += 1) {
+        a[j] = 0
     }
-    return v
+    for (var k: u64 = 0; k < s.len; k += 1) {
+        var carry: u64 = u64(s[k]) - 48
+        for (var j: u64 = 0; j < 4; j += 1) {   // a = a * 10 + chiffre, par moitiés de 32 bits
+            var lo: u64 = (a[j] & 0xFFFFFFFF) * 10 + carry
+            var hi: u64 = (a[j] >> 32) * 10 + (lo >> 32)
+            a[j] = (lo & 0xFFFFFFFF) | (hi << 32)
+            carry = hi >> 32
+        }
+    }
+    if (w > 64 && w != SM_ARRAY) {
+        return sm_wput(&a[0], w)
+    }
+    if (a[1] == 0 && a[2] == 0 && a[3] == 0) {
+        return a[0]
+    }
+    return sm_wput(&a[0], SM_WIDEST)
 }
 
 fn hex_digit(c: u8) -> u64 {
@@ -125,7 +145,7 @@ fn dump_table(w: ptr<Writer>) {
             write_u64(w, SM_W[t])
         }
         write_byte(w, ' ')
-        write_u64(w, SM_NUM[t])
+        sm_write_numw(w, SM_NUM[t], SM_W[t])
         write_str(w, " [")
         for (var k: u64 = 0; k < SM_AN[t]; k += 1) {
             if (k > 0) {
@@ -149,7 +169,7 @@ fn evaluate_call() -> u64 {
     var nv: u64 = next_number()
     for (var k: u64 = 0; k < nv; k += 1) {
         var x: u64 = next_number()
-        sm_values_var(x, next_number())
+        sm_values_var(x, next_wide(SM_W[x]))
     }
     var nb: u64 = next_number()
     for (var k: u64 = 0; k < nb; k += 1) {
@@ -172,8 +192,14 @@ fn evaluate_call() -> u64 {
 // un appel de construction : son terme
 fn build_call(op: slice<u8>) -> u64 {
     if (same_text(op, "const") == 1) {
-        var v: u64 = next_number()
-        return sm_const(v, next_number())
+        var at: u64 = LP
+        next_word()
+        var w: u64 = next_number()
+        var after: u64 = LP
+        LP = at
+        var v: u64 = next_wide(w)
+        LP = after
+        return sm_const(v, w)
     }
     if (same_text(op, "var") == 1) {
         var nm: u64 = next_name()
@@ -364,7 +390,7 @@ fn write_kind(w: ptr<Writer>, v: u64, kind: u64) {
                         write_hex_text(w, sm_name_text(SB_VP[k + 1]))
                         for (var a: u64 = 2; a + 1 < n; a += 1) {
                             write_byte(w, ' ')
-                            write_u64(w, SB_VP[k + a])
+                            sm_write_num(w, SB_VP[k + a])
                         }
                     } else {
                         for (var a: u64 = 1; a + 1 < n; a += 1) {
@@ -375,7 +401,13 @@ fn write_kind(w: ptr<Writer>, v: u64, kind: u64) {
                         }
                     }
                     write_byte(w, ' ')
-                    write_u64(w, SB_VP[last + n - 1])
+                    if (kind == 0) {
+                        sm_write_numw(w, SB_VP[last + n - 1], SM_W[SB_VP[k + 1]])
+                    } else if (kind == 1) {
+                        write_u64(w, SB_VP[last + n - 1])
+                    } else {
+                        sm_write_num(w, SB_VP[last + n - 1])
+                    }
                 }
             }
             k += rec_size(k)
@@ -452,10 +484,11 @@ fn solver_call(w: ptr<Writer>, op: slice<u8>) -> u64 {
     }
     if (same_text(op, "meval") == 1) {
         var m: u64 = next_number()
-        var r: u64 = sb_eval(next_number(), MODS[m])
+        var x: u64 = next_number()
+        var r: u64 = sb_eval(x, MODS[m])
         if (SM_ERR == 0) {
             write_str(w, "= ")
-            write_u64(w, r)
+            sm_write_numw(w, r, SM_W[x])
             write_byte(w, '\n')
         }
         return 1
@@ -566,7 +599,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     skipping = 1
                 }
             } else {
+                var rw: u64 = 0                 // la largeur du résultat : 0 pour un numéro de ligne
                 if (same_text(op, "eval") == 1) {
+                    var back: u64 = LP
+                    rw = SM_W[next_number()]
+                    LP = back
                     r = evaluate_call()
                 } else {
                     r = build_call(op)
@@ -579,7 +616,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
                     skipping = 1
                 } else {
                     write_str(&w, "= ")
-                    write_u64(&w, r)
+                    sm_write_numw(&w, r, rw)
                     write_byte(&w, '\n')
                 }
             }

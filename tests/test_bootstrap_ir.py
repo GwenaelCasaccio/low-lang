@@ -217,7 +217,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     opt_motion.cl: @opt(licm) and @opt(cse), their new variables licm.N and cse.N, their refusals;
     opt_alias.cl: what they move past a store to another base (alias.may_alias) or a call
     (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr); opt_loops.cl:
-    @opt(if_convert), @opt(fuse), @opt(fission)."""
+    @opt(if_convert), @opt(fuse), @opt(fission); x86/opt_by_hand.cl: an instruction or a label written
+    by hand in the scope, the pass refused under try (optscope.by_hand: str(Instr), repr(Label))."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -528,8 +529,9 @@ def test_opt_errors_are_pythons(x86_ir: list[str], source: Path, target: str) ->
     columns like rich, code 1, the other scopes still run and fields.promote skipped; require without
     contracts or with an unknown core for its first one, before any simulation; @opt_budget(statements
     ...) exceeded (opt._budget), not checked after an error of the passes; a pass unknown, tried or
-    not. With warnings, Python's order: those of variants.select first, then those of sema.front
-    (unsafes) and the errors of opt.run, then the lowering's, all sorted by line on x86-64
+    not; require_values.cl: the value of a contract written by f"{v:g}" (rounded on the exact f64,
+    an exponent outside [-4, 6)). With warnings, Python's order: those of variants.select first, then
+    those of sema.front (unsafes) and the errors of opt.run, then the lowering's, all sorted by line on x86-64
     (sema._x86), stacks.check last; --front: sema.prepared's alone, unsorted."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for extra in ([], ["--front"]):
@@ -591,7 +593,8 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     field_names.cl: a field named like an imported function reaches it (modules._mentioned takes every
     word of the tree: s[0].eprint compiles std.io's eprint); opt_flat.cl: @opt(try(flatten(it))), each
     next(&it) of a loop, an if or a call copied in (the returns jumps, a struct result built in place,
-    sroa then tidy), random iterators of test_flat_iterators.py among them."""
+    sroa then tidy), random iterators of test_flat_iterators.py among them; opt_flat_registers.cl: a
+    next whose parameter is named like a register of either target (inline._REGISTERS) not copied."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
@@ -803,6 +806,58 @@ def test_pointer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: s
         assert got.stderr.decode() + got.stdout.decode() == res.output, k
 
 
+NARROW_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "narrow_errors").glob("*.cl"))
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("source", NARROW_ERRORS, ids=lambda p: p.stem)
+def test_narrow_errors_are_pythons(tmp_path: Path, x86_ir: list[str], source: Path, target: str) -> None:
+    """What narrow.check refuses (an overflow of a narrow integer whose lost bits are read: by >>, /,
+    %, min, a comparison, a select's test, a wider conversion, a narrow parameter), in a function,
+    a test, an instance, a closure: Python's message on stderr and its code (#745, #983)."""
+    path = tmp_path / source.name
+    path.write_text(source.read_text())
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    got = subprocess.run(
+        [*x86_ir, str(path), "--lib", lib, "--target", target], capture_output=True, check=False, timeout=60
+    )
+    res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert res.exit_code == 2, res.output
+    assert got.returncode == res.exit_code, got.stderr
+    assert got.stderr.decode() + got.stdout.decode() == res.output
+
+
+@needs_cc
+def test_a_constant_out_of_its_type_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
+    """exprs.check: a constant outside a type of less than 64 bits is an error of the x86-64 lowering
+    (the statement dropped, the lowering goes on): not written yet, refused (#983); aarch64 takes it."""
+    path = tmp_path / "k.cl"
+    path.write_text("fn f(y: u32) -> u64 {\n    var p: u32 = y - 5000000000\n    return u64(p)\n}\n")
+    assert CliRunner().invoke(app, ["ir", str(path)]).exit_code == 1
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[-400:]
+    assert got.stderr.startswith(b"ir : exprs.check : 5000000000 hors de l'intervalle de u32"), got.stderr
+    assert got.stdout == b""
+
+
+@pytest.mark.parametrize("body", ["z &= y", "z = z >> 1"])
+def test_a_checked_narrow_unsigned_operation_is_refused_on_aarch64(
+    tmp_path: Path, x86_ir: list[str], body: str
+) -> None:
+    """aarch64.turn asks self.checking("-", t) before its own tests: under overflow(check), any
+    unsigned 8 or 16-bit operation that reaches it is an error for Python, refused by ir.cl."""
+    path = tmp_path / "c.cl"
+    path.write_text(
+        "@overflow(check)\nfn f(b: u64) -> u64 {\n    var y: u16 = u16(b)\n    var z: u16 = 3\n"
+        f"    {body}\n    return u64(z)\n}}\n"
+    )
+    assert CliRunner().invoke(app, ["ir", str(path), "--target", "aarch64"]).exit_code == 1
+    got = subprocess.run([*x86_ir, str(path), "--target", "aarch64"], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[-400:]
+    assert got.stderr.startswith(b"ir : overflow(check) sur un entier de 8 ou 16 bits"), got.stderr
+
+
 VIEWS = [
     "fn f(p: ptr<u64>) -> u64 {\n    var d: ptr<u64> = p\n    return d[1]\n}\n",
     "fn f(p: ptr<u64>, i: u64) -> u64 {\n    var d: ptr<u64> = &p[i]\n    return d[1]\n}\n",
@@ -1002,8 +1057,9 @@ UNPORTED_SYNTAX = {
 def test_a_form_python_reads_is_refused_not_a_syntax_error(
     tmp_path: Path, x86_ir: list[str], form: str, target: str
 ) -> None:
-    """#971: parser.cl does not read these forms yet. Python accepts them, so ir.cl refuses them
-    (code 3) instead of reporting a syntax error on a valid program."""
+    """#971: Python accepts these forms and ir.cl does not lower them yet: it refuses them (code 3),
+    never a syntax error on a valid program. parser.cl reads the first six (parse.cl writes them as
+    Python does, forms.cl); a computed array size and size_of in a const are refused while read."""
     path = tmp_path / "f.cl"
     path.write_text(UNPORTED_SYNTAX[form])
     (tmp_path / "m.cl").write_text("const M_N = 4\n")

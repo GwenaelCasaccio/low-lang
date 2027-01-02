@@ -1,12 +1,16 @@
-// ir.cl --validate (#931) : une passe sur des vecteurs, pas encore suivis (P7b) : ir.cl s'arrête
-// (code 3), jamais un autre verdict.
+// ir.cl --validate (#931) : une passe sur le résultat d'une fonction externe. Python la dit
+// « non vérifiée » avec le texte de l'appel, qu'ir.cl n'écrit pas encore : ir.cl s'arrête (code 3),
+// jamais un autre verdict.
 
-fn mul(a: f32x8, b: f32x8) -> f32x8 {
-    return a * b
+extern fn labs(x: i64) -> i64
+
+fn away(a: i64) -> i64 {
+    var t: i64 = labs(a)
+    return t
 }
 
-@opt(inline(mul))
-fn mix(a: f32x8, b: f32x8) -> f32x8 {
-    var x: f32x8 = mul(a, b)
-    return x
+@opt(inline(away))
+fn mix(a: i64) -> i64 {
+    var x: i64 = away(a)
+    return x + 1
 }
