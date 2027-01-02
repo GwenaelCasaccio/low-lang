@@ -471,7 +471,8 @@ def test_a_wide_vector_across_a_vzeroupper_is_refused(tmp_path: Path, x86_ir: li
 
 # @opt forms ir.cl does not run yet (#261): refused, never another output than Python's
 OPT_LATER = {
-    "pass": "@opt(try(fuse))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n    return v.a\n}\n",
+    "pass": "@opt(try(require(cycles_per_iter)))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n"
+    "    return v.a\n}\n",
     "error": "@opt(sroa(n))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n    return v.a\n}\n",
 }
 
@@ -479,7 +480,7 @@ OPT_LATER = {
 @needs_cc
 @pytest.mark.parametrize("form", OPT_LATER)
 def test_the_opt_forms_not_ported_yet_are_refused(tmp_path: Path, x86_ir: list[str], form: str) -> None:
-    """A pass other than sroa, inline, licm, cse, strength_reduce and lftr; a pass refused without
+    """A pass not ported yet (require, flatten); a pass refused without
     try (the error of opt.py is not written yet): code 3."""
     path = tmp_path / "opt.cl"
     path.write_text("struct S {\n    a: u64\n}\n" + OPT_LATER[form])

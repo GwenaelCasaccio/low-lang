@@ -54595,9 +54595,9 @@ fn lp_together(p: ptr<P>, mo: ptr<MO>, stmts: u64, one: u64, two: u64) -> u64 {
             var store: u64 = get(p, sq, 2)
             for (var oq: u64 = touched; oq != NIL; oq = get(p, oq, 7)) {
                 var other: u64 = get(p, oq, 2)
-                var si: u64 = get(p, store, 4)
-                var oi: u64 = get(p, other, 4)
-                if (same_text(p, get(p, store, 2), get(p, other, 2)) && get(p, si, 0) == N_NAME && get(p, oi, 0) == N_NAME && same_text(p, get(p, si, 2), i1) && same_text(p, get(p, oi, 2), i1)) {
+                var sx: u64 = get(p, store, 4)
+                var ox: u64 = get(p, other, 4)
+                if (same_text(p, get(p, store, 2), get(p, other, 2)) && get(p, sx, 0) == N_NAME && get(p, ox, 0) == N_NAME && same_text(p, get(p, sx, 2), i1) && same_text(p, get(p, ox, 2), i1)) {
                     continue                   // le même élément, au même tour
                 }
                 if (mo_reaches(p, store, other)) {

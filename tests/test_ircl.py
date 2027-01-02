@@ -72,7 +72,7 @@ def test_a_source_through_ir_cl_is_python_s_program(tmp_path: Path) -> None:
     assert ircl.TALLY.lowered == before + 1
 
 
-REFUSED = "@opt(require(cycles_per_iter))\nfn f(a: u64, b: u64) -> u64 {\n    var r: u64 = a\n"
+REFUSED = "@opt(try(require(cycles_per_iter)))\nfn f(a: u64, b: u64) -> u64 {\n    var r: u64 = a\n"
 REFUSED += "    if (b > a) {\n        r = b\n    }\n    return r\n}\n"
 
 
