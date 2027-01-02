@@ -413,7 +413,8 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     seconds a pass took; opt_inline.cl: the copies of @opt(inline(f, depth <= 3)), its refusals;
     opt_scope.cl: the scopes inside a function, innermost first, their entry and exit; opt_motion.cl:
     what @opt(licm) moves before a loop, what @opt(cse) computes once; opt_alias.cl: past a store to
-    another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone."""
+    another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone, also when the bound
+    is a variable that intervals.Ranges bounds."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(
@@ -545,12 +546,15 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
 
 @needs_cc
 @pytest.mark.parametrize("target", ["x86_64", "aarch64"])
-@pytest.mark.parametrize("name", ["lex", "lexer", "parse", "parser", "smt", "smtcheck", "smtsat", "smtblast"])
+@pytest.mark.parametrize(
+    "name", ["lex", "lexer", "parse", "parser", "smt", "smtcheck", "smtsat", "smtblast", "optproof", "proofcheck"]
+)
 def test_the_bootstrap_sources_are_pythons(x86_ir: list[str], name: str, target: str) -> None:
     """bootstrap/lex.cl, lexer.cl, parse.cl and parser.cl themselves: std.mem's vector copies
     (f32x8 on x86-64, u8x16 on aarch64), more than 64 variables (other_stmt: 265), a local struct's
     field held by value (&p.imports), a call to text() beside a variable named text (not a read of it);
-    smt.cl and smtcheck.cl, the terms of the prover (#931), smtsat.cl and smtblast.cl its questions."""
+    smt.cl and smtcheck.cl, the terms of the prover (#931), smtsat.cl and smtblast.cl its questions,
+    optproof.cl and proofcheck.cl its symbolic run."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     source = ROOT / "bootstrap" / f"{name}.cl"
     args = [str(source), "--target", target, "--lib", str(lib)]
@@ -748,6 +752,8 @@ VIEWS = [
     "fn f(p: ptr<u64>, i: u64) -> u64 {\n    var d: ptr<u64> = &p[i]\n    return d[1]\n}\n",
     "fn f(p: ptr<u64>, n: u64) -> u64 {\n    var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)\n    return u64(e[0])\n}\n",
     "fn f(p: ptr<u8>) -> u64 {\n    var d: ptr<u8> = p\n    d[0] = 3\n    return u64(d[1])\n}\n",
+    # ptr<ptr<u8>> : des adresses, pas des nombres (views._scalar) : pas une vue (#977)
+    "fn f(p: ptr<ptr<u8>>) -> u64 {\n    var e: ptr<ptr<u8>> = p\n    var s: u64 = u64(e[3])\n    return s\n}\n",
 ]
 
 
@@ -845,3 +851,25 @@ def test_a_match_on_an_enum_without_else_is_refused(tmp_path: Path, x86_ir: list
     got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
     assert got.returncode == 0, got.stderr
     assert got.stdout.decode() == said.stdout
+
+
+REGISTER_NAMED = "fn f(n: u64) -> u64 {\n    var si: u64 = n + 1\n    return si\n}\n"
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_a_variable_named_like_a_register(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """#953: on x86, `var si` is an error for Python (sema.bind: a register's name), refused by
+    ir.cl, never lowered; aarch64 has no register named si: both lower it, the same way."""
+    path = tmp_path / "r.cl"
+    path.write_text(REGISTER_NAMED)
+    said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    if target == "x86_64":
+        assert said.exit_code == 1 and "est un nom de registre" in said.output, said.output
+        assert got.returncode == 3, got.stdout[:200]
+        assert got.stderr.startswith(b"ir : "), got.stderr
+        assert got.stdout == b""
+    else:
+        assert said.exit_code == 0, said.output
+        assert got.returncode == 0, got.stderr
+        assert got.stdout.decode() == said.stdout

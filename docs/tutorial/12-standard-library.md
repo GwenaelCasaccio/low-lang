@@ -626,6 +626,42 @@ test "write lines through a buffer, read them back" {
   one. A line longer than the buffer stops the reading with `r.error == READER_TOO_LONG`: a line
   is never cut silently. To read a whole file at once, use `std.file` (`file_map`, `file_read`).
 
+## std.args: the command line
+
+`std.args` reads the arguments one at a time, in the forms of click (the Python tools of
+cpu-lang): `--name`, `--name=value`, `-x`, a group `-xyz`, `-ovalue`, and `--` before
+positionals that start with `-`. There is no option table: you decide what a name means.
+
+```cl
+import std.args
+import std.io
+
+fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
+    var a: Args
+    args_init(&a, u64(argc), argv)             // argv[0] is skipped
+    var jobs: u64 = 1
+    var files: u64 = 0
+    var k: u64 = args_next(&a)
+    while (k != ARG_END) {
+        if (k == ARG_POS) {
+            files += 1                         // a.value: the file name
+        } else if (args_is(&a, "jobs") || args_is(&a, "j")) {
+            var (n: u64, ok: u64) = args_u64(&a)   // --jobs 4, --jobs=4, -j4, -j 4
+            if (ok == 0) {
+                eprint("--jobs : un nombre attendu\n")
+                return 2
+            }
+            jobs = n
+        } else {
+            eprint("option inconnue\n")      // a.name says which
+            return 2
+        }
+        k = args_next(&a)
+    }
+    return 0
+}
+```
+
 ## std.json: reading through a schema
 
 `std.json` has a full parser (`json_parse`, which writes the same tape as simdjson), and a reader
@@ -742,6 +778,7 @@ between threads. The simulator counts 3.0 cycles per `xoshiro_next` on Golden Co
 |---|---|
 | `std.sys` | system calls without libc: `sys_read`, `sys_write`, `sys_openat`, `sys_mmap`, `sys_clock_gettime`..., and their constants |
 | `std.file` | `file_map(path)`, `file_read(fd)`: a whole file, without libc |
+| `std.args` | the command line, one argument at a time: `args_next`, `args_is`, `args_value`, in click's forms (`--name=value`, `-xyz`, `--`) |
 | `std.str` | small helpers on `slice<u8>`: `str_eq`, `str_find`, `str_hash`, `str_parse_u64`... |
 | `std.int` | `checked_*`, `saturating_*`, `wrapping_*`, `clz`, `ctz`, `rotl`, `rotr`, `bswap` |
 | `std.vec` | `map`, `zip`, `scan` with closures; `add_f32`, `copy_f32`... |

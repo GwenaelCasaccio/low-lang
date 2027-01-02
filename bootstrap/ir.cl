@@ -30,6 +30,7 @@ import irarena
 import irschema
 import irread
 import irwrite
+import optproof
 
 // --- les nœuds de l'IR (dans le même Vec que l'arbre) ------------------------------------------
 
@@ -963,6 +964,22 @@ fn add_var(c: ptr<C>, name: u64, kind: u64, param: u64) {
         c[0].vaddr[c[0].nv] = 1
     }
     c[0].nv += 1
+}
+
+// sema.bind (x86) : une variable ou un paramètre tenu dans un registre ne porte pas le nom d'un
+// registre (« 'si' est un nom de registre, choisis un autre nom de variable », #953) ; en mémoire
+// (un spill, un tableau), Python ne le lie pas : accepté
+fn check_register_names(c: ptr<C>) {
+    var p: ptr<P> = c[0].p
+    for (var v: u64 = 0; v < c[0].nv; v += 1) {
+        if (c[0].vreg[v] == NONE || c[0].valias[v] != 0) {
+            continue
+        }
+        var vt: slice<u8> = text_of(p, c[0].vname[v])
+        if (x86_reg(vt) != NONE) {
+            unsupported("une variable qui porte le nom d'un registre")
+        }
+    }
 }
 
 // var i: rax, p: rdi (sema.bind) : un nom du registre, sans type (une comparaison est non signée)
@@ -14806,10 +14823,13 @@ fn scalar_ptr(p: ptr<P>, kind: u64) -> bool {
     if (el == NONE || fp_kind(p, el)) {        // ptr<fn(...)> : des adresses, pas des nombres (exprs.TYPES)
         return 0
     }
+    var et: slice<u8> = text_of(p, el)
+    if (ptr_elem(p, el) != NONE || word_is(et, "ptr")) {   // ptr<ptr<u8>>, ptr<ptr> : des adresses (#977)
+        return 0
+    }
     if (int_bits(p, el) != 0) {
         return 1
     }
-    var et: slice<u8> = text_of(p, el)
     return word_is(et, "f32") || word_is(et, "f64") || word_is(et, "bool")
 }
 
@@ -44746,6 +44766,7 @@ fn lower_function(p: ptr<P>, m: ptr<M>, me: u64, w: ptr<Writer>, shown: u64, deb
         unsupported("plus de registre libre pour un résultat intermédiaire")
     }
     check_in_register(c)
+    check_register_names(c)
     ir = one_multiplication(p, ir)             // products.one_multiplication, avant folds.fold_copies
     ir = fold_copies(p, ir)
     ir = bool_flags(c, ir, 0)
@@ -49131,6 +49152,9 @@ global OPT_NAMES: u64 = 0                      // Scope.names : les noms de la f
 global OPT_REST: u64 = 0                       // Scope.rest : le corps sans la portée ni les marques (une copie)
 global OPT_LINE: u64 = 0                       // Scope.line : la ligne de la marque
 global OPT_LENT: u64 = 0                       // 1 : _lent(module) calculé pour la fonction en cours
+global OPT_VALIDATE: u64 = 0                   // --validate : chaque passe prouvée (optproof.cl, #931)
+global OPT_PROOF: u64 = 0                       // Applied.proof de la passe en cours (un texte)
+global OPT_PROVED: u64 = 0                      // 1 : OPT_PROOF écrit
 global IL_OPT: u64 = 0                         // opt._inline : 1 + l'indice de la fonction de la portée ; 0 : inline.py
 global IL_ALL: u64 = 0                         // opt._inline, depth écrit : opt._asked sur le corps de chaque fonction
 global IL_NF: u64 = 0                          // opt._inline : by_name, les fonctions 0..IL_NF (sans les closures)
@@ -49877,6 +49901,10 @@ fn opt_applied(p: ptr<P>, f: u64, line: u64, ps: u64, done: u64, effect: u64, af
     text(p, &aw, effect)
     write_byte(&aw, ' ')
     list(p, &aw, after)
+    if (OPT_PROVED == 1) {                     // --validate : proof="..." (cost, sa valeur par défaut, nommé)
+        write_str(&aw, " proof=")
+        text(p, &aw, OPT_PROOF)
+    }
     write_byte(&aw, ')')
     var pr: u64 = node(p, N_PAIR, 0, u64(buf), aw.len, 0, 0, 0)
     set(p, pr, 7, NIL)
@@ -49994,7 +50022,7 @@ struct MO {
     mk: u64                 // lftr : la marque de la portée dans le corps de la fonction
     orig: u64               // lftr : la portée telle que la passe l'a reçue
     work: u64               // lftr : la portée récrite
-    ranges: u64             // lftr : 1 si intervals.Ranges en dirait quelque chose (pas de code à la main)
+    ranges: u64             // lftr : 1 si intervals.Ranges en dirait quelque chose (pas de code à la main) ; RG_CUR
 }
 
 global MO_CUR: u64 = 0                         // le MO de la passe en cours (Motion.reaches, stays)
@@ -51496,7 +51524,7 @@ fn opt_cse(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -
 // strength_reduce : i * k, i un compteur de la boucle (i += c, c qui n'y change pas), k qui n'y
 // change pas, devient une variable posée avant la boucle, augmentée de c * k à chaque pas de i.
 // lftr : le test i < n d'une boucle tournée devient ik < n * k, i disparaît. n * k doit tenir dans
-// son type : n une constante ici ; une autre borne demande intervals.Ranges (refusée, code 3).
+// son type : ce que intervals.Ranges (rg_*) sait de n avant la boucle, sinon tout son type.
 
 // optinduct._plain : des noms, des constantes, + - *, des conversions
 fn ind_plain(p: ptr<P>, e: u64) -> bool {
@@ -52043,6 +52071,1339 @@ fn lf_product(p: ptr<P>, above: u64, lp: u64, i: u64, kind: u64, by: u64, step: 
     return NIL
 }
 
+// --- intervals.Ranges : les valeurs des variables entières, avant chaque instruction -------------
+// Des entiers mathématiques comme Python : sur 256 bits en complément à deux (RW mots), un calcul
+// qui en sort est un refus (code 3) ; pour lftr, le programme tel que placed le donne (la portée
+// à sa marque). Un refus pendant l'analyse est noté (RG_BAD) et dit seulement si lftr lit une borne.
+
+const RW = 4                                   // un entier : 4 mots, le plus bas d'abord
+const RE = 9                                   // une entrée d'environnement : le nom, lo, hi
+
+global RG_BAD: u64 = 0                         // 0 ; 1 plus de 255 bits ; 2 index<..> ; 3 while/for ;
+                                               // 4 un nœud pas parcouru ; 5 un nom de deux types ;
+                                               // 6 une comparaison inconnue ; 7 trop de tours
+
+struct RG {
+    p: ptr<P>
+    mo: ptr<MO>
+    w: Vec<u64>             // l'arène : environnements (n, puis n entrées), listes de noms (n, noms)
+    modes: Vec<u64>         // Ranges.mode : 0 wrap, 1 check, 2 un autre
+    pinned: Vec<u64>        // les noms dont l'adresse est prise (Ref d'un nom)
+    recs: Vec<u64>          // Ranges.ranges/modes : (instruction, environnement, mode)
+    record: u64
+    mk: u64                 // la marque de la portée dans le corps de la fonction
+    work: u64               // la portée, à la place de sa marque (Scope.placed)
+}
+
+fn rg_bad(code: u64) {
+    if (RG_BAD == 0) {
+        RG_BAD = code
+    }
+}
+
+fn rg_reason() -> slice<u8> {
+    if (RG_BAD == 1) {
+        return "lftr : intervals.Ranges, un calcul de plus de 255 bits, pas encore"
+    }
+    if (RG_BAD == 2) {
+        return "lftr : intervals.Ranges, un type index<lo..hi>, pas encore"
+    }
+    if (RG_BAD == 3) {
+        return "lftr : intervals.Ranges, un while ou un for pas abaissé, pas encore"
+    }
+    if (RG_BAD == 4) {
+        return "lftr : intervals.Ranges, un nœud que _nodes ne parcourt pas encore"
+    }
+    if (RG_BAD == 5) {
+        return "lftr : intervals.Ranges, un nom déclaré de deux types (l'ordre de conditions.Kinds)"
+    }
+    if (RG_BAD == 6) {
+        return "lftr : intervals.Ranges, une comparaison inconnue"
+    }
+    return "lftr : intervals.Ranges, une boucle qui ne se stabilise pas"
+}
+
+// --- les entiers de 256 bits --------------------------------------------------------------------
+
+fn rw_set(r: ptr<u64>, v: u64, neg: u64) {
+    r[0] = v
+    var fill: u64 = 0
+    if (neg != 0) {
+        fill = 0xFFFFFFFFFFFFFFFF
+    }
+    for (var k: u64 = 1; k < RW; k += 1) {
+        r[k] = fill
+    }
+}
+
+fn rw_copy(r: ptr<u64>, a: ptr<u64>) {
+    for (var k: u64 = 0; k < RW; k += 1) {
+        r[k] = a[k]
+    }
+}
+
+fn rw_neg(a: ptr<u64>) -> bool {
+    return (a[RW - 1] >> 63) != 0
+}
+
+fn rw_nonneg(a: ptr<u64>) -> bool {
+    return (a[RW - 1] >> 63) == 0
+}
+
+fn rw_zero(a: ptr<u64>) -> bool {
+    for (var k: u64 = 0; k < RW; k += 1) {
+        if (a[k] != 0) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// 0 a < b, 1 a == b, 2 a > b (non signés)
+fn rw_ucmp(a: ptr<u64>, b: ptr<u64>) -> u64 {
+    for (var j: u64 = 0; j < RW; j += 1) {
+        var k: u64 = RW - 1 - j
+        if (a[k] < b[k]) {
+            return 0
+        }
+        if (a[k] > b[k]) {
+            return 2
+        }
+    }
+    return 1
+}
+
+// 0 a < b, 1 a == b, 2 a > b (signés)
+fn rw_cmp(a: ptr<u64>, b: ptr<u64>) -> u64 {
+    var na: bool = rw_neg(a)
+    var nb: bool = rw_neg(b)
+    if (na && !nb) {
+        return 0
+    }
+    if (nb && !na) {
+        return 2
+    }
+    return rw_ucmp(a, b)
+}
+
+fn rw_le(a: ptr<u64>, b: ptr<u64>) -> bool {
+    return rw_cmp(a, b) != 2
+}
+
+fn rw_lt(a: ptr<u64>, b: ptr<u64>) -> bool {
+    return rw_cmp(a, b) == 0
+}
+
+fn rw_same(a: ptr<u64>, b: ptr<u64>) -> bool {
+    return rw_cmp(a, b) == 1
+}
+
+// r = a + b (sub : a - b) ; hors de 256 bits : RG_BAD
+fn rw_add(r: ptr<u64>, a: ptr<u64>, b: ptr<u64>, sub: u64) {
+    var t: [u64; 4]
+    var c: u64 = sub
+    for (var k: u64 = 0; k < RW; k += 1) {
+        var y: u64 = b[k]
+        if (sub != 0) {
+            y = y ^ 0xFFFFFFFFFFFFFFFF
+        }
+        var x: u64 = a[k] + y
+        var c1: u64 = 0
+        if (x < a[k]) {
+            c1 = 1
+        }
+        var z: u64 = x + c
+        if (z < x) {
+            c1 = 1
+        }
+        t[k] = z
+        c = c1
+    }
+    var sa: u64 = a[RW - 1] >> 63
+    var sb: u64 = (b[RW - 1] >> 63) ^ sub
+    var st: u64 = t[RW - 1] >> 63
+    if (sa == sb && st != sa) {
+        rg_bad(1)
+    }
+    rw_copy(r, &t[0])
+}
+
+fn rw_negate(r: ptr<u64>, a: ptr<u64>) {
+    var z: [u64; 4]
+    rw_set(&z[0], 0, 0)
+    rw_add(r, &z[0], a, 1)
+}
+
+// r = a * b
+fn rw_mul(r: ptr<u64>, a: ptr<u64>, b: ptr<u64>) {
+    var ma: [u64; 4]
+    var mb: [u64; 4]
+    rw_copy(&ma[0], a)
+    rw_copy(&mb[0], b)
+    var neg: u64 = 0
+    if (rw_neg(a)) {
+        rw_negate(&ma[0], a)
+        neg = neg ^ 1
+    }
+    if (rw_neg(b)) {
+        rw_negate(&mb[0], b)
+        neg = neg ^ 1
+    }
+    var t: [u64; 9]
+    for (var k: u64 = 0; k < 9; k += 1) {
+        t[k] = 0
+    }
+    for (var i: u64 = 0; i < RW; i += 1) {
+        for (var j: u64 = 0; j < RW; j += 1) {
+            var lo: u64 = ma[i] * mb[j]
+            var hi: u64 = mulhi(ma[i], mb[j])
+            var at: u64 = i + j
+            var c: u64 = 0
+            var x: u64 = t[at] + lo
+            if (x < lo) {
+                c = 1
+            }
+            t[at] = x
+            at += 1
+            var y: u64 = t[at] + hi
+            var c2: u64 = 0
+            if (y < hi) {
+                c2 = 1
+            }
+            var y2: u64 = y + c
+            if (y2 < y) {
+                c2 = 1
+            }
+            t[at] = y2
+            c = c2
+            while (c != 0 && at < 8) {
+                at += 1
+                t[at] = t[at] + 1
+                if (t[at] != 0) {
+                    c = 0
+                }
+            }
+        }
+    }
+    for (var k: u64 = RW; k < 9; k += 1) {
+        if (t[k] != 0) {
+            rg_bad(1)
+        }
+    }
+    if ((t[RW - 1] >> 63) != 0) {
+        rg_bad(1)
+    }
+    rw_copy(r, &t[0])
+    if (neg != 0) {
+        rw_negate(r, r)
+    }
+}
+
+// r = a << c (a >= 0, c < 64)
+fn rw_shl(r: ptr<u64>, a: ptr<u64>, c: u64) {
+    var t: [u64; 4]
+    if (c == 0) {
+        rw_copy(r, a)
+        return
+    }
+    if ((a[RW - 1] >> (63 - c)) != 0) {
+        rg_bad(1)
+    }
+    for (var k: u64 = 0; k < RW; k += 1) {
+        t[k] = a[k] << c
+        if (k > 0) {
+            t[k] = t[k] | (a[k - 1] >> (64 - c))
+        }
+    }
+    rw_copy(r, &t[0])
+}
+
+// r = a >> c (a >= 0, c < 64)
+fn rw_shr(r: ptr<u64>, a: ptr<u64>, c: u64) {
+    var t: [u64; 4]
+    if (c == 0) {
+        rw_copy(r, a)
+        return
+    }
+    for (var k: u64 = 0; k < RW; k += 1) {
+        t[k] = a[k] >> c
+        if (k + 1 < RW) {
+            t[k] = t[k] | (a[k + 1] << (64 - c))
+        }
+    }
+    rw_copy(r, &t[0])
+}
+
+// r = a // b (a >= 0, b > 0)
+fn rw_div(r: ptr<u64>, a: ptr<u64>, b: ptr<u64>) {
+    var q: [u64; 4]
+    var rem: [u64; 4]
+    rw_set(&q[0], 0, 0)
+    rw_set(&rem[0], 0, 0)
+    for (var j: u64 = 0; j < RW * 64; j += 1) {
+        var bit: u64 = RW * 64 - 1 - j
+        rw_shl(&rem[0], &rem[0], 1)
+        rem[0] = rem[0] | ((a[bit / 64] >> (bit % 64)) & 1)
+        if (rw_ucmp(&rem[0], b) != 0) {
+            rw_add(&rem[0], &rem[0], b, 1)
+            q[bit / 64] = q[bit / 64] | (1 << (bit % 64))
+        }
+    }
+    rw_copy(r, &q[0])
+}
+
+// int.bit_length (a >= 0)
+fn rw_bits(a: ptr<u64>) -> u64 {
+    for (var j: u64 = 0; j < RW; j += 1) {
+        var k: u64 = RW - 1 - j
+        if (a[k] != 0) {
+            var n: u64 = 0
+            var x: u64 = a[k]
+            while (x != 0) {
+                n += 1
+                x = x >> 1
+            }
+            return k * 64 + n
+        }
+    }
+    return 0
+}
+
+// r = 2 ** n - 1
+fn rw_ones(r: ptr<u64>, n: u64) {
+    if (n >= RW * 64) {
+        rg_bad(1)
+        rw_set(r, 0, 0)
+        return
+    }
+    for (var k: u64 = 0; k < RW; k += 1) {
+        if (n >= (k + 1) * 64) {
+            r[k] = 0xFFFFFFFFFFFFFFFF
+        } else if (n > k * 64) {
+            r[k] = (1 << (n - k * 64)) - 1
+        } else {
+            r[k] = 0
+        }
+    }
+}
+
+// 0 <= a < 64 : sa valeur ; NONE sinon
+fn rw_small(a: ptr<u64>) -> u64 {
+    if (a[1] != 0 || a[2] != 0 || a[3] != 0 || a[0] >= 64) {
+        return NONE
+    }
+    return a[0]
+}
+
+// --- types --------------------------------------------------------------------------------------
+
+fn rg_text(p: ptr<P>, r: u64) -> slice<u8> {
+    if (r == NONE || r == 0) {
+        return ""
+    }
+    var t: slice<u8> = text_of(p, r)
+    return t
+}
+
+// intervals.type_range : out (lo, hi) ; 0 pour ce qui n'est pas un entier
+fn rg_type(kind: slice<u8>, out: ptr<u64>) -> bool {
+    if (kind.len > 6 && word_is(kind[0..6], "index<")) {
+        rg_bad(2)
+        return 0
+    }
+    var bits: u64 = mo_int_bits(kind)
+    if (bits == 0) {
+        return 0
+    }
+    if (kind[0] == 'i') {
+        rw_set(out, 0 - (1 << (bits - 1)), 1)
+        rw_set(&out[RW], (1 << (bits - 1)) - 1, 0)
+        return 1
+    }
+    rw_set(out, 0, 0)
+    if (bits == 64) {
+        rw_set(&out[RW], 0xFFFFFFFFFFFFFFFF, 0)
+    } else {
+        rw_set(&out[RW], (1 << bits) - 1, 0)
+    }
+    return 1
+}
+
+// intervals.fits
+fn rg_fits(r: ptr<u64>, kind: slice<u8>) -> bool {
+    var t: [u64; 8]
+    if (!rg_type(kind, &t[0])) {
+        return 0
+    }
+    return rw_le(&t[0], r) && rw_le(&r[RW], &t[RW])
+}
+
+// intervals._element : ptr<u8> -> u8, [u16; 8] -> u16 ; vide sinon
+fn rg_element(k: slice<u8>) -> slice<u8> {
+    if (k.len > 5 && word_is(k[0..4], "ptr<") && k[k.len - 1] == '>') {
+        return k[4..k.len - 1]
+    }
+    if (k.len > 0 && k[0] == '[') {
+        for (var j: u64 = 1; j < k.len; j += 1) {
+            if (k[j] == ';') {
+                var a: u64 = 1
+                var b: u64 = j
+                while (a < b && (k[a] == ' ' || k[a] == '\t')) {
+                    a += 1
+                }
+                while (b > a && (k[b - 1] == ' ' || k[b - 1] == '\t')) {
+                    b -= 1
+                }
+                return k[a..b]
+            }
+        }
+    }
+    return ""
+}
+
+// conditions.Kinds.vars : les déclarations, les paramètres, les globales ; NONE
+fn rg_kind(rg: ptr<RG>, n: u64) -> u64 {
+    var p: ptr<P> = rg[0].p
+    var mo: ptr<MO> = rg[0].mo
+    var kind: u64 = NONE
+    for (var d: u64 = mo[0].decls; d != NIL; d = fs_next(p, d)) {
+        if (same_text(p, get(p, d, 2), n)) {
+            var k: u64 = get(p, get(p, d, 3), 3)
+            if (kind != NONE && !same_text(p, kind, k)) {
+                rg_bad(5)
+            }
+            kind = k
+        }
+    }
+    if (kind != NONE) {
+        return kind
+    }
+    var prm: u64 = vw_param(p, mo[0].f, n)
+    if (prm != NIL) {
+        return get(p, prm, 3)
+    }
+    var g: u64 = global_named(p, n)
+    if (g != NONE) {
+        return get(p, g, 3)
+    }
+    return NONE
+}
+
+fn rg_kind_text(rg: ptr<RG>, n: u64) -> slice<u8> {
+    var t: slice<u8> = rg_text(rg[0].p, rg_kind(rg, n))
+    return t
+}
+
+// Ranges.kind_of : le type entier où e calcule ; vide : inconnu
+fn rg_kind_of(rg: ptr<RG>, e: u64) -> slice<u8> {
+    var p: ptr<P> = rg[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var k: slice<u8> = rg_kind_text(rg, get(p, e, 2))
+        if (k.len > 6 && word_is(k[0..6], "index<")) {
+            return "u64"
+        }
+        return k
+    }
+    if (kd == N_CONVERT) {
+        var ct: slice<u8> = rg_text(p, get(p, e, 2))
+        return ct
+    }
+    if (kd == N_INDEX && get(p, e, 3) == NONE) {
+        var bk: slice<u8> = rg_kind_text(rg, get(p, e, 2))
+        var et: slice<u8> = rg_element(bk)
+        return et
+    }
+    if (kd == N_BINOP) {
+        var a: slice<u8> = rg_kind_of(rg, get(p, e, 4))
+        if (a.len > 0) {
+            return a
+        }
+        var bt: slice<u8> = rg_kind_of(rg, get(p, e, 5))
+        return bt
+    }
+    return ""
+}
+
+// --- l'arène : environnements et listes de noms -------------------------------------------------
+
+fn rg_push(rg: ptr<RG>, x: u64) {
+    var p: ptr<P> = rg[0].p
+    vec_push_or_exit(u64, &rg[0].w, &p[0].heap, x)
+}
+
+fn rg_at(rg: ptr<RG>, k: u64) -> u64 {
+    return vget(&rg[0].w, k)
+}
+
+fn rg_pinned(rg: ptr<RG>, v: u64) -> bool {
+    var p: ptr<P> = rg[0].p
+    for (var k: u64 = 0; k < rg[0].pinned.len; k += 1) {
+        if (same_text(p, vget(&rg[0].pinned, k), v)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// l'entrée de v dans env (sa position dans l'arène) ; NONE
+fn rg_find(rg: ptr<RG>, env: u64, v: u64) -> u64 {
+    var p: ptr<P> = rg[0].p
+    var n: u64 = rg_at(rg, env)
+    for (var j: u64 = 0; j < n; j += 1) {
+        var at: u64 = env + 1 + j * RE
+        if (same_text(p, rg_at(rg, at), v)) {
+            return at
+        }
+    }
+    return NONE
+}
+
+fn rg_load(rg: ptr<RG>, at: u64, out: ptr<u64>) {
+    for (var k: u64 = 0; k < 2 * RW; k += 1) {
+        out[k] = rg_at(rg, at + 1 + k)
+    }
+}
+
+fn rg_get(rg: ptr<RG>, env: u64, v: u64, out: ptr<u64>) -> bool {
+    var at: u64 = rg_find(rg, env, v)
+    if (at == NONE) {
+        return 0
+    }
+    rg_load(rg, at, out)
+    return 1
+}
+
+fn rg_entry(rg: ptr<RG>, v: u64, r: ptr<u64>) {
+    rg_push(rg, v)
+    for (var k: u64 = 0; k < 2 * RW; k += 1) {
+        rg_push(rg, r[k])
+    }
+}
+
+fn rg_copy_entry(rg: ptr<RG>, at: u64) {
+    for (var k: u64 = 0; k < RE; k += 1) {
+        rg_push(rg, rg_at(rg, at + k))
+    }
+}
+
+// names : une liste de l'arène (n, noms) ; listed : v y est
+fn rg_listed(rg: ptr<RG>, names: u64, v: u64) -> bool {
+    if (names == NONE) {
+        return 0
+    }
+    var p: ptr<P> = rg[0].p
+    var n: u64 = rg_at(rg, names)
+    for (var j: u64 = 0; j < n; j += 1) {
+        if (same_text(p, rg_at(rg, names + 1 + j), v)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// env sans v ni les noms de names ; avec (v, r) si has
+fn rg_with(rg: ptr<RG>, env: u64, v: u64, r: ptr<u64>, has: bool, names: u64) -> u64 {
+    var p: ptr<P> = rg[0].p
+    var out: u64 = rg[0].w.len
+    rg_push(rg, 0)
+    var count: u64 = 0
+    var n: u64 = rg_at(rg, env)
+    for (var j: u64 = 0; j < n; j += 1) {
+        var at: u64 = env + 1 + j * RE
+        var name: u64 = rg_at(rg, at)
+        if ((v != NONE && same_text(p, name, v)) || rg_listed(rg, names, name)) {
+            continue
+        }
+        rg_copy_entry(rg, at)
+        count += 1
+    }
+    if (v != NONE && has) {
+        rg_entry(rg, v, r)
+        count += 1
+    }
+    vput(&rg[0].w, out, count)
+    return out
+}
+
+fn rg_put(rg: ptr<RG>, env: u64, v: u64, r: ptr<u64>) -> u64 {
+    return rg_with(rg, env, v, r, 1, NONE)
+}
+
+fn rg_drop(rg: ptr<RG>, env: u64, v: u64, names: u64) -> u64 {
+    var none: [u64; 1]
+    return rg_with(rg, env, v, &none[0], 0, names)
+}
+
+// intervals._join
+fn rg_join(rg: ptr<RG>, a: u64, b: u64) -> u64 {
+    if (a == NONE) {
+        return b
+    }
+    if (b == NONE) {
+        return a
+    }
+    var out: u64 = rg[0].w.len
+    rg_push(rg, 0)
+    var count: u64 = 0
+    var n: u64 = rg_at(rg, a)
+    var x: [u64; 8]
+    var y: [u64; 8]
+    for (var j: u64 = 0; j < n; j += 1) {
+        var at: u64 = a + 1 + j * RE
+        var name: u64 = rg_at(rg, at)
+        if (!rg_get(rg, b, name, &y[0])) {
+            continue
+        }
+        rg_load(rg, at, &x[0])
+        if (rw_lt(&y[0], &x[0])) {
+            rw_copy(&x[0], &y[0])
+        }
+        if (rw_lt(&x[RW], &y[RW])) {
+            rw_copy(&x[RW], &y[RW])
+        }
+        rg_entry(rg, name, &x[0])
+        count += 1
+    }
+    vput(&rg[0].w, out, count)
+    return out
+}
+
+// --- ce que l'analyse lit dans les instructions (advise._nodes) ---------------------------------
+
+// what : 1 les noms écrits (_assigned, dans la liste de l'arène), 2 les noms dont l'adresse est
+// prise (pinned), 3 break, continue, goto (le nombre dans out[0]) ; la portée à sa marque
+fn rg_scan(rg: ptr<RG>, e: u64, chain: u64, what: u64, out: ptr<u64>) {
+    var p: ptr<P> = rg[0].p
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (k == rg[0].mk) {
+            rg_scan(rg, rg[0].work, 1, what, out)
+        }
+        var kd: u64 = get(p, k, 0)
+        if (what == 1 && kd == N_VARDECL) {
+            rg_push(rg, get(p, k, 2))
+            out[0] += 1
+        }
+        if (what == 1 && kd == N_ASSIGN) {
+            var t: u64 = get(p, k, 4)
+            if (get(p, t, 0) == N_NAME) {
+                rg_push(rg, get(p, t, 2))
+                out[0] += 1
+            } else if (get(p, t, 0) == N_VALUES) {
+                for (var it: u64 = get(p, t, 4); it != NIL; it = get(p, it, 7)) {
+                    if (get(p, it, 0) == N_NAME) {
+                        rg_push(rg, get(p, it, 2))
+                        out[0] += 1
+                    }
+                }
+            }
+        }
+        if (what == 2 && kd == N_REF && get(p, get(p, k, 4), 0) == N_NAME) {
+            var p2: ptr<P> = rg[0].p
+            vec_push_or_exit(u64, &rg[0].pinned, &p2[0].heap, get(p, get(p, k, 4), 2))
+        }
+        if (what == 3 && (kd == N_BREAK || kd == N_CONTINUE || kd == N_GOTO)) {
+            out[0] += 1
+        }
+        var rr: u64 = il_roles(kd)
+        if (rr == NONE) {
+            if (kd != N_LABEL && kd != N_PROFILE && kd != N_CLET && kd != N_GOTO) {
+                rg_bad(4)
+            }
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                rg_scan(rg, get(p, k, fd), 0, what, out)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                rg_scan(rg, get(p, k, fd), 1, what, out)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+// intervals._assigned de h1 puis h2 : une liste de l'arène
+fn rg_assigned(rg: ptr<RG>, h1: u64, c1: u64, h2: u64) -> u64 {
+    var tmp: u64 = rg[0].w.len
+    var n: u64 = 0
+    rg_scan(rg, h1, c1, 1, &n)
+    rg_scan(rg, h2, 1, 1, &n)
+    var out: u64 = rg[0].w.len
+    rg_push(rg, n)
+    for (var j: u64 = 0; j < n; j += 1) {
+        rg_push(rg, rg_at(rg, tmp + j))
+    }
+    return out
+}
+
+// --- les valeurs ---------------------------------------------------------------------------------
+
+fn rg_mode(rg: ptr<RG>) -> u64 {
+    return vget(&rg[0].modes, rg[0].modes.len - 1)
+}
+
+// Ranges.binop : out ; 0 inconnu
+fn rg_binop(op: slice<u8>, a: ptr<u64>, ak: bool, b: ptr<u64>, bk: bool, out: ptr<u64>) -> bool {
+    if (!ak || !bk) {
+        if (word_is(op, "&")) {
+            var known: ptr<u64> = a
+            if (!ak) {
+                known = b
+            }
+            if ((ak || bk) && !rw_neg(known)) {
+                rw_set(out, 0, 0)
+                rw_copy(&out[RW], &known[RW])
+                return 1
+            }
+        }
+        return 0
+    }
+    if (word_is(op, "+")) {
+        rw_add(out, a, b, 0)
+        rw_add(&out[RW], &a[RW], &b[RW], 0)
+        return 1
+    }
+    if (word_is(op, "-")) {
+        rw_add(out, a, &b[RW], 1)
+        rw_add(&out[RW], &a[RW], b, 1)
+        return 1
+    }
+    if (word_is(op, "*")) {
+        var x: [u64; 4]
+        for (var j: u64 = 0; j < 4; j += 1) {
+            rw_mul(&x[0], &a[RW * (j / 2)], &b[RW * (j % 2)])
+            if (j == 0 || rw_lt(&x[0], out)) {
+                rw_copy(out, &x[0])
+            }
+            if (j == 0 || rw_lt(&out[RW], &x[0])) {
+                rw_copy(&out[RW], &x[0])
+            }
+        }
+        return 1
+    }
+    var a0: bool = rw_nonneg(a)
+    var b0: bool = rw_nonneg(b)
+    if (word_is(op, "&")) {
+        if (!a0 && !b0) {
+            return 0
+        }
+        rw_set(out, 0, 0)
+        if (a0 && b0 && rw_lt(&b[RW], &a[RW])) {
+            rw_copy(&out[RW], &b[RW])
+        } else if (a0) {
+            rw_copy(&out[RW], &a[RW])
+        } else {
+            rw_copy(&out[RW], &b[RW])
+        }
+        return 1
+    }
+    if (word_is(op, "|") || word_is(op, "^")) {
+        if (!a0 || !b0) {
+            return 0
+        }
+        rw_set(out, 0, 0)
+        if (rw_lt(&a[RW], &b[RW])) {
+            rw_ones(&out[RW], rw_bits(&b[RW]))
+        } else {
+            rw_ones(&out[RW], rw_bits(&a[RW]))
+        }
+        return 1
+    }
+    if (word_is(op, ">>") || word_is(op, "<<")) {
+        var c: u64 = rw_small(b)
+        if (!rw_same(b, &b[RW]) || c == NONE || !a0) {
+            return 0
+        }
+        if (word_is(op, ">>")) {
+            rw_shr(out, a, c)
+            rw_shr(&out[RW], &a[RW], c)
+        } else {
+            rw_shl(out, a, c)
+            rw_shl(&out[RW], &a[RW], c)
+        }
+        return 1
+    }
+    if (word_is(op, "/") || word_is(op, "%")) {
+        if (!b0 || rw_zero(b) || !a0) {
+            return 0
+        }
+        if (word_is(op, "/")) {
+            rw_div(out, a, &b[RW])
+            rw_div(&out[RW], &a[RW], b)
+            return 1
+        }
+        var one: [u64; 4]
+        rw_set(&one[0], 1, 0)
+        rw_set(out, 0, 0)
+        rw_add(&out[RW], &b[RW], &one[0], 1)
+        if (rw_lt(&a[RW], &out[RW])) {
+            rw_copy(&out[RW], &a[RW])
+        }
+        return 1
+    }
+    return 0
+}
+
+// Ranges.value d'un BinOp(op, lhs, rhs)
+fn rg_bin(rg: ptr<RG>, op: slice<u8>, lhs: u64, rhs: u64, env: u64, out: ptr<u64>) -> bool {
+    var a: [u64; 8]
+    var b: [u64; 8]
+    var ak: bool = rg_value(rg, lhs, env, &a[0])
+    var bk: bool = rg_value(rg, rhs, env, &b[0])
+    var kind: slice<u8> = rg_kind_of(rg, lhs)
+    if (kind.len == 0) {
+        kind = rg_kind_of(rg, rhs)
+    }
+    if (!ak && kind.len > 0 && kind[0] == 'u') {
+        ak = rg_type(kind, &a[0])
+    }
+    var r: bool = rg_binop(op, &a[0], ak, &b[0], bk, out)
+    if (r && (word_is(op, "+") || word_is(op, "-") || word_is(op, "*") || word_is(op, "<<")) && rg_mode(rg) == 0) {
+        var t: [u64; 8]
+        if (kind.len > 0 && rg_type(kind, &t[0]) && !rg_fits(out, kind)) {
+            return 0
+        }
+    }
+    return r
+}
+
+// Ranges.value : out (lo, hi) ; 0 inconnu
+fn rg_value(rg: ptr<RG>, e: u64, env: u64, out: ptr<u64>) -> bool {
+    var p: ptr<P> = rg[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        rw_set(out, get(p, e, 2), get(p, e, 3))
+        rw_copy(&out[RW], out)
+        return 1
+    }
+    if (kd == N_NAME) {
+        var v: u64 = get(p, e, 2)
+        if (rg_pinned(rg, v)) {
+            var pk: slice<u8> = rg_kind_text(rg, v)
+            return rg_type(pk, out)
+        }
+        if (rg_get(rg, env, v, out)) {
+            return 1
+        }
+        var k: slice<u8> = rg_kind_text(rg, v)
+        if (k.len > 6 && word_is(k[0..6], "index<")) {
+            rg_bad(2)
+        }
+        return 0
+    }
+    if (kd == N_CONVERT) {
+        var kind: slice<u8> = rg_text(p, get(p, e, 2))
+        var r: [u64; 8]
+        var rk: bool = rg_value(rg, get(p, e, 4), env, &r[0])
+        var tk: bool = rg_type(kind, out)
+        if (rk && tk && rg_fits(&r[0], kind)) {
+            for (var j: u64 = 0; j < 2 * RW; j += 1) {
+                out[j] = r[j]
+            }
+        }
+        return tk
+    }
+    if (kd == N_INDEX && get(p, e, 3) == NONE) {
+        var ik: slice<u8> = rg_kind_text(rg, get(p, e, 2))
+        var el: slice<u8> = rg_element(ik)
+        return rg_type(el, out)
+    }
+    if (kd == N_BINOP) {
+        var bo: slice<u8> = rg_text(p, get(p, e, 2))
+        return rg_bin(rg, bo, get(p, e, 4), get(p, e, 5), env, out)
+    }
+    return 0
+}
+
+// Ranges.assigned_value : ce que tient une variable de type kind qui reçoit r
+fn rg_assigned_value(rg: ptr<RG>, r: ptr<u64>, rk: bool, kind: slice<u8>, out: ptr<u64>) -> bool {
+    if (!rg_type(kind, out)) {
+        return 0
+    }
+    if (!rk) {
+        return 1
+    }
+    if (rg_fits(r, kind)) {
+        for (var j: u64 = 0; j < 2 * RW; j += 1) {
+            out[j] = r[j]
+        }
+        return 1
+    }
+    if (rg_mode(rg) == 1) {
+        var x: [u64; 8]
+        rw_copy(&x[0], r)
+        if (rw_lt(&x[0], out)) {
+            rw_copy(&x[0], out)
+        }
+        rw_copy(&x[RW], &r[RW])
+        if (rw_lt(&out[RW], &x[RW])) {
+            rw_copy(&x[RW], &out[RW])
+        }
+        if (rw_le(&x[0], &x[RW])) {
+            for (var j: u64 = 0; j < 2 * RW; j += 1) {
+                out[j] = x[j]
+            }
+        }
+    }
+    return 1
+}
+
+// --- les conditions ------------------------------------------------------------------------------
+
+// < 0, <= 1, > 2, >= 3, == 4, != 5 ; NONE
+fn rg_op(t: slice<u8>) -> u64 {
+    if (word_is(t, "<")) {
+        return 0
+    }
+    if (word_is(t, "<=")) {
+        return 1
+    }
+    if (word_is(t, ">")) {
+        return 2
+    }
+    if (word_is(t, ">=")) {
+        return 3
+    }
+    if (word_is(t, "==")) {
+        return 4
+    }
+    if (word_is(t, "!=")) {
+        return 5
+    }
+    return NONE
+}
+
+fn rg_negate(op: u64) -> u64 {
+    if (op == 0) {
+        return 3
+    }
+    if (op == 3) {
+        return 0
+    }
+    if (op == 2) {
+        return 1
+    }
+    if (op == 1) {
+        return 2
+    }
+    if (op == 4) {
+        return 5
+    }
+    return 4
+}
+
+fn rg_flip(op: u64) -> u64 {
+    if (op == 0) {
+        return 2
+    }
+    if (op == 2) {
+        return 0
+    }
+    if (op == 1) {
+        return 3
+    }
+    if (op == 3) {
+        return 1
+    }
+    return op
+}
+
+// Ranges.side : env où x op other tient, x resserré quand c'est une variable (plus une constante)
+fn rg_side(rg: ptr<RG>, env: u64, x0: u64, op: u64, other: u64) -> u64 {
+    var p: ptr<P> = rg[0].p
+    var x: u64 = x0
+    var shift: [u64; 4]
+    rw_set(&shift[0], 0, 0)
+    if (get(p, x, 0) == N_BINOP && mo_ref_is(p, get(p, x, 2), "+") && get(p, get(p, x, 5), 0) == N_IMM && rg_mode(rg) == 1) {
+        rw_set(&shift[0], get(p, get(p, x, 5), 2), get(p, get(p, x, 5), 3))
+        x = get(p, x, 4)
+    }
+    if (get(p, x, 0) != N_NAME || rg_pinned(rg, get(p, x, 2))) {
+        return env
+    }
+    var held: [u64; 8]
+    if (!rg_get(rg, env, get(p, x, 2), &held[0])) {
+        var k: slice<u8> = rg_kind_text(rg, get(p, x, 2))
+        if (k.len > 6 && word_is(k[0..6], "index<")) {
+            rg_bad(2)
+        }
+        return env
+    }
+    var r: [u64; 8]
+    if (!rg_value(rg, other, env, &r[0])) {
+        return env
+    }
+    var one: [u64; 4]
+    rw_set(&one[0], 1, 0)
+    var t: [u64; 4]
+    if (op == 0 || op == 1 || op == 4) {          // hi = min(hi, r.hi - shift (- 1))
+        rw_add(&t[0], &r[RW], &shift[0], 1)
+        if (op == 0) {
+            rw_add(&t[0], &t[0], &one[0], 1)
+        }
+        if (rw_lt(&t[0], &held[RW])) {
+            rw_copy(&held[RW], &t[0])
+        }
+    }
+    if (op == 2 || op == 3 || op == 4) {          // lo = max(lo, r.lo - shift (+ 1))
+        rw_add(&t[0], &r[0], &shift[0], 1)
+        if (op == 2) {
+            rw_add(&t[0], &t[0], &one[0], 0)
+        }
+        if (rw_lt(&held[0], &t[0])) {
+            rw_copy(&held[0], &t[0])
+        }
+    }
+    if (rw_lt(&held[RW], &held[0])) {
+        return NONE
+    }
+    return rg_put(rg, env, get(p, x, 2), &held[0])
+}
+
+// Ranges.refine
+fn rg_refine(rg: ptr<RG>, env: u64, c: u64, truth: u64) -> u64 {
+    if (env == NONE || c == NIL || c == NONE) {
+        return env
+    }
+    var p: ptr<P> = rg[0].p
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_NOT) {
+        return rg_refine(rg, env, get(p, c, 4), 1 - truth)
+    }
+    if (kd == N_BOOLOP) {
+        var bt: slice<u8> = rg_text(p, get(p, c, 2))
+        var isand: u64 = 0
+        if (word_is(bt, "&&")) {
+            isand = 1
+        } else if (!word_is(bt, "||")) {
+            return env
+        }
+        var first: u64 = rg_refine(rg, env, get(p, c, 4), truth)
+        if (isand == truth) {
+            return rg_refine(rg, first, get(p, c, 5), truth)
+        }
+        var other: u64 = rg_refine(rg, rg_refine(rg, env, get(p, c, 4), 1 - truth), get(p, c, 5), truth)
+        return rg_join(rg, first, other)
+    }
+    if (kd == N_COND) {
+        var ot: slice<u8> = rg_text(p, get(p, c, 2))
+        var op: u64 = rg_op(ot)
+        if (op == NONE) {
+            rg_bad(6)
+            return env
+        }
+        if (truth == 0) {
+            op = rg_negate(op)
+        }
+        var e2: u64 = rg_side(rg, env, get(p, c, 4), op, get(p, c, 5))
+        if (e2 == NONE) {
+            return NONE
+        }
+        return rg_side(rg, e2, get(p, c, 5), rg_flip(op), get(p, c, 4))
+    }
+    return env
+}
+
+// --- les instructions ----------------------------------------------------------------------------
+
+fn rg_modes_back(rg: ptr<RG>, depth: u64) {
+    if (rg[0].modes.len > depth) {
+        vec_truncate(u64, &rg[0].modes, depth)
+    }
+}
+
+// Ranges.block sur h1 puis h2 ; la portée à sa marque (Scope.placed : dans le même bloc)
+fn rg_block(rg: ptr<RG>, h1: u64, h2: u64, env0: u64) -> u64 {
+    var p: ptr<P> = rg[0].p
+    var env: u64 = env0
+    var depth: u64 = rg[0].modes.len
+    var k: u64 = h1
+    var second: u64 = h2
+    var resume: u64 = NIL
+    var pending: bool = 0
+    while (RG_BAD == 0) {
+        if (k == NIL) {
+            if (pending) {
+                k = resume
+                pending = 0
+                continue
+            }
+            if (second != NIL) {
+                k = second
+                second = NIL
+                continue
+            }
+            break
+        }
+        if (k == rg[0].mk) {
+            var closer: u64 = get(p, k, 7)
+            resume = NIL
+            if (closer != NIL) {
+                resume = get(p, closer, 7)
+            }
+            pending = 1
+            k = rg[0].work
+            continue
+        }
+        if (env == NONE) {
+            break
+        }
+        env = rg_stmt(rg, k, env)
+        k = get(p, k, 7)
+    }
+    if (depth < 1) {
+        depth = 1
+    }
+    rg_modes_back(rg, depth)
+    return env
+}
+
+fn rg_stmt(rg: ptr<RG>, st: u64, env: u64) -> u64 {
+    var p: ptr<P> = rg[0].p
+    if (rg[0].record != 0) {
+        var p2: ptr<P> = rg[0].p
+        vec_push_or_exit(u64, &rg[0].recs, &p2[0].heap, st)
+        vec_push_or_exit(u64, &rg[0].recs, &p2[0].heap, env)
+        vec_push_or_exit(u64, &rg[0].recs, &p2[0].heap, rg_mode(rg))
+    }
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_MODE && mo_ref_is(p, get(p, st, 2), "OverflowMode")) {
+        var mt: slice<u8> = rg_text(p, get(p, st, 3))
+        if (word_is(mt, "end")) {
+            if (rg[0].modes.len > 1) {
+                vec_truncate(u64, &rg[0].modes, rg[0].modes.len - 1)
+            }
+            return env
+        }
+        var code: u64 = 2
+        if (word_is(mt, "wrap")) {
+            code = 0
+        } else if (word_is(mt, "check")) {
+            code = 1
+        }
+        var p3: ptr<P> = rg[0].p
+        vec_push_or_exit(u64, &rg[0].modes, &p3[0].heap, code)
+        return env
+    }
+    var got: [u64; 8]
+    var r: [u64; 8]
+    if (kd == N_VARDECL) {
+        var name: u64 = get(p, st, 2)
+        var kind: slice<u8> = rg_text(p, get(p, st, 3))
+        if (rg_pinned(rg, name) || !rg_type(kind, &got[0])) {
+            return rg_drop(rg, env, name, NONE)
+        }
+        var rk: bool = 0
+        if (get(p, st, 4) != NIL && get(p, st, 4) != NONE) {
+            rk = rg_value(rg, get(p, st, 4), env, &r[0])
+        }
+        rg_assigned_value(rg, &r[0], rk, kind, &got[0])
+        return rg_put(rg, env, name, &got[0])
+    }
+    if (kd == N_ASSIGN && get(p, get(p, st, 4), 0) == N_NAME) {
+        var t: u64 = get(p, st, 4)
+        var v: u64 = get(p, t, 2)
+        var held: slice<u8> = rg_kind_text(rg, v)
+        if (rg_pinned(rg, v) || !rg_type(held, &got[0])) {
+            return rg_drop(rg, env, v, NONE)
+        }
+        var rk2: bool = 0
+        if (rk_plain(p, st)) {
+            rk2 = rg_value(rg, get(p, st, 5), env, &r[0])
+        } else {
+            var ao: slice<u8> = rg_text(p, get(p, st, 2))
+            rk2 = rg_bin(rg, ao, t, get(p, st, 5), env, &r[0])
+        }
+        rg_assigned_value(rg, &r[0], rk2, held, &got[0])
+        return rg_put(rg, env, v, &got[0])
+    }
+    if (kd == N_IF) {
+        var c: u64 = get(p, st, 4)
+        var a: u64 = rg_block(rg, get(p, st, 5), NIL, rg_refine(rg, env, c, 1))
+        var b: u64 = rg_block(rg, get(p, st, 6), NIL, rg_refine(rg, env, c, 0))
+        return rg_join(rg, a, b)
+    }
+    if (kd == N_RETURN || kd == N_BREAK || kd == N_CONTINUE || kd == N_GOTO) {
+        return NONE
+    }
+    if (kd == N_WHILE || kd == N_FOR) {
+        rg_bad(3)
+        return env
+    }
+    if (kd == N_LOOP) {
+        return rg_loop(rg, st, env)
+    }
+    var written: u64 = rg_assigned(rg, st, 0, NIL)   // Ranges.unknown
+    return rg_drop(rg, env, NONE, written)
+}
+
+// Ranges.loop, within : a dans b ; une variable absente de a tient tout son type
+fn rg_within(rg: ptr<RG>, a: u64, b: u64) -> bool {
+    var n: u64 = rg_at(rg, b)
+    var r: [u64; 8]
+    var got: [u64; 8]
+    for (var j: u64 = 0; j < n; j += 1) {
+        var at: u64 = b + 1 + j * RE
+        var v: u64 = rg_at(rg, at)
+        rg_load(rg, at, &r[0])
+        if (!rg_get(rg, a, v, &got[0])) {
+            var vk: slice<u8> = rg_kind_text(rg, v)
+            if (!rg_type(vk, &got[0])) {
+                return 0
+            }
+        }
+        if (!rw_le(&r[0], &got[0]) || !rw_le(&got[RW], &r[RW])) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// Ranges.loop : ce qui grandit encore après PASSES tours prend tout son type
+fn rg_widen(rg: ptr<RG>, nw: u64, head: u64) -> u64 {
+    var out: u64 = rg[0].w.len
+    rg_push(rg, 0)
+    var n: u64 = rg_at(rg, nw)
+    var r: [u64; 8]
+    var h: [u64; 8]
+    for (var j: u64 = 0; j < n; j += 1) {
+        var at: u64 = nw + 1 + j * RE
+        var v: u64 = rg_at(rg, at)
+        rg_load(rg, at, &r[0])
+        if (!rg_get(rg, head, v, &h[0]) || !rw_same(&h[0], &r[0]) || !rw_same(&h[RW], &r[RW])) {
+            var vk: slice<u8> = rg_kind_text(rg, v)
+            rg_type(vk, &r[0])
+        }
+        rg_entry(rg, v, &r[0])
+    }
+    vput(&rg[0].w, out, n)
+    return out
+}
+
+// les modes sauvés (Ranges.loop, mode = list(self.mode)) : une liste de l'arène
+fn rg_modes_save(rg: ptr<RG>) -> u64 {
+    var out: u64 = rg[0].w.len
+    rg_push(rg, rg[0].modes.len)
+    for (var j: u64 = 0; j < rg[0].modes.len; j += 1) {
+        rg_push(rg, vget(&rg[0].modes, j))
+    }
+    return out
+}
+
+fn rg_modes_restore(rg: ptr<RG>, saved: u64) {
+    var p: ptr<P> = rg[0].p
+    vec_truncate(u64, &rg[0].modes, 0)
+    var n: u64 = rg_at(rg, saved)
+    for (var j: u64 = 0; j < n; j += 1) {
+        vec_push_or_exit(u64, &rg[0].modes, &p[0].heap, rg_at(rg, saved + 1 + j))
+    }
+}
+
+// Ranges.loop d'un Loop (do { } while, le latch à la fin du corps) : testé après le corps
+fn rg_loop(rg: ptr<RG>, st: u64, env0: u64) -> u64 {
+    var p: ptr<P> = rg[0].p
+    var cond: u64 = get(p, st, 4)
+    var body: u64 = get(p, st, 5)
+    var latch: u64 = get(p, st, 6)
+    var env: u64 = env0
+    var written: u64 = rg_assigned(rg, body, 1, latch)
+    var jumps: u64 = 0
+    rg_scan(rg, body, 1, 3, &jumps)
+    rg_scan(rg, latch, 1, 3, &jumps)
+    if (jumps != 0) {
+        env = rg_drop(rg, env, NONE, written)
+    }
+    var record: u64 = rg[0].record
+    rg[0].record = 0
+    var mode: u64 = rg_modes_save(rg)
+    var head: u64 = env
+    var passes: u64 = 0
+    var nw: u64 = NONE
+    while (RG_BAD == 0) {
+        var out: u64 = rg_block(rg, body, latch, head)   // turn
+        rg_modes_restore(rg, mode)
+        nw = rg_join(rg, env, rg_refine(rg, out, cond, 1))
+        if (rg_within(rg, nw, head)) {
+            break
+        }
+        passes += 1
+        if (passes > 3) {
+            nw = rg_widen(rg, nw, head)
+        }
+        if (passes > 10000) {
+            rg_bad(7)
+        }
+        head = nw
+    }
+    if (RG_BAD != 0) {
+        rg[0].record = record
+        return env
+    }
+    head = nw
+    rg[0].record = record
+    var end: u64 = rg_block(rg, body, latch, head)
+    rg_modes_restore(rg, mode)
+    if (jumps != 0) {
+        return rg_drop(rg, head, NONE, written)
+    }
+    return rg_refine(rg, end, cond, 0)
+}
+
+// Ranges(f, kinds) : la fonction f, sa portée work à la marque mk
+fn rg_start(rg: ptr<RG>, p: ptr<P>, mo: ptr<MO>, f: u64, mk: u64, work: u64) {
+    RG_BAD = 0
+    rg[0].p = p
+    rg[0].mo = mo
+    rg[0].mk = mk
+    rg[0].work = work
+    vec_init(u64, &rg[0].w)
+    vec_init(u64, &rg[0].modes)
+    vec_init(u64, &rg[0].pinned)
+    vec_init(u64, &rg[0].recs)
+    vec_push_or_exit(u64, &rg[0].modes, &p[0].heap, 0)
+    rg[0].record = 0
+    var none: u64 = 0
+    rg_scan(rg, get(p, f, 5), 1, 2, &none)
+    var env: u64 = rg[0].w.len
+    rg_push(rg, 0)
+    var count: u64 = 0
+    var t: [u64; 8]
+    for (var pr: u64 = get(p, f, 4); pr != NIL; pr = get(p, pr, 7)) {
+        var pk: slice<u8> = rg_text(p, get(p, pr, 3))
+        if (rg_type(pk, &t[0]) && !rg_pinned(rg, get(p, pr, 2))) {
+            rg_entry(rg, get(p, pr, 2), &t[0])
+            count += 1
+        }
+    }
+    vput(&rg[0].w, env, count)
+    rg[0].record = 1
+    rg_block(rg, get(p, f, 5), NIL, env)
+}
+
+// Ranges.value_at(e, at) : out ; 0 inconnu (at pas suivi)
+fn rg_value_at(rg: ptr<RG>, e: u64, at: u64, out: ptr<u64>) -> bool {
+    var n: u64 = rg[0].recs.len / 3
+    for (var j: u64 = 0; j < n; j += 1) {
+        var k: u64 = (n - 1 - j) * 3
+        if (vget(&rg[0].recs, k) == at) {
+            var p: ptr<P> = rg[0].p
+            var env: u64 = vget(&rg[0].recs, k + 1)
+            vec_push_or_exit(u64, &rg[0].modes, &p[0].heap, vget(&rg[0].recs, k + 2))
+            var r: bool = rg_value(rg, e, env, out)
+            vec_truncate(u64, &rg[0].modes, rg[0].modes.len - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+global RG_CUR: u64 = 0                         // le RG de lftr (intervals.Ranges), 0 sans
+
 fn lf_in(p: ptr<P>, head: u64, x: u64) -> bool {
     for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
         if (k == x) {
@@ -52144,26 +53505,50 @@ fn lf_without(p: ptr<P>, mo: ptr<MO>, ifs: u64, lp: u64) {
     }
     var name: u64 = get(p, prod, 2)
     var k: u64 = get(p, get(p, get(p, prod, 4), 5), 2)
-    var most: u64 = 0
+    var most: [u64; 4]                         // _Counters.most
     if (get(p, n, 0) == N_IMM) {
         if (get(p, n, 3) != 0) {
             unsupported("lftr : une borne négative, pas encore")
         }
-        most = get(p, n, 2)
-    } else if (mo[0].ranges == 1) {
-        unsupported("lftr : une borne qui n'est pas une constante (intervals.Ranges, pas encore)")
+        rw_set(&most[0], get(p, n, 2), 0)
     } else {
-        most = 0xFFFFFFFFFFFFFFFF
-        if (word_is(kt, "u32")) {
-            most = 0xFFFFFFFF
+        var iv: [u64; 8]
+        var known: bool = 0
+        if (mo[0].ranges == 1) {
+            if (RG_BAD == 0) {
+                known = rg_value_at(ptr<RG>(RG_CUR), n, ifs, &iv[0])
+            }
+            if (RG_BAD != 0) {
+                var why: slice<u8> = rg_reason()
+                unsupported(why)
+            }
         }
+        if (!known) {
+            rg_type(kt, &iv[0])
+        }
+        rw_copy(&most[0], &iv[RW])
     }
-    var lim: u64 = 0xFFFFFFFFFFFFFFFF
+    var saved: u64 = RG_BAD
+    RG_BAD = 0
+    var wb: [u64; 4]
+    rw_set(&wb[0], by, 0)
+    var x: [u64; 4]
+    rw_add(&x[0], &most[0], &wb[0], 0)
+    rw_set(&wb[0], k, 0)
+    rw_mul(&x[0], &x[0], &wb[0])
+    var lim: [u64; 4]
+    rw_set(&lim[0], 0, 0)
     if (word_is(kt, "u32")) {
-        lim = 0xFFFFFFFF
+        lim[0] = 0x100000000
+    } else {
+        lim[1] = 1
     }
-    var x: u64 = most + by
-    if (x < most || x > lim / k) {
+    if (RG_BAD != 0) {
+        var why2: slice<u8> = rg_reason()
+        unsupported(why2)
+    }
+    RG_BAD = saved
+    if (!rw_lt(&x[0], &lim[0])) {
         var m2: u64 = mark(p)
         put_expr(p, n)
         put_str(p, " * ")
@@ -52176,10 +53561,27 @@ fn lf_without(p: ptr<P>, mo: ptr<MO>, ifs: u64, lp: u64) {
         mo[0].why = append(p, mo[0].why, fs_name_list(p, since(p, m2), NIL))
         return
     }
-    if (get(p, n, 0) != N_IMM) {
-        unsupported("lftr : une borne qui n'est pas une constante, pas encore")
+    var end: u64 = NIL
+    if (get(p, n, 0) == N_IMM) {
+        end = node(p, N_IMM, 0, get(p, n, 2) * k, 0, 0, 0, 0)
+    } else {
+        var en: u64 = ind_fresh(p, name, "_fin")
+        mo_new(p, mo, en, kind)
+        var init: u64 = node(p, N_BINOP, 0, word_ref(p, "*"), 0, il_copy(p, n, 0), node(p, N_IMM, 0, k, 0, 0, 0, 0), 0)
+        var decl: u64 = node(p, N_VARDECL, ln, en, kind, init, 0, 0)
+        set(p, decl, 7, lp)
+        if (get(p, ifs, 5) == lp) {
+            set(p, ifs, 5, decl)
+        } else {
+            for (var q: u64 = get(p, ifs, 5); q != NIL; q = get(p, q, 7)) {
+                if (get(p, q, 7) == lp) {
+                    set(p, q, 7, decl)
+                    break
+                }
+            }
+        }
+        end = node(p, N_NAME, 0, en, 0, 0, 0, 0)
     }
-    var end: u64 = node(p, N_IMM, 0, most * k, 0, 0, 0, 0)
     var nc: u64 = node(p, N_COND, get(p, lc, 1), get(p, lc, 2), get(p, lc, 3), node(p, N_NAME, 0, name, 0, 0, 0, 0), end, get(p, lc, 6))
     set(p, lp, 4, nc)
     set(p, lp, 5, lf_without_step(p, get(p, lp, 5), st))
@@ -52237,7 +53639,21 @@ fn opt_lftr(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>, 
     }
     var work: u64 = il_copy(p, body, 1)
     mo[0].work = work
+    RG_CUR = 0
+    var rgp: ptr<RG> = alloc_or_exit(RG, &p[0].heap, 1)   // sur le tas : RG_CUR le garde
+    if (mo[0].ranges == 1) {                   // Ranges(f) avant la réécriture : la portée telle que reçue
+        rg_start(rgp, p, mo, f, mk, work)
+        RG_CUR = u64(rgp)
+    }
     lf_block(p, mo, work)
+    if (RG_CUR != 0) {
+        vec_free(u64, &rgp[0].w, &p[0].heap)
+        vec_free(u64, &rgp[0].modes, &p[0].heap)
+        vec_free(u64, &rgp[0].pinned, &p[0].heap)
+        vec_free(u64, &rgp[0].recs, &p[0].heap)
+    }
+    dealloc(RG, &p[0].heap, rgp, 1)
+    RG_CUR = 0
     if (mo[0].done == NIL) {
         if (mo[0].why != NIL) {
             OPT_ERR = get(p, mo[0].why, 2)
@@ -52325,6 +53741,91 @@ fn opt_spliced(p: ptr<P>, head: u64, mk: u64, new: u64) -> u64 {
     return head
 }
 
+// --validate : la marque de la copie (sa ligne, un repère posé avant de copier), NIL sinon
+fn opt_marked(p: ptr<P>, head: u64, line: u64) -> u64 {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        var found: u64 = NIL
+        if (kd == N_OPTMODE && get(p, k, 1) == line) {
+            return k
+        } else if (kd == N_IF || kd == N_LOOP) {
+            found = opt_marked(p, get(p, k, 5), line)
+            if (found == NIL) {
+                found = opt_marked(p, get(p, k, 6), line)
+            }
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL && found == NIL; am = get(p, am, 7)) {
+                found = opt_marked(p, get(p, am, 5), line)
+            }
+        }
+        if (found != NIL) {
+            return found
+        }
+    }
+    return NIL
+}
+
+// Scope.placed : une copie du corps de f, la portée de mk remplacée par une copie de new
+fn opt_placed(p: ptr<P>, f: u64, mk: u64, new: u64) -> u64 {
+    var line: u64 = get(p, mk, 1)
+    set(p, mk, 1, 0xffffffffffff)
+    var body: u64 = il_copy(p, get(p, f, 5), 1)
+    set(p, mk, 1, line)
+    var cm: u64 = opt_marked(p, body, 0xffffffffffff)
+    set(p, cm, 1, line)
+    return opt_spliced(p, body, cm, il_copy(p, new, 1))
+}
+
+// astdump.list d'un corps, pour comparer deux corps comme Python (after != body)
+fn opt_rendered(p: ptr<P>, head: u64) -> slice<u8> {
+    var w: Writer
+    var buf: ptr<u8> = alloc_or_exit(u8, &p[0].heap, 1 << 22)
+    writer_init(&w, -1, buf[0..1 << 22])
+    list(p, &w, head)
+    return buf[0..w.len]
+}
+
+// opt._Runner.one sous --validate : la passe prouvée quand elle change la portée ; Applied.proof
+// (OPT_PROOF), une erreur quand elle change le programme
+fn opt_proved(p: ptr<P>, f: u64, mk: u64, ps: u64, before: u64, after: u64) {
+    var lb: slice<u8> = opt_rendered(p, before)
+    var la: slice<u8> = opt_rendered(p, after)
+    var same: u64 = 0
+    if (lb.len == la.len) {
+        same = 1
+        for (var k: u64 = 0; k < lb.len && same == 1; k += 1) {
+            if (lb[k] != la[k]) {
+                same = 0
+            }
+        }
+    }
+    if (same == 1) {
+        return
+    }
+    var old: u64 = opt_placed(p, f, mk, before)
+    var new: u64 = opt_placed(p, f, mk, after)
+    vd_check(p, f, old, new, get(p, mk, 1))
+    var m: u64 = mark(p)
+    if (VD_HOLDS != 1) {
+        put_str(p, "non vérifiée : ")
+    }
+    for (var k: u64 = 0; k < VD_SAIDN; k += 1) {
+        put_byte(p, VD_SAID[k])
+    }
+    OPT_PROOF = since(p, m)
+    OPT_PROVED = 1
+    if (VD_HOLDS == 0) {
+        var e: u64 = mark(p)
+        put_str(p, "@opt(")
+        opt_put_pass(p, ps)
+        put_str(p, ") : la passe change le programme : ")
+        for (var k: u64 = 0; k < VD_SAIDN; k += 1) {
+            put_byte(p, VD_SAID[k])
+        }
+        refuse_line(p, get(p, mk, 1), text_of(p, since(p, e)))
+    }
+}
+
 // les passes d'une portée, dans l'ordre (opt._Runner.one) : ses instructions après elles
 fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent: ptr<Vec<u64>>) -> u64 {
     var f: u64 = m[0].fnode[jo]
@@ -52348,6 +53849,10 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
         OPT_ERR = 0
         var effect: u64 = 0
         var after: u64 = NIL
+        var before: u64 = NIL
+        if (OPT_VALIDATE == 1) {
+            before = il_copy(p, inside, 1)     // inline marque ses appels sur place
+        }
         if (word_is(on, "inline")) {
             after = opt_inline(p, m, jo, nf, one, inside, &effect)
         } else if (word_is(on, "licm")) {
@@ -52368,9 +53873,14 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
             opt_applied(p, f, get(p, mk, 1), one, 0, OPT_ERR, inside)
             continue
         }
+        OPT_PROVED = 0
+        if (OPT_VALIDATE == 1) {
+            opt_proved(p, f, mk, ps, before, after)
+        }
         inside = after
         opt_names_in(p, inside, 1)
         opt_applied(p, f, get(p, mk, 1), one, 1, effect, inside)
+        OPT_PROVED = 0
     }
     return inside
 }
@@ -69951,6 +71461,24 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             FRONT = 1                          // cpu-lang ir --front : l'arbre, pas l'IR
         } else if (arg_is(argv[k], "--canon")) {
             CN_DUMP = 1                        // mise au point : pgo._canon de chaque fonction sur stderr
+        } else if (arg_is(argv[k], "--validate")) {
+            OPT_VALIDATE = 1                   // cpu-lang asm --validate : chaque passe de @opt prouvée (#931)
+        } else if (arg_is(argv[k], "--turns") && k + 1 < na) {
+            var tv: ptr<u8> = argv[k + 1]      // --turns N : les tours suivis par boucle, de 1 à 16
+            var turns: u64 = 0
+            for (var kt: u64 = 0; tv[kt] != 0; kt += 1) {
+                if (tv[kt] < '0' || tv[kt] > '9' || turns > 16) {
+                    turns = 17
+                } else {
+                    turns = turns * 10 + (u64(tv[kt]) - 48)
+                }
+            }
+            if (turns < 1 || turns > 16) {
+                eprint("ir : --turns : un nombre de 1 à 16\n")
+                return 2
+            }
+            VD_TURNSV = turns
+            k += 1
         } else if (arg_is(argv[k], "--jit-check")) {
             // lu par jc_args, avant le parse (#258)
         } else if (arg_is(argv[k], "--overflow-check") || arg_is(argv[k], "--bounds-check")) {
@@ -69979,6 +71507,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         if ((il_flags(&p, fns[j]) & F_CLOSURE) != 0) {
             unsupported("une closure avant d'autres fonctions (generics)")
         }
+    }
+    if (OPT_VALIDATE == 1) {                   // Scope.module : les fonctions et les globales du programme
+        var vfs: slice<u64> = slice(m[0].fnode, fns.len)
+        var vgs: slice<u64> = vec_slice(u64, &p.globals)
+        vd_module(vfs, vgs)
     }
     opt_all(&p, m, nlow)                       // opt.run : @opt(...), après inline.py et tailcall
     fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle
