@@ -423,13 +423,16 @@ jobs:
       - run: uv sync --locked
       - name: compilateur croisé aarch64 (l'édition des liens de ir-cl-aarch64)
         run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-      - name: cpu-lang build bootstrap/ir.cl, pour x86_64 et aarch64, depuis les sources du commit
+      - name: cpu-lang build bootstrap/ir.cl, pour x86_64 et aarch64, depuis les sources du commit ; à côté, les modules exemptés analysés seuls (#1025)
         run: |
           mkdir ir-cl-bin
           uv run cpu-lang build bootstrap/ir.cl --target x86_64 -o ir-cl-bin/ir-cl-x86_64 & x86=$!
           uv run cpu-lang build bootstrap/ir.cl --target aarch64 -o ir-cl-bin/ir-cl-aarch64 & a64=$!
+          CPU_LANG_SEMA_ALONE=1 uv run pytest tests/test_bootstrap_ir.py -k exempt_modules -n 2 -q -p no:cacheprovider --durations=3 > sema-alone.txt 2>&1 & sem=$!
           wait $x86 && wait $a64
           sha256sum ir-cl-bin/*
+          wait $sem || { cat sema-alone.txt; exit 1; }
+          tail -n 6 sema-alone.txt
       - name: les outils de bootstrap/ (sim_*.cl, #947) bâtis par ce ir.cl, jamais par Python
         run: |
           export CPU_LANG_IR_CL=$PWD/ir-cl-bin

@@ -8805,7 +8805,16 @@ comme rich les coupe, code 2. Dans un module
 importé, l'erreur est enveloppée comme `modules.resolve` l'enveloppe, une fois par niveau :
 `main.cl:1:1: erreur: import m : /chemin/absolu/m.cl:2: syntaxe invalide près de ...` ; de même
 `module introuvable (a/b.cl)` et `import circulaire (m.cl)`. `parse.cl` garde son format (stdout,
-une ligne, code 1). Refusés : une erreur des passes (`@comptime`, defer, nulls) quand un module vient
+une ligne, code 1). Comme lark lit tout le fichier avant le transformeur, la première erreur du
+transformeur attend la fin du module : une erreur de syntaxe plus bas passe avant (#1021). Une ligne
+`unsafe { stmt }` est lue sans ses accolades (`parser._unsafe_lines`), sa colonne et son contexte
+d'erreur aussi. Le point d'arrêt d'une erreur de syntaxe diffère encore parfois de celui de lark
+(`for for (`, un label `x:` suivi d'autre chose : #1027). `modules.resolve` analyse chaque module importé seul
+(`sema.analyze`), fonctions non atteintes comprises ; ir.cl ne le fait pas encore (#1025). Il refuse
+donc (code 3) un module local importé qui a une fonction, une globale ou un test que rien
+n'atteint, ainsi que toute erreur écrite après la lecture d'un tel module. Les modules de la
+bibliothèque et ceux du dossier `bootstrap/` du dépôt (reconnus par leur chemin absolu, à côté de
+`--lib`) en sont exemptés ; un test vérifie que chacun d'eux passe l'analyse seul. Refusés : une erreur des passes (`@comptime`, defer, nulls) quand un module vient
 d'ailleurs que de la bibliothèque, ou qu'un import est introuvable (Python voit d'abord les modules
 importés, et n'enveloppe la leur qu'à partir du deuxième niveau) ; un caractère que rich compte sur
 zéro ou deux cellules ; un import circulaire qui revient au fichier compilé ; deux modules qui
