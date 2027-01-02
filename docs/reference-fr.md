@@ -9730,7 +9730,15 @@ atomiques LSE, l'accumulateur de fmla lu tard. Registres canoniques, emplacement
 cpu-lang ir prog.cl --target T > prog.ir
 ./sim_dump --uops prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --uops prog.ir)
 python -m cpu_lang.bootstrap_oracle ./sim_dump --set sim     # le corpus, les deux cibles
+python -m cpu_lang.bootstrap_oracle ./sim_dump --set sim --sample 30   # 30 fichiers fixes
 ```
+
+En CI, le job `scope` calcule les chemins changés depuis la base de fusion avec master (une PR, une
+branche d'essai) : le set sim complet (8 parts) ne tourne que si le diff touche le simulateur
+(`bootstrap/sim_*.cl`, les modules de `sim_dump.cl`, `src/cpu_lang/sim/`, `simdump.py`, les tables
+des cœurs `src/cpu_lang/uarch/`) ou le format de l'IR (`irdump.py`, `irschema.py`) ; sinon une part
+compare l'échantillon `--sample 30` (les deux cibles, tous les modes). La nuit et une release
+lancent toujours les 8 parts.
 
 Le texte : `cpu-lang-sim-uops 1`, puis pour chaque fonction `(IrFunction "nom")` et, pour chaque
 boucle (ordre d'`IrFunction.loops`) et chaque cœur de la cible, `(IrLoop K "label" CŒUR)` suivi du

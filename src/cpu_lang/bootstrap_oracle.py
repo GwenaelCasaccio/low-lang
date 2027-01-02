@@ -112,6 +112,13 @@ def corpus() -> list[Path]:
     return [f for f in files if "null_errors" not in f.parts and "mods" not in f.parts]
 
 
+def sample(files: list[Path], count: int) -> list[Path]:
+    """`count` files spread evenly over `files`, always the same ones for the same list: the sim set
+    of a run whose diff leaves the simulator alone (ci.yml, the job `scope`)."""
+    step = max(1, len(files) // max(1, count))
+    return files[::step][:count]
+
+
 def fuzz_programs(out: Path, seed: int, count: int) -> list[Path]:
     """`cpu-lang fuzz`'s programs (u64, with selects, every width and sign) for seeds seed..seed+count-1."""
     from cpu_lang import fuzz, fuzztypes  # noqa: PLC0415
@@ -460,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=(*MODES, "both", FRONT), default="both", help="front : l'arbre, à part")
     ap.add_argument("--only", nargs="*", help="ces fichiers seulement (corpus)")
     ap.add_argument("--part", default="1/1", help="K/N : un fichier sur N, à partir du K-ième (corpus, irload)")
+    ap.add_argument("--sample", type=int, help="sim : N fichiers fixes, répartis sur le corpus (au lieu de --part)")
     ap.add_argument("--out", type=Path, help="y écrire chaque divergence (sources et sorties)")
     ap.add_argument("--inject", action="store_true", help="altère la première sortie : le run doit échouer")
     a = ap.parse_args(argv)
@@ -483,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
         elif a.set in (UARCHCOST, SIM):  # the corpus and ir.cl itself: the costs (the loops) of each IR
             files = [Path(f).resolve() for f in a.only] if a.only else [*corpus(), ROOT / "bootstrap" / "ir.cl"]
             k, n = (int(x) for x in a.part.split("/"))
-            files = files[k - 1 :: n]
+            files = files[k - 1 :: n] if a.sample is None else sample(files, a.sample)
             modes = SIM_MODES if a.set == SIM else (a.set,)
         else:
             files = [Path(f).resolve() for f in a.only] if a.only else corpus()
