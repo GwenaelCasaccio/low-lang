@@ -177,17 +177,6 @@ global ERR_PRE_LEN: u64 = 0
 global ERR_USER_IMPORT: u64 = 0           // ir.cl : un module lu ailleurs que dans la bibliothèque
 global ERR_LIB: [u8; 4096]                // ir.cl : le dossier de --lib, / au bout
 global ERR_LIB_LEN: u64 = 0
-global ERR_BRACKET: u64 = 0               // ir.cl : un chemin de l'erreur a un [, que rich lirait comme une balise
-
-// un [ dans le texte
-fn has_bracket(s: slice<u8>) -> bool {
-    for (var j: u64 = 0; j < s.len; j += 1) {
-        if (s[j] == '[') {
-            return 1
-        }
-    }
-    return 0
-}
 
 fn err_writer(w: ptr<Writer>) {
     if (ERR_WRAPPED == 1) {
@@ -216,9 +205,6 @@ fn err_head(w: ptr<Writer>, p: ptr<P>, ln: u64, col: u64) {
 // la fin de la ligne : écrite, et le code de sortie
 fn err_close(w: ptr<Writer>) {
     if (ERR_WRAPPED == 1) {
-        if (ERR_BRACKET == 1) {
-            unported("une erreur dans un fichier dont le chemin a un [ (une balise de rich)")
-        }
         var n: u64 = w[0].len
         eprint_wrapped(ERR_OUT[0..n])
         sys_exit_group(2)
@@ -312,14 +298,11 @@ fn cells(s: slice<u8>) -> u64 {
     return n
 }
 
-// les cellules du caractère qui commence à l'octet c : 0 pour la suite d'un caractère, 2 pour les
-// seuls caractères de quatre octets que rich_text laisse passer (💯, 🔢)
+// les cellules du caractère qui commence à l'octet c : 0 pour la suite d'un caractère (rich_check
+// n'en laisse passer que d'une cellule)
 fn char_cells(c: u8) -> u64 {
     if ((c & 0xC0) == 0x80) {
         return 0
-    }
-    if (c >= 0xF0) {
-        return 2
     }
     return 1
 }
@@ -352,70 +335,12 @@ fn rich_narrow(cp: u64) -> bool {
     return 0
 }
 
-// le texte comme rich le montre (Console.print, emoji=True) : :100: et :1234: deviennent 💯 et 🔢
-// (rich._emoji_replace : :nom: sans blanc, la première paire de deux-points) ; un autre nom qui
-// pourrait être celui d'un emoji, ou un caractère d'une autre largeur : un refus ; rend la longueur
-fn rich_text(s: slice<u8>, out: slice<u8>) -> u64 {
-    var n: u64 = 0
+// chaque caractère du texte tient une cellule pour rich (rich_narrow), sinon un refus : Text.wrap
+// compte les cellules, et ceux de chasse nulle ou double ne sont pas encore comptés ici
+fn rich_check(s: slice<u8>) {
     var j: u64 = 0
     while (j < s.len) {
-        if (n + 8 >= out.len) {
-            unported("un diagnostic de plus de 4000 octets")
-        }
         var c: u8 = s[j]
-        if (c == ':') {
-            var e: u64 = j + 1                 // le deux-points suivant, sans blanc entre
-            while (e < s.len && s[e] != ':' && !is_space(s[e])) {
-                e += 1
-            }
-            if (e < s.len && s[e] == ':') {
-                var name: slice<u8> = s[j + 1..e]
-                var digits: u64 = 1
-                var plain: u64 = 1             // [a-z0-9_+-] : un nom d'emoji possible
-                for (var k: u64 = 0; k < name.len; k += 1) {
-                    var d: u8 = name[k]
-                    if (d < '0' || d > '9') {
-                        digits = 0
-                        if (!((d >= 'a' && d <= 'z') || d == '_' || d == '+' || d == '-')) {
-                            plain = 0
-                        }
-                    }
-                }
-                if (name.len == 3 && name[0] == '1' && name[1] == '0' && name[2] == '0') {
-                    out[n] = 0xF0
-                    out[n + 1] = 0x9F
-                    out[n + 2] = 0x92
-                    out[n + 3] = 0xAF
-                    n += 4
-                    j = e + 1
-                    continue
-                }
-                if (name.len == 4 && name[0] == '1' && name[1] == '2' && name[2] == '3' && name[3] == '4') {
-                    out[n] = 0xF0
-                    out[n + 1] = 0x9F
-                    out[n + 2] = 0x94
-                    out[n + 3] = 0xA2
-                    n += 4
-                    j = e + 1
-                    continue
-                }
-                if (name.len > 0 && plain == 1 && digits == 0) {
-                    unported("un diagnostic où rich pourrait lire un emoji (:nom:)")
-                }
-                for (var k: u64 = j; k < e; k += 1) {   // pas un emoji : la paire est consommée
-                    out[n] = s[k]
-                    n += 1
-                    if (n + 8 >= out.len) {
-                        unported("un diagnostic de plus de 4000 octets")
-                    }
-                }
-                j = e
-                out[n] = ':'
-                n += 1
-                j += 1
-                continue
-            }
-        }
         var len: u64 = 1
         var cp: u64 = u64(c)
         if (c >= 0xF0) {
@@ -437,20 +362,14 @@ fn rich_text(s: slice<u8>, out: slice<u8>) -> u64 {
         if (!rich_narrow(cp)) {
             unported("un diagnostic avec un caractère que rich compte autrement (chasse nulle ou double)")
         }
-        for (var k: u64 = 0; k < len; k += 1) {
-            out[n] = s[j + k]
-            n += 1
-        }
         j += len
     }
-    return n
 }
 
 // une ligne de diagnostic coupée comme rich la coupe à 80 colonnes (Text.wrap, divide_line) : les
 // mots qui ne tiennent plus passent à la ligne, un mot plus long que la ligne est replié
-fn eprint_wrapped(text: slice<u8>) {
-    var shown: [u8; 4096]
-    var s: slice<u8> = shown[0..rich_text(text, shown[..])]
+fn eprint_wrapped(s: slice<u8>) {
+    rich_check(s)
     var width: u64 = 80
     var out: [u8; 4096]
     var n: u64 = 0

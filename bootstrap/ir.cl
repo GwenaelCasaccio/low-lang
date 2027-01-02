@@ -70530,9 +70530,6 @@ fn import_error(p: ptr<P>, name: u64, what: slice<u8>, shown: u64) {
     put_ref(p, shown)
     put_byte(p, ')')
     err_pre_put(p, since(p, m))
-    if (ERR_BRACKET == 1) {
-        unported("une erreur dans un fichier dont le chemin a un [ (une balise de rich)")
-    }
     eprint_wrapped(ERR_PRE[0..ERR_PRE_LEN])
     sys_exit_group(2)
 }
@@ -76945,10 +76942,6 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
         DBG_CWD = dw_cwd(p)
     }
     var abs: u64 = dw_absolute(p, path)        // path.resolve() : absolu (les liens ne sont pas suivis)
-    var abs_text: slice<u8> = text_of(p, abs)
-    if (has_bracket(abs_text)) {
-        ERR_BRACKET = 1
-    }
     var am: u64 = mark(p)
     put_ref(p, abs)
     put_byte(p, ':')
@@ -77111,9 +77104,6 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         }
     }
     ERR_WRAPPED = 1                            // une erreur du parseur écrite comme la CLI de Python (#1019)
-    if (has_bracket(slice(name, len))) {
-        ERR_BRACKET = 1
-    }
     for (var k: u64 = 2; k + 1 < u64(argc); k += 1) {
         if (arg_is(argv[k], "--lib")) {
             var lp: ptr<u8> = argv[k + 1]

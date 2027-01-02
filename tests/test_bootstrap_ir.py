@@ -810,7 +810,7 @@ PARSE_ERRORS: dict[str, dict[str, str]] = {
     # the compiled file: a syntax error, a transformer's, a pass's (nulls, defer, @comptime)
     "syntax": {"g.cl": "fn main() -> u64 {\n    var x: u64 = 1 +\n    return x\n}\n"},
     "reserved": {"g.cl": "var calls: u64 = 0\n"},
-    "line 100, :100: an emoji for rich": {"g.cl": "\n" * 99 + "fn f( -> u64 {\n}\n"},
+    "line 100 (:100: is no emoji, #1022)": {"g.cl": "\n" * 99 + "fn f( -> u64 {\n}\n"},
     "nulls": {"g.cl": "import std.mem\n\nfn g(p: ?ptr<u64>) -> u64 {\n    return p[0]\n}\n"},
     "defer": {
         "g.cl": "fn g(a: u64) -> u64 {\n    var x: u64 = 0\n    defer x = x + 1\n    goto out\nout:\n    return a\n}\n"
