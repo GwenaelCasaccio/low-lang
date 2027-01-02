@@ -55724,7 +55724,12 @@ fn of_tested(p: ptr<P>, fl: ptr<FL>, got: u64, test: u64, lv: u64, inside: u64) 
     for (var n2: u64 = names; n2 != NIL; n2 = get(p, n2, 7)) {
         copy = of_computed_in(p, fl, copy, get(p, n2, 2), on)
     }
-    return of_joined(p, fl, copy, test, loop, on, off, end, get(p, got, 1), lv, inside)
+    var marks: [u64; 4]
+    marks[0] = on
+    marks[1] = off
+    marks[2] = end
+    marks[3] = get(p, got, 1)
+    return of_joined(p, fl, copy, test, loop, &marks[0], lv, inside)
 }
 
 // _Flat.tested_struct : next(&o, &it), puis o.tag ; NONE : un autre test
@@ -55773,7 +55778,12 @@ fn of_tested_struct(p: ptr<P>, fl: ptr<FL>, got: u64, test: u64, lv: u64, inside
         return NIL
     }
     copy = of_built_in(p, fl, copy, ob, on)
-    return of_joined(p, fl, copy, test, loop, on, off, end, get(p, got, 1), lv, inside)
+    var marks: [u64; 4]
+    marks[0] = on
+    marks[1] = off
+    marks[2] = end
+    marks[3] = get(p, got, 1)
+    return of_joined(p, fl, copy, test, loop, &marks[0], lv, inside)
 }
 
 // les nœuds de e égaux à what (n == tag : un Index)
@@ -55823,7 +55833,12 @@ fn of_statement(p: ptr<P>, fl: ptr<FL>, st: u64) -> u64 {
 }
 
 // _Flat.joined : la copie, puis ce que le test choisit (le corps de la boucle, ou les deux branches)
-fn of_joined(p: ptr<P>, fl: ptr<FL>, copy: u64, test: u64, loop: u64, on: u64, off: u64, end: u64, ln: u64, lv: u64, inside: u64) -> u64 {
+// ≤ 8 paramètres (bootstrap) : les étiquettes on, off, end et la ligne dans marks[0..4]
+fn of_joined(p: ptr<P>, fl: ptr<FL>, copy: u64, test: u64, loop: u64, marks: ptr<u64>, lv: u64, inside: u64) -> u64 {
+    var on: u64 = marks[0]
+    var off: u64 = marks[1]
+    var end: u64 = marks[2]
+    var ln: u64 = marks[3]
     if (loop != NIL) {
         var inner: u64 = of_block(p, fl, get(p, loop, 5), lv, 1)
         if (OPT_ERR != 0) {
