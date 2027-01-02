@@ -3065,9 +3065,9 @@ prouve chaque passe qui change sa portée, comme `opt._Runner.one` : la fonction
 contre la même avec celle d'après, et écrit la preuve dans `applied=[...]` (`proof="prouvée pour toutes
 les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme arrête ir.cl (code 3,
 « ir : --validate : @opt(p) : la passe change le programme : … »), en attendant que les erreurs de
-passe soient écrites comme Python (#993). Une passe qui rend la portée telle quelle (le même texte) n'est pas prouvée. Sans
-`--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI (`cpu-lang asm --validate`)
-reste celle de Python jusqu'à P7.
+passe soient écrites comme Python (#993). Une passe qui rend la portée telle quelle (le même texte)
+n'est pas prouvée. Sans `--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI
+(`cpu-lang asm --validate`) reste celle de Python jusqu'à P7.
 
 Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
 adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio
