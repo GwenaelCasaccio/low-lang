@@ -1,10 +1,13 @@
 name: CI
 
-# Le jeu complet sur une PR, à la main (workflow_dispatch : les branches d'essai), chaque nuit et
-# pour une release (workflow_call). Un push sur master ne suit qu'une fusion dont l'arbre a déjà
-# passé le jeu complet (la PR à jour de master, ou sa branche d'essai) : il ne lance que le jeu léger,
-# le job check (lint, types, tests qui mesurent, fumée sur les deux cibles). La nuit relance tout sur
-# master : la dérive (runner, dépendances) et les tests instables s'y voient, en run échoué.
+# Trois jeux. Une PR et une branche d'essai (train-*, workflow_dispatch) : le jeu court, ce qui bloque
+# une fusion : lint, types, les tests qui mesurent, les tests concernés par le diff (pytest
+# --concerned, au plus ~10 min : une part sinon), ir.cl bâti par Python, la graine, le N2 natif. La
+# nuit (schedule, sur master) et une release (workflow_call) : tout, dont la suite en six parts, le
+# fuzz, le bootstrap octet pour octet, le point fixe, la démo et la std contre C ; rouge, elle ouvre
+# (ou commente) l'issue « CI de nuit rouge ». workflow_dispatch avec `full` lance aussi tout. Un push
+# sur master ne suit qu'une fusion déjà passée par le jeu court : il ne lance que le jeu léger, le
+# job check (lint, types, tests qui mesurent, fumée sur les deux cibles).
 on:
   push:
     branches: [master]
@@ -20,6 +23,10 @@ on:
     inputs:
       light:
         description: "le jeu léger d'un push sur master (pour l'éprouver)"
+        type: boolean
+        default: false
+      full:
+        description: "tout, comme la nuit : la suite en six parts, fuzz, bootstrap, point fixe, démo, std contre C"
         type: boolean
         default: false
       ircl:
@@ -110,7 +117,7 @@ jobs:
     name: tests, part ${{ matrix.part }} sur 6
     runs-on: ubuntu-latest
     needs: [elfas, ir-cl]  # ir.cl du job ir-cl : les tests bootstrap ne le rebâtissent plus par worker
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
+    if: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || inputs.full }}  # la nuit, une release, ou à la main (full)
     timeout-minutes: 45  # filet : une part dure ~10 min, pytest est interrompu à 40
     strategy:
       fail-fast: false  # une part en échec ne cache pas les autres
@@ -150,13 +157,61 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  tests-concerned:
+    name: tests concernés par le diff (pytest --concerned, une part s'il touche le cœur)
+    runs-on: ubuntu-latest
+    needs: [elfas, ir-cl]  # ir.cl du job ir-cl, comme le job tests
+    # le jeu court : une PR, une branche d'essai ; la nuit et full lancent la suite entière (tests)
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.light && !inputs.full) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # origin/master et la base commune : le diff de la PR ou de la branche d'essai
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ir-cl
+          path: ir-cl-bin
+      - name: ir.cl de ce commit pour les tests (CPU_LANG_IR_CL, tests/conftest.py)
+        run: chmod +x ir-cl-bin/* && echo "CPU_LANG_IR_CL=$PWD/ir-cl-bin" >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@v3
+      - run: uv sync --locked
+      - name: gdb, valgrind, compilateur croisé aarch64 et qemu (tests du débogage, de --memcheck, d'aarch64)
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends gdb valgrind gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      # les fichiers que tout touche (la grammaire, le parseur, sema, les deux générateurs, la CI, les
+      # dépendances) : toute la suite, dont --budget ne garde qu'une part, toujours la même (la
+      # première sur 8) ; sinon les tests de tests/concerned.toml, une part s'ils pèsent plus que le
+      # budget. 1500 s de tests/durations.json, 6 à 10 min sur les 4 cœurs du runner. La nuit lance tout.
+      - name: Les tests concernés (au plus ~10 min)
+        run: |
+          base=$(git merge-base origin/master HEAD)
+          git diff --name-only "$base" HEAD > "$RUNNER_TEMP/changed.txt"
+          if grep -qxE 'src/cpu_lang/(grammar\.lark|parser\.py|sema\.py|codegen\.py|aarch64\.py)|\.github/workflows/ci\.yml|pyproject\.toml|uv\.lock' "$RUNNER_TEMP/changed.txt"; then
+            echo "le diff touche le cœur : une part fixe de toute la suite"
+            concerned=()
+          else
+            concerned=(--concerned "$base")
+          fi
+          set +e
+          timeout -s INT -k 1m 12m uv run pytest -n auto -m 'not serial' -q -p no:cacheprovider "${concerned[@]}" --budget 1500
+          status=$?
+          # 5 : aucun test concerné (un diff de docs, d'un exemple sans test)
+          if [ $status -eq 5 ]; then echo "aucun test concerné"; exit 0; fi
+          exit $status
+
   tests-ircl:
     name: tests sous ir.cl, part ${{ matrix.part }} sur 6 (non bloquant, #261)
     runs-on: ubuntu-latest
     needs: [elfas, ir-cl]
     # la nuit seulement, ou à la main (workflow_dispatch, ircl) : rouge à chaque run tant que la
     # migration n'est pas finie, il prenait six runners à chaque PR et à chaque branche d'essai
-    if: ${{ github.event_name == 'schedule' || inputs.ircl }}
+    if: ${{ github.event_name == 'schedule' || inputs.ircl || inputs.full }}
     continue-on-error: true  # la mesure de la migration : ce qui reste, pas encore une porte
     timeout-minutes: 45
     strategy:
@@ -210,7 +265,7 @@ jobs:
     name: fuzz, graines ${{ matrix.seed }}${{ github.run_number }} à +299 (compilé contre l'évaluation Python)
     runs-on: ubuntu-latest
     needs: elfas
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
+    if: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || inputs.full }}  # la nuit, une release, ou à la main (full)
     timeout-minutes: 30
     strategy:
       matrix:
@@ -244,7 +299,7 @@ jobs:
     name: fuzz aarch64, graines ${{ github.run_number }}0 à +299 (sous qemu, contre l'évaluation Python)
     runs-on: ubuntu-latest
     needs: elfas
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
+    if: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || inputs.full }}  # la nuit, une release, ou à la main (full)
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -277,7 +332,7 @@ jobs:
     name: arm64 natif (Neoverse N2) · tests et mesure contre le simulateur
     runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 (Neoverse N2), parfois un Neoverse V3 : contrats non vérifiés (#391)
     needs: elfas
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu court (PR, essai) et la nuit, pas après une fusion
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -318,7 +373,7 @@ jobs:
     name: arm64 natif (Neoverse N2) · la std contre C, part ${{ matrix.part }} sur 2
     runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 (Neoverse N2), parfois un Neoverse V3 : contrats non vérifiés (#391)
     needs: elfas
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
+    if: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || inputs.full }}  # la nuit, une release, ou à la main (full)
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -380,7 +435,7 @@ jobs:
     name: bootstrap · ir.cl bâti par le compilateur Python, x86_64 et aarch64 (une fois pour le run)
     runs-on: ubuntu-latest
     needs: elfas
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu court (PR, essai) et la nuit, pas après une fusion
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -418,7 +473,7 @@ jobs:
     name: bootstrap · ${{ matrix.set }} ${{ matrix.part }} (ir.cl bâti contre le compilateur Python, octet pour octet)
     runs-on: ubuntu-latest
     needs: [elfas, ir-cl]
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
+    if: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || inputs.full }}  # la nuit, une release, ou à la main (full)
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -477,7 +532,7 @@ jobs:
     name: bootstrap · point fixe ${{ matrix.target }} (étape 2 = étape 3, double compilation)
     runs-on: ${{ matrix.runner }}
     needs: [elfas, ir-cl]
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
+    if: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || inputs.full }}  # la nuit, une release, ou à la main (full)
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -543,7 +598,7 @@ jobs:
     name: démo (simulation des exemples)
     runs-on: ubuntu-latest
     needs: elfas
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
+    if: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || inputs.full }}  # la nuit, une release, ou à la main (full)
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -556,3 +611,31 @@ jobs:
       - uses: jdx/mise-action@v3
       - run: uv sync --locked
       - run: mise run demo
+
+  nuit-rouge:
+    name: la nuit rouge, dite dans une issue
+    runs-on: ubuntu-latest
+    needs: [elfas, check, tests, fuzz, fuzz-aarch64, arm64, arm64-std, ir-cl, bootstrap, fixpoint, graine, demo]
+    if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      actions: read  # les jobs du run
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Ouvre l'issue « CI de nuit rouge », ou la commente si elle est ouverte
+        run: |
+          # les jobs rouges du run ; les tests sous ir.cl ne bloquent pas (continue-on-error), rouges tant que #261 dure
+          red=$(gh api --paginate "repos/$GH_REPO/actions/runs/${{ github.run_id }}/jobs?per_page=100" \
+            -q '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | select(.name | startswith("tests sous ir.cl") | not) | "- \(.name) (\(.conclusion))"')
+          body=$(printf 'La CI de nuit est rouge sur master, %s.\n\n%s\n\nLe run : %s\n' \
+            "${{ github.sha }}" "$red" "${{ github.server_url }}/$GH_REPO/actions/runs/${{ github.run_id }}")
+          number=$(gh issue list --state open --search 'in:title "CI de nuit rouge"' --json number,title \
+            -q '[.[] | select(.title == "CI de nuit rouge")][0].number')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "CI de nuit rouge" --body "$body"
+          fi

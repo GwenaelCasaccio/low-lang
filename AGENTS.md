@@ -34,8 +34,9 @@ uv run cpu-lang test FILE.cl [--target aarch64]   # run a file's `test "..."` bl
 uv run cpu-lang asm|sim|bench|expand FILE.cl [-f FN] [--uarch golden_cove|gracemont|all]
 ```
 
-Don't run the whole suite, allasm or the fuzzer locally: the CI does (about 20 minutes). The aarch64
-tests run under qemu-user.
+Don't run the whole suite, allasm or the fuzzer locally. A PR (or a train) runs only its concerned
+tests, under a budget; the nightly CI runs everything (docs/reference-fr.md, « Développement »). The
+aarch64 tests run under qemu-user.
 
 ## Rules
 

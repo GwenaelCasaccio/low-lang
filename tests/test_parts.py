@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .conftest import part_of
+from .conftest import part_of, parts_for
 from .durations import squeeze
 
 
@@ -29,3 +29,13 @@ def test_the_durations_balance_the_parts() -> None:
 
 def test_the_durations_keep_the_long_tests_and_the_mean_of_the_others() -> None:
     assert squeeze({"a": 0.5, "b": 1.5, "c": 30.04}) == {"*": 1.0, "c": 30.0}
+
+
+def test_a_budget_takes_the_fewest_parts_that_fit() -> None:
+    durations = {"*": 1.0, "a": 10.0, "b": 6.0}
+    names = ["a", "b", "c", "d"]  # 18 s
+    assert parts_for(names, 20.0, durations) == 1
+    assert parts_for(names, 9.0, durations) == 2
+    assert parts_for(names, 5.0, durations) == 4
+    assert parts_for(names, 3.0) == 2  # without durations: one second a test
+    assert parts_for([], 5.0, durations) == 1

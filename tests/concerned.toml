@@ -2,7 +2,7 @@
 #
 # Pour chaque module de src/cpu_lang, les fichiers de tests qui le vérifient : "opt*" désigne
 # tests/test_opt*.py, "@socle" la liste ci-dessous, "@simulateur" l'autre. Ce choix est approché :
-# il sert à travailler vite, et la CI lance toujours tous les tests.
+# il sert à travailler vite, et aux PR (la CI, sous un budget) ; la CI de nuit lance tous les tests.
 #
 # Sans règle à écrire : un fichier de tests modifié se lance lui-même ; un .cl (std, exemple, banc)
 # lance les tests qui le nomment, ou qui nomment un .cl qui l'importe.

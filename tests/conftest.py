@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import tempfile
@@ -87,6 +88,14 @@ def part_of(items: list[str], part: int, parts: int, durations: dict[str, float]
     return chosen
 
 
+def parts_for(items: list[str], budget: float, durations: dict[str, float] | None = None) -> int:
+    """The fewest parts whose share of the weight of `items` fits in `budget` seconds (--budget): a
+    test not named in the durations weighs "*" (one second without durations)."""
+    rest = durations.get("*", 0.0) if durations else 1.0
+    total = sum(durations.get(name, rest) for name in items) if durations else float(len(items))
+    return max(1, math.ceil(total / budget)) if budget > 0 else 1
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--part", metavar="K/N", help="only the K-th of N parts of the tests (1/6 ... 6/6)")
     parser.addoption(
@@ -94,6 +103,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         metavar="FILE",
         type=Path,
         help="CPU_LANG_COMPILER=ircl: what ir.cl did with the programs, the tests still on the Python compiler (JSON)",
+    )
+    parser.addoption(
+        "--budget",
+        metavar="SECONDS",
+        type=float,
+        help="if the tests kept weigh more than SECONDS (tests/durations.json), only the first of the fewest"
+        " parts that fit (the CI's concerned tests)",
     )
     parser.addoption("--store-durations", metavar="FILE", type=Path, help="writes the seconds of each test (JSON)")
     parser.addoption(
@@ -106,13 +122,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_report_header(config: pytest.Config) -> list[str]:
-    base = config.getoption("--concerned")
+    base, budget = config.getoption("--concerned"), config.getoption("--budget")
+    lines = [] if budget is None else [f"budget: {budget:g} s de tests (tests/durations.json), sinon la part 1 sur N"]
     if not base:
-        return []
+        return lines
     choice = concerned(changed_files(base))
     if choice.whole:
-        return [f"concerned: tous les tests, {choice.whole} n'a pas de règle plus étroite"]
-    return [f"concerned: {len(choice.tests)} fichier(s) de tests depuis {base}"]
+        return [*lines, f"concerned: tous les tests, {choice.whole} n'a pas de règle plus étroite"]
+    return [*lines, f"concerned: {len(choice.tests)} fichier(s) de tests depuis {base}"]
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
@@ -135,14 +152,24 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         for item in items:
             if item.get_closest_marker("python_only") is not None:
                 item.add_marker(skip)
-    asked = config.getoption("--part")
-    if not asked:
+    asked, budget = config.getoption("--part"), config.getoption("--budget")
+    if not asked and budget is None:
         return
-    part, _, parts = asked.partition("/")
-    if not (part.isdigit() and parts.isdigit() and 1 <= int(part) <= int(parts)):
-        raise pytest.UsageError(f"--part {asked} : K/N attendu, avec 1 <= K <= N")
     durations = json.loads(DURATIONS.read_text()) if DURATIONS.exists() else None
-    kept = part_of([i.nodeid for i in items], int(part), int(parts), durations)
+    names = [i.nodeid for i in items]
+    if asked:
+        part, _, parts = asked.partition("/")
+        if not (part.isdigit() and parts.isdigit() and 1 <= int(part) <= int(parts)):
+            raise pytest.UsageError(f"--part {asked} : K/N attendu, avec 1 <= K <= N")
+        kept = part_of(names, int(part), int(parts), durations)
+    else:
+        parts = parts_for(names, budget, durations)
+        if parts == 1:
+            return
+        kept = part_of(names, 1, parts, durations)
+        reporter = config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is not None and not hasattr(config, "workerinput"):  # -n: the header says it
+            reporter.write_line(f"--budget {budget:g} : la part 1 sur {parts} des {len(names)} tests")
     config.hook.pytest_deselected(items=[i for i in items if i.nodeid not in kept])
     items[:] = [i for i in items if i.nodeid in kept]
 
