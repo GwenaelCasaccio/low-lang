@@ -583,7 +583,7 @@ passes de scaled_sum, boucle ligne 5
   @opt(licm)     1.00   ◀ meilleur
 ```
 
-With the optional `z3` dependency, `cpu-lang asm --validate` proves each pass: the function before and after are executed on symbolic inputs, and z3 looks for values that tell them apart.
+`cpu-lang asm --validate` proves each pass: the function before and after are executed on symbolic inputs, and a built-in solver looks for values that tell them apart. With `--compiler ircl`, the self-hosted compiler proves them, with the same verdicts and text as Python (a file it cannot follow yet is proved by Python, after a note).
 
 ## `cpu-lang expand`: every layer
 

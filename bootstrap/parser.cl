@@ -177,6 +177,13 @@ global ERR_PRE_LEN: u64 = 0
 global ERR_USER_IMPORT: u64 = 0           // ir.cl : un module lu ailleurs que dans la bibliothèque
 global ERR_LIB: [u8; 4096]                // ir.cl : le dossier de --lib, / au bout
 global ERR_LIB_LEN: u64 = 0
+global ERR_USER_DONE: u64 = 0             // ir.cl : les modules locaux lus jusqu'au bout (hors bootstrap/) : Python
+                                          // les a analysés (sema.analyze, #1025) avant toute erreur qui suit
+global ERR_DEFER: u64 = 0                // ir.cl, pendant la lecture d'un module : lark lit tout le fichier avant
+                                          // le transformeur, la première erreur de celui-ci attend la fin (ERR_HELD)
+global ERR_HELD: [u8; 4096]
+global ERR_HELD_LEN: u64 = 0
+global GLOBAL_AT: u64 = 0                 // le premier lexème d'une global_decl (meta.column)
 
 fn err_writer(w: ptr<Writer>) {
     if (ERR_WRAPPED == 1) {
@@ -205,6 +212,9 @@ fn err_head(w: ptr<Writer>, p: ptr<P>, ln: u64, col: u64) {
 // la fin de la ligne : écrite, et le code de sortie
 fn err_close(w: ptr<Writer>) {
     if (ERR_WRAPPED == 1) {
+        if (ERR_USER_DONE > 0) {
+            unported("une erreur après un module local lu (Python l'analyse d'abord, sema.analyze, #1025)")
+        }
         var n: u64 = w[0].len
         eprint_wrapped(ERR_OUT[0..n])
         sys_exit_group(2)
@@ -212,6 +222,31 @@ fn err_close(w: ptr<Writer>) {
     write_byte(w, '\n')
     writer_flush(w)
     sys_exit_group(1)
+}
+
+// la fin d'une erreur du transformeur : pendant la lecture (ERR_DEFER), gardée si c'est la première,
+// écrite quand le fichier a fini d'être lu (err_held_out) : une erreur de syntaxe plus bas passe avant
+fn err_end(w: ptr<Writer>) {
+    if (ERR_DEFER == 0) {
+        err_close(w)
+    }
+    if (ERR_HELD_LEN == 0) {
+        var n: u64 = w[0].len
+        for (var j: u64 = 0; j < n; j += 1) {
+            ERR_HELD[j] = ERR_OUT[j]
+        }
+        ERR_HELD_LEN = n
+    }
+    w[0].len = 0
+}
+
+// le module lu sans erreur de syntaxe : la première erreur du transformeur, s'il y en a une
+fn err_held_out() {
+    ERR_DEFER = 0
+    if (ERR_HELD_LEN > 0) {
+        eprint_wrapped(ERR_HELD[0..ERR_HELD_LEN])
+        sys_exit_group(2)
+    }
 }
 
 // le fichier existe (Path.is_file, à peu près : ouvert en lecture)
@@ -458,7 +493,7 @@ fn refuse(p: ptr<P>, at: u64, name: u64, rest: slice<u8>) {
     write_byte(&w, '\'')
     write_str(&w, text_of(p, name))
     write_str(&w, rest)
-    err_close(&w)
+    err_end(&w)
 }
 
 // une erreur du transformeur à la ligne ln, colonne 1 : FICHIER:L:1: erreur: msg
@@ -467,7 +502,7 @@ fn refuse_line(p: ptr<P>, ln: u64, msg: slice<u8>) {
     err_writer(&w)
     err_head(&w, p, ln, 1)
     write_str(&w, msg)
-    err_close(&w)
+    err_end(&w)
 }
 
 // une erreur d'une passe que Python rend en ParseError (defer.py, nulls.py) : FICHIER:L:1: erreur: msg,
@@ -484,7 +519,7 @@ fn refuse_at(p: ptr<P>, at: u64, msg: slice<u8>) {
     err_writer(&w)
     err_head(&w, p, tk[at * 5 + 3], tk[at * 5 + 4])
     write_str(&w, msg)
-    err_close(&w)
+    err_end(&w)
 }
 
 // les mots-clés de la grammaire, ceux de parser.reserved_words() (test_bootstrap_parse.py)
@@ -601,6 +636,75 @@ fn refuse_unported(p: ptr<P>) {
     }
 }
 
+global FAIL_LINE: [u8; 4096]              // one_line_unsafe : la ligne telle que lark la lit
+global FAIL_SHIFTED: u64 = 0              // et ce que l'erreur recule : 9 (unsafe { ) ou 11 (après } )
+
+fn is_re_space(c: u8) -> bool {           // \s de re, en ASCII
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 11 || c == 12
+}
+
+// parser._unsafe_lines sur la ligne qui commence à ls (_ONE_LINE : ^(\s*)unsafe \{ (.+?) \}(\s*(?://.*)?)$,
+// le milieu pas fini par {) : sa longueur récrite dans FAIL_LINE et FAIL_SHIFTED pour l'octet pos de
+// l'erreur ; 0 si la ligne reste telle quelle. Une erreur sur unsafe { ou sur } : lark ne les voit pas, un refus
+fn one_line_unsafe(src: slice<u8>, ls: u64, pos: u64) -> u64 {
+    var le: u64 = ls
+    while (le < src.len && src[le] != '\n') {
+        le += 1
+    }
+    var g: u64 = ls
+    while (g < le && is_re_space(src[g])) {
+        g += 1
+    }
+    var head: slice<u8> = "unsafe { "
+    if (g + head.len > le) {
+        return 0
+    }
+    for (var h: u64 = 0; h < head.len; h += 1) {
+        if (src[g + h] != head[h]) {
+            return 0
+        }
+    }
+    var g2: u64 = g + head.len
+    var e: u64 = g2 + 1                        // (.+?) : le plus court milieu qui laisse le reste valide
+    var found: u64 = 0
+    while (found == 0 && e + 2 <= le) {
+        if (src[e] == ' ' && src[e + 1] == '}') {
+            var r: u64 = e + 2
+            while (r < le && is_re_space(src[r])) {
+                r += 1
+            }
+            if (r == le || (r + 2 <= le && src[r] == '/' && src[r + 1] == '/')) {
+                found = 1
+            }
+        }
+        if (found == 0) {
+            e += 1
+        }
+    }
+    if (found == 0 || src[e - 1] == '{') {
+        return 0
+    }
+    if (pos < g2 || (pos >= e && pos < e + 2)) {
+        unported("une erreur de syntaxe sur le unsafe { } d'une ligne (lark lit la ligne sans)")
+    }
+    if (le - ls >= 4096) {
+        unported("une ligne de plus de 4096 octets (son erreur)")
+    }
+    FAIL_SHIFTED = head.len
+    if (pos >= e + 2) {
+        FAIL_SHIFTED = head.len + 2
+    }
+    var n: u64 = 0
+    for (var j: u64 = ls; j < le; j += 1) {
+        if ((j >= g && j < g2) || j == e || j == e + 1) {
+            continue
+        }
+        FAIL_LINE[n] = src[j]
+        n += 1
+    }
+    return n
+}
+
 // l'erreur de lark sur le lexème courant : FICHIER:L:C: erreur: syntaxe invalide près de
 // 'avant après\n   ^', quarante caractères de chaque côté sur sa ligne (get_context), sans les
 // blancs des bords ; T_END prend la place du lexème d'avant, comme le $END de lark
@@ -614,7 +718,20 @@ fn fail(p: ptr<P>) {
     if (tk[i] == T_END && i > 0) {
         i -= 5
     }
-    var pos: u64 = tk[i + 1] + FAIL_SHIFT
+    var at_pos: u64 = tk[i + 1] + FAIL_SHIFT
+    var shift: u64 = 0                // parser._unsafe_lines : lark lit la ligne sans son unsafe { }
+    var full: slice<u8> = src
+    var pos: u64 = at_pos
+    var ls: u64 = at_pos
+    while (ls > 0 && src[ls - 1] != '\n') {
+        ls -= 1
+    }
+    var nl: u64 = one_line_unsafe(src, ls, at_pos)
+    if (nl != 0) {
+        shift = FAIL_SHIFTED
+        src = FAIL_LINE[0..nl]
+        pos = at_pos - ls - shift
+    }
     var start: u64 = pos              // quarante caractères avant, sur la ligne
     var n: u64 = 0
     while (start > 0 && n < 40 && src[start - 1] != '\n') {
@@ -662,6 +779,8 @@ fn fail(p: ptr<P>) {
     while (a < b && is_space(m[a])) {
         a += 1
     }
+    src = full
+    pos = at_pos
     var tok: slice<u8> = src[pos..tk[i + 2]]  // le mot du lexème, ou le nom qui commence là
     var t0: u64 = 0
     var t1: u64 = tok.len
@@ -683,7 +802,7 @@ fn fail(p: ptr<P>) {
     }
     var w: Writer
     err_writer(&w)
-    err_head(&w, p, tk[i + 3], tk[i + 4] + FAIL_SHIFT)
+    err_head(&w, p, tk[i + 3], tk[i + 4] + FAIL_SHIFT - shift)
     write_str(&w, "syntaxe invalide près de ")
     quoted_repr(&w, m[a..b])
     var after: u64 = pos + word.len
@@ -2903,6 +3022,9 @@ fn other_stmt(p: ptr<P>, ln: u64, out: ptr<u64>) -> bool {
         next(p)
         next(p)
         end_line(p)
+        if (is(p, "@")) {                      // "@copy" _NL assign : pas un second @copy (lark s'arrête là)
+            fail(p)
+        }
         var cp: u64 = statement_core(p)        // unsafe { p[i] = q[j] } sur une ligne : l'affectation
         if (get(p, cp, 0) != N_ASSIGN) {
             fail(p)
@@ -4301,6 +4423,9 @@ fn function(p: ptr<P>, ln: u64, attrs: u64, extern_fn: u64) -> u64 {
 fn global(p: ptr<P>, ln: u64, is_const: u64) -> u64 {
     var name: u64 = dotted(p)
     var k: u64 = NONE
+    if (is_const == G_TLS && !is(p, ":")) {   // tls_decl : "tls" "var" NAME ":" kind
+        fail(p)
+    }
     if (accept(p, ":")) {
         k = parse_kind(p)
     }
@@ -4312,8 +4437,13 @@ fn global(p: ptr<P>, ln: u64, is_const: u64) -> u64 {
         next(p)
     }
     var values: u64 = NIL
+    var listed: u64 = 0                        // = [...]
+    if (is_const == G_TLS && is(p, "=")) {
+        fail(p)
+    }
     if (accept(p, "=")) {
         if (accept(p, "[")) {                  // [1, 2,\n 3] : une valeur par ligne permise
+            listed = 1
             skip_nl(p)
             while (1 == 1) {
                 values = append(p, values, gexpr(p, 0))
@@ -4354,6 +4484,21 @@ fn global(p: ptr<P>, ln: u64, is_const: u64) -> u64 {
         }
     }
     end_line(p)
+    if (k == NONE && (values == NIL || listed == 1)) {   // l'erreur du transformeur (parser.py, global_decl)
+        var m: u64 = mark(p)
+        put_byte(p, '\'')
+        put_ref(p, name)
+        put_str(p, "': précise le type (`")
+        if ((is_const & 1) != 0) {
+            put_str(p, "const ")
+        } else {
+            put_str(p, "global ")
+        }
+        put_ref(p, name)
+        put_str(p, ": [u32; 4] = [...]`)")
+        refuse_at(p, GLOBAL_AT, text_of(p, since(p, m)))
+        k = word_ref(p, "u64")
+    }
     var t: slice<u8> = text_of(p, k)
     if (t.len > 0 && t[0] == '[') {            // [u64; 1024] : l'élément et le nombre
         var j: u64 = 1
@@ -6723,6 +6868,7 @@ fn module(p: ptr<P>) {
                 end_line(p)
             } else {
                 var sharing: u64 = 0
+                GLOBAL_AT = p[0].at
                 if (is(p, "local") || is(p, "shared") || is(p, "frozen")) {  // shared global hits: ...
                     if (is(p, "shared")) {
                         sharing = 4
@@ -6907,7 +7053,9 @@ fn parse_source(p: ptr<P>, path: slice<u8>, src: slice<u8>) -> u64 {
     vec_init(u64, &p[0].visible)
     vec_init(u64, &p[0].renamed)
     node(p, 0, 0, 0, 0, 0, 0, 0)              // le nœud 0 : NIL
+    ERR_DEFER = ERR_WRAPPED
     module(p)
+    err_held_out()
     fold_globals(p)
     return 0
 }
@@ -6940,7 +7088,9 @@ fn parse_more(p: ptr<P>, path: slice<u8>, src: slice<u8>) {
     p[0].fkind = 0
     var budget: u64 = p[0].budget              // celui du fichier compilé : un module importé garde le sien pour lui
     p[0].budget = NIL
+    ERR_DEFER = ERR_WRAPPED
     module(p)
+    err_held_out()
     p[0].budget = budget
     fold_globals(p)
 }
