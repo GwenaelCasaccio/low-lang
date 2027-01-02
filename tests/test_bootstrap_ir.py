@@ -873,3 +873,28 @@ def test_a_variable_named_like_a_register(tmp_path: Path, x86_ir: list[str], tar
         assert said.exit_code == 0, said.output
         assert got.returncode == 0, got.stderr
         assert got.stdout.decode() == said.stdout
+
+
+UNPROVEN_OBLIGATIONS = [
+    # a call whose obligation k < x.len nothing proves (slices.obligations)
+    "fn get(a: slice<f32>, i: { i < a.len }) -> f32 {\n    return a[i]\n}\n\n"
+    "fn f(x: slice<f32>, k: u64) -> f32 {\n    return get(x, k)\n}\n",
+    # a refined result a return does not prove (slices.written_goals)
+    "fn f(a: slice<u64>, e: u64) -> r: { r < a.len } {\n    return e\n}\n",
+]
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("k", range(len(UNPROVEN_OBLIGATIONS)))
+def test_an_unproven_obligation_is_refused(tmp_path: Path, x86_ir: list[str], k: int, target: str) -> None:
+    """#968: an obligation of a refinement nothing proves is an error for Python; ir.cl, which does
+    not prove them yet, refuses every call to a refined function and every refined result (never
+    lowered)."""
+    path = tmp_path / "o.cl"
+    path.write_text(UNPROVEN_OBLIGATIONS[k])
+    said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert said.exit_code != 0 and "non prouvée" in said.output, said.output
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:200]
+    assert got.stderr.startswith(b"ir : "), got.stderr
+    assert got.stdout == b""
