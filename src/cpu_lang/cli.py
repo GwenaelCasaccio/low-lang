@@ -252,7 +252,7 @@ def _through_ircl(
         return done.why.removeprefix("ir : ")
     print_diagnostics(err, done.diags, str(path))
     if done.code != 0:
-        raise typer.Exit(1)
+        raise typer.Exit(2 if done.code == 2 else 1)  # 2: a ParseError, as _expanded says it (#1030)
     program = done.program
     names = {f.name for f in program.functions}
     main = next((f for f in module.functions if f.name == "main"), None)
