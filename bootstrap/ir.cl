@@ -2200,7 +2200,7 @@ fn defer_error(p: ptr<P>, ln: u64, why: slice<u8>) {
     put_str(p, "defer : ")
     put_str(p, why)
     var msg: slice<u8> = text_of(p, since(p, m))
-    refuse_line(p, ln, msg)
+    refuse_pass_line(p, ln, msg)
 }
 
 // defer._check_body : ni return, ni goto ou label, ni break / continue qui en sort, ni déclaration, ni defer
@@ -2473,7 +2473,7 @@ fn defer_ret(p: ptr<P>, fnode: u64, st: u64, scopes: u64) -> u64 {
     }
     var v: u64 = get(p, st, 4)
     if (v != NIL && tail_call(p, v)) {
-        refuse_line(p, get(p, st, 1), "return tail sous un defer : le defer devrait passer après l'appel, qui ne revient pas")
+        refuse_pass_line(p, get(p, st, 1), "return tail sous un defer : le defer devrait passer après l'appel, qui ne revient pas")
     }
     if (v == NIL) {
         return append(p, exits, st)
@@ -2483,11 +2483,11 @@ fn defer_ret(p: ptr<P>, fnode: u64, st: u64, scopes: u64) -> u64 {
     }
     var kind: u64 = get(p, fnode, 3)
     if (kind == NONE) {
-        refuse_line(p, get(p, st, 1), "return de une valeur sans type de résultat déclaré sous un defer : pas encore")
+        refuse_pass_line(p, get(p, st, 1), "return de une valeur sans type de résultat déclaré sous un defer : pas encore")
     }
     var kt: slice<u8> = text_of(p, kind)
     if (kt.len > 0 && kt[0] == '(') {
-        refuse_line(p, get(p, st, 1), "return de plusieurs valeurs sous un defer : pas encore")
+        refuse_pass_line(p, get(p, st, 1), "return de plusieurs valeurs sous un defer : pas encore")
     }
     var line: u64 = get(p, st, 1)
     var m: u64 = mark(p)
@@ -14926,7 +14926,7 @@ fn defer_all(p: ptr<P>, l: ptr<L>) {
                 put_str(p, text_of(p, get(p, fnode, 2)))
                 put_str(p, ", une fonction à labels ou goto : un saut sortirait du bloc sans le defer")
                 var msg: slice<u8> = text_of(p, since(p, m))
-                refuse_line(p, get(p, first, 1), msg)
+                refuse_pass_line(p, get(p, first, 1), msg)
             }
             var seen: u64 = NIL
             var pr: u64 = get(p, fnode, 4)
@@ -16321,7 +16321,7 @@ fn nl_zero(p: ptr<P>, e: u64) -> bool {
 
 fn nl_fail(p: ptr<P>, nb: ptr<NB>, m: u64) {
     var msg: slice<u8> = text_of(p, since(p, m))
-    refuse_line(p, nb[0].line, msg)
+    refuse_pass_line(p, nb[0].line, msg)
 }
 
 // où va la valeur : 0 un texte (a), 1 une expression (a), 2 f(... p ...) (a f, b p), 3 le résultat
@@ -44240,93 +44240,6 @@ fn raw_track(c: ptr<C>, head: u64) {
     }
 }
 
-// les cellules d'un texte UTF-8 (un caractère : une cellule)
-fn cells(s: slice<u8>) -> u64 {
-    var n: u64 = 0
-    for (var j: u64 = 0; j < s.len; j += 1) {
-        if ((s[j] & 0xC0) != 0x80) {
-            n += 1
-        }
-    }
-    return n
-}
-
-// une ligne de diagnostic coupée comme rich la coupe à 80 colonnes (Text.wrap, divide_line) : les
-// mots qui ne tiennent plus passent à la ligne, un mot plus long que la ligne est replié
-fn eprint_wrapped(s: slice<u8>) {
-    var width: u64 = 80
-    var out: [u8; 4096]
-    var n: u64 = 0
-    var ls: u64 = 0                            // le début de la ligne en cours dans out
-    var offset: u64 = 0
-    var j: u64 = 0
-    while (j < s.len && n < 3900) {
-        var a: u64 = j                         // un mot : ses caractères, puis ses espaces
-        while (j < s.len && s[j] != ' ') {
-            j += 1
-        }
-        var b: u64 = j
-        while (j < s.len && s[j] == ' ') {
-            j += 1
-        }
-        var wl: u64 = cells(s[a..b])
-        if (offset <= width && width - offset >= wl) {
-            offset += cells(s[a..j])
-            for (var x: u64 = a; x < j; x += 1) {
-                out[n] = s[x]
-                n += 1
-            }
-        } else if (wl > width) {
-            var q: u64 = a                     // replié : des morceaux de 80 cellules
-            while (q < j) {
-                var r: u64 = q
-                var got: u64 = 0
-                while (r < j && (got < width || (s[r] & 0xC0) == 0x80)) {
-                    if ((s[r] & 0xC0) != 0x80) {
-                        got += 1
-                    }
-                    r += 1
-                }
-                if (q > 0) {
-                    n = line_end(out[0..n], ls, width)
-                    out[n] = '\n'
-                    n += 1
-                    ls = n
-                }
-                for (var x: u64 = q; x < r; x += 1) {
-                    out[n] = s[x]
-                    n += 1
-                }
-                offset = cells(s[q..r])
-                q = r
-            }
-        } else {
-            n = line_end(out[0..n], ls, width)
-            out[n] = '\n'
-            n += 1
-            ls = n
-            offset = cells(s[a..j])
-            for (var x: u64 = a; x < j; x += 1) {
-                out[n] = s[x]
-                n += 1
-            }
-        }
-    }
-    n = line_end(out[0..n], ls, width)
-    out[n] = '\n'
-    n += 1
-    eprint(out[0..n])
-}
-
-// rich, Text.rstrip_end(width) : les espaces de la fin ôtés seulement au-delà de width cellules
-fn line_end(out: slice<u8>, ls: u64, width: u64) -> u64 {
-    var n: u64 = out.len
-    while (n > ls && out[n - 1] == ' ' && cells(out[ls..n]) > width) {
-        n -= 1
-    }
-    return n
-}
-
 // le chemin du module importé name (std.math : .../std/math.cl parmi ceux lus) ; 0 : aucun
 fn mod_source(p: ptr<P>, name: u64) -> u64 {
     if (name == NONE || name == NIL) {
@@ -70577,20 +70490,63 @@ fn c_path(p: ptr<P>, path: u64, buf: ptr<u8>) {
     buf[s.len] = 0
 }
 
-fn import_error(p: ptr<P>, ln: u64, name: u64, what: slice<u8>) {
-    eprint(p[0].path)
-    eprint(":")
-    var out: [u8; 32]
-    var w: Writer
-    writer_init(&w, 2, out[..])
-    write_u64(&w, ln)
-    writer_flush(&w)
-    eprint(": erreur: import ")
-    eprint(text_of(p, name))
-    eprint(" : ")
-    eprint(what)
-    eprint("\n")
+// la suite de ERR_PRE pour l'import name (ligne ln) du module en cours : dans le fichier compilé
+// « FICHIER:L:1: erreur: », plus bas « L: » (une ModuleError enveloppée par modules.resolve), puis
+// « import name : »
+fn err_pre_import(p: ptr<P>, l: ptr<L>, ln: u64, name: u64) {
+    var m: u64 = mark(p)
+    if (ERR_PRE_LEN == 0) {
+        put_ref(p, l[0].stack[0])
+        put_byte(p, ':')
+        put_number(p, ln)
+        put_str(p, ":1: erreur: ")
+    } else {
+        put_number(p, ln)
+        put_str(p, ": ")
+    }
+    put_str(p, "import ")
+    put_ref(p, name)
+    put_str(p, " : ")
+    err_pre_put(p, since(p, m))
+}
+
+fn err_pre_put(p: ptr<P>, r: u64) {
+    var s: slice<u8> = text_of(p, r)
+    if (ERR_PRE_LEN + s.len >= 4096) {
+        unsupported("une chaîne d'imports de plus de 4096 octets (son erreur)")
+    }
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        ERR_PRE[ERR_PRE_LEN + j] = s[j]
+    }
+    ERR_PRE_LEN += s.len
+}
+
+// modules.resolve : import name : module introuvable (a/b.cl), import circulaire (m.cl) ; ERR_PRE
+// tient déjà « … import name : »
+fn import_error(p: ptr<P>, name: u64, what: slice<u8>, shown: u64) {
+    var m: u64 = mark(p)
+    put_str(p, what)
+    put_str(p, " (")
+    put_ref(p, shown)
+    put_byte(p, ')')
+    err_pre_put(p, since(p, m))
+    if (ERR_BRACKET == 1) {
+        unported("une erreur dans un fichier dont le chemin a un [ (une balise de rich)")
+    }
+    eprint_wrapped(ERR_PRE[0..ERR_PRE_LEN])
     sys_exit_group(2)
+}
+
+// le nom du fichier d'un chemin (Path.name)
+fn base_name(p: ptr<P>, path: u64) -> u64 {
+    var s: slice<u8> = text_of(p, path)
+    var k: u64 = 0
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        if (s[j] == '/') {
+            k = j + 1
+        }
+    }
+    return text_ref((path >> 24) + k, s.len - k)
 }
 
 // modules._merge : le fichier c (lu par l'import name) dans le fichier k, dont la liste est au bout
@@ -70624,7 +70580,7 @@ fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
             var o: u64 = vget(&l[0].sts, i)
             if (same_text(p, get(p, o, 2), get(p, st, 2))) {
                 if (o != st) {
-                    import_error(p, ln, name, "une struct déjà définie")
+                    unsupported("import : une struct déjà définie (modules._merge, son erreur)")
                 }
                 have = 1
             }
@@ -70645,7 +70601,7 @@ fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
             if (same_text(p, get(p, vget(&l[0].fns, i), 2), get(p, f, 2))) {
                 var other: u64 = vget(&l[0].fmod, i)
                 if (other == NONE || !same_text(p, other, origin)) {
-                    import_error(p, ln, name, "une fonction déjà définie")
+                    unsupported("import : une fonction déjà définie (modules._merge, son erreur)")
                 }
                 skip = 1
             }
@@ -70684,7 +70640,7 @@ fn merge_into(p: ptr<P>, l: ptr<L>, k: u64, c: u64, name: u64, ln: u64) {
             var h: u64 = vget(&l[0].gls, i)
             if (same_text(p, get(p, h, 2), get(p, g, 2))) {
                 if (h != g) {
-                    import_error(p, ln, name, "une globale déjà définie")
+                    unsupported("import : une globale déjà définie (modules._merge, son erreur)")
                 }
                 skip2 = 1
             }
@@ -76950,11 +76906,15 @@ fn nsp_externs(p: ptr<P>, l: ptr<L>, k: u64, alias: u64) {
 fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
     var name: u64 = get(p, imp, 2)
     var ln: u64 = get(p, imp, 1)
+    var pre: u64 = ERR_PRE_LEN                 // le début des erreurs du module en cours (#1019)
+    err_pre_import(p, l, ln, name)
     var path: u64 = module_file(p, base, name)
     var buf: [u8; 4096]
     c_path(p, path, &buf[0])
     var (src: ptr<u8>, n: i64) = file_map(&buf[0])
+    var local: u64 = 1                         // lu depuis son dossier, pas la bibliothèque
     if (n < 0 && l[0].lib != NONE) {
+        local = 0
         path = module_file(p, l[0].lib, name)
         c_path(p, path, &buf[0])
         var (src2: ptr<u8>, n2: i64) = file_map(&buf[0])
@@ -76962,24 +76922,45 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
         n = n2
     }
     if (n < 0) {
-        import_error(p, ln, name, "module introuvable")
+        import_error(p, name, "module introuvable", module_file(p, word_ref(p, ""), name))
     }
     for (var j: u64 = 0; j < l[0].ns; j += 1) {
         if (same_text(p, l[0].stack[j], path)) {
-            import_error(p, ln, name, "import circulaire")
+            if (j == 0) {                      // _seen de modules.resolve ne tient pas le fichier compilé
+                unsupported("un import circulaire qui revient au fichier compilé (son erreur)")
+            }
+            import_error(p, name, "import circulaire", base_name(p, path))
         }
     }
     for (var j: u64 = 0; j < l[0].nm; j += 1) {
         if (same_text(p, l[0].path[j], path)) {
+            ERR_PRE_LEN = pre
             return j
         }
     }
+    if (local == 1) {
+        ERR_USER_IMPORT = 1
+    }
+    if (DBG_CWD == 0) {
+        DBG_CWD = dw_cwd(p)
+    }
+    var abs: u64 = dw_absolute(p, path)        // path.resolve() : absolu (les liens ne sont pas suivis)
+    var abs_text: slice<u8> = text_of(p, abs)
+    if (has_bracket(abs_text)) {
+        ERR_BRACKET = 1
+    }
+    var am: u64 = mark(p)
+    put_ref(p, abs)
+    put_byte(p, ':')
+    err_pre_put(p, since(p, am))
     prof_map(text_of(p, path))
     var target: u64 = p[0].target
     parse_more(p, text_of(p, path), slice(src, u64(n)))
     refuse_unported_forms()
     p[0].target = target
-    return gather_module(p, l, path)
+    var got: u64 = gather_module(p, l, path)
+    ERR_PRE_LEN = pre
+    return got
 }
 
 // modules.reached : les fonctions et les globales importées que rien du fichier n'atteint, ôtées ;
@@ -77127,6 +77108,25 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     for (var k: u64 = 2; k < u64(argc); k += 1) {   // --front : les passes notent aussi ce que l'arbre montre (raw, niche, instance)
         if (arg_is(argv[k], "--front")) {
             FRONT = 1
+        }
+    }
+    ERR_WRAPPED = 1                            // une erreur du parseur écrite comme la CLI de Python (#1019)
+    if (has_bracket(slice(name, len))) {
+        ERR_BRACKET = 1
+    }
+    for (var k: u64 = 2; k + 1 < u64(argc); k += 1) {
+        if (arg_is(argv[k], "--lib")) {
+            var lp: ptr<u8> = argv[k + 1]
+            var ll: u64 = 0
+            while (lp[ll] != 0 && ll < 4000) {
+                ERR_LIB[ll] = lp[ll]
+                ll += 1
+            }
+            if (ll > 0 && ERR_LIB[ll - 1] != '/') {
+                ERR_LIB[ll] = '/'
+                ll += 1
+            }
+            ERR_LIB_LEN = ll
         }
     }
     if (parse_source(&p, slice(name, len), slice(src, u64(n))) != 0) {

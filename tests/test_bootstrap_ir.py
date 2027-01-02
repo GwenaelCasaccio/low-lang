@@ -806,6 +806,71 @@ def test_pointer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: s
         assert got.stderr.decode() + got.stdout.decode() == res.output, k
 
 
+PARSE_ERRORS: dict[str, dict[str, str]] = {
+    # the compiled file: a syntax error, a transformer's, a pass's (nulls, defer, @comptime)
+    "syntax": {"g.cl": "fn main() -> u64 {\n    var x: u64 = 1 +\n    return x\n}\n"},
+    "reserved": {"g.cl": "var calls: u64 = 0\n"},
+    "line 100, :100: an emoji for rich": {"g.cl": "\n" * 99 + "fn f( -> u64 {\n}\n"},
+    "nulls": {"g.cl": "import std.mem\n\nfn g(p: ?ptr<u64>) -> u64 {\n    return p[0]\n}\n"},
+    "defer": {
+        "g.cl": "fn g(a: u64) -> u64 {\n    var x: u64 = 0\n    defer x = x + 1\n    goto out\nout:\n    return a\n}\n"
+    },
+    "comptime": {"g.cl": "@comptime\nfn k(a: u64) -> u64 {\n    return a / 0\n}\n\nglobal T: [u64; 2] = |i| k(i)\n"},
+    # an import chain: the error at its bottom, wrapped once per level by modules.resolve
+    "nested syntax": {
+        "g.cl": "\nimport a\n\nfn main() -> u64 {\n    return 0\n}\n",
+        "a.cl": "import b\n\nfn h() -> u64 {\n    return 1\n}\n",
+        "b.cl": "fn k( -> u64 {\n    return 2\n}\n",
+    },
+    "missing": {"g.cl": "import a\n", "a.cl": "\nimport std.nope\n"},
+    "circular": {"g.cl": "import a\n", "a.cl": "import b\n", "b.cl": "import a\n"},
+}
+
+# a pass's error with a module read beside the file: Python's order and wrapping depend on the
+# depth of the module, ir.cl refuses (code 3)
+PARSE_REFUSED: dict[str, dict[str, str]] = {
+    "nulls in an import": {
+        "g.cl": "import a\n",
+        "a.cl": "import b\n",
+        "b.cl": "fn g(p: ?ptr<u64>) -> u64 {\n    return p[0]\n}\n",
+    },
+    "comptime beside an import": {
+        "g.cl": "import a\n\n@comptime\nfn k(a: u64) -> u64 {\n    return a / 0\n}\n\nglobal T: [u64; 2] = |i| k(i)\n",
+        "a.cl": "fn h() -> u64 {\n    return 1\n}\n",
+    },
+    "a call in a constant (#1020)": {
+        "g.cl": "@comptime\nfn k(a: u64) -> u64 {\n    return a + 1\n}\n\nconst C: u64 = k(10)\n",
+    },
+}
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_parse_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """A ParseError as cli._expanded writes it (#1019): on stderr, wrapped as rich wraps it, code 2;
+    in an imported module, wrapped by modules.resolve (import m : /abs/m.cl:L: ...) at each level,
+    module introuvable (a/b.cl), import circulaire (m.cl). A pass's error beside a module read
+    from the file's folder, and a call in a constant, are refused (code 3)."""
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    for k, (what, files) in enumerate([*PARSE_ERRORS.items(), *PARSE_REFUSED.items()]):
+        folder = tmp_path / f"c{k}"
+        folder.mkdir()
+        for name, text in files.items():
+            (folder / name).write_text(text)
+        path = folder / "g.cl"
+        args = [str(path), "--lib", lib, "--target", target]
+        got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
+        if what in PARSE_REFUSED:
+            assert got.returncode == 3, (what, got.stdout[:300], got.stderr[:300])
+            assert got.stderr.startswith(b"ir : "), (what, got.stderr)
+            continue
+        res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+        assert res.exit_code == 2, (what, res.output)
+        assert got.returncode == 2, (what, got.stderr)
+        assert got.stdout == b"", what
+        assert got.stderr.decode() == res.output, what
+
+
 NARROW_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "narrow_errors").glob("*.cl"))
 
 
