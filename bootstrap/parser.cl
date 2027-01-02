@@ -3716,7 +3716,7 @@ fn opt_pass(p: ptr<P>) -> u64 {
                 continue
             }
             var inner: u64 = opt_pass(p)
-            if (variable && get(p, inner, 4) == NIL) {   // sroa(v) : v sous son nom dans le bloc (k__2)
+            if (variable && get(p, inner, 4) == NIL && get(p, inner, 5) == NIL) {   // sroa(v) : v sous son nom dans le bloc (k__2)
                 inner = node(p, N_NAME, 0, renamed(p, get(p, inner, 2)), 0, 0, 0, 0)
             }
             args = append(p, args, inner)

@@ -49083,6 +49083,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
 
 global OPT_ERR: u64 = 0                        // le refus d'une passe (OptError), son texte ; 0 : aucun
 global OPT_ERRS: u64 = 0                       // les erreurs de @opt sans try (N_PAIR ligne, message, source)
+const OPT_ERRBIT = 1 << 62                     // opt_errors_written : une erreur parmi les avertissements
 global OPT_APPLIED: u64 = 0                    // --front : les Applied écrits (N_PAIR a adresse, b longueur)
 global OPT_NAMES: u64 = 0                      // Scope.names : les noms de la fonction (N_NAME, liste)
 global OPT_REST: u64 = 0                       // Scope.rest : le corps sans la portée ni les marques (une copie)
@@ -57870,27 +57871,39 @@ fn opt_error(p: ptr<P>, m: ptr<M>, jo: u64, line: u64, ps: u64) {
     OPT_ERRS = append(p, OPT_ERRS, node(p, N_PAIR, line, msg, src, 0, 0, 0))
 }
 
-// les erreurs de @opt (sema.prepared) : écrites comme print_diagnostics, triées par ligne sur x86-64,
-// code 1. Python écrit aussi
-// les avertissements, dans son ordre (variants, unsafes, l'abaissement) : avec eux, refusé
-fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>) {
+// les diagnostics quand une passe sans try a échoué (cli._load : [*chosen, *diags], print_diagnostics),
+// code 1 : les avertissements de variants.select, puis ceux de sema.front (unsafes) et les erreurs de
+// opt.run dans cet ordre, puis ceux de l'abaissement. x86-64 : tous triés par ligne, stable
+// (sema._x86) ; aarch64 : dans l'ordre des fonctions (lower_module). stacks.check vient après.
+// --front (sema.prepared seul) : ni abaissement ni tri
+fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>, front: u64) {
     if (OPT_ERRS == NIL) {
         return
     }
-    if (l[0].vwl.len > 0 || m[0].nmw > 0) {
-        unsupported("@opt : une erreur et des avertissements, leur ordre pas encore")
+    print_variant_warnings(p, l)
+    var nfront: u64 = l[0].sfw.len
+    var nsorted: u64 = m[0].nmw                // --front : ceux de sema.front seulement
+    if (front == 0) {
+        nsorted = m[0].nsort
     }
-    var errs: Vec<u64>                         // x86-64 : sema._x86 trie tous les diagnostics par ligne (stable)
-    vec_init(u64, &errs)
+    var items: Vec<u64>                        // k : l'avertissement k ; ERRBIT | q : l'erreur q (N_PAIR)
+    vec_init(u64, &items)
+    for (var k: u64 = 0; k < nfront; k += 1) {
+        vec_push_or_exit(u64, &items, &p[0].heap, k)
+    }
     for (var q: u64 = OPT_ERRS; q != NIL; q = get(p, q, 7)) {
-        vec_push_or_exit(u64, &errs, &p[0].heap, q)
+        vec_push_or_exit(u64, &items, &p[0].heap, OPT_ERRBIT | q)
     }
-    var es: slice<u64> = vec_slice(u64, &errs)
-    if (m[0].a64 == 0) {
-        for (var j: u64 = 1; j < es.len; j += 1) {
+    for (var k: u64 = nfront; k < m[0].nmw; k += 1) {
+        vec_push_or_exit(u64, &items, &p[0].heap, k)
+    }
+    var es: slice<u64> = vec_slice(u64, &items)
+    var tosort: u64 = es.len - (m[0].nmw - nsorted)
+    if (front == 0) {
+        for (var j: u64 = 1; j < tosort; j += 1) {
             var x: u64 = es[j]
             var i: u64 = j
-            while (i > 0 && get(p, es[i - 1], 1) > get(p, x, 1)) {
+            while (i > 0 && opt_diag_key(p, m, es[i - 1]) > opt_diag_key(p, m, x)) {
                 es[i] = es[i - 1]
                 i -= 1
             }
@@ -57898,21 +57911,49 @@ fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>) {
         }
     }
     for (var j: u64 = 0; j < es.len; j += 1) {
-        var q: u64 = es[j]
+        var it: u64 = es[j]
         var mk: u64 = mark(p)
-        if (get(p, q, 3) != 0) {
-            put_ref(p, get(p, q, 3))
+        if ((it & OPT_ERRBIT) != 0) {
+            var q: u64 = it - OPT_ERRBIT
+            if (get(p, q, 3) != 0) {
+                put_ref(p, get(p, q, 3))
+            } else {
+                put_str(p, p[0].path)
+            }
+            put_byte(p, ':')
+            put_number(p, get(p, q, 1))
+            put_str(p, ": erreur: ")
+            put_ref(p, get(p, q, 2))
         } else {
-            put_str(p, p[0].path)
+            if (WSRC[it] != 0) {
+                put_ref(p, WSRC[it])
+            } else {
+                put_str(p, p[0].path)
+            }
+            put_byte(p, ':')
+            put_number(p, m[0].mwl[it])
+            put_str(p, ": avertissement: ")
+            put_ref(p, m[0].mwm[it])
         }
-        put_byte(p, ':')
-        put_number(p, get(p, q, 1))
-        put_str(p, ": erreur: ")
-        put_ref(p, get(p, q, 2))
         var lt: slice<u8> = text_of(p, since(p, mk))
         eprint_wrapped(lt)
     }
     sys_exit_group(1)
+}
+
+// la clé du tri d'opt_errors_written : la ligne sur x86-64, la fonction sur aarch64 (sema.front et
+// opt.run avant toutes, à 0 : le tri stable les garde devant)
+fn opt_diag_key(p: ptr<P>, m: ptr<M>, it: u64) -> u64 {
+    if ((it & OPT_ERRBIT) != 0) {
+        if (m[0].a64 == 1) {
+            return 0
+        }
+        return get(p, it - OPT_ERRBIT, 1)
+    }
+    if (m[0].a64 == 1) {
+        return m[0].mwf[it]
+    }
+    return m[0].mwl[it]
 }
 
 // les passes d'une portée, dans l'ordre (opt._Runner.one) : ses instructions après elles
@@ -57934,19 +57975,29 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
         var attempt: u64 = 0
         var one: u64 = ps
         var pn: slice<u8> = text_of(p, get(p, ps, 2))
+        OPT_ERR = 0
         if (word_is(pn, "try")) {
             var ta: u64 = get(p, ps, 4)
-            if (ta == NIL || get(p, ta, 7) != NIL || get(p, ta, 0) != N_OPTPASS) {
-                unsupported("@opt : try(...) sans une passe (une erreur pour opt.py)")
+            if (ta == NIL || get(p, ta, 7) != NIL || get(p, ta, 0) != N_OPTPASS || get(p, ps, 5) != NIL) {
+                var te: u64 = mark(p)          // un essai mal écrit : refusé comme une passe essayée
+                put_str(p, "une seule passe à essayer, try(sroa(v))")
+                OPT_ERR = since(p, te)
+                opt_applied(p, f, get(p, mk, 1), ps, 0, OPT_ERR, inside)
+                continue
             }
             attempt = 1
             one = ta
         }
         var on: slice<u8> = text_of(p, get(p, one, 2))
         if (!word_is(on, "sroa") && !word_is(on, "inline") && !word_is(on, "licm") && !word_is(on, "cse") && !word_is(on, "strength_reduce") && !word_is(on, "lftr") && !word_is(on, "if_convert") && !word_is(on, "fuse") && !word_is(on, "fission") && !word_is(on, "flatten") && !word_is(on, "require")) {
-            unsupported("@opt : une passe autre que sroa, inline, licm, cse, strength_reduce, lftr, if_convert, fuse, fission, flatten et require, pas encore")
+            var ue: u64 = mark(p)              // un nom inconnu est une faute, essayé ou non (opt.PASSES)
+            put_str(p, "passe inconnue '")
+            put_ref(p, get(p, one, 2))
+            put_str(p, "' ; les passes : flatten, inline, sroa, licm, cse, strength_reduce, lftr, if_convert, fuse, fission, require")
+            OPT_ERR = since(p, ue)
+            opt_error(p, m, jo, get(p, mk, 1), ps)
+            continue
         }
-        OPT_ERR = 0
         var effect: u64 = 0
         var after: u64 = NIL
         var before: u64 = NIL
@@ -75871,9 +75922,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             vec_push_or_exit(u64, &p.tests, &p.heap, vget(&ld.tst, j))
         }
         AD_VIAS = ld.vias
-        if (OPT_ERRS != NIL) {
-            unsupported("--front : une erreur de @opt, pas encore")
-        }
+        opt_errors_written(&p, m, &ld, 1)      // sema.prepared : ses diagnostics, code 1
         front_dump(&p, &w, nlow, exs, &fmods, &gmods, m[0].x[0].finst)
         ir_flush_or_exit(&w)
         return 0
@@ -75911,7 +75960,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     tls_block(&p)                              // codegen.tls_block : le bloc des tls var d'un thread
     stack_check(&p, m, &ld)
-    opt_errors_written(&p, m, &ld)
+    opt_errors_written(&p, m, &ld, 0)
     print_variant_warnings(&p, &ld)
     print_warnings(&p, m)
     if (ASM_MODE == 1) {

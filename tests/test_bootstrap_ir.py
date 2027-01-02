@@ -474,8 +474,6 @@ OPT_LATER = {
     "require": "@opt(try(require(cycles_per_iter)))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n"
     "    return v.a\n}\n",
     "code_bytes": "@opt_budget(code_bytes <= +10%)\nfn f(n: u64) -> u64 {\n    return n\n}\n",
-    "warned": "@safety(ptr)\n@opt(sroa(n))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n    return v.a\n}\n"
-    "fn g(p: ptr<u64>, i: u64) -> u64 {\n    return p[i]\n}\n",
 }
 
 
@@ -483,11 +481,11 @@ OPT_LATER = {
 @pytest.mark.parametrize("form", OPT_LATER)
 def test_the_opt_forms_not_ported_yet_are_refused(tmp_path: Path, x86_ir: list[str], form: str) -> None:
     """require once its arguments are checked (the simulator, #947), @opt_budget(code_bytes) (the
-    assembled size), an error of @opt beside a warning (their order): code 3."""
+    assembled size): code 3."""
     path = tmp_path / "opt.cl"
     path.write_text("struct S {\n    a: u64\n}\n" + OPT_LATER[form])
     res = CliRunner().invoke(app, ["ir", str(path)])
-    assert res.exit_code == (1 if form == "warned" else 0), res.output
+    assert res.exit_code == 0, res.output
     got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3, got.stdout[-400:]
     assert got.stderr.startswith(b"ir : "), got.stderr
@@ -529,12 +527,18 @@ def test_opt_errors_are_pythons(x86_ir: list[str], source: Path, target: str) ->
     """A pass refused without try (opt._Runner.one): FILE:L: erreur: @opt(p) : why, cut at 80
     columns like rich, code 1, the other scopes still run and fields.promote skipped; require without
     contracts or with an unknown core for its first one, before any simulation; @opt_budget(statements
-    ...) exceeded (opt._budget), not checked after an error of the passes."""
-    res = CliRunner().invoke(app, ["ir", str(source), "--target", target])
-    assert res.exit_code == 1, res.output
-    got = subprocess.run([*x86_ir, str(source), "--target", target], capture_output=True, check=False, timeout=60)
-    assert got.returncode == 1, (source.name, got.stderr[-400:])
-    assert got.stderr.decode() + got.stdout.decode() == res.output, source.name
+    ...) exceeded (opt._budget), not checked after an error of the passes; a pass unknown, tried or
+    not. With warnings, Python's order: those of variants.select first, then those of sema.front
+    (unsafes) and the errors of opt.run, then the lowering's, all sorted by line on x86-64
+    (sema._x86), stacks.check last; --front: sema.prepared's alone, unsorted."""
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    for extra in ([], ["--front"]):
+        res = CliRunner().invoke(app, ["ir", str(source), "--target", target, *extra])
+        assert res.exit_code == 1, res.output
+        args = [str(source), "--lib", lib, "--target", target, *extra]
+        got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
+        assert got.returncode == 1, (source.name, extra, got.stderr[-400:])
+        assert got.stderr.decode() + got.stdout.decode() == res.output, (source.name, extra)
 
 
 @needs_cc
