@@ -22,7 +22,9 @@ type takes and what DWARF shows of it (#922). `globals` is recomputed by irload.
 to `allocated`, the live ranges DWARF gives the debugger (x86-64): `spans` (variable -> [first last],
 in statement positions) and `segments` (variable -> its runs [[start end] ...], holes where its
 register serves another), for the function's `variables` only, in their order; absent when they
-are not known (a goto) and on aarch64.
+are not known (a goto) and on aarch64. Version 9 adds, under --validate only, `seconds=[...]`: the
+time each pass of `applied=` took (Applied.seconds, one value each, in its order), which
+`asm --validate` prints; a line left out of every comparison, measured, never the same twice (#931).
 
 What the assembler is written from: for each function, its name, line, parameters, frame,
 instructions (labels and loops in place), jump tables; then the globals and the externs. An
@@ -42,7 +44,7 @@ from cpu_lang import astdump
 from cpu_lang.ir import IrFunction, Program
 from cpu_lang.modules import LIB
 
-VERSION = 8
+VERSION = 9
 HEADER = f"cpu-lang-ir {VERSION}\n"
 
 # the fields of a function that its code depends on, in this order
@@ -111,14 +113,16 @@ def function(f: IrFunction, base: Path | None = None) -> str:
 
 def dump(program: Program, base: Path | None = None) -> str:
     """The version line, one function a line, then one global a line, then `externs=[...]`,
-    `applied=[...]`, `structs=[...]` and `target=...`. `base`: the compiled file's folder (`source` is written
-    from it)."""
+    `applied=[...]`, `seconds=[...]`, `structs=[...]` and `target=...`. `base`: the compiled file's
+    folder (`source` is written from it)."""
     lines = [function(f, base) for f in program.functions]
     lines += [node(g) for g in program.globals]
     if program.externs:
         lines.append(f"externs={node(program.externs)}")
     if program.applied:  # the time a pass took: measured, not the same twice
         lines.append(f"applied={node(tuple(dataclasses.replace(a, seconds=0.0) for a in program.applied))}")
+    if any(a.proof for a in program.applied):  # version 9: --validate, the times apart (#931)
+        lines.append(f"seconds={node(tuple(a.seconds for a in program.applied))}")
     if program.structs:  # version 7: the structs laid out, by name (#922)
         lines.append(f"structs={node(program.structs)}")
     lines.append(f"target={node(program.target)}")

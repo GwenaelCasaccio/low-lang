@@ -5,9 +5,10 @@ The text starts with `cpu-lang-ir N`, the version of the format: 1 (the code), 2
 its meta fields, irdump.META_FIELDS, and `applied=`), 3 (and where each function comes from,
 irdump.SOURCE_FIELDS), 4 (and what the safety checks admit, irdump.SAFETY_FIELDS), 5 (and the
 generators copied in, irdump.REPORT_FIELDS), 6 (and where the allocator put the variables,
-irdump.ALLOC_FIELDS), 7 (and `structs=`) or 8 (and where the variables are live, for DWARF:
-irdump.LIVE_FIELDS); a later version is refused. Then irdump's
-lines: `(IrFunction ...)` a function, `(Global ...)` a global, `externs=[...]`, `applied=[...]`,
+irdump.ALLOC_FIELDS), 7 (and `structs=`), 8 (and where the variables are live, for DWARF:
+irdump.LIVE_FIELDS) or 9 (and `seconds=`, under --validate); a later version is refused. Then
+irdump's lines: `(IrFunction ...)` a function, `(Global ...)` a global, `externs=[...]`,
+`applied=[...]`, `seconds=[...]` (the time of each pass of `applied=`, into its Applied.seconds),
 `structs=[...]`, `target="..."`. A value is rebuilt from the type of the field it fills (a
 `[...]` is a list, a tuple or a dict `[[key value] ...]`, a float is written between quotes, a
 bool `1` or `0`), so that `irdump.dump(load(text)) == text` and the fields irdump writes compare
@@ -300,6 +301,8 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
         raise IrFormatError(f"ligne 1 : version {version} inconnue (ce cpu-lang lit de 1 à {VERSION})")
     program = ir.Program([])
     hints = _hints(ir.Program)
+    seconds: tuple[float, ...] | None = None
+    seconds_line = 0
     for k, line in enumerate(lines[1:], start=2):
         if line.startswith("("):
             r = _Reader(line, k)
@@ -312,10 +315,21 @@ def load(text: str, base: Path | None = None, lib: Path | None = None) -> ir.Pro
                 raise r.fail(f"une fonction ou une globale attendue, lu {type(item).__name__}")
             continue
         name, eq, rest = line.partition("=")
-        if not eq or name not in ("externs", "applied", "structs", "target"):
+        if not eq or name not in ("externs", "applied", "seconds", "structs", "target"):
             raise IrFormatError(f"ligne {k} : ligne inconnue {line[:40]!r}")
         r = _Reader(rest, k)
+        if name == "seconds":
+            seconds, seconds_line = _value(r, r.whole(), tuple[float, ...]), k
+            continue
         setattr(program, name, _value(r, r.whole(), hints[name]))
+    if seconds is not None:
+        if version in [str(v) for v in range(1, 9)]:
+            raise IrFormatError(f"version {version} : une ligne de la version 9 (seconds=)")
+        if len(seconds) != len(program.applied):
+            said = f"{len(seconds)} durées pour {len(program.applied)} passes"
+            raise IrFormatError(f"ligne {seconds_line} : seconds= : {said}")
+        timed = zip(program.applied, seconds, strict=True)
+        program.applied = tuple(dataclasses.replace(a, seconds=t) for a, t in timed)
     if version == "1" and (program.applied or any(_has(f, META_FIELDS) for f in program.functions)):
         raise IrFormatError("version 1 : des champs de la version 2 (meta, applied=)")
     if version in ("1", "2") and any(_has(f, SOURCE_FIELDS) for f in program.functions):

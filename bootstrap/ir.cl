@@ -46465,6 +46465,41 @@ fn xo_applied(p: ptr<P>, prog: u64) {
     }
     write_byte(&w, ']')
     xr_program_line(xo(), prog, buf[0..w.len])
+    var applied: u64 = xn_word(xo(), prog, 1 + XO_Program_applied)
+    var i: u64 = 0
+    for (var q: u64 = OPT_APPLIED; q != NIL; q = get(p, q, 7)) {
+        if (get(p, q, 4) != 0) {               // seconds= (version 9, irwrite : sous --validate)
+            xn_set(xo(), xn_word(xo(), applied, 1 + i), 1 + XO_Applied_seconds, xo_seconds(get(p, q, 4)))
+        }
+        i += 1
+    }
+}
+
+// ns en secondes : le texte décimal "S.NNNNNNNNN" relu en flottant (irwrite l'écrit comme repr)
+fn xo_seconds(ns: u64) -> u64 {
+    var out: [u8; 32]
+    var k: u64 = 32
+    var x: u64 = ns
+    for (var d: u64 = 0; d < 9; d += 1) {
+        k -= 1
+        out[k] = u8('0' + x % 10)
+        x = x / 10
+    }
+    k -= 1
+    out[k] = '.'
+    while (1) {
+        k -= 1
+        out[k] = u8('0' + x % 10)
+        x = x / 10
+        if (x == 0) {
+            break
+        }
+    }
+    var (bits: u64, used: u64) = float_parse_bits(out[k..32])
+    if (used != 32 - k) {
+        unsupported("seconds= : un temps illisible")
+    }
+    return xn_float(xo(), bits)
 }
 
 // la fin du programme : ses globales (puis les .LCk des littéraux flottants), externs=, applied=,
@@ -49432,6 +49467,7 @@ global OPT_VALIDATE: u64 = 0                   // --validate : chaque passe prou
 global OPT_PROOF: u64 = 0                       // Applied.proof de la passe en cours (un texte)
 global OPT_CHANGED: u64 = 0                     // --validate : « la passe change le programme : ... », 0 : prouvée
 global OPT_PROVED: u64 = 0                      // 1 : OPT_PROOF écrit
+global OPT_NS: u64 = 0                          // --validate : Applied.seconds de la passe en cours, en ns
 global IL_OPT: u64 = 0                         // opt._inline : 1 + l'indice de la fonction de la portée ; 0 : inline.py
 global IL_ALL: u64 = 0                         // opt._inline, depth écrit : opt._asked sur le corps de chaque fonction
 global IL_NF: u64 = 0                          // opt._inline : by_name, les fonctions 0..IL_NF (sans les closures)
@@ -50463,9 +50499,19 @@ fn opt_applied(p: ptr<P>, f: u64, line: u64, ps: u64, done: u64, effect: u64, af
         text(p, &aw, OPT_PROOF)
     }
     write_byte(&aw, ')')
-    var pr: u64 = node(p, N_PAIR, 0, u64(buf), aw.len, 0, 0, 0)
+    var pr: u64 = node(p, N_PAIR, 0, u64(buf), aw.len, OPT_NS, 0, 0)   // c : le temps (seconds=)
     set(p, pr, 7, NIL)
     OPT_APPLIED = append(p, OPT_APPLIED, pr)
+}
+
+// CLOCK_MONOTONIC en ns : le temps d'une passe sous --validate (Applied.seconds, écrit dans
+// seconds=, affiché par la CLI seulement : jamais dans la preuve)
+fn opt_clock() -> u64 {
+    var ts: [i64; 2]
+    ts[0] = 0
+    ts[1] = 0
+    sys_clock_gettime(1, &ts[0])
+    return u64(ts[0]) * 1000000000 + u64(ts[1])
 }
 
 // applied=[...] (irdump.dump, astdump.dump : le temps de chaque passe laissé de côté)
@@ -59842,6 +59888,7 @@ fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>, front: u64) {
     if (OPT_ERRS == NIL) {
         return
     }
+    user_gate()
     print_variant_warnings(p, l)
     var nfront: u64 = l[0].sfw.len
     var nsorted: u64 = m[0].nmw                // --front : ceux de sema.front seulement
@@ -59963,7 +60010,9 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
         var effect: u64 = 0
         var after: u64 = NIL
         var before: u64 = NIL
+        var start: u64 = 0
         if (OPT_VALIDATE == 1) {
+            start = opt_clock()                // Applied.seconds : la passe, sa preuve comprise
             before = il_copy(p, inside, 1)     // inline marque ses appels sur place
         }
         if (word_is(on, "require")) {
@@ -60012,7 +60061,11 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
         }
         inside = after
         opt_names_in(p, inside, 1)
+        if (OPT_VALIDATE == 1) {
+            OPT_NS = opt_clock() - start
+        }
         opt_applied(p, f, get(p, mk, 1), one, 1, effect, inside)
+        OPT_NS = 0
         OPT_PROVED = 0
     }
     return inside
@@ -70628,6 +70681,120 @@ fn c_path(p: ptr<P>, path: u64, buf: ptr<u8>) {
     buf[s.len] = 0
 }
 
+// modules.resolve analyse chaque module importé seul (sema.analyze(expand_module(m))) : sa première
+// erreur, même dans une fonction que rien n'atteint, devient « import m : /abs/m.cl:L: msg ». ir.cl ne
+// l'abaisse pas à part (#1025) : un module local (USER_MODS, leurs noms d'import et alias) est refusé
+// s'il a une fonction, une globale ou un test que modules.reached ôterait, et toute erreur l'est aussi
+// dès qu'un tel module est lu. Exemptés par leur chemin absolu, comme la bibliothèque : les modules de
+// <dépôt>/bootstrap/ et du sous-arbre <dépôt>/tests/data/bootstrap/ir/ (le dépôt de --lib,
+// <dépôt>/src/cpu_lang/lib ; sans --lib, ce qui précède /tests/data/bootstrap/ir/) ;
+// test_exempt_modules_pass_sema_alone vérifie qu'ils passent l'analyse seuls
+global USER_MODS: u64 = 0                      // NIL : (nom d'import) des modules locaux lus
+global REPO_DIR: u64 = 0                       // <dépôt>/, absolu ; NONE sans --lib de dépôt
+
+fn repo_dir(p: ptr<P>) -> u64 {
+    if (REPO_DIR != 0) {
+        return REPO_DIR
+    }
+    REPO_DIR = NONE
+    if (ERR_LIB_LEN == 0) {
+        return REPO_DIR
+    }
+    if (DBG_CWD == 0) {
+        DBG_CWD = dw_cwd(p)
+    }
+    var lm: u64 = mark(p)
+    put_str(p, ERR_LIB[0..ERR_LIB_LEN])
+    var lib: u64 = dw_absolute(p, since(p, lm))
+    var ls: slice<u8> = text_of(p, lib)
+    var tail: slice<u8> = "/src/cpu_lang/lib"
+    if (ls.len <= tail.len) {
+        return REPO_DIR
+    }
+    for (var j: u64 = 0; j < tail.len; j += 1) {
+        if (ls[ls.len - tail.len + j] != tail[j]) {
+            return REPO_DIR
+        }
+    }
+    REPO_DIR = text_ref(lib >> 24, ls.len - tail.len + 1)   // jusqu'au '/' de /src
+    return REPO_DIR
+}
+
+// s commence par le dossier du dépôt suivi de sub ; sans '/' après si flat
+fn under_repo(p: ptr<P>, s: slice<u8>, sub: slice<u8>, flat: bool) -> bool {
+    var rs: slice<u8> = text_of(p, REPO_DIR)
+    if (s.len <= rs.len + sub.len) {
+        return 0
+    }
+    for (var j: u64 = 0; j < rs.len; j += 1) {
+        if (s[j] != rs[j]) {
+            return 0
+        }
+    }
+    for (var j: u64 = 0; j < sub.len; j += 1) {
+        if (s[rs.len + j] != sub[j]) {
+            return 0
+        }
+    }
+    if (flat) {
+        for (var j: u64 = rs.len + sub.len; j < s.len; j += 1) {
+            if (s[j] == '/') {
+                return 0
+            }
+        }
+    }
+    for (var j: u64 = 0; j + 2 < s.len; j += 1) {   // pas de /../ : resolve() l'aurait ôté
+        if (s[j] == '/' && s[j + 1] == '.' && (s[j + 2] == '.' || s[j + 2] == '/')) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// le chemin absolu abs est un module exempté : dans bootstrap/ du dépôt, ou sous tests/data/bootstrap/ir/
+fn in_boot(p: ptr<P>, abs: u64) -> bool {
+    var s: slice<u8> = text_of(p, abs)
+    if (repo_dir(p) == NONE && ERR_LIB_LEN == 0) {   // sans --lib (les fichiers des tests d'ir.cl) : le
+        var sub: slice<u8> = "/tests/data/bootstrap/ir/"  // dépôt est ce qui précède ce sous-arbre
+        for (var j: u64 = 0; j + sub.len <= s.len; j += 1) {
+            var same: bool = 1
+            for (var i: u64 = 0; i < sub.len; i += 1) {
+                if (s[j + i] != sub[i]) {
+                    same = 0
+                    break
+                }
+            }
+            if (same) {
+                REPO_DIR = text_ref(abs >> 24, j + 1)
+                return under_repo(p, s, "tests/data/bootstrap/ir/", 0)
+            }
+        }
+    }
+    if (repo_dir(p) == NONE) {
+        return 0
+    }
+    return under_repo(p, s, "bootstrap/", 1) || under_repo(p, s, "tests/data/bootstrap/ir/", 0)
+}
+
+fn user_mod(p: ptr<P>, name: u64) -> bool {
+    if (name == NONE || name == NIL) {
+        return 0
+    }
+    for (var q: u64 = USER_MODS; q != NIL; q = get(p, q, 7)) {
+        if (same_text(p, get(p, q, 2), name)) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// une erreur d'ir.cl quand un module local a été lu : Python aurait d'abord écrit la sienne, s'il en a une
+fn user_gate() {
+    if (USER_MODS != NIL) {
+        unsupported("une erreur avec un module local importé (Python l'analyse seul d'abord, #1025)")
+    }
+}
+
 // la suite de ERR_PRE pour l'import name (ligne ln) du module en cours : dans le fichier compilé
 // « FICHIER:L:1: erreur: », plus bas « L: » (une ModuleError enveloppée par modules.resolve), puis
 // « import name : »
@@ -70662,6 +70829,9 @@ fn err_pre_put(p: ptr<P>, r: u64) {
 // modules.resolve : import name : module introuvable (a/b.cl), import circulaire (m.cl) ; ERR_PRE
 // tient déjà « … import name : »
 fn import_error(p: ptr<P>, name: u64, what: slice<u8>, shown: u64) {
+    if (ERR_USER_DONE > 0) {
+        unported("une erreur après un module local lu (Python l'analyse d'abord, sema.analyze, #1025)")
+    }
     var m: u64 = mark(p)
     put_str(p, what)
     put_str(p, " (")
@@ -72340,6 +72510,7 @@ fn pk_same(p: ptr<P>, have: u64, wanted: u64, where: u64, what: u64, line: u64, 
 
 // PointerError, montrée comme une erreur du parseur sur stderr, coupée comme rich la coupe
 fn pk_refuse(p: ptr<P>, line: u64, msg: u64) {
+    user_gate()
     var mk: u64 = mark(p)
     put_str(p, p[0].path)
     put_byte(p, ':')
@@ -77073,13 +77244,25 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
             return j
         }
     }
-    if (local == 1) {
-        ERR_USER_IMPORT = 1
-    }
     if (DBG_CWD == 0) {
         DBG_CWD = dw_cwd(p)
     }
     var abs: u64 = dw_absolute(p, path)        // path.resolve() : absolu (les liens ne sont pas suivis)
+    var user: u64 = 0                          // un module local hors de bootstrap/ (#1025)
+    if (local == 1) {
+        ERR_USER_IMPORT = 1
+    }
+    if (local == 1 && !in_boot(p, abs)) {
+        user = 1
+        var un: u64 = node(p, N_PAIR, 0, name, 0, 0, 0, 0)
+        set(p, un, 7, NIL)
+        USER_MODS = append(p, USER_MODS, un)
+        if (get(p, imp, 3) != NONE) {          // import m as a : ses fonctions viennent du module a
+            var ua: u64 = node(p, N_PAIR, 0, get(p, imp, 3), 0, 0, 0, 0)
+            set(p, ua, 7, NIL)
+            USER_MODS = append(p, USER_MODS, ua)
+        }
+    }
     var am: u64 = mark(p)
     put_ref(p, abs)
     put_byte(p, ':')
@@ -77091,6 +77274,12 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
     p[0].target = target
     var got: u64 = gather_module(p, l, path)
     ERR_PRE_LEN = pre
+    if (user == 1) {
+        ERR_USER_DONE += 1
+        if (l[0].t1[got] > l[0].t0[got]) {
+            unsupported("un module local importé avec des tests (Python les analyse seuls, #1025)")
+        }
+    }
     return got
 }
 
@@ -77180,6 +77369,9 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
     vec_init(u64, &p[0].functions)
     vec_init(u64, fm)
     for (var j: u64 = 0; j < nf; j += 1) {
+        if (seen[j] == 0 && user_mod(p, vget(&l[0].fmod, f0 + j))) {
+            unsupported("une fonction d'un module local que rien n'atteint (Python l'analyse, #1025)")
+        }
         if (seen[j] == 1 && !gf_is_gen(p, vget(&l[0].fns, f0 + j)) && !as_is(p, vget(&l[0].fns, f0 + j))) {   // generators.fuse : oubliées
             vec_push_or_exit(u64, &p[0].functions, &p[0].heap, vget(&l[0].fns, f0 + j))
             vec_push_or_exit(u64, fm, &p[0].heap, vget(&l[0].fmod, f0 + j))
@@ -77197,6 +77389,8 @@ fn reached_only(p: ptr<P>, l: ptr<L>, k: u64, fm: ptr<Vec<u64>>, gm: ptr<Vec<u64
         if (m == NONE || !global_symbol(p, g) || has_text(p, &all, get(p, g, 2))) {
             vec_push_or_exit(u64, &p[0].globals, &p[0].heap, g)
             vec_push_or_exit(u64, gm, &p[0].heap, m)
+        } else if (user_mod(p, m)) {
+            unsupported("une globale d'un module local que rien n'atteint (Python l'analyse, #1025)")
         }
     }
 }
@@ -77778,7 +77972,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         return 0
     }
     xo_init(&p)                                // l'arène de l'IR (irarena.cl), écrite par irwrite.cl
-    write_str(&w, "cpu-lang-ir 8\n")           // irdump.HEADER : la version du format (#260)
+    write_str(&w, "cpu-lang-ir 9\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }

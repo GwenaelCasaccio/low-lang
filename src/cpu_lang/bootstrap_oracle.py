@@ -6,7 +6,7 @@ compiler's `FILE --target T --lib LIB [--asm]` must print it byte for byte (stde
 refusal (exit code 3, `ir : ...` on stderr) is allowed and counted; a file that Python itself refuses
 is left out. Any other output is a divergence: the exit code is 1.
 
-    python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self|comptime|irload|irerrors|uarchcost|sim]
+    python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self|comptime|validate|irload|irerrors|uarchcost|sim]
         [--part K/N] [--seed S] [--count N]
 
 `--set comptime` (#258): random `@comptime` programs (fuzzcomptime), their tables filled by the
@@ -16,6 +16,11 @@ must be refused by the built compiler too.
 
 The IR text of each file is also read back (irload, #260), since the Python tools will read it: it
 must give the same text again, or the file counts as a divergence (`irload : ...`).
+
+`--set validate` (#931) proves the passes of @opt: `EXE FILE --target T --validate` against `cpu-lang ir`
+under optproof.validated (what `asm --validate` asks), on the files with @opt (the @opt tests of the
+bootstrap, its proof tests, the examples and the std): `applied=[...]` with its proofs, byte for byte;
+the line `seconds=[...]` (the time of each pass) is left out of both. A refusal (code 3) is counted.
 
 `--mode front` (#261) compares the tree the lowering gets instead: `cpu-lang ir --front` against
 the built compiler's `--front` (bootstrap/astdump.cl), a set of its own, outside `both`.
@@ -66,6 +71,8 @@ FRONT = "front"  # `ir --front`: the tree the lowering gets (#261), asked by --m
 IRLOAD = "irload"  # --set irload: Python's IR text given to bootstrap/irload.cl (#947)
 IRERRORS = "irerrors"  # --set irerrors: altered IR texts given to bootstrap/irload.cl (#947)
 UARCHCOST = "uarchcost"  # --set uarchcost: the costs of Python's IR text, by bootstrap/uarchdump.cl (#947)
+VALIDATE = "validate"  # --set validate: the IR with each pass of @opt proved (#931)
+SECONDS = re.compile(r"^seconds=\[.*\]\n", re.MULTILINE)  # the time of each pass: measured, left out
 SIM = "sim"  # --set sim: the simulator on Python's IR text, by bootstrap/sim_dump.cl (#947)
 SIMBOUNDS = "simbounds"  # --set sim too: the static bounds of each loop (analysis.py)
 JIT_NOTE = "comptime jit : "
@@ -102,6 +109,20 @@ def corpus() -> list[Path]:
         *(ROOT / "bootstrap" / f"{name}.cl" for name in ("lex", "lexer", "parse", "parser")),
     ]
     return [f for f in files if "null_errors" not in f.parts and "mods" not in f.parts]
+
+
+def with_opt() -> list[Path]:
+    """The files --set validate proves: the @opt tests of the bootstrap, its proof tests, the examples
+    and the std files that use @opt."""
+    data = ROOT / "tests" / "data" / "bootstrap"
+    files = [*sorted((data / "ir").glob("opt_*.cl")), *sorted((data / "proof").glob("*.cl"))]
+    used = re.compile(r"(@opt|\bopt)\(")
+    files += [
+        f
+        for f in (*sorted((ROOT / "examples").glob("*.cl")), *sorted(LIB.glob("std/*.cl")))
+        if used.search(f.read_text())
+    ]
+    return files
 
 
 def fuzz_programs(out: Path, seed: int, count: int) -> list[Path]:
@@ -246,9 +267,16 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
         FRONT: ["ir", job.path, "--front"],
         IRLOAD: ["ir", job.path],
         UARCHCOST: ["ir", job.path],
+        VALIDATE: ["ir", job.path, "--compiler", "python"],  # optproof.py, under CPU_LANG_COMPILER=ircl too
         SIM: ["ir", job.path],
         SIMBOUNDS: ["ir", job.path],
     }.get(job.mode, [job.mode, job.path])
+    if job.mode == VALIDATE:  # the proofs asm --validate asks, in applied=[...]
+        from cpu_lang import optproof  # noqa: PLC0415
+
+        with optproof.validated():
+            res = CliRunner().invoke(app, [*command, "--target", job.target])
+        return job, res.exit_code, SECONDS.sub("", res.stderr + res.stdout), ""
     res = CliRunner().invoke(app, [*command, "--target", job.target])
     if job.mode == IRLOAD:  # the text irload.cl reads: stdout alone
         return job, res.exit_code, res.stdout, _reloaded(res.stdout)
@@ -317,7 +345,7 @@ def _built(exe: list[str], job: Job, text: str = "") -> tuple[int, str]:
         return _irload(exe, text, ["--uops"], ["--lib", str(LIB)])
     if job.mode == SIMBOUNDS:
         return _irload(exe, text, ["--bounds"], ["--lib", str(LIB)])
-    mode = {"asm": ["--asm"], FRONT: ["--front"]}.get(job.mode, [])
+    mode = {"asm": ["--asm"], FRONT: ["--front"], VALIDATE: ["--validate"]}.get(job.mode, [])
     args = [*exe, job.path, "--target", job.target, "--lib", str(LIB), *mode]
     args += ["--jit-check"] if job.comptime else []
     try:
@@ -327,7 +355,8 @@ def _built(exe: list[str], job: Job, text: str = "") -> tuple[int, str]:
     err = got.stderr.decode(errors="replace")
     if job.comptime:  # --jit-check's notes: a difference exits with code 4, the others are left out
         err = "".join(ln for ln in err.splitlines(keepends=True) if not ln.startswith(JIT_NOTE) or "différence" in ln)
-    return got.returncode, err + got.stdout.decode(errors="replace")
+    out = err + got.stdout.decode(errors="replace")
+    return got.returncode, SECONDS.sub("", out) if job.mode == VALIDATE else out
 
 
 def _irload(
@@ -346,16 +375,25 @@ def _irload(
 
 
 def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = False) -> list[Result]:
-    """Python once per job, the built compiler once per job, in parallel."""
+    """Python once per job, the built compiler once per job, in parallel. --set validate: the built
+    compiler first, and Python only on what it does not refuse (a proof in Python takes minutes)."""
+    results: list[Result] = []
+    first: dict[Job, tuple[int, str]] = {}
+    if any(job.mode == VALIDATE for job in jobs):
+        with cf.ThreadPoolExecutor(workers) as pool:
+            first = dict(zip(jobs, pool.map(lambda job: _built(exe, job), jobs), strict=True))
+        for job, (rc, got) in first.items():
+            if rc == 3 and (why := _refusal(got)):
+                results.append(Result(job, "#", reason=why))
+        jobs = [job for job in jobs if not any(r.job == job for r in results)]
     with cf.ProcessPoolExecutor(workers) as pool:
         wanted = list(pool.map(_python, jobs))
-    results: list[Result] = []
     todo = [(job, *_split(job, text)) for job, code, text, why in wanted if code == 0 and not why]
     refused = [(job, text) for job, code, text, _ in wanted if code != 0 and job.comptime]
     results.extend(Result(job, "-") for job, code, _, _ in wanted if code != 0 and not job.comptime)
     results.extend(Result(job, "!", reason=why) for job, code, _, why in wanted if code == 0 and why)
     with cf.ThreadPoolExecutor(workers) as pool:
-        outs = list(pool.map(lambda jt: _built(exe, jt[0], jt[1]), todo))
+        outs = list(pool.map(lambda jt: first.get(jt[0]) or _built(exe, jt[0], jt[1]), todo))
         refusals = list(pool.map(lambda jt: _built(exe, jt[0]), refused))
     for (job, want), (rc, got) in zip(refused, refusals, strict=True):  # refused by both, or a divergence
         results.append(Result(job, "-") if rc not in (0, 4) else Result(job, "!", want, got, reason=f"code {rc}"))
@@ -365,17 +403,22 @@ def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = Fal
     for (job, _, want), (rc, got) in zip(todo, outs, strict=True):
         if got == want:
             results.append(Result(job, "="))
-        elif rc == 3 and (why := next((ln for ln in got.splitlines() if ln.startswith(REFUSALS)), None)):
+        elif rc == 3 and (why := _refusal(got)):
             results.append(Result(job, "#", reason=why))  # after the warnings Python writes too
         else:
             results.append(Result(job, "!", want, got, reason=f"code {rc}"))
     return results
 
 
+def _refusal(got: str) -> str | None:
+    """The line of a refusal (code 3): what the tool wrote first, after the warnings."""
+    return next((ln for ln in got.splitlines() if ln.startswith(REFUSALS)), None)
+
+
 def report(results: list[Result], out: Path | None) -> int:
     """The counts per target and mode, each divergence with the start of its diff; 1 if any."""
     for target in TARGETS:
-        for mode in (*MODES, FRONT, IRLOAD, IRERRORS, UARCHCOST, SIM, SIMBOUNDS):
+        for mode in (*MODES, FRONT, VALIDATE, IRLOAD, IRERRORS, UARCHCOST, SIM, SIMBOUNDS):
             c = Counter(r.status for r in results if r.job.target == target and r.job.mode == mode)
             if c:
                 print(
@@ -390,6 +433,7 @@ def report(results: list[Result], out: Path | None) -> int:
         extra = {
             "asm": " --asm",
             FRONT: " --front",
+            VALIDATE: " --validate",
             IRLOAD: " (irload)",
             IRERRORS: " (irload, texte altéré)",
             UARCHCOST: " (uarchcost)",
@@ -415,7 +459,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m cpu_lang.bootstrap_oracle", description=__doc__.splitlines()[0])
     ap.add_argument("exe", help="le compilateur bâti depuis bootstrap/ir.cl (avec son lanceur, entre guillemets)")
     ap.add_argument(
-        "--set", choices=("corpus", "fuzz", "self", "comptime", IRLOAD, IRERRORS, UARCHCOST, SIM), default="corpus"
+        "--set",
+        choices=("corpus", "fuzz", "self", "comptime", VALIDATE, IRLOAD, IRERRORS, UARCHCOST, SIM),
+        default="corpus",
     )
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument(
@@ -439,6 +485,11 @@ def main(argv: list[str] | None = None) -> int:
             modes = ("ir",)  # the tables are in the IR; the asm adds nothing to them
         elif a.set == "self":
             files = [ROOT / "bootstrap" / "ir.cl"]
+        elif a.set == VALIDATE:
+            files = [Path(f).resolve() for f in a.only] if a.only else with_opt()
+            k, n = (int(x) for x in a.part.split("/"))
+            files = files[k - 1 :: n]
+            modes = (VALIDATE,)
         elif a.set == IRLOAD:  # the corpus, ir.cl itself, random programs: each one's IR read back
             files = [Path(f).resolve() for f in a.only] if a.only else [*corpus(), ROOT / "bootstrap" / "ir.cl"]
             files += [] if a.only else fuzz_programs(Path(tmp), a.seed, a.count)
