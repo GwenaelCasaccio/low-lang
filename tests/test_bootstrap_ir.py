@@ -753,6 +753,38 @@ def test_pointer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: s
         assert got.stderr.decode() + got.stdout.decode() == res.output, k
 
 
+NARROW_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "narrow_errors").glob("*.cl"))
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("source", NARROW_ERRORS, ids=lambda p: p.stem)
+def test_narrow_errors_are_pythons(tmp_path: Path, x86_ir: list[str], source: Path, target: str) -> None:
+    """What narrow.check refuses (an overflow of a narrow integer whose lost bits are read: by >>, /,
+    %, min, a comparison, a select's test, a wider conversion, a narrow parameter), in a function,
+    a test, an instance, a closure: Python's message on stderr and its code (#745, #983)."""
+    path = tmp_path / source.name
+    path.write_text(source.read_text())
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert res.exit_code == 2, res.output
+    assert got.returncode == res.exit_code, got.stderr
+    assert got.stderr.decode() + got.stdout.decode() == res.output
+
+
+@needs_cc
+def test_a_constant_out_of_its_type_is_refused(tmp_path: Path, x86_ir: list[str]) -> None:
+    """exprs.check: a constant outside a type of less than 64 bits is an error of the x86-64 lowering
+    (the statement dropped, the lowering goes on): not written yet, refused (#983); aarch64 takes it."""
+    path = tmp_path / "k.cl"
+    path.write_text("fn f(y: u32) -> u64 {\n    var p: u32 = y - 5000000000\n    return u64(p)\n}\n")
+    assert CliRunner().invoke(app, ["ir", str(path)]).exit_code == 1
+    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[-400:]
+    assert got.stderr.startswith(b"ir : exprs.check : 5000000000 hors de l'intervalle de u32"), got.stderr
+    assert got.stdout == b""
+
+
 VIEWS = [
     "fn f(p: ptr<u64>) -> u64 {\n    var d: ptr<u64> = p\n    return d[1]\n}\n",
     "fn f(p: ptr<u64>, i: u64) -> u64 {\n    var d: ptr<u64> = &p[i]\n    return d[1]\n}\n",
