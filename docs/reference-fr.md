@@ -3037,12 +3037,26 @@ Puis l'exécution symbolique (#931, P4) : `bootstrap/optproof.cl` est optproof.p
 les nœuds du parseur de `bootstrap/parser.cl` : chaque chemin de l'ancienne fonction seul, la nouvelle
 sous ses conditions, les mêmes termes dans le même ordre que Python, donc les mêmes questions, les mêmes
 réponses et le même contre-exemple. P4 suit les scalaires : `var`, `=`, `if`, `match`, `return`, les
-appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (la mémoire, les
+appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (les
 boucles, les étiquettes, les flottants, les vecteurs, les externes) arrête ir.cl (code 3, « ir :
---validate : une boucle (pas encore) »), jamais un autre verdict. `bootstrap/proofcheck.cl` prouve f
+--validate : une boucle (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée »
+sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
+fonction qui finit sans return, un paramètre ou un résultat sans largeur) est un verdict aussi pour
+optproof.cl : la preuve s'arrête là, sans autre ligne de trace ni question au solveur, et dit « ligne
+L : pourquoi » comme Python. `bootstrap/proofcheck.cl` prouve f
 contre f avec le corps de g, deux fonctions d'un fichier, et écrit la trace de la preuve (celle de
 `CPU_LANG_PROOF_TRACE`) ; `tests/test_bootstrap_proof.py` la compare octet pour octet à celle de Python,
 sur des paires écrites et des paires tirées au hasard.
+
+La mémoire (P5) suit optproof.py aussi : chaque objet (une région `local N nom` pour un tableau local,
+`@p` pour un paramètre pointeur `noalias`/`mut`, le nom d'une globale, le tas sinon) est un tableau
+d'octets du solveur ; un store écrit ses octets (petit-boutiste), une lecture les relit, et une lecture
+que l'ancienne fonction ne faisait pas, ou une mémoire différente à la sortie, change le programme. Un
+appel externe écrit ce qu'il atteint (« ext écrit R »). La disposition des structs vient d'une table
+passée à `vd_module` (5 mots par ligne : STRUCTS, ELEM_SIZE, SUBSTRUCTS, comme
+`exprs.register_structs`) : ir.cl la remplit de ses propres dispositions, proofcheck.cl d'une copie de
+test restreinte ; optproof.cl ne calcule aucune disposition. Les tables de la mémoire sont prises par
+mmap au premier `--validate`.
 
 ir.cl le branche sur `@opt` : `ir.cl FICHIER --validate [--turns N]` (N de 1 à 16, 3 par défaut)
 prouve chaque passe qui change sa portée, comme `opt._Runner.one` : la fonction avec la portée d'avant
@@ -6642,6 +6656,21 @@ sinon un fichier objet (`--obj` le force). La libc n'est liée que si le program
   `bench`, de `profile` et des comparaisons d'`advise` aussi (`lib/harness/bench.cl`, plus une
   centaine de lignes d'assembleur par cible pour l'horloge et les registres d'arguments) : seul
   `bench --against` demande un compilateur C, celui de la référence.
+- **lancer un programme** (`std.proc`, #947) : `proc_run(&c, entrée, &sortie, &erreurs, &h)` est
+  `subprocess.run(capture_output=True)` de Python, sans libc. `Cmd` tient les arguments
+  (`cmd_arg`) et l'environnement (`cmd_init(&c, envp)`, celui de `main(argc, argv, envp)` ; 0 :
+  vide). Sans `/`, le programme est cherché dans le `PATH` de cet environnement (`/bin:/usr/bin`
+  sans lui, `os.defpath`) : chaque chemin est essayé par `execve`, et l'enfant sort avec 127 si
+  aucun ne passe. Le code rendu est celui de `returncode` : le code de sortie, ou `-signal`.
+  L'entrée est écrite puis fermée, la sortie et les erreurs lues ensemble par `ppoll` : un tube
+  plein ne bloque pas l'enfant. `proc_spawn` et `proc_wait` séparent les deux moitiés (`io` :
+  `PROC_PIPE_IN | PROC_PIPE_OUT | PROC_PIPE_ERR`). Règles de sûreté : les chaînes C (chemins,
+  argv, envp) sont faites avant `clone` ; entre `clone` et `execve`, l'enfant ne fait que `dup3`,
+  `execve` et `exit_group` (pas de tas) ; les tubes sont ouverts en `O_CLOEXEC` (ils ne fuient pas
+  dans un autre enfant, `dup3` sur 0, 1, 2 ôte le drapeau) ; un `EINTR` est refait ; avec une
+  entrée, `proc_run` ignore `SIGPIPE`, comme Python au démarrage. `fork` est `clone(SIGCHLD)`
+  (`sys_fork`) : aarch64 n'a pas d'appel `fork`. Sous qemu-user, les enfants sont les binaires de
+  l'hôte (`/bin/sh`), lancés par le noyau : `execve` traverse l'émulateur.
 
 Ce que coûte un appel à du code que le compilateur ne voit pas reste lisible :
 
@@ -7118,7 +7147,8 @@ coût par élément, pour le P-core et pour l'E-core**, vérifiés par
 | `std.json` | `json_parse(&d, &h, s)` (→ `Result<u64, JsonError>`) : le texte entier, une bande au format de simdjson dans `d.tape` (genre dans l'octet du haut ; `{` `[` : la place d'après la fin et le nombre d'éléments ; nombres `l` `u` `d` suivis de leur valeur) et les chaînes sans échappements dans `d.text` ; `JsonDoc` se réutilise (`json_init`, `json_reserve`, `json_free`), le texte n'a pas besoin d'octets en plus après lui ; mêmes erreurs que simdjson (#431) | 1,42 × simdjson DOM, de bout en bout (bande identique sur son corpus) | 1,48 × |
 | `std.json` | lecture selon un schéma (#433) : `json_open(&c, &d, &h, s)` puis `json_enter`, `json_find(&c, "clé")`, `json_array` / `json_next`, et `json_object(T, &c, &out)`, fait à la compilation pour la struct `T` : chaque champ (`u64`, `i64`, `f64`, `bool`, `JsonStr`, `Option<u64>` pour `null`, ou une struct) nomme une clé, dans l'ordre du document ; les autres clés sont passées en comptant les crochets (comme On-Demand), un document qui ne suit pas le schéma est refusé (`JsonError.Schema`). Exemples : `bench/json/schema.cl` | 1,15 à 1,36 × simdjson On-Demand (`twitter`, `citm_catalog`) | 1,25 à 1,37 × |
 | `std.io` | `print`, `eprint`, `print_u64`, `print_i64`, `print_f64`, `print_f32` (un appel système, tout de suite) ; `Writer` sur un tampon donné : `writer_init(&w, fd, tampon)`, `write_str`, `write_byte`, `write_u64`, `write_i64`, `write_f64`, `write_f32`, `writer_flush` (→ `bool`) ; `Reader` : `reader_init(&r, fd, tampon)`, `for (line in reader_lines(&r))`, `reader_line` : sans la libc | un appel système par tampon plein ou vide | idem |
-| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_getcwd`, `sys_exit_group`, `sys_membarrier` ; `AT_FDCWD`, `O_*`, `PROT_*` (dont `PROT_EXEC`), `MAP_*`, `CLOCK_MONOTONIC`, `MEMBARRIER_CMD_*` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
+| `std.sys` | `sys_read`, `sys_write`, `sys_openat`, `sys_close`, `sys_lseek`, `sys_mmap`, `sys_mremap`, `sys_mprotect`, `sys_munmap`, `sys_clock_gettime`, `sys_getpid`, `sys_getcwd`, `sys_exit_group`, `sys_membarrier`, `sys_pipe2`, `sys_dup3`, `sys_fork`, `sys_execve`, `sys_wait4`, `sys_ppoll`, `sys_kill`, `sys_rt_sigaction` ; `AT_FDCWD`, `O_*`, `PROT_*` (dont `PROT_EXEC`), `MAP_*`, `CLOCK_MONOTONIC`, `MEMBARRIER_CMD_*` : le noyau Linux sans la libc (#272), une variante par cible pour les numéros | un appel système (le simulateur ne voit pas le noyau) | idem |
+| `std.proc` | `Cmd` (`cmd_init`, `cmd_arg`, `cmd_free`), `proc_run` (`subprocess.run(capture_output=True)` : code de sortie ou `-signal`, sortie et erreurs lues par `ppoll`), `proc_spawn`, `proc_wait`, `proc_close` : un programme lancé et attendu sans libc (#947) | des appels système | idem |
 | `std.jit` | `jit_arch()` (0 x86-64, 1 aarch64 : la machine où tourne le programme), `jit_alloc(n)` (→ `?ptr<u8>`, en lecture-écriture), `jit_seal(code, n)` (en lecture-exécution, le cache d'instructions à jour), `jit_unseal`, `jit_free`, `jit_size`, `jit_call0(code)`, `jit_call1(code, a)`, `jit_call2(code, a, b)` (→ `u64`, un appel indirect) : du code écrit à l'exécution puis appelé, jamais écrivable et exécutable à la fois (W^X, #229). aarch64 : `jit_seal` nettoie chaque ligne de 64 o (`dc cvau`), attend (`dsb ish`), invalide les lignes d'instructions (`ic ivau`), attend, puis `isb` (#230) ; ces quatre instructions s'écrivent aussi à la main | `jit_seal` : un `mprotect` ; l'appel : `call r` | idem |
 | `std.alloc` | `Heap`, `heap_init(&h, plafond)`, `heap_init_in(&h, mem, octets)`, `heap_init_guard(&h, plafond)` (un tas de garde sous `cpu-lang test`, #85), `alloc(T, &h, n)` (→ `Option<ptr<T>>`), `dealloc(T, &h, p, n)`, `alloc_or_exit`, `heap_release` : un allocateur écrit dans le langage, sur `mmap`, sans la libc (#273). Un tas explicite (un par thread, sans verrou) ; libérer redonne la taille (pas d'en-tête devant le bloc) ; 81 classes de taille, une liste libre chacune ; au-delà de 64 Kio, un `mmap` par bloc. Le plafond du tas atteint, `alloc` rend None : un module qui s'emballe n'arrête pas les autres | réutiliser un bloc de 16 à 256 o : 19 instructions, sans pile ni appel ; un bloc pris puis rendu : 10 cycles (13 sur Gracemont, 11,6 sur N2), contre glibc 2,2× plus rapide ; le reste : un saut terminal vers le chemin lent | idem |
 
@@ -9088,6 +9118,24 @@ calcul qui en sortirait, un type `index<lo..hi>`, un `while` ou un `for` pas aba
 (code 3), mais seulement si lftr a besoin de la borne. `n * k` est alors calculé avant la boucle
 (`ix_fin`).
 
+`if_convert`, `fuse` et `fission` suivent (#261, PR 6), avec les textes d'`optloops.py` : un if dont
+chaque bras n'affecte que des variables entières ou des pointeurs devient des variables `pick`
+calculées toujours et un `select` ; deux boucles comptées à la suite sur les mêmes tours n'en font
+qu'une, une boucle se coupe en autant de boucles que ses instructions ont de groupes qui ne se
+touchent pas (`Motion.reaches` pour les accès). Une copie d'un `if` (`il_copy`) garde ses contrats
+`@branch(...)`.
+
+`flatten(it)` suit (#261, PR 7), avec les textes d'`optflat.py` : chaque `next(&it)` de la portée
+(une boucle `while (var x = next(&it))`, un `if`, un appel qui ne rend rien comme `it = lexer(text)`,
+un `return next(&it[0].inner)` à toute profondeur) devient une copie du corps de la fonction, ses
+returns des sauts vers le corps ou la sortie ; un résultat en struct (`ret_out`) est construit en
+place (`built_in`, `by_field`). Puis `sroa(it)` et des autres structs laissées par les copies, puis
+`tidy` (les copies `var x = y`, les allers-retours d'une boucle, les sauts vers la ligne suivante).
+`sroa` suit désormais les sauts vers une étiquette de la portée (`optscope.jumps_inside`), les champs
+aplatis d'une struct intérieure (`inner.seen`, `exprs.STRUCTS`) et vérifie qu'aucun membre d'une union
+n'en chevauche un autre (`opt._apart`). Refusés (code 3) : une instruction écrite à la main ou un
+`goto` dans la fonction recopiée, un paramètre au nom de registre, les unions à niche.
+
 `inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
 par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
 générique comprises), les appels de la portée, la récursion et la profondeur, avec les messages de
@@ -9501,15 +9549,38 @@ Il se compose de quatre bibliothèques :
   sauté et ceux qui le suivent sont nommés, tous à partir de `vs_c` pour `IrFunction`. Le temps des
   passes de `applied=` est mis à 0.
 
+ir.cl n'a plus d'écrivain à lui : son texte de `cpu-lang ir` passe par ces mêmes bibliothèques.
+Chaque fonction est construite dans l'arène en objets des classes d'`irschema.cl` (le rang de chaque
+classe et de chaque champ y est généré en constante : `XO_IrInstr`, `XO_IrInstr_pos`), un champ
+laissé absent étant à son défaut ; `irwrite.cl` l'écrit, puis l'arène est vidée avant la fonction
+suivante. Les globales, les `.LCk` des littéraux flottants, `externs=`, `structs=` et `target=`
+suivent de la même façon. Pour `applied=`, l'instantané que `astdump.cl` écrit au moment où la passe
+tourne (le corps change ensuite) est relu par `irread.cl` en nœuds typés, les classes de `syntax.py`,
+puis écrit comme le reste : un seul écrivain, et un instantané mal formé est refusé plutôt qu'écrit.
+Plus tard (#975), `astdump.cl` construira ces nœuds lui-même, et `--front` passera aussi par
+`irwrite.cl`.
+
 Ce qu'`irload.cl` ne relit pas encore comme Python est refusé avec le code 3, jamais écrit
 autrement : un entier hors de 64 bits, un flottant qui n'est pas écrit par `repr` (`1_0.5`, ` inf`),
-un `frozenset`, une `source` absolue. Les messages d'erreur identiques à ceux d'`IrFormatError`
-viennent dans une seconde PR.
+un `frozenset`, une `source` absolue, un caractère au-delà de U+024F hors d'un texte, ou que `repr`
+écrirait peut-être échappé dans un message.
+
+Un texte que Python refuse est refusé avec le code 2 et le message d'`IrFormatError` (ou de la
+`ValueError`, de la `TypeError` que lève Python), octet pour octet : `irload : ligne 3, colonne 41 :
+IrFunction : IrFunction.__init__() missing 1 required positional argument: 'line'`. La colonne compte
+des caractères, comme Python ; une valeur lue s'écrit comme son `repr` (`'x'`, `[1, None]`,
+`_Obj(cls='Name', pos=['x'], named={})`), un type comme `str(type)` (`<class 'int'>`,
+`list[cpu_lang.ir.JumpTable]`, `<enum 'Level'>`). Pour ces noms, `irschema.cl` dit le module de chaque
+classe (`xs_module`) et l'ordre des champs sans défaut du `__init__` quand il n'est pas celui
+d'irdump (`xs_required`).
 
 L'oracle : `python -m cpu_lang.bootstrap_oracle ./irload --set irload [--count N] [--part K/N]`.
 Pour chaque fichier du corpus, pour `bootstrap/ir.cl` lui-même et pour les programmes du fuzz
 (graines `--seed`, `--count`), sur les deux cibles, le texte de `cpu-lang ir` relu par `irload.cl`
-doit revenir octet pour octet.
+doit revenir octet pour octet. Pour les refus, `--set irerrors [--seed S] [--count N]` : le texte IR
+de quelques programmes, chaque fois altéré une fois au hasard (un caractère retiré ou ajouté, une
+valeur remplacée, une ligne coupée, un champ donné deux fois ou retiré, l'en-tête changé), doit donner
+ce que donne Python : le même message et le code 2, ou le texte relu et le code 0.
 
 ## Développement
 
