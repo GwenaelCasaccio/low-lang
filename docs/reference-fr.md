@@ -9608,36 +9608,6 @@ cpu-lang build bootstrap/uarchdump.cl -o uarchdump
 Le texte (`python -m cpu_lang.uarchdump`, l'oracle) : `cpu-lang-uarch 1`, puis pour chaque cœur
 `(Uarch clé)` et un champ par ligne, `chemin=valeur` : un tuple `chemin=#N` puis `chemin[i]`, un
 dict `chemin=#N` puis `chemin["clé"]` par clé triée, `None`, `True`/`False`, les flottants comme
-`repr`, les textes entre guillemets, les ports `{2 3 10}` ; enfin `default=` et `defaults`. Les
-coûts mesurés d'uops.info (les fichiers JSON lus au démarrage par std.json) et le choix d'un coût
-pour une instruction viennent dans les PR suivantes.
-
-### Les modèles de microarchitecture en cpu-lang (#947)
-
-Les modèles des cœurs (`uarch/model.py` et les tables de `golden_cove.py`, `gracemont.py`,
-`neoverse_n2.py`) sont aussi portés, pour le simulateur en cpu-lang :
-
-- `bootstrap/uarch.cl` : les structures, dans l'ordre des dataclasses (`Uarch`, `UaCache`, `UaTlb`,
-  `UaCost`). Tout vit sur le tas dynamique (`UaModel`) : un texte est un numéro dans la table des
-  textes du modèle (chacun une seule fois), un ensemble de ports un masque `u64`, un flottant
-  les bits de son `f64` dans un `u64` (le sous-ensemble du bootstrap n'a pas de flottants ; écrit par
-  `float_write_repr_bits`), un champ
-  `X | None` le champ plus `has_<champ>`, un tuple un `Vec`, un dict le `Vec` de ses entrées par clé
-  triée ; les coûts sont en plus indexés par une table de hachage (`cost_index`, std.map sur `Str`).
-- `bootstrap/uarchtab.cl` : les tables manuelles, **générées** depuis les objets Python
-  (`python -m cpu_lang.uarchtab --write` ; un test échoue si le fichier n'est pas à jour). Une
-  fonction par dataclass écrit les valeurs par défaut, puis chaque cœur ce qui en diffère. Après le
-  retrait du compilateur Python (#263), ce fichier devient la source de vérité.
-- `bootstrap/uarchdump.cl` : l'écriture du modèle en texte.
-
-```sh
-cpu-lang build bootstrap/uarchdump.cl -o uarchdump
-./uarchdump | diff - <(python -m cpu_lang.uarchdump)    # rien : octet pour octet
-```
-
-Le texte (`python -m cpu_lang.uarchdump`, l'oracle) : `cpu-lang-uarch 1`, puis pour chaque cœur
-`(Uarch clé)` et un champ par ligne, `chemin=valeur` : un tuple `chemin=#N` puis `chemin[i]`, un
-dict `chemin=#N` puis `chemin["clé"]` par clé triée, `None`, `True`/`False`, les flottants comme
 `repr`, les textes entre guillemets, les ports `{2 3 10}` ; enfin `default=` et `defaults`.
 
 Les coûts mesurés d'uops.info (`adl-p.json`, `adl-e.json`, ~380 Ko chacun) sont lus au démarrage,
