@@ -877,8 +877,7 @@ def test_a_variable_named_like_a_register(tmp_path: Path, x86_ir: list[str], tar
 
 UNPORTED_SYNTAX = {
     "copy": (
-        "struct Big {\n    a: u64\n    b: u64\n}\n\n"
-        "fn f(v: Big copy) -> u64 {\n    v.a = v.a + 1\n    return v.a\n}\n"
+        "struct Big {\n    a: u64\n    b: u64\n}\n\nfn f(v: Big copy) -> u64 {\n    v.a = v.a + 1\n    return v.a\n}\n"
     ),
     "in_register": "fn f() -> u64 {\n    var q: u64 in rdx = 0\n    return q\n}\n",
     "match_assume": (
