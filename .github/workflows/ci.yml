@@ -1,13 +1,13 @@
 name: CI
 
-# Trois jeux. Une PR et une branche d'essai (train-*, workflow_dispatch) : le jeu court, ce qui bloque
-# une fusion : lint, types, les tests qui mesurent, les tests concernés par le diff (pytest
-# --concerned, au plus ~10 min : une part sinon), ir.cl bâti par Python, la graine, le N2 natif. La
-# nuit (schedule, sur master) et une release (workflow_call) : tout, dont la suite en six parts, le
-# fuzz, le bootstrap octet pour octet, le point fixe, la démo et la std contre C ; rouge, elle ouvre
-# (ou commente) l'issue « CI de nuit rouge ». workflow_dispatch avec `full` lance aussi tout. Un push
-# sur master ne suit qu'une fusion déjà passée par le jeu court : il ne lance que le jeu léger, le
-# job check (lint, types, tests qui mesurent, fumée sur les deux cibles).
+# Quatre jeux. Une PR : le jeu minimal, lint, types (le job check) et ir.cl bâti par Python, plus les
+# tests concernés par le diff (pytest --concerned, au plus ~10 min : une part sinon). Une branche
+# d'essai (train-*, workflow_dispatch), ce qui bloque une fusion : ce jeu, plus la graine et le N2
+# natif. La nuit (schedule, sur master) et une release (workflow_call) : tout, dont la suite en six
+# parts, le fuzz, le bootstrap octet pour octet, le point fixe, la démo et la std contre C ; rouge,
+# elle ouvre (ou commente) l'issue « CI de nuit rouge ». workflow_dispatch avec `full` lance aussi
+# tout. Un push sur master ne suit qu'une fusion déjà passée par une branche d'essai : il ne lance
+# que le jeu léger, le job check (lint, types, tests qui mesurent, fumée sur les deux cibles).
 on:
   push:
     branches: [master]
@@ -39,7 +39,8 @@ permissions:
 
 concurrency:
   # la nuit à part : elle n'attend pas les pushes sur master et ne les retient pas
-  group: ci-${{ github.event_name == 'schedule' && 'nuit' || github.ref }}
+  # une PR : un nouveau push annule le run précédent de la même PR
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nuit' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -332,7 +333,7 @@ jobs:
     name: arm64 natif (Neoverse N2) · tests et mesure contre le simulateur
     runs-on: ubuntu-24.04-arm  # Azure Cobalt 100 (Neoverse N2), parfois un Neoverse V3 : contrats non vérifiés (#391)
     needs: elfas
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu court (PR, essai) et la nuit, pas après une fusion
+    if: ${{ github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # les branches d'essai et la nuit : ni les PR, ni après une fusion
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -572,7 +573,7 @@ jobs:
   graine:
     name: bootstrap · graine ${{ matrix.target }} (sans Python, #262)
     runs-on: ${{ matrix.runner }}
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}
+    if: ${{ github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # les branches d'essai et la nuit : ni les PR, ni après une fusion
     timeout-minutes: 30
     strategy:
       fail-fast: false

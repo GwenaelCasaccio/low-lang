@@ -9750,12 +9750,13 @@ mise run fmt        # formatage ruff
 mise run demo       # simule les exemples
 ```
 
-La CI (`.github/workflows/ci.yml`) a trois jeux. **Une PR et une branche d'essai** (`train-*`,
-lancée par `workflow_dispatch`) passent le jeu court, celui qui bloque une fusion : lint, formatage,
-mypy, les tests qui mesurent la machine, ir.cl bâti par le compilateur Python (x86-64 et aarch64 : un
-écart au sous-ensemble du bootstrap s'y voit), la graine sur les deux cibles, le job arm64 natif
-(Neoverse N2) et les tests concernés par le diff : `pytest --concerned BASE --budget 1500`, BASE la
-base commune avec origin/master. `--budget S` ne garde, si les tests choisis pèsent plus de S secondes
+La CI (`.github/workflows/ci.yml`) a quatre jeux. **Une PR** passe le jeu minimal : le job check
+(lint, formatage, mypy, les tests qui mesurent la machine), ir.cl bâti par le compilateur Python
+(x86-64 et aarch64 : un écart au sous-ensemble du bootstrap s'y voit) et les tests concernés par le
+diff ; un nouveau push annule le run précédent de la PR. **Une branche d'essai** (`train-*`, lancée
+par `workflow_dispatch`) passe ce qui bloque une fusion : ce jeu, plus la graine sur les deux cibles
+et le job arm64 natif (Neoverse N2). Les tests concernés : `pytest --concerned BASE --budget 1500`,
+BASE la base commune avec origin/master. `--budget S` ne garde, si les tests choisis pèsent plus de S secondes
 (`tests/durations.json`), que la première des parts les moins nombreuses qui tiennent dans S (6 à 10 min
 sur les quatre cœurs du runner). Un diff qui touche ce dont tout dépend (grammar.lark, parser.py,
 sema.py, codegen.py, aarch64.py, ci.yml, pyproject.toml, uv.lock) lance toute la suite sous le même
@@ -9764,8 +9765,8 @@ la suite en six parts, le fuzz sur les deux cibles, le bootstrap octet pour octe
 comptime, irload, sim), le point fixe, la démo, la std contre C sur le N2 et les tests sous ir.cl (non
 bloquants). Une nuit rouge ouvre l'issue « CI de nuit rouge », ou la commente si elle est ouverte :
 les jobs rouges et le sha de master. `workflow_dispatch` avec `full` lance ce jeu à la main, et une
-release (un tag `v*`) aussi. **Un push sur master** ne suit qu'une fusion déjà passée par le jeu court :
-il ne lance que le job check.
+release (un tag `v*`) aussi. **Un push sur master** ne suit qu'une fusion déjà passée par une
+branche d'essai : il ne lance que le job check.
 
 Structure :
 
