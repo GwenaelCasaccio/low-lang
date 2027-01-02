@@ -49338,7 +49338,7 @@ fn opt_put_contract(p: ptr<P>, c: u64) {
 fn opt_put_g(p: ptr<P>, r: slice<u8>) {
     var saved: u64 = FL_ERR
     FL_ERR = 0
-    var bits: u64 = fl_f64_bits_of(r)
+    var bits: u64 = opt_g_bits(r)
     if (FL_ERR != 0) {
         unsupported("require : une valeur que floatlit ne lit pas (f\"{v:g}\"), pas encore")
     }
@@ -49416,6 +49416,82 @@ fn opt_put_g(p: ptr<P>, r: slice<u8>) {
         put_byte(p, '0')
     }
     put_number(p, absx)
+}
+
+// float(texte) : floatlit ; au-delà de 19 chiffres significatifs (parser.cl garde tous les
+// chiffres de la source : 947708942457.0056152344, 1.2345678901234567890123456789e+29), les 19 premiers D et D + 1 encadrent la valeur : le même f64 des deux
+// côtés, c'est le sien ; sinon refusé (code 3)
+fn opt_g_bits(r: slice<u8>) -> u64 {
+    var first: u64 = fl_f64_bits_of(r)
+    if (FL_ERR != 5) {
+        return first
+    }
+    FL_ERR = 0
+    var d: u64 = 0
+    var nd: u64 = 0
+    var e10: i64 = 0
+    var point: u64 = 0
+    var rest: u64 = 0
+    var j: u64 = 0
+    while (j < r.len && r[j] != 'e' && r[j] != 'E') {
+        var cc: u8 = r[j]
+        if (cc == '.') {
+            point = 1
+        } else if (cc >= '0' && cc <= '9') {
+            if (nd == 0 && cc == '0') {
+                if (point == 1) {
+                    e10 -= 1
+                }
+            } else if (nd < 19) {
+                d = d * 10 + u64(cc) - 48
+                nd += 1
+                if (point == 1) {
+                    e10 -= 1
+                }
+            } else {
+                if (cc != '0') {
+                    rest = 1
+                }
+                if (point == 0) {
+                    e10 += 1
+                }
+            }
+        } else if (cc != '_') {
+            unsupported("require : une valeur de plus de 19 chiffres d'une autre forme (f\"{v:g}\"), pas encore")
+        }
+        j += 1
+    }
+    if (j < r.len) {                           // le repr de parser.cl : 1.23...e+29
+        j += 1
+        var eneg: u64 = 0
+        if (j < r.len && (r[j] == '-' || r[j] == '+')) {
+            if (r[j] == '-') {
+                eneg = 1
+            }
+            j += 1
+        }
+        var xv: i64 = 0
+        while (j < r.len) {
+            if (r[j] < '0' || r[j] > '9' || xv > 10000) {
+                unsupported("require : une valeur de plus de 19 chiffres d'une autre forme (f\"{v:g}\"), pas encore")
+            }
+            xv = xv * 10 + i64(r[j]) - 48
+            j += 1
+        }
+        if (eneg == 1) {
+            xv = 0 - xv
+        }
+        e10 += xv
+    }
+    var lo: u64 = fl_f64_of(d, u64(e10), 0)
+    if (rest == 0 || FL_ERR != 0) {
+        return lo
+    }
+    var hi: u64 = fl_f64_of(d + 1, u64(e10), 0)
+    if (FL_ERR == 0 && hi != lo) {
+        unsupported("require : une valeur de plus de 19 chiffres entre deux f64 (f\"{v:g}\"), pas encore")
+    }
+    return lo
 }
 
 // round(mant × 2^e2 × 10^sc) à l'entier le plus proche (à égalité, le pair), sur de grands entiers

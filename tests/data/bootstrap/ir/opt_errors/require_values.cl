@@ -1,5 +1,6 @@
 // require(...) sous @opt : la valeur d'un contrat écrite par f"{v:g}" (Expect.__str__), six chiffres
-// significatifs arrondis sur le f64 exact (à égalité, le pair), un exposant hors de [-4, 6)
+// significatifs arrondis sur le f64 exact (à égalité, le pair), un exposant hors de [-4, 6) ; un
+// texte de plus de 19 chiffres lu comme float(texte)
 
 fn f0(p: ptr<u64>, n: u64) -> u64 {
     var s: u64 = 0
@@ -292,6 +293,33 @@ fn f31(p: ptr<u64>, n: u64) -> u64 {
 fn f32(p: ptr<u64>, n: u64) -> u64 {
     var s: u64 = 0
     @opt(require(foo: cycles_per_iter <= 1234565))
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+
+fn g23(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    @opt(require(foo: cycles_per_iter <= 947708942457.0056152344))
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+
+fn g25(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    @opt(require(foo: cycles_per_iter <= 0.12345650000000000000001))
+    for (var i: u64 = 0; i < n; i += 1) {
+        s += p[i]
+    }
+    return s
+}
+
+fn g30(p: ptr<u64>, n: u64) -> u64 {
+    var s: u64 = 0
+    @opt(require(foo: cycles_per_iter <= 123456789012345678901234567890))
     for (var i: u64 = 0; i < n; i += 1) {
         s += p[i]
     }
