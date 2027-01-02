@@ -159,6 +159,8 @@ struct P {
     renamed: Vec<u64>       // des paires (nom, nouveau), et NONE NONE pour chaque bloc ouvert
     returned: u64           // la valeur d'un return, dans une fonction @comptime qui tourne (evaluate.py)
     steps: u64              // ce qui lui reste d'instructions et d'opérations
+    budget: u64             // @opt_budget(...) du fichier : ses limites (N_PAIR nom, op, valeur, relative, chiffres), NIL
+    budget_twice: u64       // la ligne d'un second @opt_budget (l'erreur de parser._module, à la fin), 0
 }
 
 // --- erreurs -----------------------------------------------------------------------------------
@@ -289,6 +291,8 @@ fn quoted_repr(w: ptr<Writer>, s: slice<u8>) {
 // l'erreur de lark sur le lexème courant : FICHIER:L:C: erreur: syntaxe invalide près de
 // 'avant après\n   ^', quarante caractères de chaque côté sur sa ligne (get_context), sans les
 // blancs des bords ; T_END prend la place du lexème d'avant, comme le $END de lark
+global FAIL_SHIFT: u64 = 0                // fail : l'erreur tant d'octets après le début du lexème (4.5 : au point)
+
 fn fail(p: ptr<P>) {
     var tk: slice<u64> = p[0].tk
     var src: slice<u8> = p[0].src
@@ -296,7 +300,7 @@ fn fail(p: ptr<P>) {
     if (tk[i] == T_END && i > 0) {
         i -= 5
     }
-    var pos: u64 = tk[i + 1]
+    var pos: u64 = tk[i + 1] + FAIL_SHIFT
     var start: u64 = pos              // quarante caractères avant, sur la ligne
     var n: u64 = 0
     while (start > 0 && n < 40 && src[start - 1] != '\n') {
@@ -344,7 +348,7 @@ fn fail(p: ptr<P>) {
     while (a < b && is_space(m[a])) {
         a += 1
     }
-    var tok: slice<u8> = src[tk[i + 1]..tk[i + 2]]  // le mot du lexème, ou le nom qui commence là
+    var tok: slice<u8> = src[pos..tk[i + 2]]  // le mot du lexème, ou le nom qui commence là
     var t0: u64 = 0
     var t1: u64 = tok.len
     while (t0 < t1 && is_space(tok[t0])) {
@@ -370,7 +374,7 @@ fn fail(p: ptr<P>) {
     write_byte(&w, ':')
     write_u64(&w, tk[i + 3])
     write_byte(&w, ':')
-    write_u64(&w, tk[i + 4])
+    write_u64(&w, tk[i + 4] + FAIL_SHIFT)
     write_str(&w, ": erreur: syntaxe invalide près de ")
     quoted_repr(&w, m[a..b])
     var after: u64 = pos + word.len
@@ -3676,6 +3680,17 @@ fn opt_passes(p: ptr<P>) -> u64 {
 fn opt_pass(p: ptr<P>) -> u64 {
     var name: u64 = dotted(p)
     var nt: slice<u8> = text_of(p, name)
+    if (word_is(nt, "require") && accept(p, "(")) {   // require(cycles_per_iter <= 2.5) : des Expect au champ 3
+        var contracts: u64 = NIL
+        while (1 == 1) {
+            contracts = append(p, contracts, opt_contract(p))
+            if (!accept(p, ",")) {
+                break
+            }
+        }
+        expect(p, ")")
+        return node(p, N_OPTPASS, 0, name, contracts, NIL, NIL, 0)
+    }
     var variable: bool = 1
     if (word_is(nt, "try") || word_is(nt, "inline")) {
         variable = 0
@@ -3701,7 +3716,7 @@ fn opt_pass(p: ptr<P>) -> u64 {
                 continue
             }
             var inner: u64 = opt_pass(p)
-            if (variable && get(p, inner, 4) == NIL) {   // sroa(v) : v sous son nom dans le bloc (k__2)
+            if (variable && get(p, inner, 4) == NIL && get(p, inner, 5) == NIL) {   // sroa(v) : v sous son nom dans le bloc (k__2)
                 inner = node(p, N_NAME, 0, renamed(p, get(p, inner, 2)), 0, 0, 0, 0)
             }
             args = append(p, args, inner)
@@ -3712,6 +3727,62 @@ fn opt_pass(p: ptr<P>) -> u64 {
         expect(p, ")")
     }
     return node(p, N_OPTPASS, 0, name, 0, args, limits, 0)
+}
+
+// [cœur:] métrique [(nom)] [op (nombre | mot)] : un contrat de require (parser.contract), un N_EXPECT ;
+// sans comparaison, op "" et la valeur 0.0
+fn opt_contract(p: ptr<P>) -> u64 {
+    var ln: u64 = line(p)
+    var uarch: u64 = NONE
+    if (kind(p) != T_NAME) {
+        fail(p)
+    }
+    if (is_at(p, p[0].at + 1, ":")) {
+        uarch = source_ref(p, p[0].at, p[0].at + 1)
+        next(p)
+        next(p)
+        if (kind(p) != T_NAME) {
+            fail(p)
+        }
+    }
+    var metric: u64 = source_ref(p, p[0].at, p[0].at + 1)
+    next(p)
+    var arg: u64 = NONE
+    if (accept(p, "(")) {
+        if (kind(p) != T_NAME) {
+            fail(p)
+        }
+        arg = source_ref(p, p[0].at, p[0].at + 1)
+        next(p)
+        expect(p, ")")
+    }
+    var op: u64 = NONE
+    var value: u64 = word_ref(p, "0.0")
+    var w: u64 = NONE
+    if (cmp_op_at(p, p[0].at)) {
+        op = source_ref(p, p[0].at, p[0].at + 1)
+        next(p)
+        if (kind(p) == T_NAME) {
+            w = source_ref(p, p[0].at, p[0].at + 1)
+        } else {
+            if (kind(p) != T_INT && kind(p) != T_FLOAT) {    // NUMBER : [0-9]+(.[0-9]+)?
+                fail(p)
+            }
+            var s: slice<u8> = p[0].src
+            var vt: slice<u8> = s[start_of(p, p[0].at)..end_of(p, p[0].at)]
+            for (var j: u64 = 0; j < vt.len; j += 1) {
+                if ((vt[j] < '0' || vt[j] > '9') && vt[j] != '.') {
+                    fail(p)
+                }
+            }
+            if (vt[0] == '.' || vt[vt.len - 1] == '.') {
+                fail(p)
+            }
+            value = float_repr(p, vt)
+        }
+        next(p)
+    }
+    return node(p, N_EXPECT, ln, metric, op, value, w, node(p, N_EXPECT2, 0, uarch, arg, NONE, 0, 0))
 }
 
 fn cmp_op_at(p: ptr<P>, k: u64) -> bool {
@@ -6172,11 +6243,32 @@ fn test_decl(p: ptr<P>, ln: u64) {
 }
 
 fn module(p: ptr<P>) {
+    p[0].budget_twice = 0
     if (kind(p) == T_NL) {
         next(p)
     }
     while (kind(p) != T_END) {
         var ln: u64 = line(p)
+        if (is(p, "@") && is_at(p, p[0].at + 1, "opt_budget")) {  // @opt_budget(statements <= 400)
+            next(p)
+            next(p)
+            expect(p, "(")
+            var lims: u64 = NIL
+            while (1 == 1) {
+                lims = append(p, lims, opt_most(p))
+                if (!accept(p, ",")) {
+                    break
+                }
+            }
+            expect(p, ")")
+            end_line(p)
+            if (p[0].budget == NIL) {
+                p[0].budget = lims
+            } else if (p[0].budget_twice == 0) {
+                p[0].budget_twice = ln
+            }
+            continue
+        }
         if (is(p, "@") && is_at(p, p[0].at + 1, "safety")) {  // @safety(ptr)
             next(p)
             next(p)
@@ -6277,6 +6369,98 @@ fn module(p: ptr<P>) {
             }
         }
     }
+    if (p[0].budget_twice != 0) {              // parser._module, une fois tout le fichier lu
+        refuse_line(p, p[0].budget_twice, "@opt_budget : un seul par fichier")
+    }
+}
+
+// code_bytes <= +10%, statements <= 400 : une limite de @opt_budget (parser.opt_most), un N_PAIR
+// (nom, op, valeur, relative, chiffres sans les zéros de tête) à la ligne de son nom
+fn opt_most(p: ptr<P>) -> u64 {
+    var at: u64 = p[0].at
+    var ln: u64 = line(p)
+    if (kind(p) != T_NAME) {
+        fail(p)
+    }
+    var name: u64 = source_ref(p, at, at + 1)
+    next(p)
+    if (!cmp_op_at(p, p[0].at)) {
+        fail(p)
+    }
+    var op: u64 = source_ref(p, p[0].at, p[0].at + 1)
+    next(p)
+    var from: u64 = p[0].at                    // OPT_SIZE : +[0-9]+% ou [0-9]+, d'un seul tenant
+    var relative: u64 = 0
+    if (is(p, "+")) {
+        if (!glued(p, from)) {
+            fail(p)
+        }
+        relative = 1
+        next(p)
+    }
+    if (kind(p) != T_INT && kind(p) != T_FLOAT) {
+        p[0].at = from
+        fail(p)
+    }
+    var s: slice<u8> = p[0].src
+    var a: u64 = start_of(p, p[0].at)
+    var b: u64 = end_of(p, p[0].at)
+    if (kind(p) == T_FLOAT && s[a] >= '0' && s[a] <= '9') {
+        var dot: u64 = a
+        while (dot < b && s[dot] >= '0' && s[dot] <= '9') {
+            dot += 1
+        }
+        if (relative == 0) {
+            FAIL_SHIFT = dot - a
+        } else {
+            p[0].at = from
+        }
+        fail(p)
+    }
+    if (kind(p) == T_FLOAT || s[a] < '0' || s[a] > '9') {   // 4.5 : OPT_SIZE prend 4, lark bute sur .5
+        p[0].at = from
+        fail(p)
+    }
+    for (var j: u64 = a; j < b; j += 1) {
+        if (s[j] < '0' || s[j] > '9') {
+            if (relative == 1) {
+                p[0].at = from
+            } else {
+                FAIL_SHIFT = j - a             // 0x10 : OPT_SIZE prend 0, lark bute sur x10
+            }
+            fail(p)
+        }
+    }
+    var value: u64 = int_value(p)
+    if (relative == 1) {
+        if (!glued(p, p[0].at) || !is_at(p, p[0].at + 1, "%")) {
+            p[0].at = from
+            fail(p)
+        }
+        next(p)
+    }
+    var size: u64 = source_ref(p, from, p[0].at + 1)
+    next(p)
+    while (a + 1 < b && s[a] == '0') {
+        a += 1
+    }
+    var dm: u64 = mark(p)
+    put_str(p, s[a..b])
+    var digits: u64 = since(p, dm)
+    var nt: slice<u8> = text_of(p, name)
+    var ot: slice<u8> = text_of(p, op)
+    if ((!word_is(nt, "code_bytes") && !word_is(nt, "statements")) || (!word_is(ot, "<") && !word_is(ot, "<="))) {
+        var m: u64 = mark(p)
+        put_str(p, "@opt_budget(")
+        put_str(p, nt)
+        put_byte(p, ' ')
+        put_str(p, ot)
+        put_byte(p, ' ')
+        put_str(p, text_of(p, size))
+        put_str(p, ") : code_bytes ou statements, avec <= ou <")
+        refuse_at(p, at, text_of(p, since(p, m)))
+    }
+    return node(p, N_PAIR, ln, name, op, value, relative, digits)
 }
 
 // le fichier lu, son arbre dans p ; une erreur de syntaxe s'écrit et arrête le programme ;
@@ -6315,6 +6499,7 @@ fn parse_source(p: ptr<P>, path: slice<u8>, src: slice<u8>) -> u64 {
     p[0].extra = NIL
     vec_init(u64, &p[0].impls)
     p[0].uarch = NONE
+    p[0].budget = NIL
     vec_init(u64, &p[0].functions)
     vec_init(u64, &p[0].taken)
     vec_init(u64, &p[0].visible)
@@ -6351,6 +6536,9 @@ fn parse_more(p: ptr<P>, path: slice<u8>, src: slice<u8>) {
     p[0].in_test = 0
     p[0].safety = 0
     p[0].fkind = 0
+    var budget: u64 = p[0].budget              // celui du fichier compilé : un module importé garde le sien pour lui
+    p[0].budget = NIL
     module(p)
+    p[0].budget = budget
     fold_globals(p)
 }
