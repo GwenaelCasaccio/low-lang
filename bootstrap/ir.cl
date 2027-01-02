@@ -49240,6 +49240,7 @@ global OPT_LINE: u64 = 0                       // Scope.line : la ligne de la ma
 global OPT_LENT: u64 = 0                       // 1 : _lent(module) calculé pour la fonction en cours
 global OPT_VALIDATE: u64 = 0                   // --validate : chaque passe prouvée (optproof.cl, #931)
 global OPT_PROOF: u64 = 0                       // Applied.proof de la passe en cours (un texte)
+global OPT_CHANGED: u64 = 0                     // --validate : « la passe change le programme : ... », 0 : prouvée
 global OPT_PROVED: u64 = 0                      // 1 : OPT_PROOF écrit
 global IL_OPT: u64 = 0                         // opt._inline : 1 + l'indice de la fonction de la portée ; 0 : inline.py
 global IL_ALL: u64 = 0                         // opt._inline, depth écrit : opt._asked sur le corps de chaque fonction
@@ -58002,19 +58003,13 @@ fn opt_proved(p: ptr<P>, f: u64, mk: u64, ps: u64, before: u64, after: u64) {
     }
     OPT_PROOF = since(p, m)
     OPT_PROVED = 1
-    if (VD_HOLDS == 0) {
+    if (VD_HOLDS == 0) {                       // une erreur de passe (opt_error), la passe appliquée quand même
         var e: u64 = mark(p)
-        put_str(p, "@opt(")
-        opt_put_pass(p, ps)
-        put_str(p, ") : la passe change le programme : ")
+        put_str(p, "la passe change le programme : ")
         for (var k: u64 = 0; k < VD_SAIDN; k += 1) {
             put_byte(p, VD_SAID[k])
         }
-        var said: slice<u8> = text_of(p, since(p, e))
-        eprint("ir : --validate : ")              // un refus (rc 3) jusqu'aux erreurs de passe écrites comme
-        eprint(said)                              // Python (#993) : FICHIER:L: sur stderr, coupé à 80 colonnes
-        eprint(" (pas encore)\n")
-        sys_exit_group(3)
+        OPT_CHANGED = since(p, e)
     }
 }
 
@@ -58248,7 +58243,13 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
         }
         OPT_PROVED = 0
         if (OPT_VALIDATE == 1) {
+            OPT_CHANGED = 0
             opt_proved(p, f, mk, ps, before, after)
+            if (OPT_CHANGED != 0) {
+                OPT_ERR = OPT_CHANGED
+                opt_error(p, m, jo, get(p, mk, 1), ps)
+                OPT_ERR = 0
+            }
         }
         inside = after
         opt_names_in(p, inside, 1)

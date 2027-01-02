@@ -3066,9 +3066,9 @@ mmap au premier `--validate`.
 ir.cl le branche sur `@opt` : `ir.cl FICHIER --validate [--turns N]` (N de 1 à 16, 3 par défaut)
 prouve chaque passe qui change sa portée, comme `opt._Runner.one` : la fonction avec la portée d'avant
 contre la même avec celle d'après, et écrit la preuve dans `applied=[...]` (`proof="prouvée pour toutes
-les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme arrête ir.cl (code 3,
-« ir : --validate : @opt(p) : la passe change le programme : … »), en attendant que les erreurs de
-passe soient écrites comme Python (#993). Une passe qui rend la portée telle quelle (le même texte)
+les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme est une erreur de
+passe écrite comme Python (#993 : « @opt(p) : la passe change le programme : … » à la ligne de la
+portée, code 1), la passe appliquée quand même. Une passe qui rend la portée telle quelle (le même texte)
 n'est pas prouvée. Sans `--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI
 (`cpu-lang asm --validate`) reste celle de Python jusqu'à P7.
 
