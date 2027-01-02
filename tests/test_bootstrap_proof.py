@@ -476,6 +476,46 @@ fn g(a: ptr<f32>, i: u64, m: i32x8) -> f32 {
     return hsum(y)
 }
 """,
+    # P7c: mulhi, the high half of the 128-bit product: proved
+    """
+fn f(a: u64, b: u64) -> u64 {
+    var h: u64 = mulhi(a, b)
+    return h
+}
+fn g(a: u64, b: u64) -> u64 {
+    var h: u64 = mulhi(b, a)
+    return h
+}
+""",
+    # mulhi: the smallest counterexample
+    """
+fn f(a: u64, b: u64) -> u64 {
+    var h: u64 = mulhi(a, b)
+    return h + (a * b)
+}
+fn g(a: u64, b: u64) -> u64 {
+    var h: u64 = mulhi(a, b + 1)
+    return h + (a * b)
+}
+""",
+    # a float counterexample: repr of the f32 as a Python float (a subnormal)
+    """
+fn f(a: f32, b: f32) -> f32 {
+    return a
+}
+fn g(a: f32, b: f32) -> f32 {
+    return b
+}
+""",
+    # the same for an f64
+    """
+fn f(a: f64, b: f64, n: i32) -> f64 {
+    return a
+}
+fn g(a: f64, b: f64, n: i32) -> f64 {
+    return b
+}
+""",
     # P7a: floats, unknown operations op:kind, literals as their bits, f64(n) and i32(x)
     """
 fn f(a: f64, b: f64) -> f64 {
@@ -750,6 +790,28 @@ def test_random_memory_pairs(
     _same(random_pair(seed, memory=True), tmp_path, proofcheck)
 
 
+def random_mulhi_pair(seed: int) -> str:
+    """mulhi among + * ^ of three u64 and small constants; g the same with its operands of mulhi swapped
+    (proved) or one small change."""
+    rng = random.Random(seed)
+
+    def expr(depth: int) -> str:
+        if depth == 0 or rng.random() < 0.3:
+            return rng.choice(["a", "b", "c", "1", "3", "0xFFFFFFFF"])
+        return f"({expr(depth - 1)} {rng.choice(['+', '*', '^'])} {expr(depth - 1)})"
+
+    x, y, z = expr(1), expr(1), expr(1)
+    body = [f"    var h: u64 = mulhi({x}, {y})", f"    return h ^ {z}"]
+    other = [f"    var h: u64 = mulhi({y}, {x})", body[1]] if rng.random() < 0.4 else _mutated(body, rng)
+    params = "a: u64, b: u64, c: u64"
+    return "\n".join([f"fn f({params}) -> u64 {{", *body, "}", f"fn g({params}) -> u64 {{", *other, "}", ""])
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_random_mulhi_pairs(seed: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]) -> None:
+    _same(random_mulhi_pair(seed), tmp_path, proofcheck)
+
+
 VECTORS = {"f32x8": "f32", "f64x4": "f64", "f32x4": "f32", "f64x2": "f64"}
 
 
@@ -762,7 +824,7 @@ def random_vector_pair(seed: int) -> str:
 
     def expr(depth: int) -> str:
         if depth == 0 or rng.random() < 0.3:
-            return rng.choice(["x", "y", "x", "y", "2.0", "0.5", "splat(1.5)"])
+            return rng.choice(["x", "y", "x", "y", "2.0", "0.5", "splat(s)"])
         return f"({expr(depth - 1)} {rng.choice('+-*')} {expr(depth - 1)})"
 
     e = expr(3)
@@ -773,7 +835,7 @@ def random_vector_pair(seed: int) -> str:
     if rng.random() < 0.5:
         swapped = e.replace("+", "#").replace("*", "+").replace("#", "*")
         other = [*loads, f"    a[i + {at}] = {swapped}", tail[1]]
-    params = f"a: ptr<{elem}>, b: ptr<{elem}>, i: u64"  # no float: a counterexample shows integers
+    params = f"a: ptr<{elem}>, b: ptr<{elem}>, i: u64, s: {elem}"
     return "\n".join(
         [f"fn f({params}) -> {elem} {{", *loads, *tail, "}", f"fn g({params}) -> {elem} {{", *other, "}", ""]
     )
@@ -853,7 +915,8 @@ def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> N
 
 
 def test_ir_cl_stops_where_it_does_not_follow(ir_cl: list[str]) -> None:
-    """A pass whose proof needs mulhi (P7c): ir.cl --validate stops (code 3), never another verdict;
+    """A pass on an extern's result, « non vérifiée » for Python with the call's text: ir.cl --validate
+    stops (code 3), never another verdict;
     without --validate, the same file compiles as before."""
     path = DATA / "proof" / "stops.cl"
     got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)

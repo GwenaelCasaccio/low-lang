@@ -3055,8 +3055,11 @@ littéral vaut ses bits (`struct.pack`, calculés par `bootstrap/floatlit.cl`, p
 constantes d'ir.cl) ; P7b les vecteurs (de 128 et 256 bits : `f32x8`, `u8x16`…, sur les nombres larges
 de smt.cl) : lus et écrits comme autant d'octets depuis un élément, leurs calculs des opérations
 inconnues (`+:f32x8`, `hsum:f64x4:f64`), un littéral répété sur chaque voie, `masked(a[i], on)` lu
-à 0 sur les voies éteintes (le bit haut de chaque voie du masque). Le reste (`mulhi`, un
-contre-exemple qui montre un flottant) arrête ir.cl (code 3, « ir : --validate : une opération
+à 0 sur les voies éteintes (le bit haut de chaque voie du masque) ; P7c `mulhi` (le produit sur
+128 bits, sa moitié haute) et un contre-exemple qui montre un flottant (le `repr` de Python, un `f32`
+par le `f64` de même valeur, écrit par `float_write_repr_bits` de std.float). Là où Python dit
+« non vérifiée » avec le texte d'une expression ou d'une instruction (le résultat d'une fonction
+externe, par exemple), ir.cl s'arrête (code 3, « ir : --validate : …
 (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée » sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
 fonction qui finit sans return, un paramètre ou un résultat sans largeur) est un verdict aussi pour
 optproof.cl : la preuve s'arrête là, sans autre ligne de trace ni question au solveur, et dit « ligne

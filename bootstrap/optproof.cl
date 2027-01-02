@@ -14,6 +14,7 @@
 // Les dict de Python (les valeurs des variables, leurs types) sont des listes de paires dans
 // l'ordre où les clés sont entrées ; les noms et les types sont des noms de smt.cl (sm_name).
 
+import std.float
 import std.io
 import std.sys
 import parser
@@ -2032,6 +2033,10 @@ fn vd_applied(p: ptr<P>, op: u64, kind: u64, a: u64, b: u64) -> u64 {
         }
         return sm_ite(less, b, a)
     }
+    if (vd_is(p, op, "mulhi")) {               // sur 128 bits, la moitié haute
+        var wide: u64 = sm_mul(vd_resize(a, 128, sgn), vd_resize(b, 128, sgn))
+        return sm_extract(127, 64, wide)
+    }
     vd_stop("une opération")
     return 0
 }
@@ -2878,7 +2883,7 @@ fn vd_example(p: ptr<P>, f: u64, model: u64, shown: u64) {
             vd_tb_text(p, get(p, ps, 2))
             vd_tb_str(" = ")
             if (vd_same(s, "f32") || vd_same(s, "f64")) {
-                vd_stop("un contre-exemple flottant")   // repr d'un flottant : P7c
+                vd_tb_float(v, bits)
             } else if (vd_starts(s, "ptr")) {
                 vd_tb_hex(v)
             } else if (vd_signed(kind) && ((v >> (bits - 1)) & 1) == 1) {
@@ -2889,6 +2894,34 @@ fn vd_example(p: ptr<P>, f: u64, model: u64, shown: u64) {
             }
             k += 1
         }
+    }
+}
+
+// repr du flottant de ces bits (struct.unpack) : un f32 devient le f64 de même valeur, comme en Python
+fn vd_tb_float(v: u64, bits: u64) {
+    var x: u64 = v
+    if (bits == 32) {
+        var sign: u64 = (v >> 31) & 1
+        var e: u64 = (v >> 23) & 255
+        var m: u64 = v & 0x7FFFFF
+        x = 0
+        if (e == 255) {
+            x = (2047 << 52) | (m << 29)
+        } else if (e != 0) {
+            x = ((e + 896) << 52) | (m << 29)
+        } else if (m != 0) {                   // sous-normal : normal en f64
+            var s: u64 = 0
+            while (((m << s) & 0x800000) == 0) {
+                s += 1
+            }
+            x = ((897 - s) << 52) | (((m << s) & 0x7FFFFF) << 29)
+        }
+        x |= sign << 63
+    }
+    var out: [u8; 40]
+    var n: u64 = float_write_repr_bits(&out[0], x)
+    for (var k: u64 = 0; k < n; k += 1) {
+        vd_tb_byte(out[k])
     }
 }
 

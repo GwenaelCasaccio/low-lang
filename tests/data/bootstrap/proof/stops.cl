@@ -1,13 +1,16 @@
-// ir.cl --validate (#931) : une passe sur mulhi, pas encore suivi (P7c) : ir.cl s'arrête (code 3),
+// ir.cl --validate (#931) : une passe sur le résultat d'une fonction externe. Python la dit
+// « non vérifiée » avec le texte de l'appel, qu'ir.cl n'écrit pas encore : ir.cl s'arrête (code 3),
 // jamais un autre verdict.
 
-fn hi(a: u64, b: u64) -> u64 {
-    var h: u64 = mulhi(a, b)
-    return h
+extern fn labs(x: i64) -> i64
+
+fn away(a: i64) -> i64 {
+    var t: i64 = labs(a)
+    return t
 }
 
-@opt(inline(hi))
-fn mix(a: u64, b: u64) -> u64 {
-    var x: u64 = hi(a, b)
+@opt(inline(away))
+fn mix(a: i64) -> i64 {
+    var x: i64 = away(a)
     return x + 1
 }
