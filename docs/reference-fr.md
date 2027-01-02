@@ -9588,6 +9588,50 @@ de quelques programmes, chaque fois altéré une fois au hasard (un caractère r
 valeur remplacée, une ligne coupée, un champ donné deux fois ou retiré, l'en-tête changé), doit donner
 ce que donne Python : le même message et le code 2, ou le texte relu et le code 0.
 
+### Les modèles de microarchitecture en cpu-lang (#947)
+
+Les modèles des cœurs (`uarch/model.py` et les tables de `golden_cove.py`, `gracemont.py`,
+`neoverse_n2.py`) sont aussi portés, pour le simulateur en cpu-lang :
+
+- `bootstrap/uarch.cl` : les structures, dans l'ordre des dataclasses (`Uarch`, `UaCache`, `UaTlb`,
+  `UaCost`). Tout vit sur le tas dynamique (`UaModel`) : un texte est un numéro dans la table des
+  textes du modèle (chacun une seule fois), un ensemble de ports un masque `u64`, un flottant
+  les bits de son `f64` dans un `u64` (le sous-ensemble du bootstrap n'a pas de flottants ; écrit par
+  `float_write_repr_bits`), un champ
+  `X | None` le champ plus `has_<champ>`, un tuple un `Vec`, un dict le `Vec` de ses entrées par clé
+  triée ; les coûts sont en plus indexés par une table de hachage (`cost_index`, std.map sur `Str`).
+- `bootstrap/uarchtab.cl` : les tables manuelles, **générées** depuis les objets Python
+  (`python -m cpu_lang.uarchtab --write` ; un test échoue si le fichier n'est pas à jour). Une
+  fonction par dataclass écrit les valeurs par défaut, puis chaque cœur ce qui en diffère. Après le
+  retrait du compilateur Python (#263), ce fichier devient la source de vérité.
+- `bootstrap/uarchdump.cl` : l'écriture du modèle en texte.
+
+```sh
+cpu-lang build bootstrap/uarchdump.cl -o uarchdump
+./uarchdump | diff - <(python -m cpu_lang.uarchdump)    # rien : octet pour octet
+```
+
+Le texte (`python -m cpu_lang.uarchdump`, l'oracle) : `cpu-lang-uarch 1`, puis pour chaque cœur
+`(Uarch clé)` et un champ par ligne, `chemin=valeur` : un tuple `chemin=#N` puis `chemin[i]`, un
+dict `chemin=#N` puis `chemin["clé"]` par clé triée, `None`, `True`/`False`, les flottants comme
+`repr`, les textes entre guillemets, les ports `{2 3 10}` ; enfin `default=` et `defaults`.
+
+Les coûts mesurés d'uops.info (`adl-p.json`, `adl-e.json`, ~380 Ko chacun) sont lus au démarrage,
+comme `costs.load`, par `bootstrap/uarchjson.cl` : std.json en fait la bande, parcourue pour remplir
+les variantes (`UaVariant`, `UaLatency` : les clés d'une latence gardées dans l'ordre du JSON) et
+l'index mnémonique → variantes (std.map sur `Str`). Le fichier est cherché dans le dossier de données
+à côté de la bibliothèque, `LIB/../uarch/data/` (LIB : le `--lib` des outils). S'il manque : code 2,
+avec son chemin. Ce que ce lecteur ne lit pas comme Python (une clé deux fois, une valeur d'un autre
+type, une clé de latence inconnue, un texte que std.json refuse) est refusé, code 3.
+
+```sh
+./uarchdump --variants --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.uarchdump --variants)
+```
+
+std.json lit les deux fichiers en ~3,5 ms (200 lectures : 0,31 à 0,44 s, un cœur fixé), contre
+22,5 ms pour `json.loads` de Python ; tout `uarchdump --variants` (3 Mo écrits) prend 20 ms. Le
+choix d'un coût pour une instruction (`costs.lookup`) vient dans la PR suivante.
+
 ## Développement
 
 ```sh
