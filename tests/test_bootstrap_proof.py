@@ -902,7 +902,7 @@ def test_ir_cl_validates_a_recursion_as_not_checked(ir_cl: list[str]) -> None:
     assert got.stderr.decode() + got.stdout.decode() == want
 
 
-@pytest.mark.parametrize("name", ["ir/opt_sroa", "ir/opt_scope", "ir/opt_motion", "proof/vectors"])
+@pytest.mark.parametrize("name", ["ir/opt_sroa", "ir/opt_scope", "ir/opt_motion", "proof/vectors", "proof/mulhi"])
 def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> None:
     """P6, P7a, P7b: loops, break/continue, labels, floats, vectors; each pass proved (or « non vérifiée »)
     as Python writes it."""
