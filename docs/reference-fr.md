@@ -7927,6 +7927,16 @@ sauts internes ne l'en empêchent pas (mesuré, `lsd.uops` contre
 décodeurs et 2,9 rejoués par le LSD (mesuré 2,86 à 2,92 : l'`add rax, 1` replié s'exécute aussi).
 Gracemont n'a pas de LSD dans le modèle.
 
+**Des parts reproductibles.** La part des tours que le LSD sert quand le chemin change
+(`exp(-lsd_relock × changements)`) et ce qu'un appel répété garde de ses erreurs de prédiction
+(`(mémoire / m) ** falloff`, `a × q ** -b`) ne passent pas par la libm (dont glibc choisit la
+variante au démarrage : le dernier bit peut changer d'une machine à l'autre) mais par
+`sim/detmath.py` : exp, log et pow écrits avec `+ - * /` seuls, sans FMA, un polynôme fixe
+(Taylor au degré 13 après réduction par ln 2 ; atanh jusqu'à s^23). Les mêmes bits partout, et
+le portage du simulateur en cpu-lang (#947) les refait à l'identique. Écart à la libm : 1 ULP
+pour exp, 2 pour log, une vingtaine pour pow ; aucune sortie de `cpu-lang sim` ni contrat n'a
+changé sur les exemples et les bancs.
+
 **Les `jmp` dans le LSD.** Ce qui arrête le rejeu n'est pas le `jmp`, c'est une fenêtre de 64
 octets qui demande plus de voies que l'uop cache n'en a (cinq ; un saut pris finit une voie).
 Un `add` et un `jmp` vers l'instruction suivante, répétés dans une fenêtre : 90 à 96 % rejoués
