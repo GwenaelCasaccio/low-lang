@@ -9053,6 +9053,17 @@ qu'une, une boucle se coupe en autant de boucles que ses instructions ont de gro
 touchent pas (`Motion.reaches` pour les accès). Une copie d'un `if` (`il_copy`) garde ses contrats
 `@branch(...)`.
 
+`flatten(it)` suit (#261, PR 7), avec les textes d'`optflat.py` : chaque `next(&it)` de la portée
+(une boucle `while (var x = next(&it))`, un `if`, un appel qui ne rend rien comme `it = lexer(text)`,
+un `return next(&it[0].inner)` à toute profondeur) devient une copie du corps de la fonction, ses
+returns des sauts vers le corps ou la sortie ; un résultat en struct (`ret_out`) est construit en
+place (`built_in`, `by_field`). Puis `sroa(it)` et des autres structs laissées par les copies, puis
+`tidy` (les copies `var x = y`, les allers-retours d'une boucle, les sauts vers la ligne suivante).
+`sroa` suit désormais les sauts vers une étiquette de la portée (`optscope.jumps_inside`), les champs
+aplatis d'une struct intérieure (`inner.seen`, `exprs.STRUCTS`) et vérifie qu'aucun membre d'une union
+n'en chevauche un autre (`opt._apart`). Refusés (code 3) : une instruction écrite à la main ou un
+`goto` dans la fonction recopiée, un paramètre au nom de registre, les unions à niche.
+
 `inline(f, depth <= 3)` suit (#261, PR 2) : `parser.cl` lit les limites (`nom <= valeur`, rendues
 par `str` comme Python), ir.cl vérifie les arguments, cherche les fonctions (les instances d'un
 générique comprises), les appels de la portée, la récursion et la profondeur, avec les messages de

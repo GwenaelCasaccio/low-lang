@@ -540,7 +540,9 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     aliases, twice under the same one, a module importing under its own alias (m.b.helper);
     namespaces_closures.cl: a comptime function and its closures under the alias (c.apply__closure1);
     field_names.cl: a field named like an imported function reaches it (modules._mentioned takes every
-    word of the tree: s[0].eprint compiles std.io's eprint)."""
+    word of the tree: s[0].eprint compiles std.io's eprint); opt_flat.cl: @opt(try(flatten(it))), each
+    next(&it) of a loop, an if or a call copied in (the returns jumps, a struct result built in place,
+    sroa then tidy), random iterators of test_flat_iterators.py among them."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
