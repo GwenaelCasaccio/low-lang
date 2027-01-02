@@ -3,6 +3,7 @@
 //
 // Un outil (préfixe sim_) : hors du sous-ensemble gelé, compilé par ir.cl.
 //   sim_dump --uops FICHIER.ir --lib LIB    l'abaissement de chaque boucle en uops, par cœur (P1)
+//   sim_dump --bounds FICHIER.ir --lib LIB  les bornes statiques de chaque boucle, par cœur (P2)
 // Ce que l'outil ne sait pas encore faire est refusé (code 3), jamais écrit autrement.
 
 import std.alloc
@@ -22,9 +23,17 @@ import uacost
 import uarch
 import uarchjson
 import uarchtab
+import std.float
 import sim_lower
+import sim_analysis
+
+const SD_UOPS = 1
+const SD_BOUNDS = 2
 
 struct SdLoop {
+    mode: u64           // SD_UOPS ou SD_BOUNDS
+    f: u64              // la fonction en cours (handle de l'arène)
+    ab: ptr<AbCtx>
     hs: Vec<u64>        // les instructions de la boucle (IrLoop.instrs), des handles de l'arène
     targets: Vec<u64>   // targets[i] = 1 : un label (IrLoop.labels) désigne l'instruction i, i > 0
     pending: u64        // un label vient d'être vu : il désigne la prochaine instruction
@@ -175,6 +184,77 @@ fn sd_body(w: ptr<Writer>, s: ptr<LwCtx>) {
     }
 }
 
+fn sd_float(w: ptr<Writer>, x: f64) {
+    var b: [u8; 64]
+    var k: u64 = float_write_repr(&b[0], x)
+    write_str(w, b[0..k])
+}
+
+// simdump._bounds : les lignes head (B ou W), G, R (préfixées) du corps abaissé, avec les poids de a
+fn sd_bounds_of(w: ptr<Writer>, a: ptr<AbCtx>, u: ptr<Uarch>, head: slice<u8>, prefix: slice<u8>) {
+    var s: ptr<LwCtx> = a[0].s
+    ab_port_bound(a)
+    ab_frontend_bound(a, u)
+    ab_dependency_bound(a)
+    write_str(w, head)
+    write_str(w, " ports=")
+    sd_float(w, a[0].pb)
+    write_byte(w, ' ')
+    sd_ports(w, a[0].pset)
+    write_str(w, " frontend=")
+    sd_float(w, a[0].fb)
+    write_str(w, " deps=")
+    sd_float(w, a[0].db)
+    write_str(w, " chain=[")
+    var first: u64 = 1
+    for (var i: u64 = 0; i < s[0].out.len; i += 1) {
+        if (ab_get(&a[0].mark, i) != 0) {
+            if (first == 0) {
+                write_byte(w, ' ')
+            }
+            write_u64(w, i)
+            first = 0
+        }
+    }
+    write_str(w, "]\n")
+    write_str(w, prefix)
+    write_str(w, "G {")
+    for (var j: u64 = 0; j < a[0].order.len; j += 1) {
+        if (j > 0) {
+            write_str(w, ", ")
+        }
+        var t: slice<u8> = lw_name(s, ab_get(&a[0].order, j))
+        sd_quoted(w, t)
+        write_str(w, ": ")
+        sd_float(w, ab_growth(a, j))
+    }
+    write_str(w, "}\n")
+    ab_rename_traits(a)
+    write_str(w, prefix)
+    write_str(w, "R merges=")
+    sd_float(w, a[0].rn_merges)
+    write_str(w, " false=")
+    sd_float(w, a[0].rn_false)
+    write_str(w, " eliminated=")
+    sd_float(w, a[0].rn_elim)
+    write_byte(w, '\n')
+}
+
+// simdump.bounds_lines : les bornes par défaut, ce que la boucle porte, puis les bornes pondérées
+fn sd_bounds(w: ptr<Writer>, lp: ptr<SdLoop>, u: ptr<Uarch>) {
+    var a: ptr<AbCtx> = lp[0].ab
+    var s: ptr<LwCtx> = a[0].s
+    ab_begin(a, lp[0].hs.data)
+    sd_bounds_of(w, a, u, "B", "")
+    ab_carried(a, lp[0].f)
+    write_str(w, "C ")
+    sd_names(w, s, a[0].ids.data, a[0].ids.len)
+    write_byte(w, '\n')
+    ab_synthetic(a, u)
+    sd_bounds_of(w, a, u, "W", "W")
+    ab_end(a)
+}
+
 // IrLoop.instrs et IrLoop.labels : les instructions de la liste de nœuds l, aplaties
 fn sd_flatten(c: ptr<UcCtx>, n: ptr<IrNodes>, h: ptr<Heap>, lp: ptr<SdLoop>, l: u64) {
     for (var k: u64 = 0; k < xn_aux(n, l); k += 1) {
@@ -233,7 +313,11 @@ fn sd_loops(w: ptr<Writer>, s: ptr<LwCtx>, cores: ptr<Vec<u64>>, lp: ptr<SdLoop>
                 write_str(w, ua_bytes(m, u[0].key))
                 write_str(w, ")\n")
                 lw_body(s, u, lp[0].hs.data, lp[0].targets.data, lp[0].hs.len)
-                sd_body(w, s)
+                if (lp[0].mode == SD_UOPS) {
+                    sd_body(w, s)
+                } else {
+                    sd_bounds(w, lp, u)
+                }
             }
             at = sd_loops(w, s, cores, lp, body, at + 1)
         }
@@ -241,7 +325,8 @@ fn sd_loops(w: ptr<Writer>, s: ptr<LwCtx>, cores: ptr<Vec<u64>>, lp: ptr<SdLoop>
     return at
 }
 
-fn sd_uops(w: ptr<Writer>, m: ptr<UaModel>, lib: slice<u8>, file: ptr<u8>) {
+// Les boucles du fichier, abaissées (SD_UOPS) ou bornées (SD_BOUNDS)
+fn sd_run(w: ptr<Writer>, m: ptr<UaModel>, lib: slice<u8>, file: ptr<u8>, mode: u64) {
     var (src: ptr<u8>, len: i64) = file_map(file)
     if (len < 0) {
         eprint("simdump : lecture impossible\n")
@@ -262,6 +347,9 @@ fn sd_uops(w: ptr<Writer>, m: ptr<UaModel>, lib: slice<u8>, file: ptr<u8>) {
     vec_init(u64, &lp.hs)
     vec_init(u64, &lp.targets)
     lp.c_label = xr_class(n, "IrLabel")
+    lp.mode = mode
+    lp.ab = alloc_or_exit(AbCtx, m[0].h, 1)
+    ab_init(lp.ab, s)
     var target: slice<u8> = xn_text(n, xw_get(n, prog, "target"))
     var cores: Vec<u64>
     vec_init(u64, &cores)
@@ -273,7 +361,11 @@ fn sd_uops(w: ptr<Writer>, m: ptr<UaModel>, lib: slice<u8>, file: ptr<u8>) {
             vec_push_or_exit(u64, &cores, m[0].h, i)
         }
     }
-    write_str(w, "cpu-lang-sim-uops 1\n")
+    if (mode == SD_UOPS) {
+        write_str(w, "cpu-lang-sim-uops 1\n")
+    } else {
+        write_str(w, "cpu-lang-sim-bounds 1\n")
+    }
     var fns: u64 = xw_get(n, prog, "functions")
     for (var i: u64 = 0; i < xn_aux(n, fns); i += 1) {
         var f: u64 = xn_word(n, fns, 1 + i)
@@ -281,12 +373,13 @@ fn sd_uops(w: ptr<Writer>, m: ptr<UaModel>, lib: slice<u8>, file: ptr<u8>) {
         var name: slice<u8> = xn_text(n, xw_get(n, f, "name"))
         sd_quoted(w, name)
         write_str(w, ")\n")
+        lp.f = f
         sd_loops(w, s, &cores, &lp, xw_get(n, f, "body"), 0)
     }
 }
 
 fn sd_usage() -> i32 {
-    eprint("simdump : --uops FICHIER.ir --lib LIB\n")
+    eprint("simdump : --uops|--bounds FICHIER.ir --lib LIB\n")
     return 2
 }
 
@@ -295,13 +388,21 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     args_init(&a, u64(argc), argv)
     var file: slice<u8> = ""
     var has_file: bool = 0
+    var mode: u64 = 0
     var has_lib: bool = 0
     var lib: slice<u8> = ""
     var k: u64 = args_next(&a)
     while (k != ARG_END) {
         if (k == ARG_POS) {
             return sd_usage()
-        } else if (args_is(&a, "uops")) {
+        } else if (args_is(&a, "uops") || args_is(&a, "bounds")) {
+            if (has_file) {
+                return sd_usage()
+            }
+            mode = SD_BOUNDS
+            if (args_is(&a, "uops")) {
+                mode = SD_UOPS
+            }
             if (!args_value(&a)) {
                 return sd_usage()
             }
@@ -331,7 +432,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var out: [u8; 65536]
     var w: Writer
     writer_init(&w, 1, out[..])
-    sd_uops(&w, &m, lib, file.ptr)
+    sd_run(&w, &m, lib, file.ptr, mode)
     if (writer_flush(&w) == 0) {
         eprint("simdump : écriture impossible\n")
         return 4

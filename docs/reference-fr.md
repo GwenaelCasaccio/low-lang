@@ -9689,6 +9689,27 @@ d'`IrLoop.labels`), une ligne `N "note"` par note, puis une ligne par uop :
 `U genre ports={..} latency=L srcs=[..] uops=[..] writes=[..] secondary=B busy=N serial=N
 late={"reg": N} after="..." folded=B`.
 
+Deuxième marche (P2) : les bornes statiques d'`analysis.py`, portées dans
+`bootstrap/sim_analysis.cl` sur le corps abaissé : `port_bound` (le maximum, sur les ensembles de
+ports, des uops qu'ils doivent absorber, divisé par leur taille), `frontend_bound`,
+`dependency_bound` (64 itérations à ressources infinies, la chaîne critique et la croissance de
+chaque registre), `rename_traits` et `carried_variables` (sans les transferts mémoire, qui viennent
+avec les caches). Les sommes de flottants suivent `sum()` de Python (compensée, Neumaier) : les
+bornes sont identiques bit pour bit. Une variable déversée (`"[rsp + 8] (pile)"` dans `allocated`)
+y est nommée par son emplacement, `mem:rsp+8`.
+
+```sh
+./sim_dump --bounds prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --bounds prog.ir)
+```
+
+Le texte : `cpu-lang-sim-bounds 1`, les mêmes en-têtes `(IrFunction ..)` et `(IrLoop ..)`, puis
+pour chaque boucle et chaque cœur `B ports=X {..} frontend=X deps=X chain=[..]`, `G {"reg": X, ...}`
+(la croissance, dans l'ordre de première écriture), `R merges=X false=X eliminated=X`,
+`C ["nom" ...]` (ce qu'une itération passe à la suivante), puis `W`, `WG`, `WR` : les mêmes bornes
+avec des poids synthétiques (0,5, 1,0, 1,5 tour à tour, la moitié des branches prises, une
+itération sur deux les entrées paires seulement), pour vérifier les sommes pondérées. Flottants en
+`repr`. `--set sim` de l'oracle compare les deux textes, `--uops` et `--bounds`.
+
 ## Développement
 
 ```sh
