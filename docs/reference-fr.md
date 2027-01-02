@@ -3052,9 +3052,15 @@ et le double pour la fonction d'après), `break`, `continue`, les étiquettes et
 flottants, comme optproof.py : `f32` et `f64` ont leur largeur, un calcul flottant est une opération
 inconnue de ses opérandes (`*:f64`, `u32 -> f32`, `sqrt:f64:f64`), un test flottant aussi, et un
 littéral vaut ses bits (`struct.pack`, calculés par `bootstrap/floatlit.cl`, partagé avec les
-constantes d'ir.cl). Le reste (les vecteurs, un contre-exemple qui montre un flottant) arrête ir.cl
-(code 3, « ir : --validate : un vecteur (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée »
-sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
+constantes d'ir.cl) ; P7b les vecteurs (de 128 et 256 bits : `f32x8`, `u8x16`…, sur les nombres larges
+de smt.cl) : lus et écrits comme autant d'octets depuis un élément, leurs calculs des opérations
+inconnues (`+:f32x8`, `hsum:f64x4:f64`), un littéral répété sur chaque voie, `masked(a[i], on)` lu
+à 0 sur les voies éteintes (le bit haut de chaque voie du masque) ; P7c `mulhi` (le produit sur
+128 bits, sa moitié haute) et un contre-exemple qui montre un flottant (le `repr` de Python, un `f32`
+par le `f64` de même valeur, écrit par `float_write_repr_bits` de std.float). Là où Python dit
+« non vérifiée » avec le texte d'une expression ou d'une instruction (le résultat d'une fonction
+externe, par exemple), ir.cl s'arrête (code 3, « ir : --validate : …
+(pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée » sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
 fonction qui finit sans return, un paramètre ou un résultat sans largeur) est un verdict aussi pour
 optproof.cl : la preuve s'arrête là, sans autre ligne de trace ni question au solveur, et dit « ligne
 L : pourquoi » comme Python. `bootstrap/proofcheck.cl` prouve f
@@ -7921,6 +7927,16 @@ sauts internes ne l'en empêchent pas (mesuré, `lsd.uops` contre
 décodeurs et 2,9 rejoués par le LSD (mesuré 2,86 à 2,92 : l'`add rax, 1` replié s'exécute aussi).
 Gracemont n'a pas de LSD dans le modèle.
 
+**Des parts reproductibles.** La part des tours que le LSD sert quand le chemin change
+(`exp(-lsd_relock × changements)`) et ce qu'un appel répété garde de ses erreurs de prédiction
+(`(mémoire / m) ** falloff`, `a × q ** -b`) ne passent pas par la libm (dont glibc choisit la
+variante au démarrage : le dernier bit peut changer d'une machine à l'autre) mais par
+`sim/detmath.py` : exp, log et pow écrits avec `+ - * /` seuls, sans FMA, un polynôme fixe
+(Taylor au degré 13 après réduction par ln 2 ; atanh jusqu'à s^23). Les mêmes bits partout, et
+le portage du simulateur en cpu-lang (#947) les refait à l'identique. Écart à la libm : 1 ULP
+pour exp, 2 pour log, une vingtaine pour pow ; aucune sortie de `cpu-lang sim` ni contrat n'a
+changé sur les exemples et les bancs.
+
 **Les `jmp` dans le LSD.** Ce qui arrête le rejeu n'est pas le `jmp`, c'est une fenêtre de 64
 octets qui demande plus de voies que l'uop cache n'en a (cinq ; un saut pris finit une voie).
 Un `add` et un `jmp` vers l'instruction suivante, répétés dans une fenêtre : 90 à 96 % rejoués
@@ -8766,6 +8782,18 @@ Refusé : un corps avec une instruction qu'`ir.cl` ne copie pas encore (for each
 (`if (p != 0)`, `while`, `&&`, `||`, `!`, un `return` plus tôt, une variable dont l'adresse est prise
 jamais tenue pour testée), puis écrit `ptr<T>` partout ; ses erreurs écrites comme Python
 (`FICHIER:L:1: erreur: ...`), et 0 donné à un `ptr<T>` aussi, dès qu'un `?ptr` est écrit quelque part.
+Les erreurs du parseur (syntaxe, transformeur, `@comptime`) et celles de `defer.py` et `nulls.py`
+sortent comme la CLI de Python les écrit (`cli._expanded`, #1019) : sur stderr, coupées à 80 colonnes
+comme rich les coupe, code 2. Dans un module
+importé, l'erreur est enveloppée comme `modules.resolve` l'enveloppe, une fois par niveau :
+`main.cl:1:1: erreur: import m : /chemin/absolu/m.cl:2: syntaxe invalide près de ...` ; de même
+`module introuvable (a/b.cl)` et `import circulaire (m.cl)`. `parse.cl` garde son format (stdout,
+une ligne, code 1). Refusés : une erreur des passes (`@comptime`, defer, nulls) quand un module vient
+d'ailleurs que de la bibliothèque, ou qu'un import est introuvable (Python voit d'abord les modules
+importés, et n'enveloppe la leur qu'à partir du deuxième niveau) ; un caractère que rich compte sur
+zéro ou deux cellules ; un import circulaire qui revient au fichier compilé ; deux modules qui
+définissent le même nom
+(`modules._merge`) ; l'appel d'une fonction `@comptime` dans la valeur d'une constante (#1020).
 `pointers.check` (après les instances génériques) : `p + k`, `k + p`, `p - k`, `q - p` et un tableau
 plus un nombre sur un pointeur typé, un `ptr<A>` donné, rendu, déclaré ou mis dans un champ où un
 `ptr<B>` est voulu ; ses erreurs écrites comme la CLI de Python, sur stderr, coupées à 80 colonnes,
@@ -9678,6 +9706,39 @@ instruction (boucles aplaties) et chaque cœur de la cible, `I "mnémonique" CŒ
 `ports=[{0 1} {5}] latency=L slots=S busy=B serial=K source="..." form="..." note="..."`. L'oracle du
 corpus : `python -m cpu_lang.bootstrap_oracle ./uarchdump --set uarchcost`. Ce que Python refuserait
 par une exception (un registre inconnu, un port hors de `PORT_DIGITS`) est refusé, code 3.
+
+### Le simulateur en cpu-lang (#947, étape 3)
+
+Les outils portés ne sont pas le compilateur : leurs sources sont dans `bootstrap/` pour importer
+ses modules (uarch.cl, uacost.cl, irread.cl...), sous le préfixe `sim_` (`subset.TOOL_PREFIXES`),
+**hors du sous-ensemble gelé** (les flottants y sont permis), et ils sont compilés par ir.cl, jamais
+par Python ni par la graine : la graine et le point fixe ne lisent qu'ir.cl, elfas.cl et ce qu'ils
+importent. La CI les bâtit dans le job `ir-cl` (`ircl.build_tool`, qui refuse le repli sur Python
+de `--compiler ircl`), pour x86-64 et aarch64, et les compare à Python dans le job `bootstrap`
+(`--set sim`).
+
+`bootstrap/sim_dump.cl` écrit ce qu'écrit `python -m cpu_lang.simdump`, octet pour octet ; ce qu'il
+ne sait pas encore simuler est refusé (code 3), jamais écrit autrement. Première marche (P1) :
+l'abaissement de chaque boucle en uops (`sim/lower.py`, `sim/lower_a64.py`, porté dans
+`bootstrap/sim_lower.cl` sur les coûts d'uacost.cl) : micro-fusion des charges, macro-fusion
+cmp + jcc, zero idiom, élimination des mov, repli des `add r, imm` au renommage, renommage mémoire,
+accès découpés ; sur aarch64 les accès nommés, l'index d'un registre q, la base mise à jour, les
+atomiques LSE, l'accumulateur de fmla lu tard. Registres canoniques, emplacements de pile
+(`mem:rsp-8`) et notes y sont des textes internés : un uop ne porte que des entiers.
+
+```sh
+cpu-lang ir prog.cl --target T > prog.ir
+./sim_dump --uops prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --uops prog.ir)
+python -m cpu_lang.bootstrap_oracle ./sim_dump --set sim     # le corpus, les deux cibles
+```
+
+Le texte : `cpu-lang-sim-uops 1`, puis pour chaque fonction `(IrFunction "nom")` et, pour chaque
+boucle (ordre d'`IrFunction.loops`) et chaque cœur de la cible, `(IrLoop K "label" CŒUR)` suivi du
+corps abaissé : pour chaque instruction abaissée `L [i j] fused=F modeled=B measured=B renamed=B`
+(ses instructions dans `IrLoop.instrs`, deux si fusionnées ; les cibles de saut sont celles
+d'`IrLoop.labels`), une ligne `N "note"` par note, puis une ligne par uop :
+`U genre ports={..} latency=L srcs=[..] uops=[..] writes=[..] secondary=B busy=N serial=N
+late={"reg": N} after="..." folded=B`.
 
 ## Développement
 

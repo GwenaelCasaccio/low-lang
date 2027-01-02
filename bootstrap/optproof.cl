@@ -14,6 +14,7 @@
 // Les dict de Python (les valeurs des variables, leurs types) sont des listes de paires dans
 // l'ordre où les clés sont entrées ; les noms et les types sont des noms de smt.cl (sm_name).
 
+import std.float
 import std.io
 import std.sys
 import parser
@@ -567,16 +568,47 @@ fn vd_bits(k: u64) -> u64 {
     if (vd_same(s, "f64")) {
         return 64
     }
-    for (var j: u64 = 1; j + 1 < s.len; j += 1) {     // u8x16, i32x8 : un vecteur
-        if (s[j] == 'x' && s[j - 1] >= '0' && s[j - 1] <= '9' && s[j + 1] >= '0' && s[j + 1] <= '9') {
-            vd_stop("un vecteur")
-        }
+    return vd_vector_bits(s)
+}
+
+// les vecteurs que type_of connaît : t.bits ; 0 pour un autre nom
+fn vd_vector_bits(s: slice<u8>) -> u64 {
+    if (vd_same(s, "f32x4") || vd_same(s, "f64x2") || vd_same(s, "i32x4") || vd_same(s, "i64x2") || vd_same(s, "u8x16")) {
+        return 128
+    }
+    if (vd_same(s, "f32x8") || vd_same(s, "f64x4") || vd_same(s, "i32x8") || vd_same(s, "i64x4") || vd_same(s, "u8x32")) {
+        return 256
     }
     return 0
 }
 
+// _vector
+fn vd_vector(k: u64) -> bool {
+    if (k == VD_NONE) {
+        return 0
+    }
+    var s: slice<u8> = sm_name_text(k)
+    if (vd_vector_bits(s) != 0) {
+        return 1
+    }
+    return 0
+}
+
+// t.elem d'un vecteur (f32x8 : f32) ; le type lui-même sinon
+fn vd_lane_kind(k: u64) -> u64 {
+    if (!vd_vector(k)) {
+        return k
+    }
+    var s: slice<u8> = sm_name_text(k)
+    var j: u64 = 0
+    while (j < s.len && s[j] != 'x') {
+        j += 1
+    }
+    return sm_name(s[0..j])
+}
+
 fn vd_signed(k: u64) -> bool {
-    if (k == VD_NONE || vd_bits(k) == 0) {
+    if (k == VD_NONE || vd_bits(k) == 0 || vd_vector(k)) {   // un vecteur : t.signed faux
         return 0
     }
     var s: slice<u8> = sm_name_text(k)
@@ -1294,6 +1326,12 @@ fn vd_load(address: u64, size: u64) -> u64 {
 }
 
 fn vd_store(address: u64, value: u64) {
+    vd_store_only(address, value, VD_NONE)
+}
+
+// store(address, value, only=on) : on, pour chaque octet, s'il est écrit (VD_NONE : tous)
+fn vd_store_only(address: u64, value0: u64, on: u64) {
+    var value: u64 = value0
     var region: u64 = vd_region(address)
     var at: u64 = VD_AT
     if (!vd_local(region)) {
@@ -1308,6 +1346,22 @@ fn vd_store(address: u64, value: u64) {
         }
     }
     var memory: u64 = vd_held(region)
+    if (on != VD_NONE) {
+        var old: u64 = vd_fetch(memory, at, SM_W[value] / 8)
+        var cells: u64 = vd_new()
+        for (var k: u64 = 0; k < vd_len(on); k += 1) {
+            var x: u64 = sm_extract(8 * k + 7, 8 * k, value)
+            vd_push(cells, sm_ite(vd_at(on, k), x, sm_extract(8 * k + 7, 8 * k, old)))
+        }
+        var st: u64 = SM_SP
+        var j: u64 = vd_len(cells)
+        while (j > 0) {
+            j -= 1
+            sm_push(vd_at(cells, j))
+        }
+        value = sm_concat(st, vd_len(cells))
+        SM_SP = st
+    }
     vd_put(VD_RMEM[VD_R], region, vd_memory(memory, at, value, VD_NONE, VD_NONE, VD_NONE))
 }
 
@@ -1516,13 +1570,61 @@ fn vd_place(p: ptr<P>, e: u64, fr: u64) -> u64 {
 
 // read : un élément
 fn vd_read(p: ptr<P>, e: u64, fr: u64) -> u64 {
+    return vd_read_as(p, e, fr, VD_NONE)
+}
+
+// read(e, frame, kind) : un élément, ou un vecteur d'éléments depuis lui quand kind en est un
+fn vd_read_as(p: ptr<P>, e: u64, fr: u64, kind: u64) -> u64 {
     var address: u64 = vd_place(p, e, fr)
     var elem: u64 = VD_ELEM
-    var bits: u64 = vd_bits(elem)
+    var bits: u64 = 0
+    if (vd_vector(kind)) {
+        bits = vd_bits(kind)
+    } else {
+        bits = vd_bits(elem)
+    }
     if (bits == 0) {
         vd_stop("un élément qui n'est pas un entier")
     }
     return vd_load(address, bits / 8)
+}
+
+// lanes : pour chaque octet du masque, si sa voie est allumée (le bit haut de la voie)
+fn vd_lanes(p: ptr<P>, mask: u64, fr: u64) -> u64 {
+    var held: u64 = vd_get(VD_FV[fr], mask)
+    var mk: u64 = vd_get(VD_FK[fr], mask)
+    if (held == VD_NONE || mk == VD_NONE) {
+        vd_stop("le masque d'une lecture")
+    }
+    var size: u64 = vd_elem_size(p, vd_lane_kind(mk), 0)
+    if (size == 0 || size == VD_NONE || vd_bits(mk) == 0) {
+        vd_stop("le masque d'une lecture")
+    }
+    var on: u64 = vd_new()
+    for (var k: u64 = 0; k < SM_W[held] / 8; k += 1) {
+        var top: u64 = 8 * size * (k / size + 1) - 1
+        vd_push(on, sm_eq(sm_extract(top, top, held), sm_const(1, 1)))
+    }
+    return on
+}
+
+// masked : les octets des voies éteintes à 0
+fn vd_masked(v: u64, on: u64) -> u64 {
+    var st: u64 = SM_SP
+    var n: u64 = vd_len(on)
+    var cells: u64 = vd_new()
+    for (var k: u64 = 0; k < n; k += 1) {
+        var byte: u64 = sm_extract(8 * k + 7, 8 * k, v)
+        vd_push(cells, sm_ite(vd_at(on, k), byte, sm_const(0, 8)))
+    }
+    var j: u64 = n
+    while (j > 0) {
+        j -= 1
+        sm_push(vd_at(cells, j))
+    }
+    var r: u64 = sm_concat(st, n)
+    SM_SP = st
+    return r
 }
 
 // unknown_call : un extern lit et écrit la mémoire des pointeurs donnés, et la mémoire commune
@@ -1606,8 +1708,11 @@ fn vd_kind(p: ptr<P>, e: u64, fr: u64) -> u64 {
         }
         return VD_NONE
     }
-    if (kd == N_CHAINED || kd == N_MASKED) {
+    if (kd == N_CHAINED) {
         vd_stop("la mémoire")
+    }
+    if (kd == N_MASKED) {
+        return VD_NONE
     }
     if (kd == N_CONVERT) {
         return vd_text(p, get(p, e, 2))
@@ -1688,7 +1793,7 @@ fn vd_value(p: ptr<P>, e: u64, want: u64, fr: u64) -> u64 {
         if (vd_integer(own) != vd_integer(want) && !(vd_address(own) || vd_address(want))) {
             vd_stop("une valeur d'un autre type")
         }
-        if (vd_address(own) || vd_address(want)) {
+        if (vd_address(own) || vd_address(want) || vd_vector(want)) {
             kind = want
         } else {
             kind = own
@@ -1758,7 +1863,7 @@ fn vd_computed(p: ptr<P>, e: u64, kind: u64, fr: u64) -> u64 {
         return sm_var(vd_tb_intern(), 64)
     }
     if (kd == N_INDEX) {
-        var held: u64 = vd_read(p, e, fr)
+        var held: u64 = vd_read_as(p, e, fr, kind)
         if (!whole) {
             return held
         }
@@ -1789,6 +1894,14 @@ fn vd_computed(p: ptr<P>, e: u64, kind: u64, fr: u64) -> u64 {
             return vd_convert(p, to, get(p, e, 4), fr)
         }
         return vd_resize(vd_convert(p, to, get(p, e, 4), fr), bits, vd_signed(to))
+    }
+    if (kd == N_MASKED) {                      // masked(a[i], on) : les voies éteintes lues 0
+        var at: u64 = get(p, e, 4)
+        if (get(p, at, 0) != N_INDEX) {
+            vd_stop("la mémoire")
+        }
+        var v: u64 = vd_read_as(p, at, fr, kind)
+        return vd_masked(v, vd_lanes(p, vd_text(p, get(p, e, 2)), fr))
     }
     if (kd == N_BUILTIN) {                     // Call : fn:inner:kind, une opération inconnue
         var inner: u64 = vd_kind(p, get(p, e, 4), fr)
@@ -1920,6 +2033,10 @@ fn vd_applied(p: ptr<P>, op: u64, kind: u64, a: u64, b: u64) -> u64 {
         }
         return sm_ite(less, b, a)
     }
+    if (vd_is(p, op, "mulhi")) {               // sur 128 bits, la moitié haute
+        var wide: u64 = sm_mul(vd_resize(a, 128, sgn), vd_resize(b, 128, sgn))
+        return sm_extract(127, 64, wide)
+    }
     vd_stop("une opération")
     return 0
 }
@@ -1979,7 +2096,7 @@ fn vd_symbol2(nm: u64, a: u64, b: u64, bits: u64) -> u64 {
 
 // literal : les bits d'un flottant (struct.pack), répétés sur un vecteur ; 0 seulement pour un autre type
 fn vd_literal(p: ptr<P>, e: u64, kind: u64, bits: u64) -> u64 {
-    var s: slice<u8> = sm_name_text(kind)
+    var s: slice<u8> = sm_name_text(vd_lane_kind(kind))
     var neg: u64 = 0
     var mag: u64 = 0
     var zero: bool = 0
@@ -2024,7 +2141,20 @@ fn vd_literal(p: ptr<P>, e: u64, kind: u64, bits: u64) -> u64 {
         FL_ERR = 0
         vd_stop("un littéral flottant")
     }
-    return sm_const(b64, bits)
+    if (bits <= 64) {
+        return sm_const(b64, bits)
+    }
+    var one: u64 = 64                          // répété sur les voies d'un vecteur
+    if (vd_same(s, "f32")) {
+        one = 32
+    }
+    var v: u64 = b64
+    var vw: u64 = one
+    while (vw < bits) {
+        v = sm_njoin(v, vw, b64, one)
+        vw += one
+    }
+    return sm_const(v, bits)
 }
 
 fn vd_negative_imm(p: ptr<P>, e: u64) -> bool {
@@ -2530,6 +2660,19 @@ fn vd_assign(p: ptr<P>, st: u64, fr: u64) {
         vd_written(p, st, fr)
         return
     }
+    var plain: slice<u8> = text_of(p, op)
+    if (tk == N_MASKED && plain.len == 0 && get(p, get(p, target, 4), 0) == N_INDEX) {
+        var place: u64 = get(p, target, 4)       // masked(a[i], on) = v : seules les voies allumées
+        var address: u64 = vd_place(p, place, fr)
+        var mask: u64 = vd_text(p, get(p, target, 2))
+        var mk: u64 = vd_get(VD_FK[fr], mask)
+        if (mk == VD_NONE) {
+            vd_stop("le masque d'une écriture")
+        }
+        var v: u64 = vd_value(p, value, mk, fr)
+        vd_store_only(address, v, vd_lanes(p, mask, fr))
+        return
+    }
     if (tk != N_NAME) {
         vd_stop("une écriture en mémoire")
     }
@@ -2582,8 +2725,8 @@ fn vd_written(p: ptr<P>, st: u64, fr: u64) {
     var address: u64 = vd_place(p, at, fr)
     var elem: u64 = VD_ELEM
     var own: u64 = vd_kind(p, value, fr)
-    if (own != VD_NONE) {
-        vd_bits(own)                           // un vecteur : pas encore
+    if (vd_vector(own)) {                       // un vecteur écrit depuis cet élément
+        elem = own
     }
     var e: u64 = value
     var optext: slice<u8> = text_of(p, op)
@@ -2740,7 +2883,7 @@ fn vd_example(p: ptr<P>, f: u64, model: u64, shown: u64) {
             vd_tb_text(p, get(p, ps, 2))
             vd_tb_str(" = ")
             if (vd_same(s, "f32") || vd_same(s, "f64")) {
-                vd_stop("un contre-exemple flottant")   // repr d'un flottant : P7c
+                vd_tb_float(v, bits)
             } else if (vd_starts(s, "ptr")) {
                 vd_tb_hex(v)
             } else if (vd_signed(kind) && ((v >> (bits - 1)) & 1) == 1) {
@@ -2751,6 +2894,34 @@ fn vd_example(p: ptr<P>, f: u64, model: u64, shown: u64) {
             }
             k += 1
         }
+    }
+}
+
+// repr du flottant de ces bits (struct.unpack) : un f32 devient le f64 de même valeur, comme en Python
+fn vd_tb_float(v: u64, bits: u64) {
+    var x: u64 = v
+    if (bits == 32) {
+        var sign: u64 = (v >> 31) & 1
+        var e: u64 = (v >> 23) & 255
+        var m: u64 = v & 0x7FFFFF
+        x = 0
+        if (e == 255) {
+            x = (2047 << 52) | (m << 29)
+        } else if (e != 0) {
+            x = ((e + 896) << 52) | (m << 29)
+        } else if (m != 0) {                   // sous-normal : normal en f64
+            var s: u64 = 0
+            while (((m << s) & 0x800000) == 0) {
+                s += 1
+            }
+            x = ((897 - s) << 52) | (((m << s) & 0x7FFFFF) << 29)
+        }
+        x |= sign << 63
+    }
+    var out: [u8; 40]
+    var n: u64 = float_write_repr_bits(&out[0], x)
+    for (var k: u64 = 0; k < n; k += 1) {
+        vd_tb_byte(out[k])
     }
 }
 

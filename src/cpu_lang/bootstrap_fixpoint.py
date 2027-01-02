@@ -38,12 +38,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from cpu_lang import elfas
+from cpu_lang import elfas, subset
 from cpu_lang.target import TARGETS, Target
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SOURCE = ROOT / "bootstrap" / "ir.cl"
-SOURCES = sorted((ROOT / "bootstrap").glob("*.cl"))  # the compiler's sources: diverse double-compiling
+# the compiler's sources, not its tools (subset.is_tool): diverse double-compiling
+SOURCES = sorted(p for p in (ROOT / "bootstrap").glob("*.cl") if not subset.is_tool(p))
 DEBUG = frozenset({"x86_64", "aarch64"})  # `ir --asm --debug` writes what `cpu-lang build` assembles (#863, #868)
 # what `cpu-lang build` assembles (debug by default): codegen.generate with the resolved path
 BUILD_TEXT = """
