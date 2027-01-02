@@ -9571,8 +9571,9 @@ une commande : c'est ce qui reste à migrer. `--ircl-counts` écrit ces comptes 
 liste de ces tests et `reasons` : les refus et les erreurs groupés par cause, la première ligne de
 ce qu'a dit ir.cl sans le fichier, les noms cités (`'x'`, `` `x` ``, « x ») devenus X et les nombres
 devenus N (`ircl.reason`), du plus fréquent au plus rare. Le job « tests sous ir.cl » de la CI lance
-toute la suite ainsi, en six parts. Il ne bloque pas : il mesure la migration et publie ses comptes
-dans le résumé du run, avec les dix causes les plus fréquentes de chaque part.
+toute la suite ainsi, en six parts, la nuit seulement (ou à la main : `workflow_dispatch` avec
+`ircl`), pas sur les PR ni les branches d'essai. Il ne bloque pas : il mesure la migration et publie
+ses comptes dans le résumé du run, avec les dix causes les plus fréquentes de chaque part.
 
 `build`, `asm` et `ir` prennent aussi `--compiler python|ircl` (sinon `CPU_LANG_COMPILER`, sinon
 `python`). Avec `ircl`, le texte est celui d'ir.cl : `ir.cl --asm` (avec `--debug` pour build) pour

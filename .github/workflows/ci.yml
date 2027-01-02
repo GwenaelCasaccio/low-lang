@@ -22,6 +22,10 @@ on:
         description: "le jeu léger d'un push sur master (pour l'éprouver)"
         type: boolean
         default: false
+      ircl:
+        description: "les tests sous ir.cl (non bloquants, sinon la nuit seulement)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -150,7 +154,9 @@ jobs:
     name: tests sous ir.cl, part ${{ matrix.part }} sur 6 (non bloquant, #261)
     runs-on: ubuntu-latest
     needs: [elfas, ir-cl]
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}
+    # la nuit seulement, ou à la main (workflow_dispatch, ircl) : rouge à chaque run tant que la
+    # migration n'est pas finie, il prenait six runners à chaque PR et à chaque branche d'essai
+    if: ${{ github.event_name == 'schedule' || inputs.ircl }}
     continue-on-error: true  # la mesure de la migration : ce qui reste, pas encore une porte
     timeout-minutes: 45
     strategy:
