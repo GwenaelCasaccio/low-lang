@@ -9757,7 +9757,15 @@ atomiques LSE, l'accumulateur de fmla lu tard. Registres canoniques, emplacement
 cpu-lang ir prog.cl --target T > prog.ir
 ./sim_dump --uops prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --uops prog.ir)
 python -m cpu_lang.bootstrap_oracle ./sim_dump --set sim     # le corpus, les deux cibles
+python -m cpu_lang.bootstrap_oracle ./sim_dump --set sim --sample 30   # 30 fichiers fixes
 ```
+
+En CI, le job `scope` calcule les chemins changés depuis la base de fusion avec master (une PR, une
+branche d'essai) : le set sim complet (8 parts) ne tourne que si le diff touche le simulateur
+(`bootstrap/sim_*.cl`, les modules de `sim_dump.cl`, `src/cpu_lang/sim/`, `simdump.py`, les tables
+des cœurs `src/cpu_lang/uarch/`) ou le format de l'IR (`irdump.py`, `irschema.py`) ; sinon une part
+compare l'échantillon `--sample 30` (les deux cibles, tous les modes). La nuit et une release
+lancent toujours les 8 parts.
 
 Le texte : `cpu-lang-sim-uops 1`, puis pour chaque fonction `(IrFunction "nom")` et, pour chaque
 boucle (ordre d'`IrFunction.loops`) et chaque cœur de la cible, `(IrLoop K "label" CŒUR)` suivi du
@@ -9766,6 +9774,73 @@ corps abaissé : pour chaque instruction abaissée `L [i j] fused=F modeled=B me
 d'`IrLoop.labels`), une ligne `N "note"` par note, puis une ligne par uop :
 `U genre ports={..} latency=L srcs=[..] uops=[..] writes=[..] secondary=B busy=N serial=N
 late={"reg": N} after="..." folded=B`.
+
+Deuxième marche (P2) : les bornes statiques d'`analysis.py`, portées dans
+`bootstrap/sim_analysis.cl` sur le corps abaissé : `port_bound` (le maximum, sur les ensembles de
+ports, des uops qu'ils doivent absorber, divisé par leur taille), `frontend_bound`,
+`dependency_bound` (64 itérations à ressources infinies, la chaîne critique et la croissance de
+chaque registre), `rename_traits` et `carried_variables` (sans les transferts mémoire, qui viennent
+avec les caches). Les sommes de flottants suivent `sum()` de Python (compensée, Neumaier) : les
+bornes sont identiques bit pour bit. Une variable déversée (`"[rsp + 8] (pile)"` dans `allocated`)
+y est nommée par son emplacement, `mem:rsp+8`.
+
+```sh
+./sim_dump --bounds prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --bounds prog.ir)
+```
+
+Le texte : `cpu-lang-sim-bounds 1`, les mêmes en-têtes `(IrFunction ..)` et `(IrLoop ..)`, puis
+pour chaque boucle et chaque cœur `B ports=X {..} frontend=X deps=X chain=[..]`, `G {"reg": X, ...}`
+(la croissance, dans l'ordre de première écriture), `R merges=X false=X eliminated=X`,
+`C ["nom" ...]` (ce qu'une itération passe à la suivante), puis `W`, `WG`, `WR` : les mêmes bornes
+avec des poids synthétiques (0,5, 1,0, 1,5 tour à tour, la moitié des branches prises, une
+itération sur deux les entrées paires seulement), pour vérifier les sommes pondérées. Flottants en
+`repr`. `--set sim` de l'oracle compare les deux textes, `--uops` et `--bounds`.
+
+Troisième marche (P3) : `pipeline.simulate`, porté dans `bootstrap/sim_pipeline.cl`, avec ses
+défauts : 200 itérations, le corps entier à chaque itération (une boucle droite, sans prédicteur),
+le cache d'uops (les décodeurs en grappes sur Gracemont, qui n'en a pas), chaque chargement servi
+par le L1 avec la latence de son uop. Le renommage, le départ du plus ancien prêt, les ports non
+pipelinés, les opérations verrouillées, les adds repliés au renommage et le retrait y sont ceux de
+Python, cycle pour cycle.
+
+```sh
+./sim_dump --pipeline prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --pipeline prog.ir)
+```
+
+Le texte : `cpu-lang-sim-pipeline 1`, les mêmes en-têtes, puis pour chaque boucle et chaque cœur
+`S iterations=N cycles=N cpi=X fetch_stall=N rob_full=N miss_cycles=N miss_load=N`, `E [..]` (le
+cycle où se retire la dernière instruction de chaque itération), `P {port: X, ...}` et `D {..}`
+(l'occupation et les uops partis de chaque port par itération, sur la moitié stable), `Q K {..}`
+pour chaque entrée du corps, puis les enregistrements des deux dernières itérations :
+`I it idx renommage départ fin retrait [ports] [uops]` (`None` : aucun uop d'exécution). `--set sim`
+compare aussi ce texte.
+
+Quatrième marche (P4) : le front-end d'`analyze_loop`, dans un mode **synthétique**, sans
+interpréteur : ce n'est pas ce qu'écrit `cpu-lang sim` pour une boucle à branches. Le code est celui
+de `loop_code` (les blocs @cold et les appelés suivis, avec les copies @rec ; sur une `CodeError`,
+`X "message"` puis la boucle seule), abaissé entier, avec `_stack_syncs` ; le chemin d'une itération
+est celui de `_straight_path` quand la boucle appelle, sinon le corps entier (`paths=None` : ce que
+l'interpréteur décide d'une boucle à branches attend P6, et `lsd_relock` avec lui).
+`bootstrap/sim_code.cl` suit le code et le dispose : sur x86-64, il ne réécrit pas l'émetteur, il lit
+le `.s` du compilateur (`--asm`), recolle les fonctions dans l'ordre de `code_layout`, place une
+étiquette `.Lcl_N` avant chaque instruction, assemble le tout en mémoire avec `bootstrap/elf.cl` et
+lit les décalages (code 3 si le `.s` ne correspond pas à l'IR) ; sur aarch64, chaque instruction
+fait quatre octets. `bootstrap/sim_cache.cl` porte `icache` (l'empreinte, le L1i et le L2 avec leur
+préchargement, la passe à froid) et `bootstrap/sim_front.cl` les sources de `frontend` (le LSD, le
+cache d'uops par fenêtres et ses voies, les décodeurs simples ou en grappes) et `delivery_cycles`.
+
+```sh
+cpu-lang asm prog.cl > prog.s
+./sim_dump --frontend prog.ir --asm prog.s --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --frontend prog.ir)
+```
+
+Le texte : `cpu-lang-sim-frontend 1`, les mêmes en-têtes, puis pour chaque boucle et chaque cœur
+`K code=N loop=N body=N owners=[..]`, `H [..]` (le chemin, en entrées du corps, s'il y en a un),
+`O [..]` et `N [..]` (le décalage et la longueur de chaque instruction du code), `F ...`
+(l'empreinte et la passe à froid), `T [..]` (les sauts pris par itération), `W {k: fenêtre voie}`
+(les fenêtres du cache d'uops qui débordent), `V source=S replayable=B delivery=X` (la source
+qu'`analyze_loop` choisit), puis le résultat de `pipeline.simulate` avec ce front-end (les lignes de
+`--pipeline`). `--set sim` compare aussi ce texte.
 
 ## Développement
 

@@ -212,6 +212,7 @@ def variable_key(fn: IrFunction, name: str) -> str | None:
     where = fn.allocated.get(name) or fn.names.get(name)
     if where is None:
         return None
+    where = where.removesuffix(" (pile)")  # a spilled variable (sema): its slot, "[rsp + 8] (pile)"
     if where.startswith("[x29, #"):  # aarch64: a variable in the frame
         return f"mem:x29+{int(where.removeprefix('[x29, #').rstrip(']'))}"
     if where.startswith("[rsp"):
@@ -762,6 +763,55 @@ def _stack_syncs(code: Code, body: list[LoweredInstr], latency: int) -> None:
             li.notes.append(f"rsp écrit après un call, ret, push ou pop : synchronisation du stack engine (+{latency})")
 
 
+def layout_spans(
+    fn: IrFunction, code: Code, body: list[LoweredInstr], program: Program | None
+) -> tuple[Layout | None, str | None, list[frontend.Span] | None]:
+    """The code layout of the loop and its callees, and the byte span of each body entry."""
+    layout: Layout | None = None
+    layout_error: str | None = None
+    instrs = code.instrs
+    try:
+        fns = [fn, *(f for name in code.callees if name != fn.name and program and (f := program.function(name)))]
+        layout = code_layout(fns, code.originals or instrs, code.loop_size)
+    except LayoutError as exc:
+        layout_error = str(exc)
+    spans = None
+    if layout is not None:
+        at = {id(i): k for k, i in enumerate(instrs)}
+        spans = []
+        for li in body:
+            first, last = at[id(li.instrs[0])], at[id(li.instrs[-1])]
+            spans.append((layout.offsets[first], layout.offsets[last] + layout.lengths[last]))
+    return layout, layout_error, spans
+
+
+def lsd_replayable(
+    fn: IrFunction, loop: IrLoop, code: Code, body: list[LoweredInstr], weights: list[float], *, program: Program | None
+) -> bool:
+    """The inner branches, jumps and calls of the loop let the LSD replay it."""
+    instrs = code.instrs
+    idle = {id(x) for li, w in zip(body, weights, strict=True) if w <= 0 for x in li.instrs} if weights else set()
+    inner = [i for i in loop.instrs() if i.mnemonic in isa.CONTROL and not loop.is_back_edge(i) and id(i) not in idle]
+    in_callees = [i for i in instrs[code.callees_at :] if i.mnemonic in isa.CONTROL and id(i) not in idle]
+    recursive = fn.name in code.owner[code.callees_at :]
+    straight = all(i.mnemonic in {"call", "ret"} for i in in_callees) and not recursive
+    inner += in_callees
+    replayable = straight and all(
+        i.mnemonic in isa.BRANCHES
+        or (i.mnemonic in isa.JUMPS and i.table is None)
+        or i.mnemonic == "ret"
+        or (
+            i.mnemonic == "call"
+            and i.operands
+            and isinstance(i.operands[0], LabelOp)
+            and program is not None
+            and program.function(i.operands[0].label) is not None  # not the libc's (PLT)
+        )
+        for i in inner
+    )
+    return replayable
+
+
 def analyze_loop(
     fn: IrFunction,
     loop: IrLoop,
@@ -908,20 +958,7 @@ def analyze_loop(
         paths = [tuple(path)] * iterations  # one per simulated iteration (simulate indexes them)
     weights = _weights(body, paths)
 
-    layout: Layout | None = None
-    layout_error: str | None = None
-    try:
-        fns = [fn, *(f for name in code.callees if name != fn.name and program and (f := program.function(name)))]
-        layout = code_layout(fns, code.originals or instrs, code.loop_size)
-    except LayoutError as exc:
-        layout_error = str(exc)
-    spans = None
-    if layout is not None:
-        at = {id(i): k for k, i in enumerate(instrs)}
-        spans = []
-        for li in body:
-            first, last = at[id(li.instrs[0])], at[id(li.instrs[-1])]
-            spans.append((layout.offsets[first], layout.offsets[last] + layout.lengths[last]))
+    layout, layout_error, spans = layout_spans(fn, code, body, program)
     foot: icache.CodeFootprint | None = None
     cold: icache.ColdPass | None = None
     fetch_factory = None
@@ -945,25 +982,7 @@ def analyze_loop(
     # Neither does a branch, a jmp or a call that the iterations simulated never run: the LSD
     # replays the uops issued (examples/hot.cl, quiet_hot: a call to labs on a path never taken
     # with its @data, 99 % from the LSD, 1.01 cycles per iteration with two taken branches, #552)
-    idle = {id(x) for li, w in zip(body, weights, strict=True) if w <= 0 for x in li.instrs} if weights else set()
-    inner = [i for i in loop.instrs() if i.mnemonic in isa.CONTROL and not loop.is_back_edge(i) and id(i) not in idle]
-    in_callees = [i for i in instrs[code.callees_at :] if i.mnemonic in isa.CONTROL and id(i) not in idle]
-    recursive = fn.name in code.owner[code.callees_at :]
-    straight = all(i.mnemonic in {"call", "ret"} for i in in_callees) and not recursive
-    inner += in_callees
-    replayable = straight and all(
-        i.mnemonic in isa.BRANCHES
-        or (i.mnemonic in isa.JUMPS and i.table is None)
-        or i.mnemonic == "ret"
-        or (
-            i.mnemonic == "call"
-            and i.operands
-            and isinstance(i.operands[0], LabelOp)
-            and program is not None
-            and program.function(i.operands[0].label) is not None  # not the libc's (PLT)
-        )
-        for i in inner
-    )
+    replayable = lsd_replayable(fn, loop, code, body, weights, program=program)
     taken = frontend.taken_per_iter(body, paths)
     # windows needing more uop cache ways than the core has: from the decoders, never from the LSD
     ways = frontend.dsb_overflow(body, spans, weights, taken, ua)

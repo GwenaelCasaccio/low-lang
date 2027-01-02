@@ -119,6 +119,14 @@ def test_the_uarchcost_set_compares_the_costs(tmp_path: Path, capsys: pytest.Cap
     assert "DIFFÉRENT" in capsys.readouterr().out
 
 
+def test_the_sim_sample_is_fixed_and_spread() -> None:
+    files = [Path(f"f{i}.cl") for i in range(100)]
+    picked = bootstrap_oracle.sample(files, 30)
+    assert len(picked) == 30 and picked == bootstrap_oracle.sample(list(files), 30)
+    assert picked[0] == files[0] and picked[-1] == files[87]  # one file in three, from the first
+    assert bootstrap_oracle.sample(files[:10], 30) == files[:10]
+
+
 def _validating(tmp_path: Path, body: str) -> str:
     """A stand-in for ir.cl --validate: Python's IR with each pass proved (its own times)."""
     exe = tmp_path / "validating.py"
