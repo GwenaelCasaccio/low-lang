@@ -1,5 +1,6 @@
 // @opt(strength_reduce) and @opt(lftr) (optinduct.py): the cases of tests/test_opt_induction.py,
-// each pass under try; lftr only with a constant bound (another needs intervals.Ranges, refused).
+// each pass under try; lftr with a bound that intervals.Ranges bounds (f35, f42-f45: a test before
+// the loop, a mask, a shift, a loop before), its n * k computed before the loop (ik_fin).
 
 struct S {
     a: u64
@@ -405,6 +406,17 @@ return t
 }
 
 @opt(try(strength_reduce), try(lftr))
+fn f35(a: ptr<u8>, n: u64) -> u64 {
+var t: u64 = 0
+var i: u64 = 0
+while (i < n) {
+t += u64(a[i * 24])
+i += 1
+}
+return t
+}
+
+@opt(try(strength_reduce), try(lftr))
 fn f36(a: ptr<u8>, m: u32) -> u64 {
 var t: u64 = 0
 var i: u64 = 0
@@ -460,6 +472,63 @@ i += 1
 j += 1
 }
 return t
+}
+
+@opt(try(strength_reduce), try(lftr))
+fn f42(a: ptr<u8>, n: u64) -> u64 {
+    var t: u64 = 0
+    var i: u64 = 0
+    if (n > 768614336404564648 || n == 3) {
+        return 0
+    }
+    while (i < n) {
+        t += u64(a[i * 24])
+        i += 1
+    }
+    return t
+}
+
+@opt(try(strength_reduce), try(lftr))
+fn f43(a: ptr<u8>, n: u64, m: u32) -> u64 {
+    var t: u64 = 0
+    var b: u64 = (n & 4095) + u64(m >> 4)
+    var i: u64 = 0
+    while (i < b) {
+        t += u64(a[i * 1000])
+        i += 1
+    }
+    return t
+}
+
+@opt(try(strength_reduce), try(lftr))
+fn f44(a: ptr<u8>, n: u64) -> u64 {
+    var t: u64 = 0
+    var c: u64 = 0
+    while (c < (n >> 40)) {
+        c += 1
+    }
+    var i: u64 = 0
+    while (i < c) {
+        t += u64(a[i * 24])
+        i += 1
+    }
+    return t
+}
+
+@opt(try(strength_reduce), try(lftr))
+fn f45(a: ptr<u8>, n: u32) -> u64 {
+    var t: u64 = 0
+    var nn: u64 = u64(n)
+    var b: u64 = nn / 1000
+    var i: u64 = 0
+    if (!(b < 7 && n != 0)) {
+        return 0
+    }
+    while (i < b) {
+        t += u64(a[i * 65537])
+        i += 1
+    }
+    return t
 }
 
 fn f40(a: ptr<u8>, n: u64) -> u64 {
