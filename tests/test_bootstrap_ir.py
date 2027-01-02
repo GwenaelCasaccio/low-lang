@@ -188,7 +188,9 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     var s: S held by value (structvars.by_value), a [S; 1] in the frame, s.a in place, &s, @copy s = p[i]
     and p[i] = s, s.d[i] a chain; struct_loops.cl: its fields in variables in a loop (fields.promote),
     stored before a call given &s, reloaded after (struct_branches.cl: weighed through @branch(taken) and
-    match arms, f64 as in Python); struct_calls.cl: structs passed by address, read in
+    match arms, f64 as in Python; field_nested.cl: the flattened fields, v.i.x of a struct inside, s.ptr
+    and s.len of a slice<T>, v.tag and v.i of a union, the payload of a niche, exprs.STRUCTS's order, for
+    fields.promote and sroa alike); struct_calls.cl: structs passed by address, read in
     place or copied on entry when written, returned through ret_out (structcalls.rewrite); same_as.cl:
     @same_as(ref) checked like sema.check_same_as, @align_loops(32) dumped as loop_align=32 (x86-64);
     cold.cl: @cold if, a jump when true to its block after the function's code (cold=[...]), its uses
@@ -216,7 +218,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     its refusals (break leaving, address kept or whole copy outside, declared inside used outside);
     opt_motion.cl: @opt(licm) and @opt(cse), their new variables licm.N and cse.N, their refusals;
     opt_alias.cl: what they move past a store to another base (alias.may_alias) or a call
-    (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr); opt_loops.cl:
+    (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr);
+    opt_lftr_negative.cl: lftr with a negative step (no product follows) or bound (ik < -5 * k); opt_loops.cl:
     @opt(if_convert), @opt(fuse), @opt(fission); x86/opt_by_hand.cl: an instruction or a label written
     by hand in the scope, the pass refused under try (optscope.by_hand: str(Instr), repr(Label))."""
     runner = _build(tmp_path, target)
@@ -397,6 +400,7 @@ FRONT_FILES = [
             "opt_alias.cl",
             "opt_induct.cl",
             "opt_loops.cl",
+            "front/opt_masked.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -418,7 +422,8 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     what @opt(licm) moves before a loop, what @opt(cse) computes once; opt_alias.cl: past a store to
     another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone, also when the bound
     is a variable that intervals.Ranges bounds; opt_loops.cl: an if as selections, two loops as one, one
-    as several."""
+    as several; front/opt_masked.cl: masked(a[i], on) in those scopes, its index computed first
+    (conditions._Hoister), its read in raw= (front only: ir.cl does not lower masked yet)."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(
@@ -745,6 +750,19 @@ def test_the_instruction_table_of_ir_cl_is_isa_s() -> None:
     assert dict(entry.split("=") for entry in match.group(1).split(",") if entry) == locked
 
 
+def _same_parse_error(path: Path, x86_ir: list[str]) -> None:
+    """ir.cl writes a pass's ParseError as the CLI does (#1019): on stderr, wrapped, code 2."""
+    with pytest.raises(parser.ParseError):
+        parser.parse(path.read_text(), base=path.parent)
+    res = CliRunner().invoke(app, ["ir", str(path)])
+    assert res.exit_code == 2, res.output
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    got = subprocess.run([*x86_ir, str(path), "--lib", lib], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 2, got.stderr
+    assert got.stdout == b""
+    assert got.stderr.decode() == res.output
+
+
 DEFER_ERRORS = [
     "fn f(x: u64) -> u64 {\n    defer {\n        return 1\n    }\n    return x\n}\n",
     "fn f(x: u64) -> u64 {\n    defer {\n        var t: u64 = 1\n    }\n    return x\n}\n",
@@ -762,13 +780,11 @@ DEFER_ERRORS = [
 @pytest.mark.parametrize("k", range(len(DEFER_ERRORS)))
 def test_defer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], k: int) -> None:
     """What defer.py refuses (a return or a declaration in the body, a name declared after the
-    defer, return tail, a goto in the function...): the same message, FILE:L:1: erreur: ..."""
+    defer, return tail, a goto in the function...): the same message, FILE:L:1: erreur: ... (as the CLI
+    writes it)."""
     path = tmp_path / "e.cl"
     path.write_text("fn g(x: u64) -> u64 {\n    return x\n}\n\n" + DEFER_ERRORS[k])
-    with pytest.raises(parser.ParseError) as e:
-        parser.parse(path.read_text(), base=path.parent)
-    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
-    assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
+    _same_parse_error(path, x86_ir)
 
 
 NULL_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "null_errors").glob("*.cl"))
@@ -778,25 +794,19 @@ NULL_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "null_error
 @pytest.mark.parametrize("source", NULL_ERRORS, ids=lambda p: p.stem)
 def test_null_errors_are_pythons(tmp_path: Path, x86_ir: list[str], source: Path) -> None:
     """What nulls.check refuses (a ?ptr indexed, given or converted before a test, a 0 given as a
-    ptr, in a function or a test): the same message, FILE:L:1: erreur: ..."""
+    ptr, in a function or a test): the same message, FILE:L:1: erreur: ... (as the CLI writes it)."""
     path = tmp_path / "e.cl"
     path.write_text(source.read_text())
-    with pytest.raises(parser.ParseError) as e:
-        parser.parse(path.read_text(), base=path.parent)
-    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
-    assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
+    _same_parse_error(path, x86_ir)
 
 
 @pytest.mark.parametrize("source", NULL_ERRORS[:4], ids=lambda s: s.stem)
 def test_null_errors_are_pythons_in_files_with_imports(tmp_path: Path, x86_ir: list[str], source: Path) -> None:
-    """The same, in a file that imports a module: the error names the file, not the module read last."""
-    (tmp_path / "lib1.cl").write_text("fn helper(n: u64) -> u64 {\n    return n + 1\n}\n")
+    """The same, in a file that imports a module: the error names the file, not the module read last
+    (a module of the library: beside a local one, ir.cl refuses, #1019)."""
     path = tmp_path / "e.cl"
-    path.write_text("import lib1\n\n" + source.read_text())
-    with pytest.raises(parser.ParseError) as e:
-        parser.parse(path.read_text(), base=path.parent)
-    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
-    assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
+    path.write_text("import std.mem\n\n" + source.read_text())
+    _same_parse_error(path, x86_ir)
 
 
 POINTER_ERRORS = [
@@ -827,6 +837,71 @@ def test_pointer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: s
         assert res.exit_code != 0, k
         assert got.returncode == res.exit_code, (k, got.stderr)
         assert got.stderr.decode() + got.stdout.decode() == res.output, k
+
+
+PARSE_ERRORS: dict[str, dict[str, str]] = {
+    # the compiled file: a syntax error, a transformer's, a pass's (nulls, defer, @comptime)
+    "syntax": {"g.cl": "fn main() -> u64 {\n    var x: u64 = 1 +\n    return x\n}\n"},
+    "reserved": {"g.cl": "var calls: u64 = 0\n"},
+    "line 100 (:100: is no emoji, #1022)": {"g.cl": "\n" * 99 + "fn f( -> u64 {\n}\n"},
+    "nulls": {"g.cl": "import std.mem\n\nfn g(p: ?ptr<u64>) -> u64 {\n    return p[0]\n}\n"},
+    "defer": {
+        "g.cl": "fn g(a: u64) -> u64 {\n    var x: u64 = 0\n    defer x = x + 1\n    goto out\nout:\n    return a\n}\n"
+    },
+    "comptime": {"g.cl": "@comptime\nfn k(a: u64) -> u64 {\n    return a / 0\n}\n\nglobal T: [u64; 2] = |i| k(i)\n"},
+    # an import chain: the error at its bottom, wrapped once per level by modules.resolve
+    "nested syntax": {
+        "g.cl": "\nimport a\n\nfn main() -> u64 {\n    return 0\n}\n",
+        "a.cl": "import b\n\nfn h() -> u64 {\n    return 1\n}\n",
+        "b.cl": "fn k( -> u64 {\n    return 2\n}\n",
+    },
+    "missing": {"g.cl": "import a\n", "a.cl": "\nimport std.nope\n"},
+    "circular": {"g.cl": "import a\n", "a.cl": "import b\n", "b.cl": "import a\n"},
+}
+
+# a pass's error with a module read beside the file: Python's order and wrapping depend on the
+# depth of the module, ir.cl refuses (code 3)
+PARSE_REFUSED: dict[str, dict[str, str]] = {
+    "nulls in an import": {
+        "g.cl": "import a\n",
+        "a.cl": "import b\n",
+        "b.cl": "fn g(p: ?ptr<u64>) -> u64 {\n    return p[0]\n}\n",
+    },
+    "comptime beside an import": {
+        "g.cl": "import a\n\n@comptime\nfn k(a: u64) -> u64 {\n    return a / 0\n}\n\nglobal T: [u64; 2] = |i| k(i)\n",
+        "a.cl": "fn h() -> u64 {\n    return 1\n}\n",
+    },
+    "a call in a constant (#1020)": {
+        "g.cl": "@comptime\nfn k(a: u64) -> u64 {\n    return a + 1\n}\n\nconst C: u64 = k(10)\n",
+    },
+}
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+def test_parse_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: str) -> None:
+    """A ParseError as cli._expanded writes it (#1019): on stderr, wrapped as rich wraps it, code 2;
+    in an imported module, wrapped by modules.resolve (import m : /abs/m.cl:L: ...) at each level,
+    module introuvable (a/b.cl), import circulaire (m.cl). A pass's error beside a module read
+    from the file's folder, and a call in a constant, are refused (code 3)."""
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    for k, (what, files) in enumerate([*PARSE_ERRORS.items(), *PARSE_REFUSED.items()]):
+        folder = tmp_path / f"c{k}"
+        folder.mkdir()
+        for name, text in files.items():
+            (folder / name).write_text(text)
+        path = folder / "g.cl"
+        args = [str(path), "--lib", lib, "--target", target]
+        got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
+        if what in PARSE_REFUSED:
+            assert got.returncode == 3, (what, got.stdout[:300], got.stderr[:300])
+            assert got.stderr.startswith(b"ir : "), (what, got.stderr)
+            continue
+        res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+        assert res.exit_code == 2, (what, res.output)
+        assert got.returncode == 2, (what, got.stderr)
+        assert got.stdout == b"", what
+        assert got.stderr.decode() == res.output, what
 
 
 NARROW_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "narrow_errors").glob("*.cl"))
