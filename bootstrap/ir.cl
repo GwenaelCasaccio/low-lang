@@ -57899,7 +57899,11 @@ fn opt_proved(p: ptr<P>, f: u64, mk: u64, ps: u64, before: u64, after: u64) {
         for (var k: u64 = 0; k < VD_SAIDN; k += 1) {
             put_byte(p, VD_SAID[k])
         }
-        refuse_line(p, get(p, mk, 1), text_of(p, since(p, e)))
+        var said: slice<u8> = text_of(p, since(p, e))
+        eprint("ir : --validate : ")              // un refus (rc 3) jusqu'aux erreurs de passe écrites comme
+        eprint(said)                              // Python (#993) : FICHIER:L: sur stderr, coupé à 80 colonnes
+        eprint(" (pas encore)\n")
+        sys_exit_group(3)
     }
 }
 
