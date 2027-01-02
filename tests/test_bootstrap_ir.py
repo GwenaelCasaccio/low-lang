@@ -816,6 +816,19 @@ PARSE_ERRORS: dict[str, dict[str, str]] = {
         "g.cl": "fn g(a: u64) -> u64 {\n    var x: u64 = 0\n    defer x = x + 1\n    goto out\nout:\n    return a\n}\n"
     },
     "comptime": {"g.cl": "@comptime\nfn k(a: u64) -> u64 {\n    return a / 0\n}\n\nglobal T: [u64; 2] = |i| k(i)\n"},
+    # #1021: a second @copy, a global without type, tls without type, lark's whole file before the
+    # transformer (a syntax error further down first), a line `unsafe { stmt }` read without its braces
+    "copy twice": {
+        "g.cl": "fn f(a: u64) -> u64 {\n    var x: u64 = a\n    @copy\n    @copy\n    x = a\n    return x\n}\n"
+    },
+    "global without type": {"g.cl": "global deep.count\n\nfn f() -> u64 {\n    return 0\n}\n"},
+    "const list without type": {"g.cl": "const T = [1, 2]\n"},
+    "tls without type": {"g.cl": "tls var h\n"},
+    "transformer then syntax": {
+        "g.cl": "fn f(a: u64) -> u64 {\n    assert(a == 1)\n    return a\n}\n\nfn g( -> u64 {\n}\n"
+    },
+    "transformer alone": {"g.cl": "fn f(a: u64) -> u64 {\n    assert(a == 1)\n    return a\n}\n"},
+    "one-line unsafe": {"g.cl": "fn f(p: ptr<u64>) -> u64 {\n    unsafe { p[0] = = 1 }  // x\n    return 0\n}\n"},
     # an import chain: the error at its bottom, wrapped once per level by modules.resolve
     "nested syntax": {
         "g.cl": "\nimport a\n\nfn main() -> u64 {\n    return 0\n}\n",
@@ -837,6 +850,9 @@ PARSE_REFUSED: dict[str, dict[str, str]] = {
     "comptime beside an import": {
         "g.cl": "import a\n\n@comptime\nfn k(a: u64) -> u64 {\n    return a / 0\n}\n\nglobal T: [u64; 2] = |i| k(i)\n",
         "a.cl": "fn h() -> u64 {\n    return 1\n}\n",
+    },
+    "an error on the braces of a one-line unsafe (#1021)": {
+        "g.cl": "fn f(p: ptr<u64>) -> u64 {\n    unsafe { p[0] = p[1] + }\n    return 0\n}\n",
     },
     "a call in a constant (#1020)": {
         "g.cl": "@comptime\nfn k(a: u64) -> u64 {\n    return a + 1\n}\n\nconst C: u64 = k(10)\n",
