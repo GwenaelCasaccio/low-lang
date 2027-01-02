@@ -935,7 +935,7 @@ def test_opt_errors_without_try_are_pythons(
     """The texts each pass gives under try(...), now an error of its own: FILE:L: erreur: @opt(p) :
     why, code 1, as opt.py writes it."""
     lines = (ROOT / "tests" / "data" / "bootstrap" / "ir" / name).read_text().split("\n")
-    assert "try(" in lines[line - 1] and lines[line - 1].lstrip().startswith("@opt"), lines[line - 1]
+    assert "try(" in lines[line - 1] and lines[line - 1].lstrip().startswith(("@opt", "opt(")), lines[line - 1]
     path = tmp_path / "untried.cl"
     path.write_text("\n".join([*lines[: line - 1], _untried(lines[line - 1]), *lines[line:]]))
     lib = ROOT / "src" / "cpu_lang" / "lib"

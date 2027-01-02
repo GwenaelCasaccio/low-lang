@@ -57870,7 +57870,8 @@ fn opt_error(p: ptr<P>, m: ptr<M>, jo: u64, line: u64, ps: u64) {
     OPT_ERRS = append(p, OPT_ERRS, node(p, N_PAIR, line, msg, src, 0, 0, 0))
 }
 
-// les erreurs de @opt (sema.prepared) : écrites comme print_diagnostics, code 1. Python écrit aussi
+// les erreurs de @opt (sema.prepared) : écrites comme print_diagnostics, triées par ligne sur x86-64,
+// code 1. Python écrit aussi
 // les avertissements, dans son ordre (variants, unsafes, l'abaissement) : avec eux, refusé
 fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>) {
     if (OPT_ERRS == NIL) {
@@ -57879,7 +57880,25 @@ fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>) {
     if (l[0].vwl.len > 0 || m[0].nmw > 0) {
         unsupported("@opt : une erreur et des avertissements, leur ordre pas encore")
     }
+    var errs: Vec<u64>                         // x86-64 : sema._x86 trie tous les diagnostics par ligne (stable)
+    vec_init(u64, &errs)
     for (var q: u64 = OPT_ERRS; q != NIL; q = get(p, q, 7)) {
+        vec_push_or_exit(u64, &errs, &p[0].heap, q)
+    }
+    var es: slice<u64> = vec_slice(u64, &errs)
+    if (m[0].a64 == 0) {
+        for (var j: u64 = 1; j < es.len; j += 1) {
+            var x: u64 = es[j]
+            var i: u64 = j
+            while (i > 0 && get(p, es[i - 1], 1) > get(p, x, 1)) {
+                es[i] = es[i - 1]
+                i -= 1
+            }
+            es[i] = x
+        }
+    }
+    for (var j: u64 = 0; j < es.len; j += 1) {
+        var q: u64 = es[j]
         var mk: u64 = mark(p)
         if (get(p, q, 3) != 0) {
             put_ref(p, get(p, q, 3))
