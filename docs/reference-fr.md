@@ -9611,9 +9611,23 @@ cpu-lang build bootstrap/uarchdump.cl -o uarchdump
 Le texte (`python -m cpu_lang.uarchdump`, l'oracle) : `cpu-lang-uarch 1`, puis pour chaque cœur
 `(Uarch clé)` et un champ par ligne, `chemin=valeur` : un tuple `chemin=#N` puis `chemin[i]`, un
 dict `chemin=#N` puis `chemin["clé"]` par clé triée, `None`, `True`/`False`, les flottants comme
-`repr`, les textes entre guillemets, les ports `{2 3 10}` ; enfin `default=` et `defaults`. Les
-coûts mesurés d'uops.info (les fichiers JSON lus au démarrage par std.json) et le choix d'un coût
-pour une instruction viennent dans les PR suivantes.
+`repr`, les textes entre guillemets, les ports `{2 3 10}` ; enfin `default=` et `defaults`.
+
+Les coûts mesurés d'uops.info (`adl-p.json`, `adl-e.json`, ~380 Ko chacun) sont lus au démarrage,
+comme `costs.load`, par `bootstrap/uarchjson.cl` : std.json en fait la bande, parcourue pour remplir
+les variantes (`UaVariant`, `UaLatency` : les clés d'une latence gardées dans l'ordre du JSON) et
+l'index mnémonique → variantes (std.map sur `Str`). Le fichier est cherché dans le dossier de données
+à côté de la bibliothèque, `LIB/../uarch/data/` (LIB : le `--lib` des outils). S'il manque : code 2,
+avec son chemin. Ce que ce lecteur ne lit pas comme Python (une clé deux fois, une valeur d'un autre
+type, une clé de latence inconnue, un texte que std.json refuse) est refusé, code 3.
+
+```sh
+./uarchdump --variants --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.uarchdump --variants)
+```
+
+std.json lit les deux fichiers en ~3,5 ms (200 lectures : 0,31 à 0,44 s, un cœur fixé), contre
+22,5 ms pour `json.loads` de Python ; tout `uarchdump --variants` (3 Mo écrits) prend 20 ms. Le
+choix d'un coût pour une instruction (`costs.lookup`) vient dans la PR suivante.
 
 ## Développement
 
