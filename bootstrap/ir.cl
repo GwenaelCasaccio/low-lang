@@ -23,6 +23,7 @@ import std.alloc
 import std.array
 import std.file
 import std.io
+import floatlit
 import std.sys
 import parser
 import astdump
@@ -50095,6 +50096,8 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
 // encore (un refus).
 
 global OPT_ERR: u64 = 0                        // le refus d'une passe (OptError), son texte ; 0 : aucun
+global OPT_ERRS: u64 = 0                       // les erreurs de @opt sans try (N_PAIR ligne, message, source)
+const OPT_ERRBIT = 1 << 62                     // opt_errors_written : une erreur parmi les avertissements
 global OPT_APPLIED: u64 = 0                    // --front : les Applied écrits (N_PAIR a adresse, b longueur)
 global OPT_NAMES: u64 = 0                      // Scope.names : les noms de la fonction (N_NAME, liste)
 global OPT_REST: u64 = 0                       // Scope.rest : le corps sans la portée ni les marques (une copie)
@@ -50102,6 +50105,7 @@ global OPT_LINE: u64 = 0                       // Scope.line : la ligne de la ma
 global OPT_LENT: u64 = 0                       // 1 : _lent(module) calculé pour la fonction en cours
 global OPT_VALIDATE: u64 = 0                   // --validate : chaque passe prouvée (optproof.cl, #931)
 global OPT_PROOF: u64 = 0                       // Applied.proof de la passe en cours (un texte)
+global OPT_CHANGED: u64 = 0                     // --validate : « la passe change le programme : ... », 0 : prouvée
 global OPT_PROVED: u64 = 0                      // 1 : OPT_PROOF écrit
 global IL_OPT: u64 = 0                         // opt._inline : 1 + l'indice de la fonction de la portée ; 0 : inline.py
 global IL_ALL: u64 = 0                         // opt._inline, depth écrit : opt._asked sur le corps de chaque fonction
@@ -50110,6 +50114,18 @@ global IL_NF: u64 = 0                          // opt._inline : by_name, les fon
 // une passe en texte, str(s.OptPass) : sroa(v), try(sroa(v)), inline(f, depth <= 3)
 fn opt_put_pass(p: ptr<P>, k: u64) {
     put_ref(p, get(p, k, 2))
+    var ct: u64 = get(p, k, 3)
+    if (ct != NIL) {                           // require(...) : ses contrats (OptPass.__str__)
+        put_byte(p, '(')
+        for (var q: u64 = ct; q != NIL; q = get(p, q, 7)) {
+            if (q != ct) {
+                put_str(p, ", ")
+            }
+            opt_put_contract(p, q)
+        }
+        put_byte(p, ')')
+        return
+    }
     var a: u64 = get(p, k, 4)
     var lim: u64 = get(p, k, 5)
     if (a == NIL && lim == NIL) {
@@ -50139,6 +50155,102 @@ fn opt_put_pass(p: ptr<P>, k: u64) {
         }
     }
     put_byte(p, ')')
+}
+
+// un contrat de require écrit comme Expect.__str__ : [cœur: ]métrique[(arg)][ op mot|valeur:g]
+fn opt_put_contract(p: ptr<P>, c: u64) {
+    var mt: slice<u8> = text_of(p, get(p, c, 2))
+    var e2: u64 = get(p, c, 6)
+    var w: u64 = get(p, c, 5)
+    if (word_is(mt, "carries") || word_is(mt, "in_register")) {   // carries(a, b) : les mots de word
+        put_str(p, mt)
+        put_byte(p, '(')
+        if (w != NONE) {
+            put_ref(p, w)
+        }
+        put_byte(p, ')')
+        return
+    }
+    if (word_is(mt, "publishes")) {
+        unsupported("require(publishes...) : Expect.__str__ sans ses deux noms (Python lève)")
+    }
+    if (get(p, e2, 2) != NONE) {
+        put_ref(p, get(p, e2, 2))
+        put_str(p, ": ")
+    }
+    put_str(p, mt)
+    if (get(p, e2, 3) != NONE) {
+        put_byte(p, '(')
+        put_ref(p, get(p, e2, 3))
+        put_byte(p, ')')
+    }
+    if (get(p, c, 3) == NONE) {
+        return
+    }
+    put_byte(p, ' ')
+    put_ref(p, get(p, c, 3))
+    put_byte(p, ' ')
+    if (w != NONE) {
+        put_ref(p, w)
+    } else {
+        opt_put_g(p, text_of(p, get(p, c, 4)))
+    }
+}
+
+// f"{v:g}" d'un repr de float positif sans exposant : au plus six chiffres significatifs et un
+// exposant décimal dans [-4, 6) (sinon %g arrondit ou passe à 1e+06 : pas encore)
+fn opt_put_g(p: ptr<P>, r: slice<u8>) {
+    var all: [u8; 64]
+    var n: u64 = 0
+    var point: u64 = NONE
+    for (var j: u64 = 0; j < r.len; j += 1) {
+        if (r[j] == '.') {
+            point = n
+        } else if (r[j] >= '0' && r[j] <= '9' && n < 64) {
+            all[n] = r[j]
+            n += 1
+        } else {
+            unsupported("require : une valeur que f\"{v:g}\" écrit avec un exposant, pas encore")
+        }
+    }
+    if (point == NONE) {
+        point = n
+    }
+    while (n > point && all[n - 1] == '0') {
+        n -= 1
+    }
+    var first: u64 = 0
+    while (first < n && all[first] == '0') {
+        first += 1
+    }
+    if (first == n) {
+        put_byte(p, '0')
+        return
+    }
+    var last: u64 = n
+    while (all[last - 1] == '0') {
+        last -= 1
+    }
+    var x: i64 = i64(point) - i64(first) - 1
+    if (last - first > 6 || x < -4 || x >= 6) {
+        unsupported("require : une valeur que f\"{v:g}\" arrondit ou écrit avec un exposant, pas encore")
+    }
+    if (first >= point) {
+        put_str(p, "0.")
+        for (var j: u64 = point; j < n; j += 1) {
+            put_byte(p, all[j])
+        }
+        return
+    }
+    for (var j: u64 = first; j < point; j += 1) {
+        put_byte(p, all[j])
+    }
+    if (n > point) {
+        put_byte(p, '.')
+        for (var j: u64 = point; j < n; j += 1) {
+            put_byte(p, all[j])
+        }
+    }
 }
 
 // optscope.names_in : Name, VarDecl et Param, la base d'un Index ou d'une Range (e, la suite si chain)
@@ -58756,46 +58868,213 @@ fn opt_proved(p: ptr<P>, f: u64, mk: u64, ps: u64, before: u64, after: u64) {
     }
     OPT_PROOF = since(p, m)
     OPT_PROVED = 1
-    if (VD_HOLDS == 0) {
+    if (VD_HOLDS == 0) {                       // une erreur de passe (opt_error), la passe appliquée quand même
         var e: u64 = mark(p)
-        put_str(p, "@opt(")
-        opt_put_pass(p, ps)
-        put_str(p, ") : la passe change le programme : ")
+        put_str(p, "la passe change le programme : ")
         for (var k: u64 = 0; k < VD_SAIDN; k += 1) {
             put_byte(p, VD_SAID[k])
         }
-        refuse_line(p, get(p, mk, 1), text_of(p, since(p, e)))
+        OPT_CHANGED = since(p, e)
     }
+}
+
+// optrequire.require, jusqu'à la simulation : des contrats, le cœur du premier connu pour la cible ;
+// la suite simule les deux versions de la portée (le simulateur, #947) : refusée
+fn opt_require(p: ptr<P>, m: ptr<M>, one: u64, inside: u64) -> u64 {
+    var c: u64 = get(p, one, 3)
+    if (c == NIL) {
+        OPT_ERR = word_ref(p, "des contrats, require(cycles_per_iter <= 2.5) ou require(cycles_per_iter)")
+        return inside
+    }
+    var target: slice<u8> = "x86_64"
+    if (m[0].a64 == 1) {
+        target = "aarch64"
+    }
+    var key: u64 = get(p, get(p, c, 6), 2)
+    if (key == NONE) {
+        key = p[0].uarch
+    }
+    if (key == NONE) {
+        key = word_ref(p, "golden_cove")
+        if (m[0].a64 == 1) {
+            key = word_ref(p, "neoverse_n2")
+        }
+    }
+    var kt: slice<u8> = text_of(p, key)
+    var known: u64 = 0
+    if (m[0].a64 == 1 && word_is(kt, "neoverse_n2")) {
+        known = 1
+    }
+    if (m[0].a64 == 0 && (word_is(kt, "golden_cove") || word_is(kt, "gracemont"))) {
+        known = 1
+    }
+    if (known == 0) {
+        var e: u64 = mark(p)
+        opt_put_contract(p, c)
+        put_str(p, " : cœur inconnu pour ")
+        put_str(p, target)
+        put_str(p, ", '")
+        put_ref(p, key)
+        put_byte(p, '\'')
+        OPT_ERR = since(p, e)
+        return inside
+    }
+    unsupported("require : le simulateur (#947), pas encore")
+    return inside
+}
+
+// une erreur de passe sans try (opt._Runner.one) : « @opt(p) : e » à la ligne de la marque, dans le
+// fichier de la fonction ; gardée pour la fin, comme les diagnostics de Python
+fn opt_error(p: ptr<P>, m: ptr<M>, jo: u64, line: u64, ps: u64) {
+    var e: u64 = mark(p)
+    put_str(p, "@opt(")
+    opt_put_pass(p, ps)
+    put_str(p, ") : ")
+    put_ref(p, OPT_ERR)
+    var msg: u64 = since(p, e)
+    var src: u64 = 0
+    if (jo != NONE) {
+        src = mod_source(p, m[0].fmod[jo])
+    }
+    OPT_ERRS = append(p, OPT_ERRS, node(p, N_PAIR, line, msg, src, 0, 0, 0))
+}
+
+// les diagnostics quand une passe sans try a échoué (cli._load : [*chosen, *diags], print_diagnostics),
+// code 1 : les avertissements de variants.select, puis ceux de sema.front (unsafes) et les erreurs de
+// opt.run dans cet ordre, puis ceux de l'abaissement. x86-64 : tous triés par ligne, stable
+// (sema._x86) ; aarch64 : dans l'ordre des fonctions (lower_module). stacks.check vient après.
+// --front (sema.prepared seul) : ni abaissement ni tri
+fn opt_errors_written(p: ptr<P>, m: ptr<M>, l: ptr<L>, front: u64) {
+    if (OPT_ERRS == NIL) {
+        return
+    }
+    print_variant_warnings(p, l)
+    var nfront: u64 = l[0].sfw.len
+    var nsorted: u64 = m[0].nmw                // --front : ceux de sema.front seulement
+    if (front == 0) {
+        nsorted = m[0].nsort
+    }
+    var items: Vec<u64>                        // k : l'avertissement k ; ERRBIT | q : l'erreur q (N_PAIR)
+    vec_init(u64, &items)
+    for (var k: u64 = 0; k < nfront; k += 1) {
+        vec_push_or_exit(u64, &items, &p[0].heap, k)
+    }
+    for (var q: u64 = OPT_ERRS; q != NIL; q = get(p, q, 7)) {
+        vec_push_or_exit(u64, &items, &p[0].heap, OPT_ERRBIT | q)
+    }
+    for (var k: u64 = nfront; k < m[0].nmw; k += 1) {
+        vec_push_or_exit(u64, &items, &p[0].heap, k)
+    }
+    var es: slice<u64> = vec_slice(u64, &items)
+    var tosort: u64 = es.len - (m[0].nmw - nsorted)
+    if (front == 0) {
+        for (var j: u64 = 1; j < tosort; j += 1) {
+            var x: u64 = es[j]
+            var i: u64 = j
+            while (i > 0 && opt_diag_key(p, m, es[i - 1]) > opt_diag_key(p, m, x)) {
+                es[i] = es[i - 1]
+                i -= 1
+            }
+            es[i] = x
+        }
+    }
+    for (var j: u64 = 0; j < es.len; j += 1) {
+        var it: u64 = es[j]
+        var mk: u64 = mark(p)
+        if ((it & OPT_ERRBIT) != 0) {
+            var q: u64 = it - OPT_ERRBIT
+            if (get(p, q, 3) != 0) {
+                put_ref(p, get(p, q, 3))
+            } else {
+                put_str(p, p[0].path)
+            }
+            put_byte(p, ':')
+            put_number(p, get(p, q, 1))
+            put_str(p, ": erreur: ")
+            put_ref(p, get(p, q, 2))
+        } else {
+            if (WSRC[it] != 0) {
+                put_ref(p, WSRC[it])
+            } else {
+                put_str(p, p[0].path)
+            }
+            put_byte(p, ':')
+            put_number(p, m[0].mwl[it])
+            put_str(p, ": avertissement: ")
+            put_ref(p, m[0].mwm[it])
+        }
+        var lt: slice<u8> = text_of(p, since(p, mk))
+        eprint_wrapped(lt)
+    }
+    sys_exit_group(1)
+}
+
+// la clé du tri d'opt_errors_written : la ligne sur x86-64, la fonction sur aarch64 (sema.front et
+// opt.run avant toutes, à 0 : le tri stable les garde devant)
+fn opt_diag_key(p: ptr<P>, m: ptr<M>, it: u64) -> u64 {
+    if ((it & OPT_ERRBIT) != 0) {
+        if (m[0].a64 == 1) {
+            return 0
+        }
+        return get(p, it - OPT_ERRBIT, 1)
+    }
+    if (m[0].a64 == 1) {
+        return m[0].mwf[it]
+    }
+    return m[0].mwl[it]
 }
 
 // les passes d'une portée, dans l'ordre (opt._Runner.one) : ses instructions après elles
 fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent: ptr<Vec<u64>>) -> u64 {
     var f: u64 = m[0].fnode[jo]
     var inside: u64 = inside0
+    var written: u64 = NIL                     // Scope.written : ce qu'un try(require) refusé rend
+    for (var ps: u64 = get(p, mk, 4); ps != NIL; ps = get(p, ps, 7)) {
+        var tp: u64 = get(p, ps, 4)
+        var tn: slice<u8> = text_of(p, get(p, ps, 2))
+        if (word_is(tn, "try") && tp != NIL && get(p, tp, 0) == N_OPTPASS) {
+            var rn: slice<u8> = text_of(p, get(p, tp, 2))
+            if (word_is(rn, "require")) {
+                written = il_copy(p, inside0, 1)
+            }
+        }
+    }
     for (var ps: u64 = get(p, mk, 4); ps != NIL; ps = get(p, ps, 7)) {
         var attempt: u64 = 0
         var one: u64 = ps
         var pn: slice<u8> = text_of(p, get(p, ps, 2))
+        OPT_ERR = 0
         if (word_is(pn, "try")) {
             var ta: u64 = get(p, ps, 4)
-            if (ta == NIL || get(p, ta, 7) != NIL || get(p, ta, 0) != N_OPTPASS) {
-                unsupported("@opt : try(...) sans une passe (une erreur pour opt.py)")
+            if (ta == NIL || get(p, ta, 7) != NIL || get(p, ta, 0) != N_OPTPASS || get(p, ps, 5) != NIL) {
+                var te: u64 = mark(p)          // un essai mal écrit : refusé comme une passe essayée
+                put_str(p, "une seule passe à essayer, try(sroa(v))")
+                OPT_ERR = since(p, te)
+                opt_applied(p, f, get(p, mk, 1), ps, 0, OPT_ERR, inside)
+                continue
             }
             attempt = 1
             one = ta
         }
         var on: slice<u8> = text_of(p, get(p, one, 2))
-        if (!word_is(on, "sroa") && !word_is(on, "inline") && !word_is(on, "licm") && !word_is(on, "cse") && !word_is(on, "strength_reduce") && !word_is(on, "lftr") && !word_is(on, "if_convert") && !word_is(on, "fuse") && !word_is(on, "fission") && !word_is(on, "flatten")) {
-            unsupported("@opt : une passe autre que sroa, inline, licm, cse, strength_reduce, lftr, if_convert, fuse, fission et flatten, pas encore")
+        if (!word_is(on, "sroa") && !word_is(on, "inline") && !word_is(on, "licm") && !word_is(on, "cse") && !word_is(on, "strength_reduce") && !word_is(on, "lftr") && !word_is(on, "if_convert") && !word_is(on, "fuse") && !word_is(on, "fission") && !word_is(on, "flatten") && !word_is(on, "require")) {
+            var ue: u64 = mark(p)              // un nom inconnu est une faute, essayé ou non (opt.PASSES)
+            put_str(p, "passe inconnue '")
+            put_ref(p, get(p, one, 2))
+            put_str(p, "' ; les passes : flatten, inline, sroa, licm, cse, strength_reduce, lftr, if_convert, fuse, fission, require")
+            OPT_ERR = since(p, ue)
+            opt_error(p, m, jo, get(p, mk, 1), ps)
+            continue
         }
-        OPT_ERR = 0
         var effect: u64 = 0
         var after: u64 = NIL
         var before: u64 = NIL
         if (OPT_VALIDATE == 1) {
             before = il_copy(p, inside, 1)     // inline marque ses appels sur place
         }
-        if (word_is(on, "inline")) {
+        if (word_is(on, "require")) {
+            after = opt_require(p, m, one, inside)
+        } else if (word_is(on, "inline")) {
             after = opt_inline(p, m, jo, nf, one, inside, &effect)
         } else if (word_is(on, "licm")) {
             after = opt_licm(p, m, f, one, inside, &effect)
@@ -58817,15 +59096,25 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
             after = opt_sroa(p, m, f, one, inside, &effect, lent)
         }
         if (OPT_ERR != 0) {
-            if (attempt == 0) {
-                unsupported("@opt : une passe refusée, son erreur (opt.py) pas encore écrite")
+            if (attempt == 0) {                // une erreur, écrite à la fin (opt_errors_written) ; la portée telle quelle
+                opt_error(p, m, jo, get(p, mk, 1), ps)
+                continue
             }
             opt_applied(p, f, get(p, mk, 1), one, 0, OPT_ERR, inside)
+            if (word_is(on, "require")) {      // la promesse n'est pas tenue : aucune des passes
+                inside = il_copy(p, written, 1)
+            }
             continue
         }
         OPT_PROVED = 0
         if (OPT_VALIDATE == 1) {
+            OPT_CHANGED = 0
             opt_proved(p, f, mk, ps, before, after)
+            if (OPT_CHANGED != 0) {
+                OPT_ERR = OPT_CHANGED
+                opt_error(p, m, jo, get(p, mk, 1), ps)
+                OPT_ERR = 0
+            }
         }
         inside = after
         opt_names_in(p, inside, 1)
@@ -58838,6 +59127,10 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
 // opt.run : chaque fonction où @opt(...) ouvre une portée, les appelées d'abord ; ses portées, les
 // plus intérieures d'abord
 fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
+    var counted: u64 = 0                       // optrequire.statements du module sans les passes
+    if (p[0].budget != NIL) {
+        counted = opt_statements(p, m, nf)   // les closures du bout : pas des fonctions du module (sema.front)
+    }
     var seen: u64 = 0
     for (var j: u64 = 0; j < nf; j += 1) {
         if (il_has(p, get(p, m[0].fnode[j], 5), 1, N_OPTMODE)) {
@@ -58845,6 +59138,7 @@ fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
         }
     }
     if (seen == 0) {
+        opt_budget(p, m, nf, counted)
         return
     }
     var marks: ptr<u8> = alloc_or_exit(u8, &p[0].heap, nf + 1)
@@ -58903,6 +59197,154 @@ fn opt_all(p: ptr<P>, m: ptr<M>, nf: u64) {
             set(p, f, 5, opt_spliced(p, get(p, f, 5), mk, inside))
         }
     }
+    opt_budget(p, m, nf, counted)
+}
+
+// optrequire.statements : les instructions de chaque fonction du module (exprs.walk), hors des OptMode
+fn opt_statements(p: ptr<P>, m: ptr<M>, total: u64) -> u64 {
+    var n: u64 = 0
+    for (var j: u64 = 0; j < total; j += 1) {
+        n += opt_walk_count(p, get(p, m[0].fnode[j], 5))
+    }
+    return n
+}
+
+fn opt_walk_count(p: ptr<P>, e: u64) -> u64 {
+    var n: u64 = 0
+    for (var k: u64 = e; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        if (kd != N_OPTMODE) {
+            n += 1
+        }
+        if (kd == N_IF || kd == N_LOOP) {
+            n += opt_walk_count(p, get(p, k, 5))
+            n += opt_walk_count(p, get(p, k, 6))
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
+                n += opt_walk_count(p, get(p, am, 5))
+            }
+        }
+    }
+    return n
+}
+
+// opt._budget : chaque limite de @opt_budget, le module sans ses passes (before) puis avec elles ;
+// un Applied du module par limite, une erreur pour chacune qui ne tient pas. Rien après une erreur
+// des passes ; code_bytes (la taille assemblée) : pas encore
+fn opt_budget(p: ptr<P>, m: ptr<M>, total: u64, before: u64) {
+    var lims: u64 = p[0].budget
+    if (lims == NIL || OPT_ERRS != NIL) {
+        return
+    }
+    for (var k: u64 = lims; k != NIL; k = get(p, k, 7)) {
+        var lname: slice<u8> = text_of(p, get(p, k, 2))
+        if (word_is(lname, "code_bytes")) {
+            unsupported("@opt_budget(code_bytes ...) : la taille du code assemblé, pas encore")
+        }
+        var digits: slice<u8> = text_of(p, get(p, k, 6))
+        if (digits.len > 12) {
+            unsupported("@opt_budget : une limite de plus de douze chiffres")
+        }
+    }
+    var after: u64 = opt_statements(p, m, total)
+    if (before >= (1 << 40) || after >= (1 << 40)) {
+        unsupported("@opt_budget : plus de 2^40 instructions")
+    }
+    var line: u64 = get(p, lims, 1)
+    for (var k: u64 = lims; k != NIL; k = get(p, k, 7)) {
+        var v: u64 = get(p, k, 4)
+        var strict: u64 = 0
+        var lop: slice<u8> = text_of(p, get(p, k, 3))
+        if (word_is(lop, "<")) {
+            strict = 1
+        }
+        var held: u64 = 0
+        if (get(p, k, 5) == 1) {               // old * (1 + v / 100), un float : l'égalité exacte tient à son arrondi
+            if (v > 1000000 || before * (100 + v) >= 1000000000000000) {
+                unsupported("@opt_budget : +n% sur un grand nombre, l'arrondi du float pas encore")
+            }
+            var most: u64 = before * (100 + v)
+            if (after * 100 == most) {
+                unsupported("@opt_budget : +n% atteint tout juste, l'arrondi du float pas encore")
+            }
+            if (after * 100 < most) {
+                held = 1
+            }
+        } else if (after < v || (strict == 0 && after == v)) {
+            held = 1
+        }
+        var e: u64 = mark(p)
+        put_ref(p, get(p, k, 2))
+        put_byte(p, ' ')
+        put_ref(p, get(p, k, 3))
+        put_byte(p, ' ')
+        if (get(p, k, 5) == 1) {
+            put_byte(p, '+')
+            put_ref(p, get(p, k, 6))
+            put_byte(p, '%')
+        } else {
+            put_ref(p, get(p, k, 6))
+        }
+        put_str(p, " : ")
+        put_number(p, after)
+        put_str(p, " au lieu de ")
+        put_number(p, before)
+        if (before != 0) {
+            put_str(p, ", ")
+            opt_put_gain(p, before, after)
+            put_str(p, " %")
+        }
+        var said: u64 = since(p, e)
+        var aw: Writer
+        var buf: ptr<u8> = alloc_or_exit(u8, &p[0].heap, 4096)
+        writer_init(&aw, -1, buf[0..4096])
+        write_str(&aw, "(Applied \"module\" ")
+        write_u64(&aw, line)
+        write_str(&aw, " \"opt_budget\" ")
+        write_u64(&aw, held)
+        write_byte(&aw, ' ')
+        text(p, &aw, said)
+        write_str(&aw, " [])")
+        var pr: u64 = node(p, N_PAIR, 0, u64(buf), aw.len, 0, 0, 0)
+        set(p, pr, 7, NIL)
+        OPT_APPLIED = append(p, OPT_APPLIED, pr)
+        if (held == 0) {
+            var em: u64 = mark(p)
+            put_str(p, "@opt_budget(")
+            put_ref(p, said)
+            put_byte(p, ')')
+            OPT_ERRS = append(p, OPT_ERRS, node(p, N_PAIR, line, since(p, em), 0, 0, 0, 0))
+        }
+    }
+}
+
+// f"{100 * (new - old) / old:+.1f}" : le quotient arrondi au dixième, au pair sur une égalité exacte
+// (le float vaut alors tout juste k + 0.05) ; une égalité que le float arrondit d'un côté : refusée
+fn opt_put_gain(p: ptr<P>, old: u64, new: u64) {
+    var d: u64 = new - old
+    if (new < old) {
+        d = old - new
+        put_byte(p, '-')
+    } else {
+        put_byte(p, '+')
+    }
+    var td: u64 = 1000 * d
+    var q: u64 = td / old
+    var r: u64 = td % old
+    var odd: u64 = 2 * q + 1
+    if (2 * r > old) {
+        q += 1
+    } else if (2 * r == old) {
+        if (odd % 5 != 0) {
+            unsupported("@opt_budget : un pourcentage à égale distance de deux dixièmes, l'arrondi du float pas encore")
+        }
+        if (q % 2 == 1) {
+            q += 1
+        }
+    }
+    put_number(p, q / 10)
+    put_byte(p, '.')
+    put_number(p, q % 10)
 }
 
 // fields.promote : après inline.py, sur chaque fonction ; _lent sur toutes
@@ -62135,315 +62577,63 @@ fn float_shortest(s: slice<u8>) -> bool {
     return 1
 }
 
-// --- les bits d'un littéral flottant (float(texte), struct.pack) ---------------------------------
-//
-// le texte (le repr de Python) vaut D × 10^E, D sur 64 bits ; le f64 le plus proche (à égalité, le
-// pair), calculé sur de grands entiers : des chiffres de 32 bits, le poids faible d'abord. Un
-// sous-normal, l'infini : refusés.
-
-fn big_mul(a: ptr<u64>, n: u64, m: u64) -> u64 {
-    var carry: u64 = 0
-    for (var k: u64 = 0; k < n; k += 1) {
-        var x: u64 = a[k] * m + carry
-        a[k] = x & 0xFFFFFFFF
-        carry = x >> 32
+// les bits d'un littéral flottant : bootstrap/floatlit.cl, son refus en unsupported (rc 3)
+fn fl_checked(bits: u64) -> u64 {
+    if (FL_ERR != 0) {
+        fl_refuse(FL_ERR)
     }
-    if (carry != 0) {
-        if (n == 48) {
-            unsupported("un littéral flottant hors de portée (aarch64)")
-        }
-        a[n] = carry
-        return n + 1
-    }
-    return n
+    return bits
 }
 
-fn big_bits(a: ptr<u64>, n: u64) -> u64 {
-    if (n == 0) {
-        return 0
-    }
-    var top: u64 = a[n - 1]
-    var b: u64 = 0
-    while (top != 0) {
-        b += 1
-        top = top >> 1
-    }
-    return 32 * (n - 1) + b
-}
-
-fn big_bit(a: ptr<u64>, n: u64, k: u64) -> u64 {
-    if (k / 32 >= n) {
-        return 0
-    }
-    return (a[k / 32] >> (k % 32)) & 1
-}
-
-// a <<= s, du haut vers le bas (chaque chiffre lit ceux d'en dessous, pas encore écrits)
-fn big_shl(a: ptr<u64>, n: u64, s: u64) -> u64 {
-    if (n == 0) {
-        return 0
-    }
-    var limbs: u64 = s / 32
-    var bits: u64 = s % 32
-    var m: u64 = n + limbs + 1
-    if (m > 48) {
+fn fl_refuse(code: u64) {
+    if (code == 1) {
         unsupported("un littéral flottant hors de portée (aarch64)")
     }
-    var k: u64 = m
-    while (k > 0) {
-        k -= 1
-        var v: u64 = 0
-        if (k >= limbs && k - limbs < n) {
-            v = (a[k - limbs] << bits) & 0xFFFFFFFF
-        }
-        if (bits != 0 && k >= limbs + 1 && k - limbs - 1 < n) {
-            v = v | (a[k - limbs - 1] >> (32 - bits))
-        }
-        a[k] = v
-    }
-    while (m > 0 && a[m - 1] == 0) {
-        m -= 1
-    }
-    return m
-}
-
-// a < b : 0 ; a == b : 1 ; a > b : 2 (sans chiffre nul en tête)
-fn big_cmp(a: ptr<u64>, an: u64, b: ptr<u64>, bn: u64) -> u64 {
-    if (an != bn) {
-        if (an < bn) {
-            return 0
-        }
-        return 2
-    }
-    var k: u64 = an
-    while (k > 0) {
-        k -= 1
-        if (a[k] != b[k]) {
-            if (a[k] < b[k]) {
-                return 0
-            }
-            return 2
-        }
-    }
-    return 1
-}
-
-// a -= b (a >= b)
-fn big_sub(a: ptr<u64>, an: u64, b: ptr<u64>, bn: u64) -> u64 {
-    var borrow: u64 = 0
-    for (var k: u64 = 0; k < an; k += 1) {
-        var y: u64 = borrow
-        if (k < bn) {
-            y += b[k]
-        }
-        if (a[k] >= y) {
-            a[k] = a[k] - y
-            borrow = 0
-        } else {
-            a[k] = a[k] + 0x100000000 - y
-            borrow = 1
-        }
-    }
-    while (an > 0 && a[an - 1] == 0) {
-        an -= 1
-    }
-    return an
-}
-
-fn bit_length(x: u64) -> u64 {
-    var b: u64 = 0
-    while (x != 0) {
-        b += 1
-        x = x >> 1
-    }
-    return b
-}
-
-// les bits du f64 le plus proche de d × 10^e10 (e10 : un i64 dans un u64), signe neg
-fn f64_of(d: u64, e10: u64, neg: u64) -> u64 {
-    if (d == 0) {
-        return neg << 63
-    }
-    var x: [u64; 48]
-    var b: [u64; 48]
-    var t: [u64; 48]
-    x[0] = d & 0xFFFFFFFF
-    x[1] = d >> 32
-    var xn: u64 = 2
-    if (x[1] == 0) {
-        xn = 1
-    }
-    var q: u64 = 0
-    var sticky: u64 = 0
-    var e2: i64 = 0
-    var e: i64 = i64(e10)
-    if (e >= 0) {
-        if (e > 400) {
-            unsupported("un littéral flottant trop grand (aarch64)")
-        }
-        for (var j: i64 = 0; j < e; j += 1) {
-            xn = big_mul(&x[0], xn, 10)
-        }
-        var len: u64 = big_bits(&x[0], xn)
-        if (len > 56) {
-            for (var k: u64 = 0; k < 56; k += 1) {
-                q = (q << 1) | big_bit(&x[0], xn, len - 1 - k)
-            }
-            for (var k2: u64 = 0; k2 + 56 < len; k2 += 1) {
-                sticky = sticky | big_bit(&x[0], xn, k2)
-            }
-            e2 = i64(len - 56)
-        } else {
-            q = x[0]
-            if (xn == 2) {
-                q = q | (x[1] << 32)
-            }
-        }
-    } else {
-        var kk: i64 = 0 - e
-        if (kk > 400) {
-            unsupported("un littéral flottant trop petit (aarch64)")
-        }
-        b[0] = 1
-        var bn: u64 = 1
-        for (var j2: i64 = 0; j2 < kk; j2 += 1) {
-            bn = big_mul(&b[0], bn, 10)
-        }
-        var nb: u64 = big_bits(&x[0], xn)
-        var bb: u64 = big_bits(&b[0], bn)
-        var s: u64 = 0
-        if (bb + 56 > nb) {
-            s = bb + 56 - nb
-        }
-        xn = big_shl(&x[0], xn, s)
-        var bit: u64 = 58
-        while (bit > 0) {
-            bit -= 1
-            for (var j3: u64 = 0; j3 < bn; j3 += 1) {
-                t[j3] = b[j3]
-            }
-            var tn: u64 = big_shl(&t[0], bn, bit)
-            if (big_cmp(&x[0], xn, &t[0], tn) != 0) {
-                xn = big_sub(&x[0], xn, &t[0], tn)
-                q = q | (1 << bit)
-            }
-        }
-        if (xn != 0) {
-            sticky = 1
-        }
-        e2 = 0 - i64(s)
-    }
-    var m: u64 = bit_length(q)
-    if (m > 53) {
-        var drop: u64 = m - 53
-        var rem: u64 = q & ((1 << drop) - 1)
-        var half: u64 = 1 << (drop - 1)
-        q = q >> drop
-        e2 += i64(drop)
-        if (rem > half || (rem == half && (sticky != 0 || (q & 1) == 1))) {
-            q += 1
-        }
-        if (q == (1 << 53)) {
-            q = q >> 1
-            e2 += 1
-        }
-    } else if (m < 53) {
-        q = q << (53 - m)
-        e2 -= i64(53 - m)
-    }
-    var be: i64 = e2 + 52 + 1023
-    if (be >= 2047) {
+    if (code == 2) {
         unsupported("un littéral flottant trop grand (aarch64)")
     }
-    if (be <= 0) {
+    if (code == 3) {
+        unsupported("un littéral flottant trop petit (aarch64)")
+    }
+    if (code == 4) {
         unsupported("un littéral flottant sous-normal (aarch64 : pas encore)")
     }
-    return (neg << 63) | (u64(be) << 52) | (q & ((1 << 52) - 1))
-}
-
-// le repr d'un flottant (1.5, 2e+16, 1e-05, -0.5) : ses bits de f64
-fn f64_bits_of(s: slice<u8>) -> u64 {
-    var neg: u64 = 0
-    var k: u64 = 0
-    if (s.len > 0 && s[0] == '-') {
-        neg = 1
-        k = 1
+    if (code == 5) {
+        unsupported("un littéral flottant de plus de 19 chiffres (aarch64)")
     }
-    var d: u64 = 0
-    var nd: u64 = 0
-    var e: i64 = 0
-    var point: u64 = 0
-    while (k < s.len && s[k] != 'e' && s[k] != 'E') {
-        var cc: u8 = s[k]
-        if (cc == '.') {
-            point = 1
-        } else if (cc >= '0' && cc <= '9') {
-            if (d != 0 || cc != '0') {
-                nd += 1
-            }
-            if (nd > 19) {
-                unsupported("un littéral flottant de plus de 19 chiffres (aarch64)")
-            }
-            d = d * 10 + u64(cc) - 48
-            if (point == 1) {
-                e -= 1
-            }
-        } else if (cc != '_') {
-            unsupported("un littéral flottant d'une autre forme (inf, nan)")
-        }
-        k += 1
+    if (code == 6) {
+        unsupported("un littéral flottant d'une autre forme (inf, nan)")
     }
-    if (k < s.len) {
-        k += 1
-        var eneg: u64 = 0
-        if (k < s.len && (s[k] == '-' || s[k] == '+')) {
-            if (s[k] == '-') {
-                eneg = 1
-            }
-            k += 1
-        }
-        var x: i64 = 0
-        while (k < s.len) {
-            if (s[k] < '0' || s[k] > '9' || x > 10000) {
-                unsupported("un littéral flottant d'une autre forme")
-            }
-            x = x * 10 + i64(s[k]) - 48
-            k += 1
-        }
-        if (eneg == 1) {
-            x = 0 - x
-        }
-        e += x
+    if (code == 7) {
+        unsupported("un littéral flottant d'une autre forme")
     }
-    return f64_of(d, u64(e), neg)
-}
-
-// struct.pack("<f", x) : le f32 le plus proche du f64 (à égalité, le pair)
-fn f32_bits_of(b: u64) -> u64 {
-    var neg: u64 = b >> 63
-    var be: u64 = (b >> 52) & 0x7FF
-    if (be == 0) {
-        return neg << 31
-    }
-    var mant: u64 = (b & ((1 << 52) - 1)) | (1 << 52)
-    var e32: i64 = i64(be) - 1023 + 127
-    var q: u64 = mant >> 29
-    var rem: u64 = mant & ((1 << 29) - 1)
-    var half: u64 = 1 << 28
-    if (rem > half || (rem == half && (q & 1) == 1)) {
-        q += 1
-    }
-    if (q == (1 << 24)) {
-        q = q >> 1
-        e32 += 1
-    }
-    if (e32 >= 255) {
+    if (code == 8) {
         unsupported("un littéral trop grand pour un f32")
     }
-    if (e32 <= 0) {
+    if (code == 9) {
         unsupported("un littéral f32 sous-normal (aarch64 : pas encore)")
     }
-    return (neg << 31) | (u64(e32) << 23) | (q & 0x7FFFFF)
+    unsupported("un littéral flottant refusé")
+}
+
+fn big_mul(a: ptr<u64>, n: u64, m: u64) -> u64 {
+    return fl_checked(fl_big_mul(a, n, m))
+}
+
+fn big_shl(a: ptr<u64>, n: u64, s: u64) -> u64 {
+    return fl_checked(fl_big_shl(a, n, s))
+}
+
+fn f64_of(d: u64, e10: u64, neg: u64) -> u64 {
+    return fl_checked(fl_f64_of(d, e10, neg))
+}
+
+fn f64_bits_of(s: slice<u8>) -> u64 {
+    return fl_checked(fl_f64_bits_of(s))
+}
+
+fn f32_bits_of(b: u64) -> u64 {
+    return fl_checked(fl_f32_bits_of(b))
 }
 
 // les temporaires qu'il faut pour calculer e (Sethi-Ullman) : le côté le plus gourmand d'abord
@@ -76475,13 +76665,16 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         vd_module(vfs, vgs, vls)
     }
     opt_all(&p, m, nlow)                       // opt.run : @opt(...), après inline.py et tailcall
-    fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle
+    if (OPT_ERRS == NIL) {                     // sema.prepared : pas de fields.promote après une erreur
+        fields_all(&p, m, nlow)                // fields.promote : les champs des structs tenues, en boucle
+    }
     if (FRONT == 1) {                          // --front : l'arbre que l'abaissement reçoit (sema.prepared)
         p.tests.len = 0                        // les tests du fichier, tels que les passes les ont laissés
         for (var j: u64 = ld.t0[km]; j < ld.t1[km]; j += 1) {
             vec_push_or_exit(u64, &p.tests, &p.heap, vget(&ld.tst, j))
         }
         AD_VIAS = ld.vias
+        opt_errors_written(&p, m, &ld, 1)      // sema.prepared : ses diagnostics, code 1
         front_dump(&p, &w, nlow, exs, &fmods, &gmods, m[0].x[0].finst)
         ir_flush_or_exit(&w)
         return 0
@@ -76519,6 +76712,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     }
     tls_block(&p)                              // codegen.tls_block : le bloc des tls var d'un thread
     stack_check(&p, m, &ld)
+    opt_errors_written(&p, m, &ld, 0)
     print_variant_warnings(&p, &ld)
     print_warnings(&p, m)
     if (ASM_MODE == 1) {
@@ -77034,6 +77228,7 @@ fn front_dump(p: ptr<P>, w: ptr<Writer>, nlow: u64, exs: slice<u64>, fmods: ptr<
         }
         write_str(&fw, "]\n")
     }
+    budget_items(p, &fw, p[0].budget)          // budget=[...] : les limites de @opt_budget
     opt_write_applied(p, &fw)                  // applied=[...] : ce que les passes de @opt ont fait
     if (AD_UNKNOWN != 0) {
         var m: u64 = mark(p)

@@ -3,6 +3,7 @@
 //
 //   cpu-lang build bootstrap/uarchdump.cl -o uarchdump
 //   ./uarchdump           // octet pour octet le texte de Python
+//   ./uarchdump --variants --lib src/cpu_lang/lib    // les coûts mesurés, comme --variants
 //
 // Les tables de bootstrap/uarchtab.cl remplissent le modèle (bootstrap/uarch.cl), puis chaque
 // cœur s'écrit un champ par ligne, `chemin=valeur`, dans l'ordre des dataclasses de model.py : un
@@ -10,12 +11,36 @@
 // triée `chemin["clé"]`, None, True/False, les flottants comme repr, les textes entre guillemets
 // (\ et " échappés), les ensembles de ports `{2 3 10}`. Codes : 3 ce que l'outil ne sait pas
 // faire, 4 la sortie refusée par le noyau.
+//
+// --variants : les fichiers de uops.info des cœurs qui en lisent (bootstrap/uarchjson.cl, dans
+// LIB/../uarch/data), chacun `(Variants clé "fichier")`, son en-tête `info` et ses `instructions`,
+// dans l'ordre du JSON, les clés de chaque latence aussi. Codes : 2 un fichier absent ou un argument
+// faux.
+//
+// --costs FICHIER.ir : le coût de chaque instruction d'un texte d'IR (relu par irread.cl), pour
+// chaque cœur de sa cible, comme `python -m cpu_lang.uarchdump --costs` : `(IrFunction "nom")`,
+// puis `I "mnémonique" CŒUR COÛT` (bootstrap/uacost.cl), COÛT étant None, memory ou
+// `ports=[{0 1} {5}] latency=L slots=S busy=B serial=K source="..." form="..." note="..."`.
 
 import std.alloc
+// std.json avant tout module qui importe std.float (std.io) : sinon le hachage du profil de
+// _json_tape (json.profile) change avec l'ordre des imports et la compilation est refusée (#992)
+import std.json
+import std.args
 import std.array
+import std.file
 import std.float
 import std.io
+import std.sys
+import irarena
+import irschema
+import irread
+import irwrite
+import isa
+import isatab
+import uacost
 import uarch
+import uarchjson
 import uarchtab
 
 // Le chemin d'une ligne, construit morceau par morceau (`caches[1].`, `costs["add"].`)
@@ -413,10 +438,271 @@ fn ud_model(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>) {
     }
 }
 
+// --- les variantes (--variants) ------------------------------------------------------------------
+
+fn ud_int_or_none(w: ptr<Writer>, p: ptr<UdPath>, name: slice<u8>, has: bool, x: u64) {
+    if (has) {
+        ud_int(w, p, name, x)
+    } else {
+        ud_none(w, p, name)
+    }
+}
+
+fn ud_latency(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>, l: ptr<UaLatency>) {
+    ud_count(w, p, "", l[0].count)
+    for (var i: u64 = 0; i < l[0].count; i += 1) {
+        var key: u64 = (l[0].order >> (4 * i)) & 15
+        if (key == UA_LAT_UPPER_BOUND) {
+            ud_ints(w, m, p, uj_lat_name(key), &l[0].upper_bound, 1)
+        } else {
+            ud_int(w, p, uj_lat_name(key), uj_lat_get(l, key))
+        }
+    }
+}
+
+fn ud_variant(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>, v: ptr<UaVariant>) {
+    ud_text(w, m, p, "form", v[0].form)
+    ud_ints(w, m, p, "operands", &v[0].operands, 1)
+    ud_ints(w, m, p, "operand_idx", &v[0].operand_idx, 0)
+    ud_ints(w, m, p, "flags_idx", &v[0].flags_idx, 0)
+    ud_text(w, m, p, "ports", v[0].ports)
+    ud_text_or_none(w, m, p, "ports_indexed", v[0].has_ports_indexed, v[0].ports_indexed)
+    ud_int_or_none(w, p, "uops", v[0].has_uops, v[0].uops)
+    ud_int_or_none(w, p, "slots", v[0].has_slots, v[0].slots)
+    ud_int_or_none(w, p, "slots_indexed", v[0].has_slots_indexed, v[0].slots_indexed)
+    ud_count(w, p, "latency", v[0].latency.len)
+    var d: ptr<UaLatency> = v[0].latency.data
+    var at: u64 = p[0].n
+    for (var i: u64 = 0; i < v[0].latency.len; i += 1) {
+        ud_add(p, "latency")
+        ud_index(p, i)
+        unsafe { ud_latency(w, m, p, &d[i]) }
+        p[0].n = at
+    }
+    if (v[0].has_throughput) {
+        ud_name(w, p, "throughput")
+        var text: [u8; 40]
+        var n: u64 = float_write_repr_bits(&text[0], v[0].throughput)
+        write_str(w, text[..n])
+        write_byte(w, '\n')
+    } else {
+        ud_none(w, p, "throughput")
+    }
+}
+
+fn ud_uops(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>, x: ptr<UaUops>) {
+    ud_count(w, p, "info", x[0].info.len)
+    var q: ptr<UaPair> = x[0].info.data
+    for (var i: u64 = 0; i < x[0].info.len; i += 1) {
+        unsafe { var e: ptr<UaPair> = &q[i] }
+        ud_add(p, "info")
+        ud_key(p, m, e[0].key)
+        ud_text(w, m, p, "", e[0].value)
+        p[0].n = 0
+    }
+    ud_count(w, p, "instructions", x[0].names.len)
+    var names: ptr<UaMnem> = x[0].names.data
+    var vs: ptr<UaVariant> = x[0].variants.data
+    for (var j: u64 = 0; j < x[0].names.len; j += 1) {
+        unsafe { var n: ptr<UaMnem> = &names[j] }
+        ud_add(p, "instructions")
+        ud_key(p, m, n[0].name)
+        ud_count(w, p, "", n[0].count)
+        var at: u64 = p[0].n
+        for (var k: u64 = 0; k < n[0].count; k += 1) {
+            ud_index(p, k)
+            ud_byte(p, '.')
+            unsafe { ud_variant(w, m, p, &vs[n[0].first + k]) }
+            p[0].n = at
+        }
+        p[0].n = 0
+    }
+}
+
+fn ud_variants(w: ptr<Writer>, m: ptr<UaModel>, p: ptr<UdPath>, lib: slice<u8>) {
+    write_str(w, "cpu-lang-uarch-variants 1\n")
+    var d: ptr<ptr<Uarch>> = m[0].uarchs.data
+    for (var i: u64 = 0; i < m[0].uarchs.len; i += 1) {
+        unsafe { var u: ptr<Uarch> = d[i] }
+        if (u[0].has_uops_data) {
+            var x: ptr<UaUops> = uj_load(m, lib, u[0].uops_data)
+            write_str(w, "(Variants ")
+            write_str(w, ua_bytes(m, u[0].key))
+            write_byte(w, ' ')
+            ud_quoted(w, m, u[0].uops_data)
+            write_str(w, ")\n")
+            ud_uops(w, m, p, x)
+        }
+    }
+}
+
+// --- --costs ------------------------------------------------------------------------------------
+
+// un texte entre guillemets (uarchdump.quoted : un caractère de contrôle refusé)
+fn ud_quoted_bytes(w: ptr<Writer>, s: slice<u8>) {
+    write_byte(w, '"')
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        if (s[i] < 32 || s[i] == 127) {
+            uc_refuse("un caractère de contrôle dans un texte")
+        }
+        if (s[i] == '\\' || s[i] == '"') {
+            write_byte(w, '\\')
+        }
+        write_byte(w, s[i])
+    }
+    write_byte(w, '"')
+}
+
+// uarchdump.cost_text
+fn ud_cost_text(w: ptr<Writer>, m: ptr<UaModel>, k: ptr<UaCost>) {
+    write_str(w, "ports=[")
+    var d: ptr<u64> = k[0].ports.data
+    for (var i: u64 = 0; i < k[0].ports.len; i += 1) {
+        if (i > 0) {
+            write_byte(w, ' ')
+        }
+        unsafe { ud_ports(w, d[i]) }
+    }
+    write_str(w, "] latency=")
+    write_u64(w, k[0].latency)
+    write_str(w, " slots=")
+    if (k[0].has_slots) {
+        write_u64(w, k[0].slots)
+    } else {
+        write_str(w, "None")
+    }
+    write_str(w, " busy=")
+    write_u64(w, k[0].busy)
+    write_str(w, " serial=")
+    write_u64(w, k[0].serial)
+    write_str(w, " source=")
+    ud_quoted(w, m, k[0].source)
+    write_str(w, " form=")
+    ud_quoted(w, m, k[0].form)
+    write_str(w, " note=")
+    ud_quoted(w, m, k[0].note)
+}
+
+// Les lignes de l'IrInstr h (la i-ième), une par cœur de la cible (cores : leurs rangs). Décodée
+// à nouveau pour chaque cœur : uc_chosen change `imul r, imm` en `imul r, r, imm`
+fn ud_instr_costs(w: ptr<Writer>, c: ptr<UcCtx>, n: ptr<IrNodes>, h: u64, cores: ptr<Vec<u64>>, i: u64) {
+    var m: ptr<UaModel> = c[0].m
+    var d: ptr<ptr<Uarch>> = m[0].uarchs.data
+    for (var j: u64 = 0; j < cores[0].len; j += 1) {
+        var cd: ptr<u64> = cores[0].data
+        unsafe { var u: ptr<Uarch> = d[cd[j]] }
+        uc_decode(c, n, h)
+        var k: u64 = uc_chosen(c, u)
+        write_u64(w, i)
+        write_byte(w, ' ')
+        ud_quoted_bytes(w, c[0].mnemonic)
+        write_byte(w, ' ')
+        write_str(w, ua_bytes(m, u[0].key))
+        write_byte(w, ' ')
+        if (k == UC_NONE) {
+            write_str(w, "None")
+        } else if (k == UC_MEMORY) {
+            write_str(w, "memory")
+        } else if (k == UC_OUT) {
+            ud_cost_text(w, m, &c[0].out)
+        } else {
+            ud_cost_text(w, m, uc_cost_at(u, k))
+        }
+        write_byte(w, '\n')
+    }
+}
+
+// Les instructions d'une liste de nœuds, les boucles aplaties ; rend le rang de la suivante
+fn ud_nodes(w: ptr<Writer>, c: ptr<UcCtx>, n: ptr<IrNodes>, cores: ptr<Vec<u64>>, list: u64, i: u64) -> u64 {
+    var at: u64 = i
+    for (var k: u64 = 0; k < xn_aux(n, list); k += 1) {
+        var h: u64 = xn_word(n, list, 1 + k)
+        if (xn_kind(n, h) == VK_OBJ && xn_aux(n, h) == c[0].c_instr) {
+            ud_instr_costs(w, c, n, h, cores, at)
+            at += 1
+        } else if (xn_kind(n, h) == VK_OBJ && xn_aux(n, h) == c[0].c_loop) {
+            at = ud_nodes(w, c, n, cores, xw_get(n, h, "body"), at)
+        }
+    }
+    return at
+}
+
+fn ud_ir_costs(w: ptr<Writer>, m: ptr<UaModel>, lib: slice<u8>, file: ptr<u8>) {
+    var (src: ptr<u8>, len: i64) = file_map(file)
+    if (len < 0) {
+        eprint("uarchdump : lecture impossible\n")
+        sys_exit_group(2)
+    }
+    var n: ptr<IrNodes> = alloc_or_exit(IrNodes, m[0].h, 1)
+    xn_init(n)
+    xr_schema(n)
+    var (prog: u64, version: u64) = xr_program(n, slice(src, u64(len)))
+    var t: IsaTab
+    is_init(&t, m[0].h)
+    isa_tables(&t)
+    var c: UcCtx
+    uc_init(&c, m, &t, n, lib)
+    var target: slice<u8> = xn_text(n, xw_get(n, prog, "target"))
+    var cores: Vec<u64>
+    vec_init(u64, &cores)
+    var d: ptr<ptr<Uarch>> = m[0].uarchs.data
+    for (var i: u64 = 0; i < m[0].uarchs.len; i += 1) {
+        unsafe { var u: ptr<Uarch> = d[i] }
+        var arch: slice<u8> = ua_bytes(m, u[0].isa)
+        if (uc_same(arch, target)) {
+            vec_push_or_exit(u64, &cores, m[0].h, i)
+        }
+    }
+    write_str(w, "cpu-lang-uarch-costs 1\n")
+    var fns: u64 = xw_get(n, prog, "functions")
+    for (var i: u64 = 0; i < xn_aux(n, fns); i += 1) {
+        var f: u64 = xn_word(n, fns, 1 + i)
+        write_str(w, "(IrFunction ")
+        var name: slice<u8> = xn_text(n, xw_get(n, f, "name"))
+        ud_quoted_bytes(w, name)
+        write_str(w, ")\n")
+        ud_nodes(w, &c, n, &cores, xw_get(n, f, "body"), 0)
+    }
+}
+
+fn ud_usage() -> i32 {
+    eprint("uarchdump : [--variants --lib LIB | --costs FICHIER.ir --lib LIB]\n")
+    return 2
+}
+
 fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
-    if (argc != 1) {
-        eprint("uarchdump : pas d'argument\n")
-        return 2
+    var a: Args
+    args_init(&a, u64(argc), argv)
+    var variants: bool = 0
+    var costs: bool = 0
+    var file: slice<u8> = ""
+    var has_lib: bool = 0
+    var lib: slice<u8> = ""
+    var k: u64 = args_next(&a)
+    while (k != ARG_END) {
+        if (k == ARG_POS) {
+            return ud_usage()
+        } else if (args_is(&a, "variants")) {
+            variants = 1
+        } else if (args_is(&a, "costs")) {
+            if (!args_value(&a)) {
+                return ud_usage()
+            }
+            file = a.value
+            costs = 1
+        } else if (args_is(&a, "lib")) {
+            if (!args_value(&a)) {
+                return ud_usage()
+            }
+            lib = a.value
+            has_lib = 1
+        } else {
+            return ud_usage()
+        }
+        k = args_next(&a)
+    }
+    if ((variants || costs) && !has_lib || variants && costs) {
+        return ud_usage()
     }
     var h: Heap
     if (heap_init(&h, 1 << 30) == 0) {
@@ -431,7 +717,13 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     var out: [u8; 65536]
     var w: Writer
     writer_init(&w, 1, out[..])
-    ud_model(&w, &m, &p)
+    if (costs) {
+        ud_ir_costs(&w, &m, lib, file.ptr)
+    } else if (variants) {
+        ud_variants(&w, &m, &p, lib)
+    } else {
+        ud_model(&w, &m, &p)
+    }
     if (writer_flush(&w) == 0) {
         eprint("uarchdump : écriture impossible\n")
         return 4

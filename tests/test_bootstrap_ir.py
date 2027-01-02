@@ -471,25 +471,74 @@ def test_a_wide_vector_across_a_vzeroupper_is_refused(tmp_path: Path, x86_ir: li
 
 # @opt forms ir.cl does not run yet (#261): refused, never another output than Python's
 OPT_LATER = {
-    "pass": "@opt(try(require(cycles_per_iter)))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n"
+    "require": "@opt(try(require(cycles_per_iter)))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n"
     "    return v.a\n}\n",
-    "error": "@opt(sroa(n))\nfn f(n: u64) -> u64 {\n    var v: S\n    v.a = n\n    return v.a\n}\n",
+    "code_bytes": "@opt_budget(code_bytes <= +10%)\nfn f(n: u64) -> u64 {\n    return n\n}\n",
 }
 
 
 @needs_cc
 @pytest.mark.parametrize("form", OPT_LATER)
 def test_the_opt_forms_not_ported_yet_are_refused(tmp_path: Path, x86_ir: list[str], form: str) -> None:
-    """A pass not ported yet (require, flatten); a pass refused without
-    try (the error of opt.py is not written yet): code 3."""
+    """require once its arguments are checked (the simulator, #947), @opt_budget(code_bytes) (the
+    assembled size): code 3."""
     path = tmp_path / "opt.cl"
     path.write_text("struct S {\n    a: u64\n}\n" + OPT_LATER[form])
     res = CliRunner().invoke(app, ["ir", str(path)])
-    assert res.exit_code == (1 if form == "error" else 0), res.output
+    assert res.exit_code == 0, res.output
     got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3, got.stdout[-400:]
     assert got.stderr.startswith(b"ir : "), got.stderr
     assert got.stdout == b""
+
+
+OPT_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "opt_errors").glob("*.cl"))
+# (file, line): the refusals under try(...) of that line of the opt_*.cl files, the try taken away
+UNTRIED = [
+    ("opt_sroa.cl", 15),
+    ("opt_inline.cl", 36),
+    ("opt_scope.cl", 112),
+    ("opt_motion.cl", 91),
+    ("opt_alias.cl", 34),
+    ("opt_induct.cl", 165),
+    ("opt_loops.cl", 17),
+    ("opt_loops.cl", 522),
+    ("std/opt_flat.cl", 118),
+]
+
+
+def _untried(line: str) -> str:
+    """Each try(X) of the line written X."""
+    out, k = "", 0
+    while (j := line.find("try(", k)) >= 0:
+        depth, e = 0, j + 3
+        while depth or e == j + 3:
+            depth += {"(": 1, ")": -1}.get(line[e], 0)
+            e += 1
+        out += line[k:j] + line[j + 4 : e - 1]
+        k = e
+    return out + line[k:]
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("source", OPT_ERRORS, ids=lambda s: s.stem)
+def test_opt_errors_are_pythons(x86_ir: list[str], source: Path, target: str) -> None:
+    """A pass refused without try (opt._Runner.one): FILE:L: erreur: @opt(p) : why, cut at 80
+    columns like rich, code 1, the other scopes still run and fields.promote skipped; require without
+    contracts or with an unknown core for its first one, before any simulation; @opt_budget(statements
+    ...) exceeded (opt._budget), not checked after an error of the passes; a pass unknown, tried or
+    not. With warnings, Python's order: those of variants.select first, then those of sema.front
+    (unsafes) and the errors of opt.run, then the lowering's, all sorted by line on x86-64
+    (sema._x86), stacks.check last; --front: sema.prepared's alone, unsorted."""
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    for extra in ([], ["--front"]):
+        res = CliRunner().invoke(app, ["ir", str(source), "--target", target, *extra])
+        assert res.exit_code == 1, res.output
+        args = [str(source), "--lib", lib, "--target", target, *extra]
+        got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
+        assert got.returncode == 1, (source.name, extra, got.stderr[-400:])
+        assert got.stderr.decode() + got.stdout.decode() == res.output, (source.name, extra)
 
 
 @needs_cc
@@ -553,14 +602,15 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
 @needs_cc
 @pytest.mark.parametrize("target", ["x86_64", "aarch64"])
 @pytest.mark.parametrize(
-    "name", ["lex", "lexer", "parse", "parser", "smt", "smtcheck", "smtsat", "smtblast", "optproof", "proofcheck"]
+    "name",
+    ["lex", "lexer", "parse", "parser", "smt", "smtcheck", "smtsat", "smtblast", "optproof", "proofcheck", "floatlit"],
 )
 def test_the_bootstrap_sources_are_pythons(x86_ir: list[str], name: str, target: str) -> None:
     """bootstrap/lex.cl, lexer.cl, parse.cl and parser.cl themselves: std.mem's vector copies
     (f32x8 on x86-64, u8x16 on aarch64), more than 64 variables (other_stmt: 265), a local struct's
     field held by value (&p.imports), a call to text() beside a variable named text (not a read of it);
     smt.cl and smtcheck.cl, the terms of the prover (#931), smtsat.cl and smtblast.cl its questions,
-    optproof.cl and proofcheck.cl its symbolic run."""
+    optproof.cl and proofcheck.cl its symbolic run, floatlit.cl the bits of a float literal."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     source = ROOT / "bootstrap" / f"{name}.cl"
     args = [str(source), "--target", target, "--lib", str(lib)]
@@ -881,6 +931,27 @@ def test_a_variable_named_like_a_register(tmp_path: Path, x86_ir: list[str], tar
         assert got.stdout.decode() == said.stdout
 
 
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("name,line", UNTRIED, ids=[f"{n}:{k}" for n, k in UNTRIED])
+def test_opt_errors_without_try_are_pythons(
+    tmp_path: Path, x86_ir: list[str], name: str, line: int, target: str
+) -> None:
+    """The texts each pass gives under try(...), now an error of its own: FILE:L: erreur: @opt(p) :
+    why, code 1, as opt.py writes it."""
+    lines = (ROOT / "tests" / "data" / "bootstrap" / "ir" / name).read_text().split("\n")
+    assert "try(" in lines[line - 1] and lines[line - 1].lstrip().startswith(("@opt", "opt(")), lines[line - 1]
+    path = tmp_path / "untried.cl"
+    path.write_text("\n".join([*lines[: line - 1], _untried(lines[line - 1]), *lines[line:]]))
+    lib = ROOT / "src" / "cpu_lang" / "lib"
+    res = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+    assert res.exit_code == 1, res.output
+    args = [str(path), "--target", target, "--lib", str(lib)]
+    got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 1, (name, line, got.stderr[-400:])
+    assert got.stderr.decode() + got.stdout.decode() == res.output, (name, line)
+
+
 UNPROVEN_OBLIGATIONS = [
     # a call whose obligation k < x.len nothing proves (slices.obligations)
     "fn get(a: slice<f32>, i: { i < a.len }) -> f32 {\n    return a[i]\n}\n\n"
@@ -969,6 +1040,45 @@ def test_an_unproven_obligation_is_refused(tmp_path: Path, x86_ir: list[str], k:
     got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
     assert got.returncode == 3, got.stdout[:200]
     assert got.stderr.startswith(b"ir : "), got.stderr
+
+
+UNPORTED_SYNTAX = {
+    "copy": (
+        "struct Big {\n    a: u64\n    b: u64\n}\n\nfn f(v: Big copy) -> u64 {\n    v.a = v.a + 1\n    return v.a\n}\n"
+    ),
+    "in_register": "fn f() -> u64 {\n    var q: u64 in rdx = 0\n    return q\n}\n",
+    "match_assume": (
+        "enum Op {\n    A\n    B\n}\n\nfn f(op: Op) -> u64 {\n    match assume (op) {\n"
+        "        Op.A => {\n            return 1\n        }\n        Op.B => {\n            return 2\n        }\n"
+        "    }\n    return 0\n}\n"
+    ),
+    "align": "fn first(a: ptr<f32> align 32, n: u64) -> f32 {\n    return a[0]\n}\n",
+    "expect_struct": (
+        "@expect(padding == 0)\nstruct Item {\n    a: u64\n    b: u64\n}\n\n"
+        "fn f(p: ptr<Item>) -> u64 {\n    return p[0].a\n}\n"
+    ),
+    "distinct": "type Meters = distinct f32\n\nfn f(x: Meters) -> Meters {\n    return x\n}\n",
+    "array_size": "import m\n\nfn f() -> u64 {\n    var a: [u64; M_N * 2]\n    a[0] = 1\n    return a[0]\n}\n",
+    "size_of": "struct MOne {\n    a: u64\n}\n\nconst S: u64 = size_of(MOne)\n\nfn f() -> u64 {\n    return S\n}\n",
+}
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("form", list(UNPORTED_SYNTAX))
+def test_a_form_python_reads_is_refused_not_a_syntax_error(
+    tmp_path: Path, x86_ir: list[str], form: str, target: str
+) -> None:
+    """#971: parser.cl does not read these forms yet. Python accepts them, so ir.cl refuses them
+    (code 3) instead of reporting a syntax error on a valid program."""
+    path = tmp_path / "f.cl"
+    path.write_text(UNPORTED_SYNTAX[form])
+    (tmp_path / "m.cl").write_text("const M_N = 4\n")
+    if form != "in_register" or target == "x86_64":  # rdx: an x86 register, an error on aarch64
+        said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+        assert said.exit_code == 0, said.output
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:300]
+    assert got.stderr.startswith(b"ir : ") and b"(pas encore)" in got.stderr, got.stderr
     assert got.stdout == b""
 
 

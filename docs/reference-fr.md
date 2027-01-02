@@ -3037,9 +3037,14 @@ Puis l'exécution symbolique (#931, P4) : `bootstrap/optproof.cl` est optproof.p
 les nœuds du parseur de `bootstrap/parser.cl` : chaque chemin de l'ancienne fonction seul, la nouvelle
 sous ses conditions, les mêmes termes dans le même ordre que Python, donc les mêmes questions, les mêmes
 réponses et le même contre-exemple. P4 suit les scalaires : `var`, `=`, `if`, `match`, `return`, les
-appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (les
-boucles, les étiquettes, les flottants, les vecteurs, les externes) arrête ir.cl (code 3, « ir :
---validate : une boucle (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée »
+appels des fonctions du module, les entiers de 64 bits au plus et `bool` ; P5 la mémoire, P6 les
+boucles (`turns` tours au plus dont le test va des deux côtés, comme `_Run.loop`, puis un tour de plus
+et le double pour la fonction d'après), `break`, `continue`, les étiquettes et `jmp` en avant ; P7a les
+flottants, comme optproof.py : `f32` et `f64` ont leur largeur, un calcul flottant est une opération
+inconnue de ses opérandes (`*:f64`, `u32 -> f32`, `sqrt:f64:f64`), un test flottant aussi, et un
+littéral vaut ses bits (`struct.pack`, calculés par `bootstrap/floatlit.cl`, partagé avec les
+constantes d'ir.cl). Le reste (les vecteurs, un contre-exemple qui montre un flottant) arrête ir.cl
+(code 3, « ir : --validate : un vecteur (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée »
 sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
 fonction qui finit sans return, un paramètre ou un résultat sans largeur) est un verdict aussi pour
 optproof.cl : la preuve s'arrête là, sans autre ligne de trace ni question au solveur, et dit « ligne
@@ -3061,10 +3066,11 @@ mmap au premier `--validate`.
 ir.cl le branche sur `@opt` : `ir.cl FICHIER --validate [--turns N]` (N de 1 à 16, 3 par défaut)
 prouve chaque passe qui change sa portée, comme `opt._Runner.one` : la fonction avec la portée d'avant
 contre la même avec celle d'après, et écrit la preuve dans `applied=[...]` (`proof="prouvée pour toutes
-les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme est une erreur, ligne de
-la marque. Une passe qui rend la portée telle quelle (le même texte) n'est pas prouvée. Sans
-`--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI (`cpu-lang asm --validate`)
-reste celle de Python jusqu'à P7.
+les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme est une erreur de
+passe écrite comme Python (#993 : « @opt(p) : la passe change le programme : … » à la ligne de la
+portée, code 1), la passe appliquée quand même. Une passe qui rend la portée telle quelle (le même texte)
+n'est pas prouvée. Sans `--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI
+(`cpu-lang asm --validate`) reste celle de Python jusqu'à P7.
 
 Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
 adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio
@@ -9608,9 +9614,47 @@ cpu-lang build bootstrap/uarchdump.cl -o uarchdump
 Le texte (`python -m cpu_lang.uarchdump`, l'oracle) : `cpu-lang-uarch 1`, puis pour chaque cœur
 `(Uarch clé)` et un champ par ligne, `chemin=valeur` : un tuple `chemin=#N` puis `chemin[i]`, un
 dict `chemin=#N` puis `chemin["clé"]` par clé triée, `None`, `True`/`False`, les flottants comme
-`repr`, les textes entre guillemets, les ports `{2 3 10}` ; enfin `default=` et `defaults`. Les
-coûts mesurés d'uops.info (les fichiers JSON lus au démarrage par std.json) et le choix d'un coût
-pour une instruction viennent dans les PR suivantes.
+`repr`, les textes entre guillemets, les ports `{2 3 10}` ; enfin `default=` et `defaults`.
+
+Les coûts mesurés d'uops.info (`adl-p.json`, `adl-e.json`, ~380 Ko chacun) sont lus au démarrage,
+comme `costs.load`, par `bootstrap/uarchjson.cl` : std.json en fait la bande, parcourue pour remplir
+les variantes (`UaVariant`, `UaLatency` : les clés d'une latence gardées dans l'ordre du JSON) et
+l'index mnémonique → variantes (std.map sur `Str`). Le fichier est cherché dans le dossier de données
+à côté de la bibliothèque, `LIB/../uarch/data/` (LIB : le `--lib` des outils). S'il manque : code 2,
+avec son chemin. Ce que ce lecteur ne lit pas comme Python (une clé deux fois, une valeur d'un autre
+type, une clé de latence inconnue, un texte que std.json refuse) est refusé, code 3.
+
+```sh
+./uarchdump --variants --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.uarchdump --variants)
+```
+
+std.json lit les deux fichiers en ~3,5 ms (200 lectures : 0,31 à 0,44 s, un cœur fixé), contre
+22,5 ms pour `json.loads` de Python ; tout `uarchdump --variants` (3 Mo écrits) prend 20 ms.
+
+Le coût qu'une instruction reçoit du simulateur est choisi par `bootstrap/uacost.cl`, comme
+`sim/lower.py` (`costs.lookup(ua, instr, shape(instr))`) et `sim/lower_a64.py` (`chosen_cost`), sur
+l'IR relue par `irread.cl`. D'abord la table manuelle (`mov:rr`, `div:32`, `mov`), gardée pour un
+diviseur (`busy` > 1), une instruction sérialisante ou un `mov` éliminé au renommage ; sinon la
+variante d'uops.info dont les opérandes vont (`match` : registres, tailles mémoire, plages des
+immédiats, formes de `lea`, la forme r32 de `vmovmskps`), convertie comme `from_uops_info` (les uops
+des accès mémoire retirés, la latence des registres, les slots). Sans ports mesurés (Gracemont), le
+nombre de ports vient du débit : `round(uops / débit)`, calculé en arithmétique entière, exactement
+la division flottante arrondie de Python suivie de l'arrondi à l'entier pair. La sémantique des
+instructions (`isa.TABLE` et les ensembles d'isa.py) et les registres (`registers.py`) sont dans
+`bootstrap/isa.cl`, remplis par `bootstrap/isatab.cl`, **généré** comme uarchtab.cl
+(`python -m cpu_lang.isatab --write`, avec un test de fraîcheur).
+
+```sh
+cpu-lang ir prog.cl --target T > prog.ir
+./uarchdump --costs prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.uarchdump --costs prog.ir)
+```
+
+Le texte : `cpu-lang-uarch-costs 1`, puis pour chaque fonction `(IrFunction "nom")` et, pour chaque
+instruction (boucles aplaties) et chaque cœur de la cible, `I "mnémonique" CŒUR` suivi de `None`
+(inconnue du modèle), de `memory` (un accès aarch64, abaissé sans coût) ou de
+`ports=[{0 1} {5}] latency=L slots=S busy=B serial=K source="..." form="..." note="..."`. L'oracle du
+corpus : `python -m cpu_lang.bootstrap_oracle ./uarchdump --set uarchcost`. Ce que Python refuserait
+par une exception (un registre inconnu, un port hors de `PORT_DIGITS`) est refusé, code 3.
 
 ## Développement
 
