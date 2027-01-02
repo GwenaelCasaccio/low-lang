@@ -396,6 +396,7 @@ FRONT_FILES = [
             "opt_alias.cl",
             "opt_induct.cl",
             "opt_loops.cl",
+            "front/opt_masked.cl",
         )
     ),
     *(ROOT / "examples" / name for name in ("hello.cl", "flow.cl")),
@@ -417,7 +418,8 @@ def test_the_tree_the_lowering_gets_is_python_s(x86_ir: list[str], target: str) 
     what @opt(licm) moves before a loop, what @opt(cse) computes once; opt_alias.cl: past a store to
     another base or a call; opt_induct.cl: the products of a loop counter stepped, the counter gone, also when the bound
     is a variable that intervals.Ranges bounds; opt_loops.cl: an if as selections, two loops as one, one
-    as several."""
+    as several; front/opt_masked.cl: masked(a[i], on) in those scopes, its index computed first
+    (conditions._Hoister), its read in raw= (front only: ir.cl does not lower masked yet)."""
     lib = str(ROOT / "src" / "cpu_lang" / "lib")
     for path in FRONT_FILES:
         got = subprocess.run(
