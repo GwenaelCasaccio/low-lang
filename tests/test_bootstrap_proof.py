@@ -20,7 +20,7 @@ from typing import cast
 import pytest
 from typer.testing import CliRunner
 
-from cpu_lang import optproof, parser
+from cpu_lang import exprs, optproof, parser
 from cpu_lang.cli import app
 from cpu_lang.optscope import Scope
 from cpu_lang.target import X86_64
@@ -34,6 +34,7 @@ DATA = ROOT / "tests" / "data" / "bootstrap"
 def python_trace(source: str, f: str, g: str, tmp: Path, turns: int = optproof.TURNS) -> tuple[str, bool | None]:
     """The trace optproof.check writes for f against f with the body of g; its verdict."""
     module = parser.parse(source, expand=False, imports=False)
+    exprs.register_structs(module.structs)  # ELEM_SIZE, STRUCTS: what field_at reads
     functions = {fn.name: fn for fn in module.functions}
     old, new = functions[f], functions[g]
     scope = cast(Scope, types.SimpleNamespace(module=module, f=old, line=old.line, placed=lambda body: body))
@@ -195,6 +196,167 @@ fn g(n: u64) -> u64 {
     return s
 }
 """,
+    # a recursion deeper than MAX_DEPTH: not checked (None), the line of the call that went too deep
+    """
+fn down(n: u64) -> u64 {
+    if (n == 0) {
+        return 0
+    }
+    var r: u64 = down(n - 1)
+    return r + 1
+}
+fn f(a: u64) -> u64 {
+    var v: u64 = down(a)
+    return v
+}
+fn g(a: u64) -> u64 {
+    var v: u64 = down(a)
+    return v + 0
+}
+""",
+    # a function whose end has no return, a parameter without a width: not checked (None)
+    """
+fn k(a: u64) -> u64 {
+    if (a > 3) {
+        return a
+    }
+}
+fn f(a: u64) -> u64 {
+    return k(a)
+}
+fn g(a: u64) -> u64 {
+    return k(a) + 0
+}
+""",
+    """
+struct S {
+    x: u64
+}
+fn f(s: S, a: u64) -> u64 {
+    return a
+}
+fn g(s: S, a: u64) -> u64 {
+    return a + 0
+}
+""",
+    # memory: a local array, stores and loads that the solver sees through
+    """
+fn f(a: u32, b: u32) -> u32 {
+    var t: [u32; 4]
+    t[1] = a
+    t[2] = b
+    return t[1] + t[2]
+}
+fn g(a: u32, b: u32) -> u32 {
+    return b + a
+}
+""",
+    # a store through a parameter: the same memory, then another (the byte order)
+    """
+fn f(p: ptr<u16>, a: u16) {
+    p[0] = a
+    p[1] = a
+}
+fn g(p: ptr<u16>, a: u16) {
+    p[1] = a
+    p[0] = a
+}
+""",
+    """
+fn f(p: ptr<u16>, a: u16) {
+    p[0] = a
+    p[1] = a + 1
+}
+fn g(p: ptr<u16>, a: u16) {
+    p[1] = a
+    p[0] = a
+}
+""",
+    # a load moved before a store to another object (noalias): proved; to the heap: changes
+    """
+fn f(p: ptr<u32> noalias, q: ptr<u32> noalias) -> u32 {
+    q[0] = 7
+    var x: u32 = p[0]
+    return x
+}
+fn g(p: ptr<u32> noalias, q: ptr<u32> noalias) -> u32 {
+    var x: u32 = p[0]
+    q[0] = 7
+    return x
+}
+""",
+    """
+fn f(p: ptr<u32>, q: ptr<u32>) -> u32 {
+    q[0] = 7
+    var x: u32 = p[0]
+    return x
+}
+fn g(p: ptr<u32>, q: ptr<u32>) -> u32 {
+    var x: u32 = p[0]
+    q[0] = 7
+    return x
+}
+""",
+    # a read the function did not make
+    """
+fn f(p: ptr<u8>, a: u8) -> u8 {
+    if (a == 0) {
+        return p[3]
+    }
+    return a
+}
+fn g(p: ptr<u8>, a: u8) -> u8 {
+    var x: u8 = p[3]
+    if (a == 0) {
+        return x
+    }
+    return a
+}
+""",
+    # struct fields through a pointer, a global, an extern that writes the heap
+    """
+struct V {
+    x: u32
+    y: u16
+    z: u8
+}
+fn f(v: ptr<V>, a: u32) -> u32 {
+    v[0].x = a
+    v[0].z = 1
+    return v[0].x
+}
+fn g(v: ptr<V>, a: u32) -> u32 {
+    v[0].z = 1
+    v[0].x = a
+    return a
+}
+""",
+    # overflow(check): Python's verdict « non vérifiée », not an error
+    """
+fn f(a: u32) -> u32 {
+    overflow(check) {
+        a += 1
+    }
+    return a
+}
+fn g(a: u32) -> u32 {
+    return a + 1
+}
+""",
+    """
+global G: [u64; 4]
+extern fn touch(p: ptr<u64>)
+fn f(a: u64) -> u64 {
+    G[1] = a
+    touch(&G[0])
+    return G[1]
+}
+fn g(a: u64) -> u64 {
+    G[1] = a
+    touch(&G[0])
+    return a
+}
+""",
 ]
 
 
@@ -216,16 +378,27 @@ fn h(x: u16, y: i8) -> u16 {
 """
 
 
-class _Gen:
-    """A random scalar function: variables, if/else, match, return, calls of h, division."""
+MEMORY = {"u8": ["p"], "u16": ["q", "t"]}  # memory=True: p: ptr<u8>, q: ptr<u16> noalias, t: [u16; 4]
+INDICES = ["0", "1", "2", "3", "u64(c & 3)", "u64(a & 1)"]
 
-    def __init__(self, rng: random.Random) -> None:
+
+class _Gen:
+    """A random scalar function: variables, if/else, match, return, calls of h, division; with
+    `memory`, loads and stores through two pointers and a local array."""
+
+    def __init__(self, rng: random.Random, memory: bool = False) -> None:
         self.rng = rng
         self.names = dict(PARAMS)
         self.count = 0
+        self.memory = memory
+
+    def element(self, kind: str) -> str:
+        return f"{self.rng.choice(MEMORY[kind])}[{self.rng.choice(INDICES)}]"
 
     def leaf(self, kind: str) -> str:
         r = self.rng
+        if self.memory and kind in MEMORY and r.random() < 0.3:
+            return self.element(kind)
         same = [n for n, k in self.names.items() if k == kind]
         if same and r.random() < 0.6:
             return r.choice(same)
@@ -247,7 +420,10 @@ class _Gen:
         if pick < 0.15:
             test = f"{self.expr('u16', depth + 1)} {r.choice(['<', '>=', '=='])} {self.expr('u16', depth + 1)}"
             return f"select({test}, {self.expr(kind, depth + 1)}, {self.expr(kind, depth + 1)})"
-        op = r.choice(["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "+", "-"])
+        ops = ["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "+", "-"]
+        if self.memory:  # no products nor divisions: Python blasts them slowly over symbolic loads
+            ops = ["+", "-", "&", "|", "^", "<<", ">>", "+", "-"]
+        op = r.choice(ops)
         lhs, rhs = self.expr(kind, depth + 1), self.expr(kind, depth + 1)
         if op in ("<<", ">>"):
             rhs = f"({rhs} & 7)"
@@ -273,7 +449,10 @@ class _Gen:
         pad = "    " * (depth + 1)
         for _ in range(n):
             pick = r.random()
-            if pick < 0.3:
+            if self.memory and r.random() < 0.25:
+                kind = r.choice(list(MEMORY))
+                out.append(f"{pad}{self.element(kind)} {r.choice(['', '', '+'])}= {self.expr(kind)}")
+            elif pick < 0.3:
                 self.count += 1
                 name, kind = f"v{self.count}", r.choice(["u16", "i8", "u8", "bool"])
                 out.append(f"{pad}var {name}: {kind} = {self.expr(kind)}")
@@ -314,6 +493,8 @@ class _Gen:
 def _mutated(body: list[str], rng: random.Random) -> list[str]:
     """body with one small change: an operator, a constant, a comparison."""
     swaps = [(" + ", " - "), (" < ", " <= "), (" ^ ", " | "), (" 1", " 2"), (" & ", " | "), (" > ", " >= ")]
+    if any("[1]" in line for line in body):
+        swaps.append(("[1]", "[2]"))  # memory pairs only: the scalar seeds keep their draws
     rng.shuffle(swaps)
     lines = list(body)
     for k in rng.sample(range(len(lines)), len(lines)):
@@ -324,14 +505,16 @@ def _mutated(body: list[str], rng: random.Random) -> list[str]:
     return lines
 
 
-def random_pair(seed: int) -> str:
+def random_pair(seed: int, memory: bool = False) -> str:
     rng = random.Random(seed)
-    gen = _Gen(rng)
+    gen = _Gen(rng, memory)
     ret = rng.choice(["u16", "i8", "u8", "bool"])
-    body = gen.block(ret, 0, rng.randint(2, 5))
+    body = ["    var t: [u16; 4]"] if memory else []
+    body += gen.block(ret, 0, rng.randint(2, 5))
     body.append(f"    return {gen.expr(ret)}")
     other = body if rng.random() < 0.3 else _mutated(body, rng)
-    params = ", ".join(f"{n}: {k}" for n, k in PARAMS.items())
+    pointers = ["p: ptr<u8>", "q: ptr<u16> noalias"] if memory else []
+    params = ", ".join([*(f"{n}: {k}" for n, k in PARAMS.items()), *pointers])
     return "\n".join(
         [HELPER, f"fn f({params}) -> {ret} {{", *body, "}", f"fn g({params}) -> {ret} {{", *other, "}", ""]
     )
@@ -340,6 +523,13 @@ def random_pair(seed: int) -> str:
 @pytest.mark.parametrize("seed", range(40))
 def test_random_pairs(seed: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]) -> None:
     _same(random_pair(seed), tmp_path, proofcheck)
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_random_memory_pairs(
+    seed: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]
+) -> None:
+    _same(random_pair(seed, memory=True), tmp_path, proofcheck)
 
 
 @pytest.fixture(scope="module")
@@ -366,6 +556,28 @@ def test_ir_cl_validates_the_passes_like_python(ir_cl: list[str], turns: int | N
     want = _validated(path, turns or optproof.TURNS)
     assert want.count("proof=") == 4
     assert f"jusqu'à {turns or optproof.TURNS} tours" in want
+    assert got.stderr.decode() + got.stdout.decode() == want
+
+
+def test_ir_cl_validates_the_memory_like_python(ir_cl: list[str]) -> None:
+    """P5: sroa of a local struct, cse of loads through a pointer, a struct behind a pointer
+    parameter: proved through the solver's byte arrays, the layouts from ir.cl's own table."""
+    path = DATA / "proof" / "memory.cl"
+    got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
+    assert got.returncode == 0, got.stderr[:300]
+    want = _validated(path)
+    assert want.count('proof="prouvée') == 3
+    assert got.stderr.decode() + got.stdout.decode() == want
+
+
+def test_ir_cl_validates_a_recursion_as_not_checked(ir_cl: list[str]) -> None:
+    """opt_inline.cl: a copy that calls a recursive function deeper than MAX_DEPTH, "non vérifiée :
+    ligne L : plus de 8 appels imbriqués (down)" like Python, not a stop."""
+    path = DATA / "ir" / "opt_inline.cl"
+    got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
+    assert got.returncode == 0, got.stderr[:300]
+    want = _validated(path)
+    assert "appels imbriqués" in want
     assert got.stderr.decode() + got.stdout.decode() == want
 
 

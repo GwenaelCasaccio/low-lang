@@ -58,10 +58,11 @@ const VT_DICT = 14      // clé, valeur
 const VT_SET = 15       // frozenset[T]
 const VT_UNION = 16     // n types
 
-const XC_WORDS = 4      // une classe : nom, premier champ, nombre de champs, premier champ toujours nommé
+const XC_WORDS = 6      // une classe : nom, premier champ, nombre de champs, premier champ toujours nommé,
+                        // module, champs sans défaut dans l'ordre de __init__ (0 : celui des champs)
 const XF_WORDS = 6      // un champ : nom, texte du type, type, texte du défaut, défaut (0 : aucun), version
 const XA_WORDS = 3      // un alias : nom, texte, type
-const XE_WORDS = 2      // une enum : nom, ses valeurs (VK_LIST)
+const XE_WORDS = 3      // une enum : nom, ses valeurs (VK_LIST), module
 const XH_SLOTS = 512    // la table des classes par nom (adressage ouvert)
 
 struct IrNodes {
@@ -78,7 +79,10 @@ struct IrNodes {
     ens: Vec<u64>       // les enums, XE_WORDS chacune
     slots: Vec<u64>     // nom d'une classe -> son rang + 1 (0 : libre)
     version: u64        // sc_version : la version des champs qui suivent
-    // la ligne en cours de lecture, pour les erreurs
+    module: u64         // xs_module : le module des classes et des enums qui suivent (un texte de w)
+    // la ligne en cours de lecture, pour les erreurs, et le message d'une erreur en cours d'écriture
+    msg: Vec<u8>
+    top: u64            // la valeur brute d'une ligne `(IrFunction ...)` en cours de lecture (0 : aucune)
     line: slice<u8>
     k: u64
     lineno: u64
@@ -101,6 +105,7 @@ fn xn_init(n: ptr<IrNodes>) {
     vec_init(u64, &n[0].als)
     vec_init(u64, &n[0].ens)
     vec_init(u64, &n[0].slots)
+    vec_init(u8, &n[0].msg)
     vec_push_or_exit(u64, &n[0].w, &n[0].heap, 0)
     vec_push_or_exit(u64, &n[0].r, &n[0].heap, 0)
     vec_push_or_exit(u64, &n[0].ty, &n[0].heap, 0)
@@ -108,6 +113,8 @@ fn xn_init(n: ptr<IrNodes>) {
         vec_push_or_exit(u64, &n[0].slots, &n[0].heap, 0)
     }
     n[0].version = 1
+    n[0].module = 0
+    n[0].top = 0
     n[0].lineno = 0
     n[0].k = 0
 }
@@ -455,6 +462,8 @@ fn xs_class(n: ptr<IrNodes>, name: slice<u8>) {
     vec_push_or_exit(u64, &n[0].cls, &n[0].heap, n[0].fld.len / XF_WORDS)
     vec_push_or_exit(u64, &n[0].cls, &n[0].heap, 0)
     vec_push_or_exit(u64, &n[0].cls, &n[0].heap, NONE_X)
+    vec_push_or_exit(u64, &n[0].cls, &n[0].heap, n[0].module)
+    vec_push_or_exit(u64, &n[0].cls, &n[0].heap, 0)
     n[0].version = 1
     var k: u64 = xn_hash(name) & (XH_SLOTS - 1)
     var t: slice<u64> = vec_slice(u64, &n[0].slots)
@@ -485,6 +494,18 @@ fn xs_named(n: ptr<IrNodes>) {
     t[t.len - XC_WORDS + 3] = t[t.len - XC_WORDS + 2]
 }
 
+// le module Python des classes et des enums qui suivent (cpu_lang.ir), pour les messages d'erreur
+fn xs_module(n: ptr<IrNodes>, name: slice<u8>) {
+    n[0].module = xn_str(n, name)
+}
+
+// les champs sans défaut de la dernière classe, dans l'ordre de son __init__ (séparés par une espace)
+fn xs_required(n: ptr<IrNodes>, names: slice<u8>) {
+    var h: u64 = xn_str(n, names)
+    var t: slice<u64> = vec_slice(u64, &n[0].cls)
+    t[t.len - XC_WORDS + 5] = h
+}
+
 // la version du format qui a apporté les champs qui suivent
 fn xs_version(n: ptr<IrNodes>, v: u64) {
     n[0].version = v
@@ -504,6 +525,7 @@ fn xs_enum(n: ptr<IrNodes>, name: slice<u8>, values: slice<u8>) {
     var hv: u64 = xn_str(n, values)
     vec_push_or_exit(u64, &n[0].ens, &n[0].heap, hn)
     vec_push_or_exit(u64, &n[0].ens, &n[0].heap, hv)
+    vec_push_or_exit(u64, &n[0].ens, &n[0].heap, n[0].module)
 }
 
 fn xa_word(n: ptr<IrNodes>, a: u64, k: u64) -> u64 {
@@ -567,4 +589,72 @@ fn xt_new(n: ptr<IrNodes>, kind: u64, nargs: u64) -> u64 {
 fn xt_set_arg(n: ptr<IrNodes>, t: u64, i: u64, x: u64) {
     var ty: slice<u64> = vec_slice(u64, &n[0].ty)
     ty[t + 2 + i] = x
+}
+
+// --- construire des valeurs (ir.cl : son IR, écrite par irwrite.cl) ------------------------------
+
+// un objet de la classe c, chaque champ absent (son défaut) ; xb_put les remplit
+fn xb_obj(n: ptr<IrNodes>, c: u64) -> u64 {
+    return xn_slots(n, VK_OBJ, c, xc_count(n, c))
+}
+
+// le champ de rang k (XO_Classe_champ) de l'objet h
+fn xb_put(n: ptr<IrNodes>, h: u64, k: u64, v: u64) {
+    xn_set(n, h, 1 + k, v)
+}
+
+fn xb_uint(n: ptr<IrNodes>, v: u64) -> u64 {
+    return xn_int(n, 0, v)
+}
+
+// un entier signé (i64 dans un u64)
+fn xb_sint(n: ptr<IrNodes>, v: u64) -> u64 {
+    if ((v >> 63) == 1) {
+        return xn_int(n, 1, 0 - v)
+    }
+    return xn_int(n, 0, v)
+}
+
+// une liste en construction : son début sur la pile st, puis xb_add pour chaque élément
+fn xb_mark(n: ptr<IrNodes>) -> u64 {
+    return n[0].st.len
+}
+
+fn xb_add(n: ptr<IrNodes>, v: u64) {
+    vec_push_or_exit(u64, &n[0].st, &n[0].heap, v)
+}
+
+// les éléments ajoutés depuis mark, en une liste (VK_LIST) ou un tuple (VK_TUPLE) ; VK_DICT : par paires
+fn xb_close(n: ptr<IrNodes>, mark: u64, kind: u64) -> u64 {
+    var count: u64 = n[0].st.len - mark
+    var aux: u64 = count
+    if (kind == VK_DICT) {
+        aux = count / 2
+    }
+    var h: u64 = xn_slots(n, kind, aux, count)
+    var st: slice<u64> = vec_slice(u64, &n[0].st)
+    var w: slice<u64> = vec_slice(u64, &n[0].w)
+    for (var i: u64 = 0; i < count; i += 1) {
+        w[h + 1 + i] = st[mark + i]
+    }
+    vec_truncate(u64, &n[0].st, mark)
+    return h
+}
+
+// une paire [a b] (un tuple de deux valeurs)
+fn xb_pair(n: ptr<IrNodes>, a: u64, b: u64) -> u64 {
+    var h: u64 = xn_slots(n, VK_TUPLE, 2, 2)
+    xn_set(n, h, 1, a)
+    xn_set(n, h, 2, b)
+    return h
+}
+
+// la taille de l'arène, pour la vider ensuite (xb_reset) : après le schéma, après chaque fonction
+fn xb_size(n: ptr<IrNodes>) -> (u64, u64) {
+    return (n[0].w.len, n[0].b.len)
+}
+
+fn xb_reset(n: ptr<IrNodes>, wlen: u64, blen: u64) {
+    vec_truncate(u64, &n[0].w, wlen)
+    vec_truncate(u8, &n[0].b, blen)
 }
