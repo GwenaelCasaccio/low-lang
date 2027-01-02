@@ -395,6 +395,13 @@ jobs:
           uv run cpu-lang build bootstrap/ir.cl --target aarch64 -o ir-cl-bin/ir-cl-aarch64 & a64=$!
           wait $x86 && wait $a64
           sha256sum ir-cl-bin/*
+      - name: les outils de bootstrap/ (sim_*.cl, #947) bâtis par ce ir.cl, jamais par Python
+        run: |
+          export CPU_LANG_IR_CL=$PWD/ir-cl-bin
+          for t in x86_64 aarch64; do
+            uv run python -c "import sys; from pathlib import Path; from cpu_lang import ircl; ircl.build_tool(Path('bootstrap/sim_dump.cl'), Path(sys.argv[1]), sys.argv[2])" "ir-cl-bin/sim_dump-$t" "$t"
+          done
+          sha256sum ir-cl-bin/sim_dump-*
       - uses: actions/upload-artifact@v4
         with:
           name: ir-cl
@@ -419,6 +426,8 @@ jobs:
           - {set: comptime, part: 1/1}  # les tables @comptime : JIT contre interpréteur contre Python (#258)
           - {set: irload, part: 1/2}  # l'IR de Python relue et réécrite par bootstrap/irload.cl (#947)
           - {set: irload, part: 2/2}
+          - {set: sim, part: 1/2}  # le simulateur de Python contre bootstrap/sim_dump.cl, bâti par ir.cl (#947)
+          - {set: sim, part: 2/2}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -447,9 +456,10 @@ jobs:
           SEED=${{ github.run_number }}00
           EXE=./ir-cl
           if [ "${{ matrix.set }}" = irload ]; then EXE=./irload; fi
+          if [ "${{ matrix.set }}" = sim ]; then install -m 755 ir-cl-bin/sim_dump-x86_64 sim_dump; EXE=./sim_dump; fi
           uv run python -m cpu_lang.bootstrap_oracle "$EXE" --set ${{ matrix.set }} --part ${{ matrix.part }} --seed "$SEED" --count 40 --out divergences | tee oracle.txt
           status=${PIPESTATUS[0]}
-          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm|irload) |^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm|irload|sim) |^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
       - uses: actions/upload-artifact@v4
         if: failure()

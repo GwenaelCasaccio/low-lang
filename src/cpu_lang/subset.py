@@ -10,15 +10,28 @@ not defining generics), var, if / else, while, for, do-while, break, continue, r
 defer, assert, `for x in a`, `unsafe { }`, tuples of results. Outside: floats, vectors and registers, inline
 assembly, labels and gotos, comptime, closures, generators, async, threads and atomics, the
 performance directives (@hot, @inline, @opt, schedules, contracts, target variants), extern.
+
+The tools ported to cpu-lang (#947: bootstrap/sim_*.cl, the simulator) are not part of the
+compiler: they live beside it to import its modules, are compiled by ir.cl (not by the seed) and
+may use floats. TOOL_PREFIXES names them; `is_tool` tells them apart.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import re
+from pathlib import Path
 from typing import Any
 
 from cpu_lang import syntax as s
+
+TOOL_PREFIXES = ("sim_",)
+
+
+def is_tool(path: Path) -> bool:
+    """A tool of bootstrap/ (outside the frozen subset, compiled by ir.cl), not the compiler."""
+    return path.name.startswith(TOOL_PREFIXES)
+
 
 STATEMENTS = frozenset({
     "VarDecl", "Assign", "If", "While", "For", "Loop", "Break", "Continue", "Return", "CallStmt", "Assert",
