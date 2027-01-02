@@ -69,6 +69,8 @@ global VD_R: u64 = 0                     // l'exécution en cours
 // l'objet Python de self.now : `self.now is not reached` de cond compare des objets, pas des termes ;
 // un terme neuf est un objet neuf, un état rendu garde le sien
 global VD_RNOWO: [u64; VD_NR]
+global VD_RLINE: [u64; VD_NR]            // self.line : la ligne de l'instruction en cours
+global VD_STOPPED: u64 = 0                // 1 : self.stop(...) levée ; VD_SAID dit « ligne L : pourquoi »
 global VD_SNOWO: [u64; VD_NS]
 global VD_OBJ: u64 = 0
 global VD_NOO: u64 = 0                   // l'objet du second chemin de split
@@ -109,6 +111,38 @@ fn vd_stop(what: slice<u8>) {
     eprint(what)
     eprint(" (pas encore)\n")
     sys_exit_group(3)
+}
+
+// self.stop(why) : la preuve finit là, « non vérifiée » (UnknownFormError attrapée par check) ;
+// why est dans VD_TB. La première gagne ; après elle, ni trace ni solveur, et chaque bloc, chaque
+// appel rend aussitôt la main.
+fn vd_halt() {
+    if (VD_STOPPED == 1) {
+        return
+    }
+    VD_STOPPED = 1
+    vd_say_reset()
+    vd_say("ligne ")
+    var why: [u8; 512]
+    var n: u64 = 0
+    for (var k: u64 = 0; k < VD_TBN && n < 512; k += 1) {
+        why[n] = VD_TB[k]
+        n += 1
+    }
+    vd_tb_reset()
+    vd_tb_u64(VD_RLINE[VD_R])
+    vd_say_tb()
+    vd_say(" : ")
+    vd_say(why[0..n])
+}
+
+// ce qu'un appel arrêté rend : des zéros, jamais lus
+fn vd_dummies(results: u64) -> u64 {
+    var out: u64 = vd_new()
+    for (var k: u64 = 0; k < vd_len(results); k += 1) {
+        vd_push(out, sm_const(0, vd_bits(vd_at(results, k))))
+    }
+    return out
 }
 
 fn vd_checked() {
@@ -294,6 +328,9 @@ fn vd_same(a: slice<u8>, b: slice<u8>) -> bool {
 
 // la ligne en cours (VD_TB) ajoutée à la trace
 fn vd_note() {
+    if (VD_STOPPED == 1) {
+        return
+    }
     for (var k: u64 = 0; k < VD_TBN; k += 1) {
         if (VD_TRN < VD_NTR) {
             vd_tr_set(VD_TRN, VD_TB[k])
@@ -613,6 +650,7 @@ fn vd_run_new(choices: u64) -> u64 {
     VD_RABANDONED[r] = 0
     VD_RCOUNT[r] = 0
     VD_RDEPTH[r] = 0
+    VD_RLINE[r] = 0
     VD_KGEN += 1
     VD_RKNOWN[r] = VD_KGEN
     return r
@@ -704,7 +742,13 @@ fn vd_returned(p: ptr<P>, f: u64) -> u64 {
     }
     for (var k: u64 = 0; k < vd_len(out); k += 1) {
         if (vd_bits(vd_at(out, k)) == 0) {
-            vd_stop("le résultat d'une fonction")
+            vd_tb_reset()
+            vd_tb_str("le résultat ")
+            vd_tb_text(p, r)
+            vd_tb_str(" de ")
+            vd_tb_text(p, get(p, f, 2))
+            vd_halt()
+            return vd_new()
         }
     }
     return out
@@ -777,7 +821,7 @@ fn vd_join(p: ptr<P>, paths: u64, fr: u64) -> u64 {
 // possible : c, ou faux quand aucune entrée ne le rend vrai
 fn vd_possible(c: u64, o: u64) -> u64 {
     VD_PO = o
-    if (sm_is_true(c) == 1 || sm_is_false(c) == 1) {
+    if (sm_is_true(c) == 1 || sm_is_false(c) == 1 || VD_STOPPED == 1) {
         return c
     }
     var r: u64 = VD_R
@@ -1325,16 +1369,33 @@ fn vd_run(p: ptr<P>, f: u64, given: u64) -> u64 {
         k += 1
     }
     var results: u64 = vd_returned(p, f)
+    if (VD_STOPPED == 1) {
+        return vd_dummies(results)
+    }
     var r: u64 = VD_R
     VD_RDEPTH[r] += 1
     if (VD_RDEPTH[r] > VD_MAX_DEPTH) {
-        vd_stop("trop d'appels imbriqués")
+        vd_tb_reset()
+        vd_tb_str("plus de ")
+        vd_tb_u64(VD_MAX_DEPTH)
+        vd_tb_str(" appels imbriqués (")
+        vd_tb_text(p, get(p, f, 2))
+        vd_tb_str(")")
+        vd_halt()
+        return vd_dummies(results)
     }
     vd_block(p, get(p, f, 5), fr)
     VD_RDEPTH[r] -= 1
+    if (VD_STOPPED == 1) {
+        return vd_dummies(results)
+    }
     if (sm_is_false(vd_now()) == 0) {
         if (vd_len(results) > 0) {
-            vd_stop("une fonction se termine sans return")
+            vd_tb_reset()
+            vd_tb_text(p, get(p, f, 2))
+            vd_tb_str(" se termine sans return")
+            vd_halt()
+            return vd_dummies(results)
         }
         vd_push(VD_FL[fr], vd_state(fr, VD_NONE))
     }
@@ -1348,7 +1409,13 @@ fn vd_function_run(p: ptr<P>, f: u64) -> u64 {
         var kind: u64 = vd_text(p, get(p, ps, 3))
         var bits: u64 = vd_bits(kind)
         if (bits == 0) {
-            vd_stop("un paramètre sans largeur")
+            vd_tb_reset()
+            vd_tb_str("le paramètre ")
+            vd_tb_text(p, get(p, ps, 2))
+            vd_tb_str(": ")
+            vd_tb_text(p, get(p, ps, 3))
+            vd_halt()
+            return vd_new()
         }
         vd_tb_reset()
         if ((get(p, ps, 4) == 2 || get(p, ps, 5) == 1) && vd_address(kind)) {
@@ -1372,14 +1439,25 @@ fn vd_block(p: ptr<P>, head: u64, fr: u64) {
         if (kd == N_LABEL) {
             vd_stop("une étiquette")
         }
+        if (VD_STOPPED == 1) {
+            return
+        }
         if (sm_is_false(vd_now()) == 1) {
             continue
         }
         var r: u64 = VD_R
+        if (get(p, st, 1) != 0) {
+            VD_RLINE[r] = get(p, st, 1)
+        }
         VD_RCOUNT[r] += 1
         VD_STATEMENTS += 1
         if (VD_RCOUNT[r] > VD_MAX_STATEMENTS) {
-            vd_stop("trop d'instructions à suivre")
+            vd_tb_reset()
+            vd_tb_str("plus de ")
+            vd_tb_u64(VD_MAX_STATEMENTS)
+            vd_tb_str(" instructions à suivre")
+            vd_halt()
+            return
         }
         vd_statement(p, st, fr)
         vd_checked()
@@ -1799,6 +1877,9 @@ fn vd_reason(s: u64) {
 fn vd_against(p: ptr<P>, a: u64, old: u64, new: u64) {
     VD_R = a
     var was: u64 = vd_function_run(p, old)
+    if (VD_STOPPED == 1) {
+        return
+    }
     if (VD_RABANDONED[a] == 1) {
         VD_HOLDS = 1
         vd_say_reset()
@@ -1810,6 +1891,9 @@ fn vd_against(p: ptr<P>, a: u64, old: u64, new: u64) {
     }
     VD_R = b
     var now: u64 = vd_function_run(p, new)
+    if (VD_STOPPED == 1) {
+        return
+    }
     vd_compare(p, old, a, b, was, now)
 }
 
@@ -1851,7 +1935,7 @@ fn vd_by_paths(p: ptr<P>, old: u64, new: u64) {
         vd_note()
         var a: u64 = vd_run_new(choices)
         vd_against(p, a, old, new)
-        if (VD_HOLDS != 1) {
+        if (VD_STOPPED == 1 || VD_HOLDS != 1) {
             return
         }
         if (VD_RABANDONED[a] == 0) {
@@ -1883,6 +1967,7 @@ fn vd_check(p: ptr<P>, f: u64, before: u64, after: u64, line: u64) {
     var old: u64 = node(p, N_FUNCTION, get(p, f, 1), get(p, f, 2), get(p, f, 3), get(p, f, 4), before, get(p, f, 6))
     var new: u64 = node(p, N_FUNCTION, get(p, f, 1), get(p, f, 2), get(p, f, 3), get(p, f, 4), after, get(p, f, 6))
     vd_tables()
+    VD_STOPPED = 0
     sm_reset()
     sb_reset()
     VD_DTOP = 0
@@ -1898,6 +1983,10 @@ fn vd_check(p: ptr<P>, f: u64, before: u64, after: u64, line: u64) {
     vd_tb_u64(line)
     vd_note()
     vd_by_paths(p, old, new)
+    if (VD_STOPPED == 1) {                     // UnknownFormError : (None, str(e)), puis la trace reprend
+        VD_HOLDS = 2
+        VD_STOPPED = 0
+    }
     if (VD_HOLDS == 1) {
         vd_say_reset()
         vd_say("prouvée pour toutes les entrées, jusqu'à ")

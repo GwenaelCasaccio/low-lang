@@ -3039,7 +3039,11 @@ sous ses conditions, les mêmes termes dans le même ordre que Python, donc les 
 réponses et le même contre-exemple. P4 suit les scalaires : `var`, `=`, `if`, `match`, `return`, les
 appels des fonctions du module, les entiers de 64 bits au plus et `bool`. Le reste (la mémoire, les
 boucles, les étiquettes, les flottants, les vecteurs, les externes) arrête ir.cl (code 3, « ir :
---validate : une boucle (pas encore) »), jamais un autre verdict. `bootstrap/proofcheck.cl` prouve f
+--validate : une boucle (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée »
+sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
+fonction qui finit sans return, un paramètre ou un résultat sans largeur) est un verdict aussi pour
+optproof.cl : la preuve s'arrête là, sans autre ligne de trace ni question au solveur, et dit « ligne
+L : pourquoi » comme Python. `bootstrap/proofcheck.cl` prouve f
 contre f avec le corps de g, deux fonctions d'un fichier, et écrit la trace de la preuve (celle de
 `CPU_LANG_PROOF_TRACE`) ; `tests/test_bootstrap_proof.py` la compare octet pour octet à celle de Python,
 sur des paires écrites et des paires tirées au hasard.

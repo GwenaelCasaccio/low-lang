@@ -195,6 +195,49 @@ fn g(n: u64) -> u64 {
     return s
 }
 """,
+    # a recursion deeper than MAX_DEPTH: not checked (None), the line of the call that went too deep
+    """
+fn down(n: u64) -> u64 {
+    if (n == 0) {
+        return 0
+    }
+    var r: u64 = down(n - 1)
+    return r + 1
+}
+fn f(a: u64) -> u64 {
+    var v: u64 = down(a)
+    return v
+}
+fn g(a: u64) -> u64 {
+    var v: u64 = down(a)
+    return v + 0
+}
+""",
+    # a function whose end has no return, a parameter without a width: not checked (None)
+    """
+fn k(a: u64) -> u64 {
+    if (a > 3) {
+        return a
+    }
+}
+fn f(a: u64) -> u64 {
+    return k(a)
+}
+fn g(a: u64) -> u64 {
+    return k(a) + 0
+}
+""",
+    """
+struct S {
+    x: u64
+}
+fn f(s: S, a: u64) -> u64 {
+    return a
+}
+fn g(s: S, a: u64) -> u64 {
+    return a + 0
+}
+""",
 ]
 
 
@@ -366,6 +409,17 @@ def test_ir_cl_validates_the_passes_like_python(ir_cl: list[str], turns: int | N
     want = _validated(path, turns or optproof.TURNS)
     assert want.count("proof=") == 4
     assert f"jusqu'à {turns or optproof.TURNS} tours" in want
+    assert got.stderr.decode() + got.stdout.decode() == want
+
+
+def test_ir_cl_validates_a_recursion_as_not_checked(ir_cl: list[str]) -> None:
+    """opt_inline.cl: a copy that calls a recursive function deeper than MAX_DEPTH, "non vérifiée :
+    ligne L : plus de 8 appels imbriqués (down)" like Python, not a stop."""
+    path = DATA / "ir" / "opt_inline.cl"
+    got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
+    assert got.returncode == 0, got.stderr[:300]
+    want = _validated(path)
+    assert "appels imbriqués" in want
     assert got.stderr.decode() + got.stdout.decode() == want
 
 
