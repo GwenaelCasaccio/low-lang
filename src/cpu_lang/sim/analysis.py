@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from cpu_lang import isa
 from cpu_lang.ir import BOTTLENECKS, CODE_METRICS, IrFunction, IrInstr, IrLoop, IrNode, LabelOp, MemOp, Program, RegOp
 from cpu_lang.registers import FLAGS, RegClass, any_reg_info
-from cpu_lang.sim import frontend, icache, memory, predictor
+from cpu_lang.sim import detmath, frontend, icache, memory, predictor
 from cpu_lang.sim.code import Code, CodeError, loop_code, target
 from cpu_lang.sim.dispatch import dispatch_paths
 from cpu_lang.sim.frontend import Source, Way
@@ -984,7 +984,7 @@ def analyze_loop(
     dsb_ways = ways
     if source is Source.LSD and asked is not Source.LSD and ua.lsd_relock and run is not None and len(run.paths) > 1:
         changed = sum(a != b for a, b in itertools.pairwise(run.paths)) / (len(run.paths) - 1)
-        lsd_share = math.exp(-ua.lsd_relock * changed)
+        lsd_share = detmath.exp(-ua.lsd_relock * changed)
         if lsd_share < 0.5:  # mostly from the uop cache: that is the source reported
             source, lsd_share = other_source, 1 - lsd_share
             other_source = Source.LSD

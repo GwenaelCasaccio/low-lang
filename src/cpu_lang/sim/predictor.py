@@ -17,6 +17,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from cpu_lang.sim import detmath
+
 PREDICTORS = ("tage", "gshare", "bimodal", "perfect")
 DEFAULT = "tage"
 
@@ -115,8 +117,8 @@ def _remembered(
     kept = {}
     for idx, m in runs.items():
         q = min(taken[idx], m - taken[idx]) / m  # the share of its rarer side
-        rare = min(1.0, RARE_KEPT[0] * q ** -RARE_KEPT[1]) if q > 0 else 1.0
-        kept[idx] = 1 - min(1.0, (memory / m) ** falloff) * (1 - rare)
+        rare = min(1.0, RARE_KEPT[0] * detmath.pow(q, -RARE_KEPT[1])) if q > 0 else 1.0
+        kept[idx] = 1 - min(1.0, detmath.pow(memory / m, falloff)) * (1 - rare)
     out = list(misses)
     acc: dict[int, float] = {}
     for k, (_, idx, _) in enumerate(once):
