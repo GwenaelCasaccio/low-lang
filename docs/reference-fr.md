@@ -3044,6 +3044,14 @@ contre f avec le corps de g, deux fonctions d'un fichier, et écrit la trace de 
 `CPU_LANG_PROOF_TRACE`) ; `tests/test_bootstrap_proof.py` la compare octet pour octet à celle de Python,
 sur des paires écrites et des paires tirées au hasard.
 
+ir.cl le branche sur `@opt` : `ir.cl FICHIER --validate [--turns N]` (N de 1 à 16, 3 par défaut)
+prouve chaque passe qui change sa portée, comme `opt._Runner.one` : la fonction avec la portée d'avant
+contre la même avec celle d'après, et écrit la preuve dans `applied=[...]` (`proof="prouvée pour toutes
+les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme est une erreur, ligne de
+la marque. Une passe qui rend la portée telle quelle (le même texte) n'est pas prouvée. Sans
+`--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI (`cpu-lang asm --validate`)
+reste celle de Python jusqu'à P7.
+
 Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
 adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio
 du code, et ir.cl en porte déjà environ 1 Gio (les tables de l'assembleur, `bootstrap/elf.cl`). Les
@@ -3053,9 +3061,10 @@ boucles remplissent (les littéraux des clauses du CDCL, 8 388 608 ; les variabl
 `tests/test_opt_proof.py` et des tests de boucles n'en remplissent aucune ; une preuve plus longue
 (beaucoup de chemins, des produits sur 64 bits) peut en remplir une, et ir.cl s'arrête alors. Les tables
 de hachage de smtblast.cl (portes, mots des termes, paires) restent pleines à moitié au plus : au-delà,
-« trop de portes » (« mots », « paires »), plutôt qu'une recherche sans fin. Les grandes tables d'optproof.cl (les paires de ses dict, la trace, les réponses connues) sont
-projetées (mmap) à la première preuve : une compilation sans `--validate` ne les touche pas. Une table
-pleine reste une erreur, « trop de … », et ir.cl s'arrête.
+« trop de portes » (« mots », « paires »), plutôt qu'une recherche sans fin. Les grandes tables
+d'optproof.cl (les paires de ses dict, la trace, les réponses connues) sont projetées (mmap) à la
+première preuve : une compilation sans `--validate` ne les touche pas. Une table pleine reste une
+erreur, « trop de … », et ir.cl s'arrête.
 
 #### Chercher les passes : `explore --opt`
 

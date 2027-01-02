@@ -25,7 +25,10 @@ from cpu_lang.cli import app
 from cpu_lang.optscope import Scope
 from cpu_lang.target import X86_64
 
+from .conftest import built_ir_cl
+
 ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "tests" / "data" / "bootstrap"
 
 
 def python_trace(source: str, f: str, g: str, tmp: Path, turns: int = optproof.TURNS) -> tuple[str, bool | None]:
@@ -337,3 +340,41 @@ def random_pair(seed: int) -> str:
 @pytest.mark.parametrize("seed", range(40))
 def test_random_pairs(seed: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]) -> None:
     _same(random_pair(seed), tmp_path, proofcheck)
+
+
+@pytest.fixture(scope="module")
+def ir_cl(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
+    return [*X86_64.runner, str(built_ir_cl(tmp_path_factory.mktemp("ir"), "x86_64"))]
+
+
+def _validated(path: Path, turns: int = optproof.TURNS) -> str:
+    """`cpu-lang ir` with each pass of @opt checked (asm --validate): applied=[...] with the proofs."""
+    with optproof.validated(turns):
+        res = CliRunner().invoke(app, ["ir", str(path)])
+    assert res.exit_code == 0, res.output
+    return res.output
+
+
+@pytest.mark.parametrize("turns", [None, 5])
+def test_ir_cl_validates_the_passes_like_python(ir_cl: list[str], turns: int | None) -> None:
+    """ir.cl --validate: each pass that changes its scope proved, Applied.proof as Python writes it
+    (inline, cse without a loop; a pass tried and refused, none); --turns N in the text."""
+    path = DATA / "proof" / "validate.cl"
+    extra = [] if turns is None else ["--turns", str(turns)]
+    got = subprocess.run([*ir_cl, str(path), "--validate", *extra], capture_output=True, check=False, timeout=300)
+    assert got.returncode == 0, got.stderr[:300]
+    want = _validated(path, turns or optproof.TURNS)
+    assert want.count("proof=") == 4
+    assert f"jusqu'à {turns or optproof.TURNS} tours" in want
+    assert got.stderr.decode() + got.stdout.decode() == want
+
+
+def test_ir_cl_stops_where_it_does_not_follow(ir_cl: list[str]) -> None:
+    """A pass whose proof needs a loop: ir.cl --validate stops (code 3), never another verdict;
+    without --validate, the same file compiles as before."""
+    path = DATA / "ir" / "opt_motion.cl"
+    got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
+    assert got.returncode == 3, got.stderr[:300]
+    assert b"--validate : " in got.stderr
+    plain = subprocess.run([*ir_cl, str(path)], capture_output=True, check=False, timeout=300)
+    assert plain.returncode == 0, plain.stderr[:300]

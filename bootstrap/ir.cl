@@ -26,6 +26,7 @@ import std.io
 import std.sys
 import parser
 import astdump
+import optproof
 
 // --- les nœuds de l'IR (dans le même Vec que l'arbre) ------------------------------------------
 
@@ -48865,6 +48866,9 @@ global OPT_NAMES: u64 = 0                      // Scope.names : les noms de la f
 global OPT_REST: u64 = 0                       // Scope.rest : le corps sans la portée ni les marques (une copie)
 global OPT_LINE: u64 = 0                       // Scope.line : la ligne de la marque
 global OPT_LENT: u64 = 0                       // 1 : _lent(module) calculé pour la fonction en cours
+global OPT_VALIDATE: u64 = 0                   // --validate : chaque passe prouvée (optproof.cl, #931)
+global OPT_PROOF: u64 = 0                       // Applied.proof de la passe en cours (un texte)
+global OPT_PROVED: u64 = 0                      // 1 : OPT_PROOF écrit
 global IL_OPT: u64 = 0                         // opt._inline : 1 + l'indice de la fonction de la portée ; 0 : inline.py
 global IL_ALL: u64 = 0                         // opt._inline, depth écrit : opt._asked sur le corps de chaque fonction
 global IL_NF: u64 = 0                          // opt._inline : by_name, les fonctions 0..IL_NF (sans les closures)
@@ -49611,6 +49615,10 @@ fn opt_applied(p: ptr<P>, f: u64, line: u64, ps: u64, done: u64, effect: u64, af
     text(p, &aw, effect)
     write_byte(&aw, ' ')
     list(p, &aw, after)
+    if (OPT_PROVED == 1) {                     // --validate : proof="..." (cost, sa valeur par défaut, nommé)
+        write_str(&aw, " proof=")
+        text(p, &aw, OPT_PROOF)
+    }
     write_byte(&aw, ')')
     var pr: u64 = node(p, N_PAIR, 0, u64(buf), aw.len, 0, 0, 0)
     set(p, pr, 7, NIL)
@@ -51065,6 +51073,91 @@ fn opt_spliced(p: ptr<P>, head: u64, mk: u64, new: u64) -> u64 {
     return head
 }
 
+// --validate : la marque de la copie (sa ligne, un repère posé avant de copier), NIL sinon
+fn opt_marked(p: ptr<P>, head: u64, line: u64) -> u64 {
+    for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
+        var kd: u64 = get(p, k, 0)
+        var found: u64 = NIL
+        if (kd == N_OPTMODE && get(p, k, 1) == line) {
+            return k
+        } else if (kd == N_IF || kd == N_LOOP) {
+            found = opt_marked(p, get(p, k, 5), line)
+            if (found == NIL) {
+                found = opt_marked(p, get(p, k, 6), line)
+            }
+        } else if (kd == N_MATCH) {
+            for (var am: u64 = get(p, k, 5); am != NIL && found == NIL; am = get(p, am, 7)) {
+                found = opt_marked(p, get(p, am, 5), line)
+            }
+        }
+        if (found != NIL) {
+            return found
+        }
+    }
+    return NIL
+}
+
+// Scope.placed : une copie du corps de f, la portée de mk remplacée par une copie de new
+fn opt_placed(p: ptr<P>, f: u64, mk: u64, new: u64) -> u64 {
+    var line: u64 = get(p, mk, 1)
+    set(p, mk, 1, 0xffffffffffff)
+    var body: u64 = il_copy(p, get(p, f, 5), 1)
+    set(p, mk, 1, line)
+    var cm: u64 = opt_marked(p, body, 0xffffffffffff)
+    set(p, cm, 1, line)
+    return opt_spliced(p, body, cm, il_copy(p, new, 1))
+}
+
+// astdump.list d'un corps, pour comparer deux corps comme Python (after != body)
+fn opt_rendered(p: ptr<P>, head: u64) -> slice<u8> {
+    var w: Writer
+    var buf: ptr<u8> = alloc_or_exit(u8, &p[0].heap, 1 << 22)
+    writer_init(&w, -1, buf[0..1 << 22])
+    list(p, &w, head)
+    return buf[0..w.len]
+}
+
+// opt._Runner.one sous --validate : la passe prouvée quand elle change la portée ; Applied.proof
+// (OPT_PROOF), une erreur quand elle change le programme
+fn opt_proved(p: ptr<P>, f: u64, mk: u64, ps: u64, before: u64, after: u64) {
+    var lb: slice<u8> = opt_rendered(p, before)
+    var la: slice<u8> = opt_rendered(p, after)
+    var same: u64 = 0
+    if (lb.len == la.len) {
+        same = 1
+        for (var k: u64 = 0; k < lb.len && same == 1; k += 1) {
+            if (lb[k] != la[k]) {
+                same = 0
+            }
+        }
+    }
+    if (same == 1) {
+        return
+    }
+    var old: u64 = opt_placed(p, f, mk, before)
+    var new: u64 = opt_placed(p, f, mk, after)
+    vd_check(p, f, old, new, get(p, mk, 1))
+    var m: u64 = mark(p)
+    if (VD_HOLDS != 1) {
+        put_str(p, "non vérifiée : ")
+    }
+    for (var k: u64 = 0; k < VD_SAIDN; k += 1) {
+        put_byte(p, VD_SAID[k])
+    }
+    OPT_PROOF = since(p, m)
+    OPT_PROVED = 1
+    if (VD_HOLDS == 0) {
+        var e: u64 = mark(p)
+        put_str(p, "@opt(")
+        opt_put_pass(p, ps)
+        put_str(p, ") : la passe change le programme : ")
+        for (var k: u64 = 0; k < VD_SAIDN; k += 1) {
+            put_byte(p, VD_SAID[k])
+        }
+        refuse_line(p, get(p, mk, 1), text_of(p, since(p, e)))
+    }
+}
+
 // les passes d'une portée, dans l'ordre (opt._Runner.one) : ses instructions après elles
 fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent: ptr<Vec<u64>>) -> u64 {
     var f: u64 = m[0].fnode[jo]
@@ -51088,6 +51181,10 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
         OPT_ERR = 0
         var effect: u64 = 0
         var after: u64 = NIL
+        var before: u64 = NIL
+        if (OPT_VALIDATE == 1) {
+            before = il_copy(p, inside, 1)     // inline marque ses appels sur place
+        }
         if (word_is(on, "inline")) {
             after = opt_inline(p, m, jo, nf, one, inside, &effect)
         } else if (word_is(on, "licm")) {
@@ -51104,9 +51201,14 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
             opt_applied(p, f, get(p, mk, 1), one, 0, OPT_ERR, inside)
             continue
         }
+        OPT_PROVED = 0
+        if (OPT_VALIDATE == 1) {
+            opt_proved(p, f, mk, ps, before, after)
+        }
         inside = after
         opt_names_in(p, inside, 1)
         opt_applied(p, f, get(p, mk, 1), one, 1, effect, inside)
+        OPT_PROVED = 0
     }
     return inside
 }
@@ -68740,6 +68842,24 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
             FRONT = 1                          // cpu-lang ir --front : l'arbre, pas l'IR
         } else if (arg_is(argv[k], "--canon")) {
             CN_DUMP = 1                        // mise au point : pgo._canon de chaque fonction sur stderr
+        } else if (arg_is(argv[k], "--validate")) {
+            OPT_VALIDATE = 1                   // cpu-lang asm --validate : chaque passe de @opt prouvée (#931)
+        } else if (arg_is(argv[k], "--turns") && k + 1 < na) {
+            var tv: ptr<u8> = argv[k + 1]      // --turns N : les tours suivis par boucle, de 1 à 16
+            var turns: u64 = 0
+            for (var kt: u64 = 0; tv[kt] != 0; kt += 1) {
+                if (tv[kt] < '0' || tv[kt] > '9' || turns > 16) {
+                    turns = 17
+                } else {
+                    turns = turns * 10 + (u64(tv[kt]) - 48)
+                }
+            }
+            if (turns < 1 || turns > 16) {
+                eprint("ir : --turns : un nombre de 1 à 16\n")
+                return 2
+            }
+            VD_TURNSV = turns
+            k += 1
         } else if (arg_is(argv[k], "--jit-check")) {
             // lu par jc_args, avant le parse (#258)
         } else if (arg_is(argv[k], "--overflow-check") || arg_is(argv[k], "--bounds-check")) {
@@ -68768,6 +68888,11 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         if ((il_flags(&p, fns[j]) & F_CLOSURE) != 0) {
             unsupported("une closure avant d'autres fonctions (generics)")
         }
+    }
+    if (OPT_VALIDATE == 1) {                   // Scope.module : les fonctions et les globales du programme
+        var vfs: slice<u64> = slice(m[0].fnode, fns.len)
+        var vgs: slice<u64> = vec_slice(u64, &p.globals)
+        vd_module(vfs, vgs)
     }
     opt_all(&p, m, nlow)                       // opt.run : @opt(...), après inline.py et tailcall
     fields_all(&p, m, nlow)                    // fields.promote : les champs des structs tenues, en boucle
