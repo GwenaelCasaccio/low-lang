@@ -21,12 +21,12 @@ const ST_RESCALE = 1152921504606846976   // 1 << 60
 const ST_SHIFT = 40
 const ST_NONE = 0xFFFFFFFFFFFFFFFF      // -1 : pas de raison
 
-const ST_NV = 1048576                    // variables
-const ST_NL = 2097152                    // littéraux
-const ST_NCL = 2097152                   // clauses
+const ST_NV = 262144                     // variables
+const ST_NL = 524288                     // littéraux
+const ST_NCL = 524288                    // clauses
 const ST_NPOOL = 8388608                // leurs littéraux
-const ST_NWP = 8388608                  // les listes de surveillance
-const ST_NHEAP = 1048576                 // autant que de variables : plein, il est refait
+const ST_NWP = 2097152                  // les listes de surveillance
+const ST_NHEAP = 262144                  // autant que de variables : plein, il est refait
 
 global ST_N: u64 = 0
 global ST_VAL: [u64; ST_NL]              // par littéral : 0 pas encore, 1 vrai, 2 faux

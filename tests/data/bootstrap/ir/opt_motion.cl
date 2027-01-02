@@ -208,3 +208,23 @@ fn twice(a: u64, b: u64) -> u64 {
 fn nothing(a: u64) -> u64 {
     return a + 1
 }
+
+// an outer loop: t is written by the inner loop after the first statement of the body
+@opt(try(licm))
+fn outer(n: u32, k: u32) -> u32 {
+    var t: u32 = 1
+    var i: u32 = 0
+    var j: u32 = 0
+    while (j < 3) {
+        i = 0
+        while (i <= 11) {
+            if ((t & 3) == 1) {
+                t ^= i * 24
+            }
+            t ^= j * 5
+            i += 3
+        }
+        j += 1
+    }
+    return t
+}
