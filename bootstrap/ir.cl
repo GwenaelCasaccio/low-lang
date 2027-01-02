@@ -21051,7 +21051,7 @@ fn needs_stmt(p: ptr<P>, h: ptr<H>, e: u64) -> bool {
     if (kd == N_BINOP) {
         return needs_stmt(p, h, get(p, e, 4)) || needs_stmt(p, h, get(p, e, 5))
     }
-    if (kd == N_CONVERT || (kd == N_REF && is_kind(p, get(p, e, 4), N_INDEX))) {
+    if (kd == N_CONVERT || kd == N_MASKED || (kd == N_REF && is_kind(p, get(p, e, 4), N_INDEX))) {
         return needs_stmt(p, h, get(p, e, 4))
     }
     if (kd == N_INDEX) {                       // un indice qu'une adresse ne tient pas : calculé avant
@@ -22141,6 +22141,9 @@ fn hoist_expr(p: ptr<P>, h: ptr<H>, e: u64, line: u64, top: u64, want: u64, pre:
     if (kd == N_CHAINED) {
         return hoist_chain(p, h, e, line, pre)
     }
+    if (kd == N_MASKED) {                      // masked(it[0].p[i], on) : son adresse d'abord
+        return node(p, N_MASKED, get(p, e, 1), get(p, e, 2), get(p, e, 3), hoist_expr(p, h, get(p, e, 4), line, 0, NONE, pre), 0, 0)
+    }
     if (kd == N_VALUES) {                      // return (a / b, a % b) : chaque valeur, pas au sommet
         var items: u64 = NIL
         var it: u64 = get(p, e, 4)
@@ -22422,6 +22425,9 @@ fn split(p: ptr<P>, h: ptr<H>, e: u64, kind: u64, line: u64, pre: ptr<u64>) -> u
             inner = kind
         }
         return node(p, N_CONVERT, get(p, e, 1), get(p, e, 2), 0, split(p, h, get(p, e, 4), inner, line, pre), 0, 0)
+    }
+    if (kd == N_MASKED) {                      // masked(it[0].p[i], on) : son lieu
+        return node(p, N_MASKED, get(p, e, 1), get(p, e, 2), get(p, e, 3), split(p, h, get(p, e, 4), kind, line, pre), 0, 0)
     }
     if (kd == N_INDEX) {
         return hoist_index(p, h, e, line, pre)
@@ -39587,6 +39593,9 @@ fn sf_raw(p: ptr<P>, l: ptr<L>, f: u64, e: u64, ln: u64, chain: u64) -> bool {
                 return 1
             }
             var rr: u64 = child_roles(kd)
+            if (kd == N_MASKED) {
+                rr = 1 << 4                    // masked(a[i], on) : a[i], une lecture brute
+            }
             if (rr == NONE) {
                 rr = 0
             }
@@ -49818,6 +49827,15 @@ fn opt_g_digits(mant: u64, e2: i64, sc: i64) -> u64 {
     return q
 }
 
+// child_roles, et masked(a[i], on) : son lieu (le masque, un texte, n'est pas un nœud : nodes ne le
+// rend pas en Name)
+fn opt_roles(kd: u64) -> u64 {
+    if (kd == N_MASKED) {
+        return 1 << 4
+    }
+    return child_roles(kd)
+}
+
 // optscope.names_in : Name, VarDecl et Param, la base d'un Index ou d'une Range (e, la suite si chain)
 fn opt_names_in(p: ptr<P>, e: u64, chain: u64) {
     var k: u64 = e
@@ -49828,7 +49846,7 @@ fn opt_names_in(p: ptr<P>, e: u64, chain: u64) {
             set(p, nm, 7, OPT_NAMES)
             OPT_NAMES = nm
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = opt_roles(kd)
         if (rr == NONE) {
             if (kd != N_MODE && kd != N_LABEL && kd != N_PARAM && kd != N_CLET && kd != N_GOTO) {
                 refuse_kind(p, "@opt : un nœud que la portée ne parcourt pas encore", kd)
@@ -50771,7 +50789,7 @@ fn mo_impure(p: ptr<P>, f: u64, e: u64, chain: u64) -> bool {
         if (kd == N_FNCALL && mo_via(p, k)) {
             return 1
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = opt_roles(kd)
         if (rr == NONE) {
             if (kd != N_MODE && kd != N_LABEL && kd != N_PROFILE && kd != N_CLET && kd != N_GOTO) {
                 unsupported("licm/cse : effects sur un nœud pas encore parcouru")
@@ -50815,7 +50833,7 @@ fn mo_calls_pure(p: ptr<P>, mo: ptr<MO>, e: u64, chain: u64, seen: ptr<u8>) -> b
         if (kd == N_FNCALL && !mo_via(p, k) && !mo_pure_at(p, mo, opt_index_of(p, mo[0].m, mo[0].m[0].n, get(p, k, 2)), seen)) {
             return 0
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = opt_roles(kd)
         if (rr == NONE) {
             rr = 0
         }
@@ -51360,7 +51378,7 @@ fn mo_stays_walk(p: ptr<P>, k: u64, names: u64, loads: u64, stores: ptr<u64>) ->
             return 0
         }
     }
-    var rr: u64 = child_roles(kd)
+    var rr: u64 = opt_roles(kd)
     if (rr == NONE) {
         if (kd == N_MODE || kd == N_LABEL || kd == N_PROFILE) {
             return 1
@@ -51900,7 +51918,7 @@ fn mo_taken_one(p: ptr<P>, k: u64, out: ptr<u64>) {
     if (kd == N_ADDROF) {
         out[0] = fs_name_list(p, get(p, k, 2), out[0])
     }
-    var rr: u64 = child_roles(kd)
+    var rr: u64 = opt_roles(kd)
     if (rr == NONE) {
         if (kd == N_MODE || kd == N_LABEL || kd == N_PROFILE || kd == N_CLET || kd == N_GOTO) {
             return
@@ -52527,7 +52545,7 @@ fn lf_count(p: ptr<P>, e: u64, chain: u64, i: u64) -> u64 {
         if (kd == N_NAME && same_text(p, get(p, k, 2), i)) {
             n += 1
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = opt_roles(kd)
         if (rr == NONE) {
             if (kd != N_MODE && kd != N_LABEL && kd != N_PROFILE && kd != N_CLET && kd != N_GOTO) {
                 unsupported("lftr : un nœud que _count ne parcourt pas encore")
@@ -56211,7 +56229,7 @@ fn lp_nodes(p: ptr<P>, e: u64, chain: u64, what: u64, out: ptr<u64>) {
             out[0] = k
             return
         }
-        var rr: u64 = child_roles(kd)
+        var rr: u64 = opt_roles(kd)
         if (rr == NONE) {
             if (kd != N_MODE && kd != N_LABEL && kd != N_CLET && kd != N_PROFILE) {
                 refuse_kind(p, "fuse, fission : un nœud que nodes ne parcourt pas encore", kd)
@@ -56452,6 +56470,11 @@ fn lp_counted(p: ptr<P>, mo: ptr<MO>, stmts: u64) -> u64 {
                 put_expr(p, odd)
             } else if (ok == N_RETURN) {
                 ic_put_stmt(p, odd)
+            } else if (ok == N_MASKED) {       // str(Masked) : a[i][masque on]
+                put_expr(p, get(p, odd, 4))
+                put_str(p, "[masque ")
+                put_ref(p, get(p, odd, 2))
+                put_byte(p, ']')
             } else {
                 unsupported("fuse, fission : le texte d'un nœud de cette forme, pas encore")
             }
@@ -60417,6 +60440,9 @@ fn il_roles(kd: u64) -> u64 {
     if (kd == N_MODE) {
         return 0                               // overflow(wrap) ... end : recopié tel quel
     }
+    if (kd == N_MASKED) {
+        return 1 << 4                          // masked(a[i], on) : son lieu ; le masque, un texte
+    }
     return child_roles(kd)
 }
 
@@ -60817,6 +60843,8 @@ fn il_rename(p: ptr<P>, rn: ptr<IR>, e: u64, chain: u64) {
         } else if (kd == N_NAME || kd == N_VARDECL || kd == N_LABEL || kd == N_INDEX || kd == N_RANGE) {
             set(p, k, 2, il_renamed(p, rn, get(p, k, 2)))
         } else if (kd == N_MTERM && get(p, k, 2) != NONE) {
+            set(p, k, 2, il_renamed(p, rn, get(p, k, 2)))
+        } else if (kd == N_MASKED) {            // inline._renamed : Masked(mask=m), m renommé
             set(p, k, 2, il_renamed(p, rn, get(p, k, 2)))
         }
         var rr: u64 = il_roles(kd)
