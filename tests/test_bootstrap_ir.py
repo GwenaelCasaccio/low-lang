@@ -723,6 +723,19 @@ def test_the_instruction_table_of_ir_cl_is_isa_s() -> None:
     assert dict(entry.split("=") for entry in match.group(1).split(",") if entry) == locked
 
 
+def _same_parse_error(path: Path, x86_ir: list[str]) -> None:
+    """ir.cl writes a pass's ParseError as the CLI does (#1019): on stderr, wrapped, code 2."""
+    with pytest.raises(parser.ParseError):
+        parser.parse(path.read_text(), base=path.parent)
+    res = CliRunner().invoke(app, ["ir", str(path)])
+    assert res.exit_code == 2, res.output
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    got = subprocess.run([*x86_ir, str(path), "--lib", lib], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 2, got.stderr
+    assert got.stdout == b""
+    assert got.stderr.decode() == res.output
+
+
 DEFER_ERRORS = [
     "fn f(x: u64) -> u64 {\n    defer {\n        return 1\n    }\n    return x\n}\n",
     "fn f(x: u64) -> u64 {\n    defer {\n        var t: u64 = 1\n    }\n    return x\n}\n",
@@ -740,13 +753,11 @@ DEFER_ERRORS = [
 @pytest.mark.parametrize("k", range(len(DEFER_ERRORS)))
 def test_defer_errors_are_pythons(tmp_path: Path, x86_ir: list[str], k: int) -> None:
     """What defer.py refuses (a return or a declaration in the body, a name declared after the
-    defer, return tail, a goto in the function...): the same message, FILE:L:1: erreur: ..."""
+    defer, return tail, a goto in the function...): the same message, FILE:L:1: erreur: ... (as the CLI
+    writes it)."""
     path = tmp_path / "e.cl"
     path.write_text("fn g(x: u64) -> u64 {\n    return x\n}\n\n" + DEFER_ERRORS[k])
-    with pytest.raises(parser.ParseError) as e:
-        parser.parse(path.read_text(), base=path.parent)
-    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
-    assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
+    _same_parse_error(path, x86_ir)
 
 
 NULL_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "null_errors").glob("*.cl"))
@@ -756,25 +767,19 @@ NULL_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "null_error
 @pytest.mark.parametrize("source", NULL_ERRORS, ids=lambda p: p.stem)
 def test_null_errors_are_pythons(tmp_path: Path, x86_ir: list[str], source: Path) -> None:
     """What nulls.check refuses (a ?ptr indexed, given or converted before a test, a 0 given as a
-    ptr, in a function or a test): the same message, FILE:L:1: erreur: ..."""
+    ptr, in a function or a test): the same message, FILE:L:1: erreur: ... (as the CLI writes it)."""
     path = tmp_path / "e.cl"
     path.write_text(source.read_text())
-    with pytest.raises(parser.ParseError) as e:
-        parser.parse(path.read_text(), base=path.parent)
-    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
-    assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
+    _same_parse_error(path, x86_ir)
 
 
 @pytest.mark.parametrize("source", NULL_ERRORS[:4], ids=lambda s: s.stem)
 def test_null_errors_are_pythons_in_files_with_imports(tmp_path: Path, x86_ir: list[str], source: Path) -> None:
-    """The same, in a file that imports a module: the error names the file, not the module read last."""
-    (tmp_path / "lib1.cl").write_text("fn helper(n: u64) -> u64 {\n    return n + 1\n}\n")
+    """The same, in a file that imports a module: the error names the file, not the module read last
+    (a module of the library: beside a local one, ir.cl refuses, #1019)."""
     path = tmp_path / "e.cl"
-    path.write_text("import lib1\n\n" + source.read_text())
-    with pytest.raises(parser.ParseError) as e:
-        parser.parse(path.read_text(), base=path.parent)
-    got = subprocess.run([*x86_ir, str(path)], capture_output=True, check=False, timeout=60)
-    assert got.stdout.decode() == f"{path}:{e.value.line}:{e.value.column}: erreur: {e.value.message}\n"
+    path.write_text("import std.mem\n\n" + source.read_text())
+    _same_parse_error(path, x86_ir)
 
 
 POINTER_ERRORS = [
