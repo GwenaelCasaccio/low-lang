@@ -578,6 +578,32 @@ fn unsupported(what: slice<u8>) {
     sys_exit_group(3)
 }
 
+// une forme que parser.cl lit (astdump l'écrit comme Python) et que les passes ne portent pas
+// encore (#971) : un refus, pas un abaissement faux
+fn refuse_unported_forms() {
+    if (UNPORTED == 1) {
+        unsupported("un paramètre copy (pas encore)")
+    }
+    if (UNPORTED == 2) {
+        unsupported("un paramètre aligné, align N (pas encore)")
+    }
+    if (UNPORTED == 3) {
+        unsupported("un paramètre dans un registre nommé, in r (pas encore)")
+    }
+    if (UNPORTED == 4) {
+        unsupported("une variable dans un registre nommé, in r (pas encore)")
+    }
+    if (UNPORTED == 5) {
+        unsupported("match assume (pas encore)")
+    }
+    if (UNPORTED == 6) {
+        unsupported("un @expect devant une struct (pas encore)")
+    }
+    if (UNPORTED == 7) {
+        unsupported("un type distinct (pas encore)")
+    }
+}
+
 // la sortie, vidée à la fin : un refus du noyau (disque plein) n'est pas un refus d'ir.cl (rc=3),
 // la sortie serait tronquée (#893)
 fn ir_flush_or_exit(w: ptr<Writer>) {
@@ -4992,6 +5018,7 @@ fn cfor_all(p: ptr<P>, l: ptr<L>) {
         }
         p[0].clets = NIL
         set(p, f, 5, cf_list(p, l, get(p, f, 5), NIL))
+        nw_touch(p, f)                         // comptime for : chez Python, après narrow.check
     }
     p[0].clets = saved
 }
@@ -8248,6 +8275,11 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
         var next: u64 = get(p, k, 7)
         var kd: u64 = get(p, k, 0)
         set(p, k, 7, NIL)
+        var snap: u64 = NIL                    // narrow.check voit l'instruction telle qu'écrite (nw_replaced)
+        var runfirst: u64 = NIL
+        if (kd == N_FOREACH || kd == N_RED || (kd == N_WHILE && get(p, k, 2) == 1)) {
+            snap = nw_snapshot(p, k)
+        }
         if (kd == N_FOREACH && (a64 & 2) == 0 && get(p, k, 3) != NIL && fe_iter_slices(p, decls[0], k)) {
             var iv: [u64; 1]
             if (fe_iter_check(p, k, &iv[0]) == 1) {
@@ -8255,6 +8287,7 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
                 if (bf != NIL) {
                     rd_decl(p, decls, get(p, bf, 2), get(p, bf, 3))
                     out = append(p, out, bf)
+                    runfirst = bf
                 }
                 fe_iter_apply(p, k, iv[0])     // for x in a, élément par élément : for it.i in 0..a.len
                 set(p, k, 3, NONE)             // may_be_empty, le temps de fe_expand
@@ -8266,6 +8299,10 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
                 set(p, k, 3, NIL)              // pas déplié : un for i in 0..n, refusé plus loin
             }
             if (fe != NONE) {
+                if (runfirst == NIL) {
+                    runfirst = fe
+                }
+                nw_replaced(p, runfirst, last_of(p, fe), snap)
                 out = append(p, out, fe)
                 k = next
                 continue
@@ -8274,6 +8311,7 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
         if (kd == N_WHILE && get(p, k, 2) == 1) {
             var vw: u64 = vw_expand(p, decls, k, a64 & 1)
             if (vw != NONE) {
+                nw_replaced(p, vw, last_of(p, vw), snap)
                 out = append(p, out, vw)
                 k = next
                 continue
@@ -8306,6 +8344,7 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
         if (kd == N_RED && (a64 & 2) == 0) {
             var red: u64 = rd_expand(p, decls, k, a64 & 1)
             if (red != NONE) {
+                nw_replaced(p, red, last_of(p, red), snap)
                 out = append(p, out, red)
                 k = next
                 continue
@@ -8322,6 +8361,12 @@ fn rd_list(p: ptr<P>, decls: ptr<u64>, head: u64, a64: u64) -> u64 {
             if (((rr >> (fd + 8)) & 1) != 0) {
                 set(p, k, fd, rd_list(p, decls, get(p, k, fd), a64))
             }
+        }
+        if (kd == N_FOREACH) {
+            if (runfirst == NIL) {
+                runfirst = k
+            }
+            nw_replaced(p, runfirst, k, snap)
         }
         out = append(p, out, k)
         k = next
@@ -28214,6 +28259,7 @@ fn x_check(c: ptr<C>, e: u64, ty: u64) {
         if (int_bits(p, get(p, e, 2)) > int_bits(p, ty)) {
             unsupported("une valeur plus large que sa destination, sans conversion")
         }
+        x_check_consts(c, e, ty)
     } else if (kd == N_BINOP && op_is(p, e, "select")) {   // check_compare_int, puis les deux valeurs
         x_check_compare(c, get(p, e, 4))
         x_check(c, get(p, get(p, e, 5), 4), ty)
@@ -28227,7 +28273,125 @@ fn x_check(c: ptr<C>, e: u64, ty: u64) {
         if (int_bits(p, index_elem(c, e)) > int_bits(p, ty)) {
             unsupported("une valeur plus large que sa destination, sans conversion")
         }
+    } else if (kd == N_IMM) {
+        x_check_imm(c, e, ty)
     }
+}
+
+// x_source sans refus : NONE pour un nom qui n'est pas une variable de la fonction
+fn x_source_known(c: ptr<C>, e: u64) -> u64 {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_NAME) {
+        var v: u64 = vindex(c, get(p, e, 2))
+        if (v == NONE) {
+            return NONE
+        }
+        return c[0].vkind[v]
+    }
+    if (kd == N_BINOP) {
+        var li: bool = is_kind(p, get(p, e, 4), N_IMM)
+        var ri: bool = is_kind(p, get(p, e, 5), N_IMM)
+        if (li && !ri) {
+            return x_source_known(c, get(p, e, 5))
+        }
+        if (ri && !li) {
+            return x_source_known(c, get(p, e, 4))
+        }
+        var a: u64 = x_source_known(c, get(p, e, 4))
+        var b: u64 = x_source_known(c, get(p, e, 5))
+        if (a == NONE || b == NONE) {
+            return NONE
+        }
+        if (int_bits(p, a) >= int_bits(p, b)) {
+            return a
+        }
+        return b
+    }
+    if (kd == N_INDEX) {                       // a[i] d'une variable ptr<entier> : son élément
+        if (get(p, e, 3) != NONE || is_gview(p, e)) {
+            return NONE
+        }
+        var iv: u64 = vindex(c, get(p, e, 2))
+        if (iv == NONE) {
+            return NONE
+        }
+        var el: u64 = ptr_elem(p, c[0].vkind[iv])
+        if (el == NONE || int_bits(p, el) == 0) {
+            return NONE
+        }
+        return el
+    }
+    if (kd == N_IMM || kd == N_CONVERT) {
+        return x_source(c, e)
+    }
+    return NONE
+}
+
+// les constantes de e calculé dans ty (check_convert : l'argument d'une conversion, dans son type
+// source_type) : hors de leur intervalle, refusées
+fn x_check_consts(c: ptr<C>, e: u64, ty: u64) {
+    var p: ptr<P> = c[0].p
+    var kd: u64 = get(p, e, 0)
+    if (kd == N_IMM) {
+        x_check_imm(c, e, ty)
+    } else if (kd == N_CONVERT) {
+        var ct: slice<u8> = text_of(p, get(p, e, 2))
+        if (ct.len > 4 && word_is(ct[0..4], "ptr<")) {
+            return
+        }
+        var at: u64 = x_source_known(c, get(p, e, 4))
+        if (at != NONE) {
+            x_check_consts(c, get(p, e, 4), at)
+        }
+    } else if (kd == N_BINOP && op_is(p, e, "select")) {
+        x_check_consts(c, get(p, get(p, e, 5), 4), ty)
+        x_check_consts(c, get(p, get(p, e, 5), 5), ty)
+    } else if (kd == N_BINOP && !is_cmp(p, e)) {
+        x_check_consts(c, get(p, e, 4), ty)
+        x_check_consts(c, get(p, e, 5), ty)
+    }
+}
+
+// exprs.Lowerer.check d'une constante : hors de l'intervalle d'un entier de moins de 64 bits, une erreur
+// de Python (FICHIER:L: erreur, l'instruction abandonnée, l'abaissement continue) ; ici un refus
+fn x_check_imm(c: ptr<C>, e: u64, ty: u64) {
+    var p: ptr<P> = c[0].p
+    var w: u64 = int_bits(p, ty)
+    if (w == 0 || w >= 64 || ptr_elem(p, ty) != NONE) {
+        return
+    }
+    var kt: slice<u8> = text_of(p, ty)
+    var v: u64 = get(p, e, 2)
+    var neg: u64 = get(p, e, 3)
+    var ok: u64 = 0
+    if (word_is(kt, "bool")) {
+        if (neg == 0 && v <= 1) {
+            ok = 1
+        }
+    } else if (kt[0] == 'i') {
+        var half: u64 = 1 << (w - 1)
+        if ((neg != 0 && 0 - v <= half) || (neg == 0 && v < half)) {
+            ok = 1
+        }
+    } else if (neg == 0 && v < (1 << w)) {
+        ok = 1
+    }
+    if (ok == 1) {
+        return
+    }
+    var m: u64 = mark(p)
+    put_str(p, "exprs.check : ")
+    if (neg != 0) {
+        put_byte(p, '-')
+        put_number(p, 0 - v)
+    } else {
+        put_number(p, v)
+    }
+    put_str(p, " hors de l'intervalle de ")
+    put_ref(p, ty)
+    put_str(p, ", une erreur d'abaissement (l'instruction abandonnée), pas encore")
+    unsupported(text_of(p, since(p, m)))
 }
 
 fn gen_int(c: ptr<C>, e: u64, t: u64) {
@@ -49332,60 +49496,222 @@ fn opt_put_contract(p: ptr<P>, c: u64) {
     }
 }
 
-// f"{v:g}" d'un repr de float positif sans exposant : au plus six chiffres significatifs et un
-// exposant décimal dans [-4, 6) (sinon %g arrondit ou passe à 1e+06 : pas encore)
+// f"{v:g}" d'un repr de float (Expect.value) : six chiffres significatifs arrondis sur la valeur
+// exacte du f64 (à égalité, le pair), l'exposant X de la valeur arrondie ; -4 <= X < 6 : en
+// virgule fixe, sinon d.ddddde±XX ; les zéros de la fin ôtés
 fn opt_put_g(p: ptr<P>, r: slice<u8>) {
-    var all: [u8; 64]
-    var n: u64 = 0
-    var point: u64 = NONE
-    for (var j: u64 = 0; j < r.len; j += 1) {
-        if (r[j] == '.') {
-            point = n
-        } else if (r[j] >= '0' && r[j] <= '9' && n < 64) {
-            all[n] = r[j]
-            n += 1
-        } else {
-            unsupported("require : une valeur que f\"{v:g}\" écrit avec un exposant, pas encore")
-        }
+    var saved: u64 = FL_ERR
+    FL_ERR = 0
+    var bits: u64 = opt_g_bits(r)
+    if (FL_ERR != 0) {
+        unsupported("require : une valeur que floatlit ne lit pas (f\"{v:g}\"), pas encore")
     }
-    if (point == NONE) {
-        point = n
+    FL_ERR = saved
+    if ((bits >> 63) != 0) {
+        put_byte(p, '-')
     }
-    while (n > point && all[n - 1] == '0') {
-        n -= 1
-    }
-    var first: u64 = 0
-    while (first < n && all[first] == '0') {
-        first += 1
-    }
-    if (first == n) {
+    var be: u64 = (bits >> 52) & 0x7FF
+    if (be == 0) {
         put_byte(p, '0')
         return
     }
-    var last: u64 = n
-    while (all[last - 1] == '0') {
+    var mant: u64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    var e2: i64 = i64(be) - 1075               // la valeur : mant × 2^e2
+    var xe: i64 = ((e2 + 52) * 78913) >> 18     // floor(log10(2^(e2 + 52))), à un près
+    var q: u64 = 0
+    while (1 == 1) {
+        q = opt_g_digits(mant, e2, 5 - xe)
+        if (q >= 1000000) {
+            xe += 1
+        } else if (q < 100000) {
+            xe -= 1
+        } else {
+            break
+        }
+    }
+    var dig: [u8; 6]
+    for (var j: u64 = 6; j > 0; j -= 1) {
+        dig[j - 1] = u8(48 + q % 10)
+        q = q / 10
+    }
+    var last: u64 = 6                          // les chiffres gardés : dig[0..last]
+    while (last > 1 && dig[last - 1] == '0') {
         last -= 1
     }
-    var x: i64 = i64(point) - i64(first) - 1
-    if (last - first > 6 || x < -4 || x >= 6) {
-        unsupported("require : une valeur que f\"{v:g}\" arrondit ou écrit avec un exposant, pas encore")
-    }
-    if (first >= point) {
-        put_str(p, "0.")
-        for (var j: u64 = point; j < n; j += 1) {
-            put_byte(p, all[j])
+    if (xe >= -4 && xe < 6) {
+        if (xe < 0) {
+            put_str(p, "0.")
+            for (var z: i64 = -1; z > xe; z -= 1) {
+                put_byte(p, '0')
+            }
+            for (var j2: u64 = 0; j2 < last; j2 += 1) {
+                put_byte(p, dig[j2])
+            }
+            return
+        }
+        var whole: u64 = u64(xe) + 1
+        for (var j3: u64 = 0; j3 < whole; j3 += 1) {
+            put_byte(p, dig[j3])
+        }
+        if (last > whole) {
+            put_byte(p, '.')
+            for (var j4: u64 = whole; j4 < last; j4 += 1) {
+                put_byte(p, dig[j4])
+            }
         }
         return
     }
-    for (var j: u64 = first; j < point; j += 1) {
-        put_byte(p, all[j])
-    }
-    if (n > point) {
+    put_byte(p, dig[0])
+    if (last > 1) {
         put_byte(p, '.')
-        for (var j: u64 = point; j < n; j += 1) {
-            put_byte(p, all[j])
+        for (var j5: u64 = 1; j5 < last; j5 += 1) {
+            put_byte(p, dig[j5])
         }
     }
+    put_byte(p, 'e')
+    var absx: u64 = u64(xe)
+    if (xe < 0) {
+        put_byte(p, '-')
+        absx = u64(0 - xe)
+    } else {
+        put_byte(p, '+')
+    }
+    if (absx < 10) {
+        put_byte(p, '0')
+    }
+    put_number(p, absx)
+}
+
+// float(texte) : floatlit ; au-delà de 19 chiffres significatifs (parser.cl garde tous les
+// chiffres de la source : 947708942457.0056152344, 1.2345678901234567890123456789e+29), les 19 premiers D et D + 1 encadrent la valeur : le même f64 des deux
+// côtés, c'est le sien ; sinon refusé (code 3)
+fn opt_g_bits(r: slice<u8>) -> u64 {
+    var first: u64 = fl_f64_bits_of(r)
+    if (FL_ERR != 5) {
+        return first
+    }
+    FL_ERR = 0
+    var d: u64 = 0
+    var nd: u64 = 0
+    var e10: i64 = 0
+    var point: u64 = 0
+    var rest: u64 = 0
+    var j: u64 = 0
+    while (j < r.len && r[j] != 'e' && r[j] != 'E') {
+        var cc: u8 = r[j]
+        if (cc == '.') {
+            point = 1
+        } else if (cc >= '0' && cc <= '9') {
+            if (nd == 0 && cc == '0') {
+                if (point == 1) {
+                    e10 -= 1
+                }
+            } else if (nd < 19) {
+                d = d * 10 + u64(cc) - 48
+                nd += 1
+                if (point == 1) {
+                    e10 -= 1
+                }
+            } else {
+                if (cc != '0') {
+                    rest = 1
+                }
+                if (point == 0) {
+                    e10 += 1
+                }
+            }
+        } else if (cc != '_') {
+            unsupported("require : une valeur de plus de 19 chiffres d'une autre forme (f\"{v:g}\"), pas encore")
+        }
+        j += 1
+    }
+    if (j < r.len) {                           // le repr de parser.cl : 1.23...e+29
+        j += 1
+        var eneg: u64 = 0
+        if (j < r.len && (r[j] == '-' || r[j] == '+')) {
+            if (r[j] == '-') {
+                eneg = 1
+            }
+            j += 1
+        }
+        var xv: i64 = 0
+        while (j < r.len) {
+            if (r[j] < '0' || r[j] > '9' || xv > 10000) {
+                unsupported("require : une valeur de plus de 19 chiffres d'une autre forme (f\"{v:g}\"), pas encore")
+            }
+            xv = xv * 10 + i64(r[j]) - 48
+            j += 1
+        }
+        if (eneg == 1) {
+            xv = 0 - xv
+        }
+        e10 += xv
+    }
+    var lo: u64 = fl_f64_of(d, u64(e10), 0)
+    if (rest == 0 || FL_ERR != 0) {
+        return lo
+    }
+    var hi: u64 = fl_f64_of(d + 1, u64(e10), 0)
+    if (FL_ERR == 0 && hi != lo) {
+        unsupported("require : une valeur de plus de 19 chiffres entre deux f64 (f\"{v:g}\"), pas encore")
+    }
+    return lo
+}
+
+// round(mant × 2^e2 × 10^sc) à l'entier le plus proche (à égalité, le pair), sur de grands entiers
+// (floatlit) ; 2^31 au plus (au-delà : 2^31, l'exposant sera corrigé)
+fn opt_g_digits(mant: u64, e2: i64, sc: i64) -> u64 {
+    var num: [u64; 48]
+    var den: [u64; 48]
+    var tmp: [u64; 48]
+    num[0] = mant & 0xFFFFFFFF
+    num[1] = mant >> 32
+    var nn: u64 = 2
+    den[0] = 1
+    var dn: u64 = 1
+    if (e2 > 0) {
+        nn = fl_big_shl(&num[0], nn, u64(e2))
+    } else if (e2 < 0) {
+        dn = fl_big_shl(&den[0], dn, u64(0 - e2))
+    }
+    for (var j: i64 = 0; j < sc; j += 1) {
+        nn = fl_big_mul(&num[0], nn, 10)
+    }
+    for (var j2: i64 = sc; j2 < 0; j2 += 1) {
+        dn = fl_big_mul(&den[0], dn, 10)
+    }
+    if (FL_ERR != 0) {
+        unsupported("require : une valeur que f\"{v:g}\" écrit hors des grands entiers de floatlit, pas encore")
+    }
+    for (var k: u64 = 0; k < dn; k += 1) {
+        tmp[k] = den[k]
+    }
+    var tn: u64 = fl_big_shl(&tmp[0], dn, 31)
+    if (big_cmp(&num[0], nn, &tmp[0], tn) != 0) {
+        return 0x80000000
+    }
+    var q: u64 = 0
+    var bit: u64 = 31
+    while (bit > 0) {
+        bit -= 1
+        for (var k2: u64 = 0; k2 < dn; k2 += 1) {
+            tmp[k2] = den[k2]
+        }
+        tn = fl_big_shl(&tmp[0], dn, bit)
+        if (big_cmp(&num[0], nn, &tmp[0], tn) != 0) {
+            nn = big_sub(&num[0], nn, &tmp[0], tn)
+            q = q | (1 << bit)
+        }
+    }
+    nn = fl_big_shl(&num[0], nn, 1)            // 2 × le reste face au diviseur
+    if (FL_ERR != 0) {
+        unsupported("require : une valeur que f\"{v:g}\" écrit hors des grands entiers de floatlit, pas encore")
+    }
+    var c: u64 = big_cmp(&num[0], nn, &den[0], dn)
+    if (c == 2 || (c == 1 && (q & 1) == 1)) {
+        q += 1
+    }
+    return q
 }
 
 // optscope.names_in : Name, VarDecl et Param, la base d'un Index ou d'une Range (e, la suite si chain)
@@ -49977,7 +50303,9 @@ fn opt_sroa(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body0: u64, effect: ptr<u64>,
         OPT_ERR = since(p, m2)
         return NIL
     }
-    of_jumps_inside(p, body)                   // optscope.jumps_inside : les jmp vers une étiquette du corps suivis
+    if (opt_by_hand(p, body, 1)) {             // optscope.jumps_inside : les jmp vers une étiquette du corps suivis
+        return NIL
+    }
     var outside: u64 = opt_names_of(p, OPT_REST)
     var fsv: FS
     opt_fs(p, &fsv, m, v, held, lent)
@@ -51382,9 +51710,9 @@ fn mo_out_of_loops(p: ptr<P>, mo: ptr<MO>, head: u64, moved: ptr<u64>) -> u64 {
 }
 
 // Motion(scope, body) : les noms, les types et les écritures de la fonction
-fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) {
-    if (il_has(p, body, 1, N_INSTR) || il_has(p, body, 1, N_GOTO) || il_has(p, body, 1, N_LABEL)) {
-        unsupported("licm/cse : une instruction ou un saut écrit à la main (optscope.by_hand, pas encore)")
+fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) -> bool {
+    if (opt_by_hand(p, body, 0)) {
+        return 1
     }
     mo[0].f = f
     mo[0].m = m
@@ -51427,6 +51755,7 @@ fn mo_start(p: ptr<P>, m: ptr<M>, mo: ptr<MO>, f: u64, body: u64) {
         }
         mo[0].local = fs_name_list(p, n, mo[0].local)
     }
+    return 0
 }
 
 // @overflow(check) dans les instructions de head
@@ -51541,7 +51870,9 @@ fn opt_licm(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) 
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     mo[0].mode = 1
     var work: u64 = il_copy(p, body, 1)      // un refus (rien à sortir) rend la portée telle quelle
     var moved: u64 = NIL
@@ -51686,7 +52017,9 @@ fn opt_cse(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) -
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var shared: u64 = NIL
     var out: u64 = mo_shared(p, mo, work, &shared)
@@ -52050,7 +52383,9 @@ fn opt_strength(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u6
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     if (mo[0].checked == 1) {
         return ind_error(p, "sous overflow(check), l'addition du dernier tour peut déborder, pas le produit")
     }
@@ -52276,6 +52611,7 @@ fn lf_product(p: ptr<P>, above: u64, lp: u64, i: u64, kind: u64, by: u64, byneg:
 const RW = 4                                   // un entier : 4 mots, le plus bas d'abord
 const RE = 9                                   // une entrée d'environnement : le nom, lo, hi
 
+global NW_ON: u64 = 0                          // 1 pendant narrow_all (index<lo..hi> suivi, nœuds du programme écrit)
 global RG_BAD: u64 = 0                         // 0 ; 1 plus de 255 bits ; 2 index<..> ; 3 while/for ;
                                                // 4 un nœud pas parcouru ; 5 un nom de deux types ;
                                                // 6 une comparaison inconnue ; 7 trop de tours
@@ -52290,6 +52626,10 @@ struct RG {
     record: u64
     mk: u64                 // la marque de la portée dans le corps de la fonction
     work: u64               // la portée, à la place de sa marque (Scope.placed)
+    l: ptr<L>               // narrow.check : les types par pk_name_kind (globales | paramètres | déclarés)
+    f: u64                  //   la fonction (ou le test) analysée
+    narrow: u64             // 1 : l'analyse de narrow.check (sans MO) ; 0 : celle de lftr
+    any: u64                // 1 : un nom absent de l'environnement tient tout son type (narrow.anything)
 }
 
 fn rg_bad(code: u64) {
@@ -52605,6 +52945,9 @@ fn rg_text(p: ptr<P>, r: u64) -> slice<u8> {
 // intervals.type_range : out (lo, hi) ; 0 pour ce qui n'est pas un entier
 fn rg_type(kind: slice<u8>, out: ptr<u64>) -> bool {
     if (kind.len > 6 && word_is(kind[0..6], "index<")) {
+        if (NW_ON == 1) {
+            return nw_index_range(kind, out)
+        }
         rg_bad(2)
         return 0
     }
@@ -52661,6 +53004,9 @@ fn rg_element(k: slice<u8>) -> slice<u8> {
 // conditions.Kinds.vars : les déclarations, les paramètres, les globales ; NONE
 fn rg_kind(rg: ptr<RG>, n: u64) -> u64 {
     var p: ptr<P> = rg[0].p
+    if (rg[0].narrow == 1) {                   // narrow : kinds = globales | paramètres | déclarés
+        return pk_name_kind(p, rg[0].l, rg[0].f, n)
+    }
     var mo: ptr<MO> = rg[0].mo
     var kind: u64 = NONE
     for (var d: u64 = mo[0].decls; d != NIL; d = fs_next(p, d)) {
@@ -52771,6 +53117,26 @@ fn rg_get(rg: ptr<RG>, env: u64, v: u64, out: ptr<u64>) -> bool {
     return 1
 }
 
+// Ranges.held : v dans env ; sinon un index<lo..hi> tient lo..hi-1 (narrow), et, pour narrow.anything
+// (any), tout nom entier tient son type
+fn rg_held(rg: ptr<RG>, env: u64, v: u64, out: ptr<u64>) -> bool {
+    if (rg_get(rg, env, v, out)) {
+        return 1
+    }
+    var k: slice<u8> = rg_kind_text(rg, v)
+    if (k.len > 6 && word_is(k[0..6], "index<")) {
+        if (rg[0].narrow == 1) {
+            return rg_type(k, out)
+        }
+        rg_bad(2)
+        return 0
+    }
+    if (rg[0].any == 1) {
+        return rg_type(k, out)
+    }
+    return 0
+}
+
 fn rg_entry(rg: ptr<RG>, v: u64, r: ptr<u64>) {
     rg_push(rg, v)
     for (var k: u64 = 0; k < 2 * RW; k += 1) {
@@ -52877,6 +53243,14 @@ fn rg_scan(rg: ptr<RG>, e: u64, chain: u64, what: u64, out: ptr<u64>) {
         if (k == rg[0].mk) {
             rg_scan(rg, rg[0].work, 1, what, out)
         }
+        if (rg[0].narrow == 1 && chain == 1) {
+            var rp: u64 = nw_repl(p, k)
+            if (rp != NIL) {
+                rg_scan(rg, nw_repl_node(p, rp), 0, what, out)
+                k = nw_repl_after(p, rp, k)
+                continue
+            }
+        }
         var kd: u64 = get(p, k, 0)
         if (what == 1 && kd == N_VARDECL) {
             rg_push(rg, get(p, k, 2))
@@ -52903,9 +53277,17 @@ fn rg_scan(rg: ptr<RG>, e: u64, chain: u64, what: u64, out: ptr<u64>) {
         if (what == 3 && (kd == N_BREAK || kd == N_CONTINUE || kd == N_GOTO)) {
             out[0] += 1
         }
-        var rr: u64 = il_roles(kd)
+        if (what == 4 && kd == N_INSTR) {
+            out[0] += 1
+        }
+        var rr: u64 = NONE
+        if (rg[0].narrow == 1) {
+            rr = nw_roles(p, k)                // advise._nodes : tout, à l'écriture du programme
+        } else {
+            rr = il_roles(kd)
+        }
         if (rr == NONE) {
-            if (kd != N_LABEL && kd != N_PROFILE && kd != N_CLET && kd != N_GOTO) {
+            if (rg[0].narrow == 1 || (kd != N_LABEL && kd != N_PROFILE && kd != N_CLET && kd != N_GOTO)) {
                 rg_bad(4)
             }
             rr = 0
@@ -53084,14 +53466,7 @@ fn rg_value(rg: ptr<RG>, e: u64, env: u64, out: ptr<u64>) -> bool {
             var pk: slice<u8> = rg_kind_text(rg, v)
             return rg_type(pk, out)
         }
-        if (rg_get(rg, env, v, out)) {
-            return 1
-        }
-        var k: slice<u8> = rg_kind_text(rg, v)
-        if (k.len > 6 && word_is(k[0..6], "index<")) {
-            rg_bad(2)
-        }
-        return 0
+        return rg_held(rg, env, v, out)
     }
     if (kd == N_CONVERT) {
         var kind: slice<u8> = rg_text(p, get(p, e, 2))
@@ -53224,11 +53599,7 @@ fn rg_side(rg: ptr<RG>, env: u64, x0: u64, op: u64, other: u64) -> u64 {
         return env
     }
     var held: [u64; 8]
-    if (!rg_get(rg, env, get(p, x, 2), &held[0])) {
-        var k: slice<u8> = rg_kind_text(rg, get(p, x, 2))
-        if (k.len > 6 && word_is(k[0..6], "index<")) {
-            rg_bad(2)
-        }
+    if (!rg_held(rg, env, get(p, x, 2), &held[0])) {
         return env
     }
     var r: [u64; 8]
@@ -53350,6 +53721,14 @@ fn rg_block(rg: ptr<RG>, h1: u64, h2: u64, env0: u64) -> u64 {
         if (env == NONE) {
             break
         }
+        if (rg[0].narrow == 1) {
+            var rp: u64 = nw_repl(p, k)
+            if (rp != NIL) {                   // dépliée avant narrow : telle qu'écrite
+                env = rg_stmt(rg, nw_repl_node(p, rp), env)
+                k = nw_repl_after(p, rp, k)
+                continue
+            }
+        }
         env = rg_stmt(rg, k, env)
         k = get(p, k, 7)
     }
@@ -53427,6 +53806,16 @@ fn rg_stmt(rg: ptr<RG>, st: u64, env: u64) -> u64 {
     }
     if (kd == N_RETURN || kd == N_BREAK || kd == N_CONTINUE || kd == N_GOTO) {
         return NONE
+    }
+    if (kd == N_WHILE && rg[0].narrow == 1) {
+        return rg_wloop(rg, get(p, st, 4), get(p, st, 5), NIL, env)
+    }
+    if (kd == N_FOR && rg[0].narrow == 1) {       // for : suivi comme le while qu'il est
+        var after: u64 = rg_stmt(rg, get(p, st, 2), env)
+        if (after == NONE) {
+            return NONE
+        }
+        return rg_wloop(rg, get(p, st, 4), get(p, st, 6), get(p, st, 5), after)
     }
     if (kd == N_WHILE || kd == N_FOR) {
         rg_bad(3)
@@ -53551,6 +53940,355 @@ fn rg_loop(rg: ptr<RG>, st: u64, env0: u64) -> u64 {
     return rg_refine(rg, end, cond, 0)
 }
 
+// nw_acc_scan : what 1, les Assign de cible le nom n (out[0]) ; 2, les écritures de n (Assign, VarDecl :
+// out[0] leur nombre, out[1] la dernière, out[2] 1 si elle est dans un while, un do ou un for) ; 3, les
+// Name n (out[0]). inloop : dans une boucle (advise._nodes d'un While, Loop, For)
+fn nw_acc_scan(p: ptr<P>, e: u64, chain: u64, what: u64, n: u64, inloop: u64, out: ptr<u64>) {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (chain == 1) {
+            var rp: u64 = nw_repl(p, k)
+            if (rp != NIL) {
+                nw_acc_scan(p, nw_repl_node(p, rp), 0, what, n, inloop, out)
+                k = nw_repl_after(p, rp, k)
+                continue
+            }
+        }
+        var kd: u64 = get(p, k, 0)
+        if (what == 1 && kd == N_ASSIGN && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), n)) {
+            out[0] += 1
+        }
+        if (what == 2) {
+            var hit: bool = 0
+            if (kd == N_VARDECL && same_text(p, get(p, k, 2), n)) {
+                hit = 1
+            }
+            if (kd == N_ASSIGN) {
+                var t: u64 = get(p, k, 4)
+                if (get(p, t, 0) == N_NAME && same_text(p, get(p, t, 2), n)) {
+                    hit = 1
+                } else if (get(p, t, 0) == N_VALUES) {
+                    for (var it: u64 = get(p, t, 4); it != NIL; it = get(p, it, 7)) {
+                        if (get(p, it, 0) == N_NAME && same_text(p, get(p, it, 2), n)) {
+                            hit = 1
+                        }
+                    }
+                }
+            }
+            if (hit) {
+                out[0] += 1
+                out[1] = k
+                out[2] = inloop
+            }
+        }
+        if (what == 3 && kd == N_NAME && same_text(p, get(p, k, 2), n)) {
+            out[0] += 1
+        }
+        var inner: u64 = inloop
+        if (kd == N_WHILE || kd == N_LOOP || kd == N_FOR) {
+            inner = 1
+        }
+        var rr: u64 = nw_roles(p, k)
+        if (rr == NONE) {
+            rg_bad(4)
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                nw_acc_scan(p, get(p, k, fd), 0, what, n, inner, out)
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                nw_acc_scan(p, get(p, k, fd), 1, what, n, inner, out)
+            }
+        }
+        if (chain == 0) {
+            return
+        }
+        k = get(p, k, 7)
+    }
+}
+
+const RA = 17                                  // une entrée des accumulateurs : le nom, (lo, hi) dedans, (lo, hi) en tête
+
+// Ranges.accumulators : les variables d'une boucle comptée qui ne font que croître (v += e, e >= 0, une
+// fois par tour) ; une liste de l'arène (n, puis n entrées RA), NONE : aucune
+fn rg_accumulators(rg: ptr<RG>, cond: u64, body: u64, step: u64, env: u64) -> u64 {
+    var p: ptr<P> = rg[0].p
+    if (cond == NIL || cond == NONE || get(p, cond, 0) != N_COND) {
+        return NONE
+    }
+    var ct: slice<u8> = rg_text(p, get(p, cond, 2))
+    var le: bool = word_is(ct, "<=")
+    if (!le && !word_is(ct, "<")) {
+        return NONE
+    }
+    var lhs: u64 = get(p, cond, 4)
+    var extra: [u64; 4]
+    rw_set(&extra[0], 0, 0)
+    if (get(p, lhs, 0) == N_BINOP && mo_ref_is(p, get(p, lhs, 2), "+") && get(p, get(p, lhs, 5), 0) == N_IMM) {
+        rw_set(&extra[0], get(p, get(p, lhs, 5), 2), get(p, get(p, lhs, 5), 3))
+        lhs = get(p, lhs, 4)
+    }
+    var ir: [u64; 8]
+    if (get(p, lhs, 0) != N_NAME || !rg_get(rg, env, get(p, lhs, 2), &ir[0])) {
+        return NONE
+    }
+    var i: u64 = get(p, lhs, 2)
+    var nsteps: u64 = 0                        // les pas : au niveau du corps, i = ... une seule fois
+    var st: u64 = NIL
+    var k: u64 = body
+    var second: u64 = step
+    while (k != NIL || second != NIL) {
+        if (k == NIL) {
+            k = second
+            second = NIL
+        }
+        var rp: u64 = nw_repl(p, k)
+        if (rp != NIL) {                       // telle qu'écrite : ni un Assign, ni un pas
+            nw_repl_node(p, rp)
+            k = nw_repl_after(p, rp, k)
+            continue
+        }
+        if (get(p, k, 0) == N_ASSIGN && get(p, get(p, k, 4), 0) == N_NAME && same_text(p, get(p, get(p, k, 4), 2), i)) {
+            nsteps += 1
+            st = k
+        }
+        k = get(p, k, 7)
+    }
+    if (nsteps != 1 || rk_plain(p, st) || !op_is(p, st, "+") || get(p, get(p, st, 5), 0) != N_IMM) {
+        return NONE
+    }
+    var sv: u64 = get(p, get(p, st, 5), 2)
+    if (get(p, get(p, st, 5), 3) != 0 || sv == 0) {
+        return NONE                            // un pas < 1
+    }
+    var cnt: [u64; 3]
+    cnt[0] = 0
+    nw_acc_scan(p, body, 1, 1, i, 0, &cnt[0])
+    nw_acc_scan(p, step, 1, 1, i, 0, &cnt[0])
+    if (cnt[0] != 1) {
+        return NONE
+    }
+    var written: u64 = rg_assigned(rg, body, 1, step)
+    var nwr: u64 = rg_at(rg, written)
+    for (var j: u64 = 0; j < nwr; j += 1) {
+        cnt[0] = 0
+        nw_acc_scan(p, get(p, cond, 5), 0, 3, rg_at(rg, written + 1 + j), 0, &cnt[0])
+        if (cnt[0] != 0) {
+            return NONE
+        }
+    }
+    var bound: [u64; 8]
+    if (!rg_value(rg, get(p, cond, 5), env, &bound[0])) {
+        return NONE
+    }
+    var one: [u64; 4]
+    rw_set(&one[0], 1, 0)
+    var last: [u64; 4]
+    rw_add(&last[0], &bound[RW], &extra[0], 1)   // le plus grand i qui entre
+    if (!le) {
+        rw_add(&last[0], &last[0], &one[0], 1)
+    }
+    var turns: [u64; 4]
+    rw_set(&turns[0], 0, 0)
+    if (rw_le(&ir[0], &last[0])) {
+        var d: [u64; 4]
+        var sw: [u64; 4]
+        rw_set(&sw[0], sv, 0)
+        rw_add(&d[0], &last[0], &ir[0], 1)
+        rw_div(&turns[0], &d[0], &sw[0])
+        rw_add(&turns[0], &turns[0], &one[0], 0)
+    }
+    var rest: u64 = rg_drop(rg, env, NONE, written)   // env sans ce que le corps écrit
+    var out: u64 = rg[0].w.len
+    rg_push(rg, 0)
+    var count: u64 = 0
+    var entry: [u64; 16]
+    var r: [u64; 8]
+    var vr: [u64; 8]
+    var t: [u64; 4]
+    for (var j: u64 = 0; j < nwr; j += 1) {
+        var v: u64 = rg_at(rg, written + 1 + j)
+        if (same_text(p, v, i)) {
+            continue
+        }
+        var dup: bool = 0                      // _assigned(body) est un ensemble
+        for (var q: u64 = 0; q < j; q += 1) {
+            if (same_text(p, rg_at(rg, written + 1 + q), v)) {
+                dup = 1
+            }
+        }
+        if (dup) {
+            continue
+        }
+        var w: [u64; 3]
+        w[0] = 0
+        w[1] = NIL
+        w[2] = 0
+        nw_acc_scan(p, body, 1, 2, v, 0, &w[0])
+        nw_acc_scan(p, step, 1, 2, v, 0, &w[0])
+        if (w[0] != 1 || w[2] != 0 || !rg_get(rg, env, v, &vr[0])) {
+            continue
+        }
+        var wn: u64 = w[1]
+        if (get(p, wn, 0) != N_ASSIGN || rk_plain(p, wn) || !op_is(p, wn, "+") || get(p, get(p, wn, 4), 0) != N_NAME) {
+            continue
+        }
+        cnt[0] = 0
+        nw_acc_scan(p, get(p, wn, 5), 0, 3, v, 0, &cnt[0])
+        if (cnt[0] != 0) {
+            continue
+        }
+        if (!rg_value(rg, get(p, wn, 5), rest, &r[0]) || rw_neg(&r[0])) {
+            continue
+        }
+        rw_copy(&entry[0], &vr[0])             // (lo, hi + turns * max(e)) en tête
+        rw_mul(&t[0], &turns[0], &r[RW])
+        rw_add(&entry[RW], &vr[RW], &t[0], 0)
+        var vk: slice<u8> = rg_kind_text(rg, v)
+        if (!rg_fits(&entry[0], vk)) {
+            continue                           // il peut atteindre le bout de son type
+        }
+        rw_copy(&entry[2 * RW], &vr[0])        // (lo, hi + max(turns - 1, 0) * max(e)) dedans
+        rw_set(&t[0], 0, 0)
+        if (!rw_zero(&turns[0])) {
+            rw_add(&t[0], &turns[0], &one[0], 1)
+        }
+        rw_mul(&t[0], &t[0], &r[RW])
+        rw_add(&entry[3 * RW], &vr[RW], &t[0], 0)
+        rg_push(rg, v)
+        for (var q: u64 = 0; q < 2 * RW; q += 1) {
+            rg_push(rg, entry[2 * RW + q])
+        }
+        for (var q: u64 = 0; q < 2 * RW; q += 1) {
+            rg_push(rg, entry[q])
+        }
+        count += 1
+    }
+    vput(&rg[0].w, out, count)
+    return out
+}
+
+// env où chaque accumulateur de accs qui y est prend sa plage : dedans (head 0) ou en tête (1)
+fn rg_bounds_put(rg: ptr<RG>, env: u64, accs: u64, head: u64) -> u64 {
+    if (env == NONE || accs == NONE) {
+        return env
+    }
+    var out: u64 = env
+    var n: u64 = rg_at(rg, accs)
+    var r: [u64; 8]
+    var x: [u64; 8]
+    for (var j: u64 = 0; j < n; j += 1) {
+        var at: u64 = accs + 1 + j * RA
+        var v: u64 = rg_at(rg, at)
+        if (!rg_get(rg, out, v, &x[0])) {
+            continue
+        }
+        for (var q: u64 = 0; q < 2 * RW; q += 1) {
+            r[q] = rg_at(rg, at + 1 + head * 2 * RW + q)
+        }
+        out = rg_put(rg, out, v, &r[0])
+    }
+    return out
+}
+
+// Ranges.loop, turn : la tête après un tour de plus (ou aucun) : l'entrée jointe à la fin du corps
+fn rg_turn(rg: ptr<RG>, cond: u64, body: u64, step: u64, head: u64, env: u64, accs: u64, mode: u64) -> u64 {
+    var inside: u64 = rg_bounds_put(rg, rg_refine(rg, head, cond, 1), accs, 0)
+    var out: u64 = rg_block(rg, body, step, inside)
+    rg_modes_restore(rg, mode)
+    return rg_bounds_put(rg, rg_join(rg, env, out), accs, 1)
+}
+
+// Ranges.loop d'un while (test_first) : le corps, puis step (le pas d'un for, NIL pour un while)
+fn rg_wloop(rg: ptr<RG>, cond: u64, body: u64, step: u64, env0: u64) -> u64 {
+    var env: u64 = env0
+    var written: u64 = rg_assigned(rg, body, 1, step)
+    var jumps: u64 = 0
+    rg_scan(rg, body, 1, 3, &jumps)
+    rg_scan(rg, step, 1, 3, &jumps)
+    if (jumps != 0) {
+        env = rg_drop(rg, env, NONE, written)
+    }
+    var accs: u64 = NONE
+    if (jumps == 0) {
+        accs = rg_accumulators(rg, cond, body, step, env)
+    }
+    var record: u64 = rg[0].record
+    rg[0].record = 0
+    var mode: u64 = rg_modes_save(rg)
+    var head: u64 = env
+    var passes: u64 = 0
+    var nw: u64 = NONE
+    while (RG_BAD == 0) {
+        nw = rg_turn(rg, cond, body, step, head, env, accs, mode)
+        if (rg_within(rg, nw, head)) {
+            break
+        }
+        passes += 1
+        if (passes > 3) {
+            nw = rg_widen(rg, nw, head)
+        }
+        if (passes > 10000) {
+            rg_bad(7)
+        }
+        head = nw
+    }
+    rg[0].record = record
+    if (RG_BAD != 0) {
+        return env
+    }
+    head = nw
+    if (record != 0) {                         // la passe stable, notée
+        var inside: u64 = rg_bounds_put(rg, rg_refine(rg, head, cond, 1), accs, 0)
+        rg_block(rg, body, step, inside)
+        rg_modes_restore(rg, mode)
+    }
+    if (jumps != 0) {
+        return rg_drop(rg, head, NONE, written)
+    }
+    return rg_refine(rg, head, cond, 0)
+}
+
+// Ranges(f, kinds) pour narrow.check : kinds = globales | paramètres | déclarés (pk_name_kind) ; rien
+// de noté si le corps a une instruction brute (Ranges.ok)
+fn rg_start_narrow(rg: ptr<RG>, p: ptr<P>, l: ptr<L>, f: u64, params: u64, body: u64) {
+    RG_BAD = 0
+    rg[0].p = p
+    rg[0].l = l
+    rg[0].f = f
+    rg[0].narrow = 1
+    rg[0].any = 0
+    rg[0].mk = NIL
+    rg[0].work = NIL
+    vec_init(u64, &rg[0].w)
+    vec_init(u64, &rg[0].modes)
+    vec_init(u64, &rg[0].pinned)
+    vec_init(u64, &rg[0].recs)
+    vec_push_or_exit(u64, &rg[0].modes, &p[0].heap, 0)
+    rg[0].record = 0
+    var none: u64 = 0
+    rg_scan(rg, body, 1, 2, &none)
+    var instrs: u64 = 0
+    rg_scan(rg, body, 1, 4, &instrs)
+    if (instrs != 0) {
+        return
+    }
+    var env: u64 = rg[0].w.len
+    rg_push(rg, 0)
+    var count: u64 = 0
+    var t: [u64; 8]
+    for (var pr: u64 = params; pr != NIL; pr = get(p, pr, 7)) {
+        var pk: slice<u8> = rg_text(p, get(p, pr, 3))
+        if (rg_type(pk, &t[0]) && !rg_pinned(rg, get(p, pr, 2))) {
+            rg_entry(rg, get(p, pr, 2), &t[0])
+            count += 1
+        }
+    }
+    vput(&rg[0].w, env, count)
+    rg[0].record = 1
+    rg_block(rg, body, NIL, env)
+}
+
 // Ranges(f, kinds) : la fonction f, sa portée work à la marque mk
 fn rg_start(rg: ptr<RG>, p: ptr<P>, mo: ptr<MO>, f: u64, mk: u64, work: u64) {
     RG_BAD = 0
@@ -53558,6 +54296,9 @@ fn rg_start(rg: ptr<RG>, p: ptr<P>, mo: ptr<MO>, f: u64, mk: u64, work: u64) {
     rg[0].mo = mo
     rg[0].mk = mk
     rg[0].work = work
+    rg[0].narrow = 0                           // lftr : ses déclarations (MO), pas narrow.anything
+    rg[0].any = 0
+    rg[0].f = f
     vec_init(u64, &rg[0].w)
     vec_init(u64, &rg[0].modes)
     vec_init(u64, &rg[0].pinned)
@@ -53597,6 +54338,927 @@ fn rg_value_at(rg: ptr<RG>, e: u64, at: u64, out: ptr<u64>) -> bool {
         }
     }
     return 0
+}
+
+// --- narrow.py : un résultat étroit qui déborde, et dont les bits perdus sont relus, est refusé -----
+// (#348 ; ici #745, #983). Le port de narrow.check, sur les fonctions telles qu'écrites (après
+// unsafes.mark chez Python ; ici après safety_all) : l'expression calculée dans le type où elle est
+// rangée, passée ou rendue ; + - * << qui en sortent, relus par >> / % min max, une comparaison ou
+// une conversion plus large. Les intervalles : rg_* (intervals.Ranges), kinds = globales | paramètres |
+// déclarés (pk_name_kind), kind_of = pk_kind. L'erreur : une ParseError « FICHIER:L:1: », rc 2.
+
+global NW_TOUCH: u64 = 0                       // les fonctions dépliées avant narrow chez ir.cl seulement (N_PAIR a)
+global NW_REPL: u64 = 0                        // rd_list : (première, dernière instruction dépliée, la copie de
+                                               // l'instruction écrite, ou NONE) en N_PAIR a, b, c
+global NW_NREPL: u64 = 0
+
+struct NWF {
+    p: ptr<P>
+    l: ptr<L>
+    f: u64                  // la fonction (ou le test)
+    ret: u64                // son type rendu, NONE
+    rg: ptr<RG>
+    env: u64                // l'environnement de l'instruction en cours (anything | known), dans l'arène
+    empty: u64              // un environnement vide (anything seul)
+    checked: u64            // sous overflow(check) : ce qui sort de son type s'arrête
+    line: u64
+    bad: u64                // RG_BAD de l'analyse : un intervalle lu est un refus
+    touched: u64            // dépliée avant (comptime for, réduction, @vectorize) : un intervalle lu est un refus
+    probe: u64              // sans struct ni type étroit (Python : selon ses instances) : une erreur est un refus
+    hk: Vec<u64>            // les instructions notées (Ranges.ranges) : instruction + 1, 0 libre
+    hv: Vec<u64>            //   leur rang dans recs (la dernière notée)
+}
+
+// une fonction que cfor_all, reductions_* ou vectorize_insts récrit avant narrow (Python : après)
+fn nw_touch(p: ptr<P>, f: u64) {
+    var r: u64 = node(p, N_PAIR, 0, f, 0, 0, 0, 0)
+    set(p, r, 7, NIL)
+    NW_TOUCH = append(p, NW_TOUCH, r)
+}
+
+fn nw_touched(p: ptr<P>, f: u64) -> bool {
+    for (var k: u64 = NW_TOUCH; k != NIL; k = get(p, k, 7)) {
+        if (get(p, k, 2) == f) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// une copie de e (et de ce qu'il porte) telle qu'écrite ; NONE si un nœud n'est pas encore parcouru
+fn nw_copy(p: ptr<P>, e: u64) -> u64 {
+    if (e == NIL || e == NONE) {
+        return e
+    }
+    var o: u64 = nw_order(get(p, e, 0))
+    if (o == NONE) {
+        return NONE
+    }
+    var n: u64 = node(p, get(p, e, 0), get(p, e, 1), get(p, e, 2), get(p, e, 3), get(p, e, 4), get(p, e, 5), get(p, e, 6))
+    while (o != 0) {
+        var it: u64 = o & 15
+        var fd: u64 = it & 7
+        if ((it & 8) != 0) {
+            var out: u64 = NIL
+            for (var k: u64 = get(p, e, fd); k != NIL && k != NONE; k = get(p, k, 7)) {
+                var c: u64 = nw_copy(p, k)
+                if (c == NONE) {
+                    return NONE
+                }
+                out = append(p, out, c)
+            }
+            set(p, n, fd, out)
+        } else {
+            var c1: u64 = nw_copy(p, get(p, e, fd))
+            if (c1 == NONE && get(p, e, fd) != NONE) {
+                return NONE
+            }
+            set(p, n, fd, c1)
+        }
+        o = o >> 4
+    }
+    return n
+}
+
+// l'instruction k telle qu'écrite, avant que rd_list la déplie (for each, réduction, @vectorize :
+// chez Python, après narrow.check)
+fn nw_snapshot(p: ptr<P>, k: u64) -> u64 {
+    var saved: u64 = get(p, k, 7)
+    set(p, k, 7, NIL)
+    var c: u64 = nw_copy(p, k)
+    set(p, k, 7, saved)
+    if (c != NONE) {
+        set(p, c, 7, NIL)
+    }
+    return c
+}
+
+fn nw_replaced(p: ptr<P>, first: u64, last: u64, snap: u64) {
+    if (snap == NIL) {
+        return
+    }
+    var r: u64 = node(p, N_PAIR, 0, first, last, snap, 0, 0)
+    set(p, r, 7, NW_REPL)
+    NW_REPL = r
+    NW_NREPL += 1
+}
+
+// la paire de rd_list dont k est la première instruction dépliée, NIL sinon
+fn nw_repl(p: ptr<P>, k: u64) -> u64 {
+    if (NW_REPL == 0) {
+        return NIL
+    }
+    for (var r: u64 = NW_REPL; r != NIL && r != 0; r = get(p, r, 7)) {
+        if (get(p, r, 2) == k) {
+            return r
+        }
+    }
+    return NIL
+}
+
+fn nw_repl_node(p: ptr<P>, r: u64) -> u64 {
+    var c: u64 = get(p, r, 4)
+    if (c == NONE) {
+        unsupported("narrow.check : une instruction dépliée avant (for each, réduction, @vectorize) pas encore copiée")
+    }
+    return c
+}
+
+// l'instruction après la suite dépliée de r (qui commence à k)
+fn nw_repl_after(p: ptr<P>, r: u64, k: u64) -> u64 {
+    var last: u64 = get(p, r, 3)
+    for (var x: u64 = k; x != NIL && x != NONE; x = get(p, x, 7)) {
+        if (x == last) {
+            return get(p, x, 7)
+        }
+    }
+    unsupported("narrow.check : une suite dépliée avant (for each, réduction, @vectorize) récrite depuis, pas encore")
+    return NIL
+}
+
+// intervals.type_range d'un index<lo..hi> (ranged.py : ses bornes écrites en chiffres) ; 0 sinon
+fn nw_index_range(kind: slice<u8>, out: ptr<u64>) -> bool {
+    var j: u64 = 6
+    var lo: u64 = 0
+    var hi: u64 = 0
+    var digits: u64 = 0
+    while (j < kind.len && kind[j] >= '0' && kind[j] <= '9') {
+        if (digits >= 18) {
+            return 0
+        }
+        lo = lo * 10 + (kind[j] - '0')
+        digits += 1
+        j += 1
+    }
+    if (digits == 0 || j + 2 > kind.len || kind[j] != '.' || kind[j + 1] != '.') {
+        return 0
+    }
+    j += 2
+    digits = 0
+    while (j < kind.len && kind[j] >= '0' && kind[j] <= '9') {
+        if (digits >= 18) {
+            return 0
+        }
+        hi = hi * 10 + (kind[j] - '0')
+        digits += 1
+        j += 1
+    }
+    if (digits == 0 || j + 1 != kind.len || kind[j] != '>') {
+        return 0
+    }
+    rw_set(out, lo, 0)
+    if (hi == 0) {
+        rw_set(&out[RW], 0xFFFFFFFFFFFFFFFF, 1)   // index<0..0> : (0, -1)
+    } else {
+        rw_set(&out[RW], hi - 1, 0)
+    }
+    return 1
+}
+
+// les champs fils, dans l'ordre des champs de la classe Python : 4 bits chacun (le champ, + 8 pour
+// une liste), le premier en bas ; 0 : aucun ; NONE : un genre pas encore parcouru
+fn nw_order(kd: u64) -> u64 {
+    if (kd == N_NAME || kd == N_IMM || kd == N_STR || kd == N_FLOAT || kd == N_ADDROF || kd == N_BREAK || kd == N_CONTINUE) {
+        return 0
+    }
+    if (kd == N_LABEL || kd == N_MODE || kd == N_INSTR || kd == N_MEM || kd == N_MTERM || kd == N_OPTMODE || kd == N_OPTPASS) {
+        return 0                               // des noms, des registres, des constantes
+    }
+    if (kd == N_PROFILE || kd == N_EXPECT || kd == N_EXPECT2) {
+        return 0
+    }
+    if (kd == N_BINOP || kd == N_COND || kd == N_BOOLOP || kd == N_CHAINED || kd == N_RANGE || kd == N_ASSIGN || kd == N_AWAIT) {
+        return 0x54                            // 4, 5
+    }
+    if (kd == N_CONVERT || kd == N_REF || kd == N_INDEX || kd == N_NOT || kd == N_BUILTIN || kd == N_RETURN) {
+        return 0x4
+    }
+    if (kd == N_CALLSTMT || kd == N_VARDECL || kd == N_ASSERT || kd == N_YIELD || kd == N_GOTO || kd == N_MASKED || kd == N_TRY || kd == N_CLET) {
+        return 0x4
+    }
+    if (kd == N_FNCALL || kd == N_VALUES || kd == N_ATOMIC || kd == N_DEFER || kd == N_SCOPE || kd == N_SSTACK) {
+        return 0xC                             // 4 (liste)
+    }
+    if (kd == N_IF) {
+        return 0xED4                           // 4, 5 (liste), 6 (liste)
+    }
+    if (kd == N_WHILE || kd == N_MATCH || kd == N_SPAWN || kd == N_GENFOR) {
+        return 0xD4                            // 4, 5 (liste)
+    }
+    if (kd == N_LOOP) {
+        return 0xE4D                           // Loop(body, cond, ..., latch) : 5 (liste), 4, 6 (liste)
+    }
+    if (kd == N_ARM) {
+        return 0xDC                            // 4 (liste), 5 (liste)
+    }
+    if (kd == N_FOR) {
+        return 0xE542                          // init 2, cond 4, step 5, body 6 (liste)
+    }
+    if (kd == N_FOREACH || kd == N_CFOR) {
+        return 0x3E54                          // lo 4, hi 5, body 6 (liste), source 3
+    }
+    if (kd == N_ITER || kd == N_PAIR) {
+        return 0x3                             // Iter.when ; la valeur d'une option (spawn, parallel)
+    }
+    if (kd == N_PARALLEL) {
+        return 0x5C                            // options 4 (liste), loop 5
+    }
+    if (kd == N_CLOSURE) {
+        return 0x5
+    }
+    if (kd == N_RED) {
+        return 0x654                           // lo 4, hi 5, N_RED2 6
+    }
+    if (kd == N_RED2) {
+        return 0x53                            // body 3, source 5
+    }
+    return NONE
+}
+
+// nw_order en rôles de child_roles (bit f : un nœud ; bit f + 8 : une liste) : advise._nodes
+fn nw_roles(p: ptr<P>, k: u64) -> u64 {
+    var o: u64 = nw_order(get(p, k, 0))
+    if (o == NONE) {
+        return NONE
+    }
+    var rr: u64 = 0
+    while (o != 0) {
+        var it: u64 = o & 15
+        if ((it & 8) != 0) {
+            rr = rr | (1 << ((it & 7) + 8))
+        } else {
+            rr = rr | (1 << it)
+        }
+        o = o >> 4
+    }
+    return rr
+}
+
+fn nw_is_stmt(kd: u64) -> bool {
+    if (kd == N_VARDECL || kd == N_INSTR || kd == N_ASSIGN || kd == N_LABEL || kd == N_LOOP || kd == N_IF || kd == N_CFOR) {
+        return 1
+    }
+    if (kd == N_CLET || kd == N_RED || kd == N_FOREACH || kd == N_CALLSTMT || kd == N_RETURN || kd == N_WHILE || kd == N_FOR) {
+        return 1
+    }
+    if (kd == N_BREAK || kd == N_CONTINUE || kd == N_YIELD || kd == N_AWAIT || kd == N_GENFOR || kd == N_ASSERT || kd == N_MATCH) {
+        return 1
+    }
+    if (kd == N_GOTO || kd == N_MODE || kd == N_OPTMODE || kd == N_DEFER || kd == N_SCOPE || kd == N_SSTACK || kd == N_SPAWN) {
+        return 1
+    }
+    return 0
+}
+
+fn nw_width(p: ptr<P>, kind: u64) -> u64 {
+    if (kind == NONE || kind == 0) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, kind)
+    return mo_int_bits(t)
+}
+
+fn nw_narrow(p: ptr<P>, kind: u64) -> bool {
+    var w: u64 = nw_width(p, kind)
+    return w > 0 && w < 64
+}
+
+fn nw_comparison(t: slice<u8>) -> bool {
+    return word_is(t, "==") || word_is(t, "<") || word_is(t, "<=") || word_is(t, "!=") || word_is(t, ">=") || word_is(t, ">")
+}
+
+// l'instruction st notée par l'analyse : env, mode ; 0 sinon
+fn nw_rec(nw: ptr<NWF>, st: u64, env: ptr<u64>, mode: ptr<u64>) -> bool {
+    var cap: u64 = nw[0].hk.len
+    if (cap == 0) {
+        return 0
+    }
+    var h: u64 = (st * 0x9E3779B97F4A7C15) >> 40
+    for (var j: u64 = 0; j < cap; j += 1) {
+        var s: u64 = (h + j) & (cap - 1)
+        var key: u64 = vget(&nw[0].hk, s)
+        if (key == 0) {
+            return 0
+        }
+        if (key == st + 1) {
+            var k: u64 = vget(&nw[0].hv, s)
+            var rg: ptr<RG> = nw[0].rg
+            env[0] = vget(&rg[0].recs, k + 1)
+            mode[0] = vget(&rg[0].recs, k + 2)
+            return 1
+        }
+    }
+    return 0
+}
+
+fn nw_index_recs(nw: ptr<NWF>) {
+    var p: ptr<P> = nw[0].p
+    var rg: ptr<RG> = nw[0].rg
+    var n: u64 = rg[0].recs.len / 3
+    var cap: u64 = 16
+    while (cap < 2 * n) {
+        cap = cap * 2
+    }
+    vec_init(u64, &nw[0].hk)
+    vec_init(u64, &nw[0].hv)
+    if (n == 0) {
+        return
+    }
+    for (var j: u64 = 0; j < cap; j += 1) {
+        vec_push_or_exit(u64, &nw[0].hk, &p[0].heap, 0)
+        vec_push_or_exit(u64, &nw[0].hv, &p[0].heap, 0)
+    }
+    for (var j: u64 = 0; j < n; j += 1) {
+        var st: u64 = vget(&rg[0].recs, 3 * j)
+        var h: u64 = (st * 0x9E3779B97F4A7C15) >> 40
+        var s: u64 = h & (cap - 1)
+        while (vget(&nw[0].hk, s) != 0 && vget(&nw[0].hk, s) != st + 1) {
+            s = (s + 1) & (cap - 1)
+        }
+        vput(&nw[0].hk, s, st + 1)
+        vput(&nw[0].hv, s, 3 * j)             // la dernière notée gagne (un dict)
+    }
+}
+
+// un intervalle lu : refusé si l'analyse a échoué, ou si la fonction a été dépliée avant
+fn nw_ranges_read(nw: ptr<NWF>) {
+    if (nw[0].bad != 0) {
+        var saved: u64 = RG_BAD
+        RG_BAD = nw[0].bad
+        var why: slice<u8> = rg_reason()
+        RG_BAD = saved
+        var p: ptr<P> = nw[0].p
+        var m: u64 = mark(p)
+        put_str(p, "narrow.check : ")
+        put_str(p, why[7..why.len])            // sans « lftr : »
+        unsupported(text_of(p, since(p, m)))
+    }
+    if (nw[0].touched != 0) {
+        unsupported("narrow.check : une fonction dépliée avant (comptime for, réduction, @vectorize) dont un intervalle compte, pas encore")
+    }
+}
+
+// narrow._Function.fits : le résultat exact de e (overflow(check)) tient dans kind
+fn nw_fits(nw: ptr<NWF>, e: u64, kind: u64) -> bool {
+    nw_ranges_read(nw)
+    var p: ptr<P> = nw[0].p
+    var rg: ptr<RG> = nw[0].rg
+    vec_push_or_exit(u64, &rg[0].modes, &p[0].heap, 1)
+    var r: [u64; 8]
+    var known: bool = rg_value(rg, e, nw[0].env, &r[0])
+    vec_truncate(u64, &rg[0].modes, rg[0].modes.len - 1)
+    var kt: slice<u8> = rg_text(p, kind)
+    return known && rg_fits(&r[0], kt)
+}
+
+// narrow._Function.positive
+fn nw_positive(nw: ptr<NWF>, e: u64, kind: u64) -> bool {
+    var p: ptr<P> = nw[0].p
+    var kt: slice<u8> = rg_text(p, kind)
+    if (kt.len > 0 && kt[0] == 'u' && get(p, e, 0) != N_IMM) {
+        return 1
+    }
+    nw_ranges_read(nw)
+    var r: [u64; 8]
+    var known: bool = rg_value(nw[0].rg, e, nw[0].env, &r[0])
+    return known && rw_nonneg(&r[0]) && rg_fits(&r[0], kt)
+}
+
+// un nom que la closure f lit sans l'avoir (ni paramètre, ni capture, ni déclaré, ni global, ni
+// fonction) : generics refuse avant narrow (« lit k sans le capturer »), pas encore porté
+fn nw_uncaptured(p: ptr<P>, l: ptr<L>, f: u64, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (get(p, k, 0) == N_NAME) {
+            var t: slice<u8> = text_of(p, get(p, k, 2))
+            var dotted: bool = 0
+            for (var j: u64 = 0; j < t.len; j += 1) {
+                if (t[j] == '.') {
+                    dotted = 1
+                }
+            }
+            if (!dotted && pk_name_kind(p, l, f, get(p, k, 2)) == NONE && pk_sig(p, l, get(p, k, 2)) == NONE) {
+                return 1
+            }
+        }
+        var rr: u64 = nw_roles(p, k)
+        if (rr == NONE) {
+            return 1
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (nw_uncaptured(p, l, f, get(p, k, fd), 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (nw_uncaptured(p, l, f, get(p, k, fd), 1)) {
+                    return 1
+                }
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// narrow._Function.message : FICHIER:L:1: erreur: ..., rc 2
+fn nw_refuse(nw: ptr<NWF>, e: u64, by: u64, kind: u64) {
+    var p: ptr<P> = nw[0].p
+    if (nw[0].probe != 0) {
+        unsupported("narrow.check : une erreur dans une fonction que Python vérifierait selon ses structs génériques, pas encore")
+    }
+    var l: ptr<L> = nw[0].l
+    if (nw_in(&l[0].cls, nw[0].f) && nw_uncaptured(p, l, nw[0].f, get(p, nw[0].f, 5), 1)) {
+        unsupported("narrow.check : une closure qui lit un nom sans le capturer (l'erreur de generics), pas encore")
+    }
+    var m: u64 = mark(p)
+    put_expr(p, e)
+    put_str(p, " peut déborder d'un ")
+    if (kind == NONE) {
+        put_str(p, "None")
+    } else {
+        put_ref(p, kind)
+    }
+    put_str(p, ", et ")
+    put_ref(p, by)
+    put_str(p, " lit les bits perdus : écris ")
+    if (kind == NONE) {
+        put_str(p, "None")
+    } else {
+        put_ref(p, kind)
+    }
+    put_byte(p, '(')
+    put_expr(p, e)
+    put_str(p, ") pour les perdre, ou calcule en ")
+    var w: u8 = 'u'
+    if (kind != NONE) {
+        var kt: slice<u8> = text_of(p, kind)
+        if (kt.len > 0) {
+            w = kt[0]
+        }
+    }
+    put_byte(p, w)
+    put_str(p, "64 (")
+    put_byte(p, w)
+    put_str(p, "64(x)) pour les garder")
+    pk_refuse(p, nw[0].line, since(p, m))
+}
+
+// narrow._Function.own : le type d'une expression par elle-même, le plus large de ce qu'elle lit
+fn nw_own(nw: ptr<NWF>, e: u64) -> u64 {
+    var p: ptr<P> = nw[0].p
+    if (get(p, e, 0) == N_BINOP) {
+        var op: slice<u8> = text_of(p, get(p, e, 2))
+        if (nw_comparison(op)) {
+            return word_ref(p, "bool")
+        }
+        var a: u64 = NONE
+        if (!word_is(op, "select")) {
+            a = nw_own(nw, get(p, e, 4))
+        }
+        var b: u64 = nw_own(nw, get(p, e, 5))
+        if (word_is(op, "<<") || word_is(op, ">>")) {
+            if (a != NONE) {
+                return a
+            }
+            return b
+        }
+        if (a == NONE || nw_width(p, b) > nw_width(p, a)) {
+            return b
+        }
+        return a
+    }
+    return pk_kind(p, nw[0].l, nw[0].f, e)
+}
+
+fn nw_clean(nw: ptr<NWF>, e: u64, kind: u64, by: u64) {
+    if (nw_dirty(nw, e, kind)) {
+        nw_refuse(nw, e, by, kind)
+    }
+}
+
+// narrow._Function.dirty : e, calculée dans kind, peut tenir des bits au-dessus ; refuse ce qui lit
+// de tels bits dans e
+fn nw_dirty(nw: ptr<NWF>, e: u64, kind: u64) -> bool {
+    var p: ptr<P> = nw[0].p
+    var kd: u64 = get(p, e, 0)
+    var narrow: bool = nw_narrow(p, kind)
+    if (kd == N_BINOP) {
+        var opr: u64 = get(p, e, 2)
+        var op: slice<u8> = text_of(p, opr)
+        var lhs: u64 = get(p, e, 4)
+        var rhs: u64 = get(p, e, 5)
+        if (nw_comparison(op)) {
+            nw_clean(nw, lhs, nw_own(nw, lhs), opr)
+            nw_clean(nw, rhs, nw_own(nw, rhs), opr)
+            return 0
+        }
+        if (word_is(op, "select") && get(p, rhs, 0) == N_BINOP && mo_ref_is(p, get(p, rhs, 2), "pick")) {
+            var ck: u64 = get(p, lhs, 0)
+            if (ck == N_COND || ck == N_BOOLOP || ck == N_NOT) {
+                nw_cond(nw, lhs)
+            } else {
+                nw_dirty(nw, lhs, NONE)
+            }
+            var da: bool = nw_dirty(nw, get(p, rhs, 4), kind)
+            var db: bool = nw_dirty(nw, get(p, rhs, 5), kind)
+            return da || db
+        }
+        var left: bool = nw_dirty(nw, lhs, kind)
+        var right: bool = nw_dirty(nw, rhs, kind)
+        if (!narrow) {
+            return 0
+        }
+        if (word_is(op, "+") || word_is(op, "-") || word_is(op, "*") || word_is(op, "<<")) {
+            if (nw[0].checked != 0 || nw_fits(nw, e, kind)) {
+                return 0
+            }
+            return 1
+        }
+        if (word_is(op, "&")) {
+            if (!left && !right) {
+                return 0
+            }
+            if (!left && nw_positive(nw, lhs, kind)) {
+                return 0
+            }
+            if (!right && nw_positive(nw, rhs, kind)) {
+                return 0
+            }
+            return 1
+        }
+        if (word_is(op, "|") || word_is(op, "^")) {
+            return left || right
+        }
+        if (left) {
+            nw_refuse(nw, lhs, opr, kind)
+        }
+        if (right) {
+            nw_refuse(nw, rhs, opr, kind)
+        }
+        return 0
+    }
+    if (kd == N_CONVERT) {
+        var arg: u64 = get(p, e, 4)
+        var inner: u64 = nw_own(nw, arg)
+        var to: u64 = get(p, e, 2)
+        if (nw_dirty(nw, arg, inner)) {
+            var wt: u64 = nw_width(p, to)
+            if (wt == 0 || wt > nw_width(p, inner)) {
+                var m: u64 = mark(p)
+                put_ref(p, to)
+                put_str(p, "(...)")
+                nw_refuse(nw, arg, since(p, m), inner)
+            }
+        }
+        return 0
+    }
+    if (kd == N_FNCALL) {
+        var called: u64 = pk_sig(p, nw[0].l, get(p, e, 2))
+        var prm: u64 = NIL
+        if (called != NONE) {
+            prm = get(p, called, 4)
+        }
+        for (var a: u64 = get(p, e, 4); a != NIL; a = get(p, a, 7)) {
+            if (prm != NIL) {
+                nw_dirty(nw, a, get(p, prm, 3))
+                prm = get(p, prm, 7)
+            } else {
+                nw_dirty(nw, a, nw_own(nw, a))
+            }
+        }
+        return 0
+    }
+    nw_kids(nw, e)
+    return 0
+}
+
+// narrow._Function.cond
+fn nw_cond(nw: ptr<NWF>, c: u64) {
+    var p: ptr<P> = nw[0].p
+    var kd: u64 = get(p, c, 0)
+    if (kd == N_COND) {
+        var ln: u64 = get(p, c, 1)
+        if (ln != 0 && (ln >> 63) == 0) {
+            nw[0].line = ln
+        }
+        var lhs: u64 = get(p, c, 4)
+        var rhs: u64 = get(p, c, 5)
+        nw_clean(nw, lhs, nw_own(nw, lhs), get(p, c, 2))
+        nw_clean(nw, rhs, nw_own(nw, rhs), get(p, c, 2))
+        return
+    }
+    if (kd == N_BOOLOP) {
+        nw_cond(nw, get(p, c, 4))
+        var saved: u64 = nw[0].env
+        var isand: u64 = 0
+        if (mo_ref_is(p, get(p, c, 2), "&&")) {
+            isand = 1
+        }
+        var r: u64 = rg_refine(nw[0].rg, nw[0].env, get(p, c, 4), isand)
+        if (r != NONE && rg_at(nw[0].rg, r) != 0) {   // refine(...) or self.env
+            nw[0].env = r
+        }
+        nw_cond(nw, get(p, c, 5))
+        nw[0].env = saved
+        return
+    }
+    if (kd == N_NOT) {
+        nw_cond(nw, get(p, c, 4))
+    }
+}
+
+// narrow._Function.parts d'un nœud : une instruction (son environnement à elle), une condition, une
+// expression (dirty sans type), sinon ses champs
+fn nw_parts(nw: ptr<NWF>, x: u64) {
+    if (x == NIL || x == NONE) {
+        return
+    }
+    var p: ptr<P> = nw[0].p
+    var kd: u64 = get(p, x, 0)
+    if (nw_is_stmt(kd)) {
+        var env: u64 = nw[0].env
+        var checked: u64 = nw[0].checked
+        var line: u64 = nw[0].line
+        nw_stmt(nw, x)
+        nw[0].env = env
+        nw[0].checked = checked
+        nw[0].line = line
+        return
+    }
+    if (kd == N_COND || kd == N_BOOLOP || kd == N_NOT) {
+        nw_cond(nw, x)
+        return
+    }
+    if (kd == N_BINOP || kd == N_CONVERT || kd == N_FNCALL) {
+        nw_dirty(nw, x, NONE)
+        return
+    }
+    nw_kids(nw, x)
+}
+
+// les champs d'un nœud, dans l'ordre de sa classe Python
+fn nw_kids(nw: ptr<NWF>, x: u64) {
+    var p: ptr<P> = nw[0].p
+    var o: u64 = nw_order(get(p, x, 0))
+    if (o == NONE) {
+        var m: u64 = mark(p)
+        put_str(p, "narrow.check : un nœud pas encore parcouru (genre ")
+        put_number(p, get(p, x, 0))
+        put_byte(p, ')')
+        unsupported(text_of(p, since(p, m)))
+    }
+    while (o != 0) {
+        var it: u64 = o & 15
+        var c: u64 = get(p, x, it & 7)
+        if ((it & 8) != 0) {
+            var k: u64 = c
+            while (k != NIL && k != NONE) {
+                var r: u64 = nw_repl(p, k)
+                if (r != NIL) {                // dépliée avant : telle qu'écrite
+                    nw_parts(nw, nw_repl_node(p, r))
+                    k = nw_repl_after(p, r, k)
+                } else {
+                    nw_parts(nw, k)
+                    k = get(p, k, 7)
+                }
+            }
+        } else {
+            nw_parts(nw, c)
+        }
+        o = o >> 4
+    }
+}
+
+// narrow._Function.stmt
+fn nw_stmt(nw: ptr<NWF>, st: u64) {
+    var p: ptr<P> = nw[0].p
+    var ln: u64 = get(p, st, 1)
+    if (ln != 0) {
+        nw[0].line = ln
+    }
+    var env: u64 = 0
+    var mode: u64 = 0
+    if (nw_rec(nw, st, &env, &mode)) {
+        nw[0].env = env
+        nw[0].checked = 0
+        if (mode == 1) {
+            nw[0].checked = 1
+        }
+    } else {
+        nw[0].env = nw[0].empty
+        nw[0].checked = 0
+    }
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_VARDECL && get(p, st, 4) != NIL && get(p, st, 4) != NONE) {
+        nw_dirty(nw, get(p, st, 4), get(p, st, 3))
+        return
+    }
+    if (kd == N_ASSIGN) {
+        var target: u64 = get(p, st, 4)
+        var value: u64 = get(p, st, 5)
+        var kind: u64 = pk_kind(p, nw[0].l, nw[0].f, target)
+        nw_dirty(nw, target, NONE)
+        var d: bool = nw_dirty(nw, value, kind)
+        if (d && !rk_plain(p, st)) {
+            var op: slice<u8> = text_of(p, get(p, st, 2))
+            if (word_is(op, ">>") || word_is(op, "/") || word_is(op, "%")) {
+                var m: u64 = mark(p)
+                put_str(p, op)
+                put_byte(p, '=')
+                nw_refuse(nw, value, since(p, m), kind)
+            }
+        }
+        return
+    }
+    if (kd == N_RETURN && get(p, st, 4) != NIL && get(p, st, 4) != NONE && get(p, get(p, st, 4), 0) != N_VALUES) {
+        nw_dirty(nw, get(p, st, 4), nw[0].ret)
+        return
+    }
+    if (kd == N_WHILE || kd == N_LOOP || kd == N_FOR) {   // le test est fait à chaque tour
+        nw[0].env = nw[0].empty
+    }
+    nw_kids(nw, st)
+}
+
+// un type qui nomme un entier étroit (narrow.check : any(_narrow(k) or any(n in k for n in NARROW)))
+fn nw_names_narrow(p: ptr<P>, kind: u64) -> bool {
+    if (kind == NONE || kind == 0) {
+        return 0
+    }
+    var t: slice<u8> = text_of(p, kind)
+    for (var j: u64 = 0; j + 2 <= t.len; j += 1) {
+        if (t[j] == 'u' || t[j] == 'i') {
+            if (j + 2 <= t.len && t[j + 1] == '8') {
+                return 1
+            }
+            if (j + 3 <= t.len && ((t[j + 1] == '1' && t[j + 2] == '6') || (t[j + 1] == '3' && t[j + 2] == '2'))) {
+                return 1
+            }
+        }
+    }
+    return 0
+}
+
+// une déclaration de type étroit dans e (et la suite si chain)
+fn nw_decls_narrow(p: ptr<P>, e: u64, chain: u64) -> bool {
+    var k: u64 = e
+    while (k != NIL && k != NONE) {
+        if (chain == 1) {
+            var rp: u64 = nw_repl(p, k)
+            if (rp != NIL) {
+                if (nw_decls_narrow(p, nw_repl_node(p, rp), 0)) {
+                    return 1
+                }
+                k = nw_repl_after(p, rp, k)
+                continue
+            }
+        }
+        if (get(p, k, 0) == N_VARDECL && nw_names_narrow(p, get(p, k, 3))) {
+            return 1
+        }
+        var rr: u64 = nw_roles(p, k)
+        if (rr == NONE) {
+            rr = 0
+        }
+        for (var fd: u64 = 2; fd < 7; fd += 1) {
+            if (((rr >> fd) & 1) != 0) {
+                if (nw_decls_narrow(p, get(p, k, fd), 0)) {
+                    return 1
+                }
+            } else if (((rr >> (fd + 8)) & 1) != 0) {
+                if (nw_decls_narrow(p, get(p, k, fd), 1)) {
+                    return 1
+                }
+            }
+        }
+        if (chain == 0) {
+            return 0
+        }
+        k = get(p, k, 7)
+    }
+    return 0
+}
+
+// narrow.check d'une fonction (ou d'un test : sans paramètres, ret NONE) ; mode : 0 sans raison de la
+// vérifier, 1 vérifiée, 2 vérifiée en sonde (une erreur est un refus)
+fn nw_function(p: ptr<P>, l: ptr<L>, f: u64, params: u64, body: u64, ret: u64, probe: u64) {
+    var rg: ptr<RG> = alloc_or_exit(RG, &p[0].heap, 1)
+    rg_start_narrow(rg, p, l, f, params, body)
+    var nw: ptr<NWF> = alloc_or_exit(NWF, &p[0].heap, 1)
+    nw[0].p = p
+    nw[0].l = l
+    nw[0].f = f
+    nw[0].ret = ret
+    nw[0].rg = rg
+    nw[0].bad = RG_BAD
+    RG_BAD = 0
+    nw[0].touched = 0
+    if (nw_touched(p, f)) {
+        nw[0].touched = 1
+    }
+    nw[0].probe = probe
+    nw[0].checked = 0
+    nw[0].line = get(p, f, 1)
+    nw_index_recs(nw)
+    if (rg[0].modes.len > 1) {
+        vec_truncate(u64, &rg[0].modes, 1)
+    }
+    vput(&rg[0].modes, 0, 0)                  // Ranges.mode après l'analyse : ["wrap"]
+    rg[0].any = 1                              // self.anything | known
+    nw[0].empty = rg[0].w.len
+    rg_push(rg, 0)
+    nw[0].env = nw[0].empty
+    var st: u64 = body
+    while (st != NIL && st != NONE) {          // narrow._Function.block(f.body)
+        var r: u64 = nw_repl(p, st)
+        if (r != NIL) {
+            nw_stmt(nw, nw_repl_node(p, r))
+            st = nw_repl_after(p, r, st)
+        } else {
+            nw_stmt(nw, st)
+            st = get(p, st, 7)
+        }
+    }
+    vec_free(u64, &nw[0].hk, &p[0].heap)
+    vec_free(u64, &nw[0].hv, &p[0].heap)
+    vec_free(u64, &rg[0].w, &p[0].heap)
+    vec_free(u64, &rg[0].modes, &p[0].heap)
+    vec_free(u64, &rg[0].pinned, &p[0].heap)
+    vec_free(u64, &rg[0].recs, &p[0].heap)
+    dealloc(NWF, &p[0].heap, nw, 1)
+    dealloc(RG, &p[0].heap, rg, 1)
+}
+
+fn nw_in(v: ptr<Vec<u64>>, x: u64) -> bool {
+    for (var j: u64 = 0; j < v[0].len; j += 1) {
+        if (vget(v, j) == x) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// narrow.check : les fonctions (pas les génériques, pas les copies des schedules : faites plus tard
+// chez Python), puis les tests ; l'erreur à la première lecture de bits perdus
+fn narrow_all(p: ptr<P>, l: ptr<L>, km: u64) {
+    NW_ON = 1
+    l[0].pkf = 0
+    l[0].pkon = 1                              // les corps ne changent pas : la table de pk_declared vaut
+    l[0].pkfx.src = 0
+    l[0].pkex.src = 0
+    var structs: u64 = 0
+    if (l[0].sts.len > 0) {
+        structs = 1
+    }
+    var outside: u64 = 0                       // une globale de type étroit : toutes les fonctions
+    for (var j: u64 = 0; j < l[0].gls.len; j += 1) {
+        if (nw_names_narrow(p, get(p, vget(&l[0].gls, j), 3))) {
+            outside = 1
+        }
+    }
+    for (var j: u64 = 0; j < l[0].fns.len; j += 1) {
+        var f: u64 = vget(&l[0].fns, j)
+        if (generic_fn(p, f) || nw_in(&l[0].schf, f)) {
+            continue
+        }
+        var twice: u64 = 0
+        for (var k: u64 = 0; k < j && twice == 0; k += 1) {
+            if (vget(&l[0].fns, k) == f) {
+                twice = 1
+            }
+        }
+        if (twice == 1) {
+            continue
+        }
+        var probe: u64 = 0
+        if (structs == 0 && outside == 0) {
+            var mentions: u64 = 0
+            for (var pr: u64 = get(p, f, 4); pr != NIL; pr = get(p, pr, 7)) {
+                if (nw_names_narrow(p, get(p, pr, 3))) {
+                    mentions = 1
+                }
+            }
+            if (mentions == 0 && !nw_decls_narrow(p, get(p, f, 5), 1)) {
+                probe = 1                      // Python la vérifie si ses structs (Option<T>...) ne sont pas vides
+            }
+        }
+        nw_function(p, l, f, get(p, f, 4), get(p, f, 5), get(p, f, 3), probe)
+    }
+    for (var i: u64 = l[0].t0[km]; i < l[0].t1[km]; i += 1) {   // les tests du fichier seul (modules)
+        var tn: u64 = vget(&l[0].tst, i)
+        var probe: u64 = 0
+        if (structs == 0 && outside == 0 && !nw_decls_narrow(p, get(p, tn, 5), 1)) {
+            probe = 1
+        }
+        nw_function(p, l, tn, NIL, get(p, tn, 5), NONE, probe)
+    }
+    l[0].pkon = 0
+    l[0].pkf = 0
+    NW_ON = 0
 }
 
 global RG_CUR: u64 = 0                         // le RG de lftr (intervals.Ranges), 0 sans
@@ -53823,7 +55485,9 @@ fn opt_lftr(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>, 
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     if (mo[0].checked == 1) {
         return ind_error(p, "sous overflow(check), le compteur fait partie de ce qui est vérifié")
     }
@@ -54366,7 +56030,9 @@ fn opt_ifconv(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var done: u64 = NIL
     var out: u64 = ic_block(p, mo, work, &done)
@@ -54957,7 +56623,9 @@ fn opt_fuse(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64>) 
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var loops: u64 = lp_counted(p, mo, work)
     if (OPT_ERR != 0) {
@@ -55024,7 +56692,9 @@ fn opt_fission(p: ptr<P>, m: ptr<M>, f: u64, ps: u64, body: u64, effect: ptr<u64
     }
     var mov: MO
     var mo: ptr<MO> = &mov
-    mo_start(p, m, mo, f, body)
+    if (mo_start(p, m, mo, f, body)) {
+        return NIL
+    }
     var work: u64 = il_copy(p, body, 1)
     var loops: u64 = lp_counted(p, mo, work)
     if (OPT_ERR != 0) {
@@ -56196,42 +57866,84 @@ fn of_jump_to(p: ptr<P>, st: u64) -> u64 {
     return get(p, ops, 2)
 }
 
-// une instruction écrite à la main dans la liste (exprs.walk), hors des jmp vers une étiquette de labels : 1
-fn of_by_hand(p: ptr<P>, head: u64, labels: u64) -> bool {
+// la première instruction écrite à la main de la liste (exprs.walk) : Instr, Label, Goto ; labels
+// NONE : optscope.by_hand ; sinon les étiquettes du corps (jumps_inside) : ni Label ni jmp vers
+// l'une d'elles ; NIL sans
+fn of_by_hand(p: ptr<P>, head: u64, labels: u64) -> u64 {
     for (var k: u64 = head; k != NIL; k = get(p, k, 7)) {
         var kd: u64 = get(p, k, 0)
-        if (kd == N_GOTO) {
-            return 1
+        if (kd == N_GOTO || (kd == N_LABEL && labels == NONE)) {
+            return k
         }
         if (kd == N_INSTR) {
-            var to: u64 = of_jump_to(p, k)
-            if (to == NONE || !opt_listed(p, labels, to)) {
-                return 1
+            if (labels == NONE) {
+                return k
+            }
+            var ops: u64 = get(p, k, 4)        // operands[0] in {Name(l)}
+            if (!mnemonic_is(p, k, "jmp") || ops == NIL || get(p, ops, 0) != N_NAME || !opt_listed(p, labels, get(p, ops, 2))) {
+                return k
             }
         }
+        var found: u64 = NIL
         if (kd == N_IF || kd == N_LOOP) {
-            if (of_by_hand(p, get(p, k, 5), labels) || of_by_hand(p, get(p, k, 6), labels)) {
-                return 1
+            found = of_by_hand(p, get(p, k, 5), labels)
+            if (found == NIL) {
+                found = of_by_hand(p, get(p, k, 6), labels)
             }
         } else if (kd == N_MATCH) {
-            for (var am: u64 = get(p, k, 5); am != NIL; am = get(p, am, 7)) {
-                if (of_by_hand(p, get(p, am, 5), labels)) {
-                    return 1
-                }
+            for (var am: u64 = get(p, k, 5); am != NIL && found == NIL; am = get(p, am, 7)) {
+                found = of_by_hand(p, get(p, am, 5), labels)
             }
         }
+        if (found != NIL) {
+            return found
+        }
     }
-    return 0
+    return NIL
 }
 
-// optscope.jumps_inside : les jmp vers une étiquette du corps suivis ; le reste refusé (code 3 : son
-// message écrit l'instruction)
-fn of_jumps_inside(p: ptr<P>, body: u64) {
-    var labels: u64 = NIL
-    of_labels(p, body, &labels)
-    if (of_by_hand(p, body, labels)) {
-        unsupported("@opt : une instruction ou un saut écrit à la main (optscope.by_hand, pas encore)")
+// optscope.by_hand (jumps 0) ou jumps_inside (jumps 1) : 1 et OPT_ERR, « ligne N, `st` : une
+// instruction ou un saut écrit à la main, que la passe ne suit pas » ; un goto refusé (code 3 : son
+// repr écrit la table que parser.cl ne garde pas)
+fn opt_by_hand(p: ptr<P>, body: u64, jumps: bool) -> bool {
+    var known: u64 = NONE
+    if (jumps) {
+        known = NIL
+        of_labels(p, body, &known)
     }
+    var st: u64 = of_by_hand(p, body, known)
+    if (st == NIL) {
+        return 0
+    }
+    var kd: u64 = get(p, st, 0)
+    if (kd == N_GOTO) {
+        unsupported("@opt : un goto écrit à la main dans la portée (optscope.by_hand, son repr), pas encore")
+    }
+    var text: u64 = NONE
+    if (kd == N_INSTR) {
+        text = instr_text(p, st)               // avant la marque : instr_text écrit son propre texte
+    }
+    var m: u64 = mark(p)
+    put_str(p, "ligne ")
+    put_number(p, get(p, st, 1))
+    put_str(p, ", `")
+    if (kd == N_LABEL) {                       // repr(Label) : la dataclass sans __str__
+        put_str(p, "Label(name='")
+        put_ref(p, get(p, st, 2))
+        put_str(p, "', line=")
+        put_number(p, get(p, st, 1))
+        put_byte(p, ')')
+    } else {
+        var md: u64 = get(p, st, 3)
+        if (md != 0 && md != NONE) {           // inline call f
+            put_ref(p, md)
+            put_byte(p, ' ')
+        }
+        put_ref(p, text)
+    }
+    put_str(p, "` : une instruction ou un saut écrit à la main, que la passe ne suit pas")
+    OPT_ERR = since(p, m)
+    return 1
 }
 
 // une affectation de la liste (exprs.walk) dont la cible est le nom name : 1
@@ -56280,13 +57992,14 @@ fn of_copy_fn(p: ptr<P>, fl: ptr<FL>, call: u64, ln: u64, lv: u64) -> u64 {
         OPT_ERR = since(p, m1)
         return NIL
     }
+    var regs: u64 = 0                          // un paramètre au nom de registre (inline._REGISTERS)
     for (var prm: u64 = get(p, f, 4); prm != NIL; prm = get(p, prm, 7)) {
         var pt: slice<u8> = text_of(p, get(p, prm, 2))
-        if (x86_reg(pt) != NONE || a64_reg_name(pt)) {
-            unsupported("flatten : un paramètre au nom de registre (inline._REGISTERS), pas encore")
+        if (il_register(pt)) {
+            regs = 1
         }
     }
-    if (il_mode(p, call) == 2) {
+    if (il_mode(p, call) == 2 || regs == 1) {
         var m2: u64 = mark(p)
         put_ref(p, fname)
         put_str(p, " : ne se recopie pas (noinline, ou écrite en registres)")
@@ -59114,6 +60827,37 @@ fn il_raw_walk(p: ptr<P>, e: u64, chain: u64) -> bool {
         k = get(p, k, 7)
     }
     return 0
+}
+
+// inline._REGISTERS, exactement : registers.REGISTERS (en minuscules) et x|w|v|q|d|s|b 0..31, sp,
+// xzr, wzr, lr, fp
+fn il_register(t: slice<u8>) -> bool {
+    for (var j: u64 = 0; j < t.len; j += 1) {
+        if (t[j] >= 'A' && t[j] <= 'Z') {
+            return 0
+        }
+    }
+    if (x86_reg(t) != NONE) {
+        return 1
+    }
+    if (word_is(t, "sp") || word_is(t, "xzr") || word_is(t, "wzr") || word_is(t, "lr") || word_is(t, "fp")) {
+        return 1
+    }
+    if (t.len < 2 || t.len > 3 || (t.len == 3 && t[1] == '0')) {
+        return 0
+    }
+    var c0: u8 = t[0]
+    if (c0 != 'x' && c0 != 'w' && c0 != 'v' && c0 != 'q' && c0 != 'd' && c0 != 's' && c0 != 'b') {
+        return 0
+    }
+    var k: u64 = 0
+    for (var i: u64 = 1; i < t.len; i += 1) {
+        if (t[i] < '0' || t[i] > '9') {
+            return 0
+        }
+        k = k * 10 + (u64(t[i]) - 48)
+    }
+    return k < 32
 }
 
 // un nom de registre aarch64 (x0, w3, v1, q2, d5, s7, h0, b4, sp, xzr, wzr, lr, fp) : refusé par prudence
@@ -62384,6 +64128,9 @@ fn a_binop(c: ptr<C>, op: u64, lhs: u64, rhs: u64, t: u64, dest: u64) -> u64 {
                 return a_val(out, dest)
             }
         }
+    }
+    if (!sgn) {                                // aarch64.turn : self.checking("-", t) avant tout test
+        a_checking(c, "-", t)
     }
     var turns: u64 = 0
     if (word_is(o, "|") && !sgn && (width == 32 || width == 64)) {
@@ -70075,6 +71822,10 @@ fn pk_decl(p: ptr<P>, e: u64, t: u64, chain: u64, found: ptr<u64>) {
                 rr = (1 << 4) | (1 << 5) | (1 << 14)
             } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
                 rr = 1 << 12
+            } else if (kd == N_GENFOR) {       // narrow.check les voit encore (generators.fuse après)
+                rr = 1 << 13
+            } else if (kd == N_PARALLEL) {
+                rr = 1 << 5
             }
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -70137,6 +71888,10 @@ fn pk_decls(p: ptr<P>, l: ptr<L>, e: u64, chain: u64, fill: u64, n: ptr<u64>) {
                 rr = (1 << 4) | (1 << 5) | (1 << 14)
             } else if (kd == N_SCOPE || kd == N_SSTACK || kd == N_DEFER) {
                 rr = 1 << 12
+            } else if (kd == N_GENFOR) {       // narrow.check les voit encore (generators.fuse après)
+                rr = 1 << 13
+            } else if (kd == N_PARALLEL) {
+                rr = 1 << 5
             }
         }
         for (var fd: u64 = 2; fd < 7; fd += 1) {
@@ -75227,6 +76982,7 @@ fn load_module(p: ptr<P>, l: ptr<L>, imp: u64, base: u64) -> u64 {
     prof_map(text_of(p, path))
     var target: u64 = p[0].target
     parse_more(p, text_of(p, path), slice(src, u64(n)))
+    refuse_unported_forms()
     p[0].target = target
     return gather_module(p, l, path)
 }
@@ -75384,6 +77140,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     if (JC_DIFF == 1) {
         return 4
     }
+    refuse_unported_forms()
     for (var kc: u64 = 2; kc < u64(argc) && checks == 1; kc += 1) {
         if (arg_is(argv[kc], "--overflow-check")) {
             checked_from_start(&p, "OverflowMode")
@@ -75491,6 +77248,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
     bool_all(&p, &ld, km)                          // les bool : comme des u8, aux formes sûres seulement
     nulls_all(&p, &ld)                         // nulls.check : ?ptr<T> testé avant usage, puis ptr<T>
     safety_all(&p, &ld)                        // unsafes.mark : avant threads, defer, slices (expand)
+    narrow_all(&p, &ld, km)                    // narrow.check : après unsafes.mark, avant generators.fuse
     fuse_all(&p, &ld, km)                      // generators.fuse : for (x in g(a)), le corps de g recopié
     as_all(&p, &ld)                            // asyncs.lower : X__poll, sa machine, et sa frame
     parallel_all(&p, &ld)                      // parallel.rewrite : parallel for, avant threads

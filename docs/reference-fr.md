@@ -3015,11 +3015,20 @@ sert plus qu'aux tests, qui lui reposent les questions. Une compilation ordinair
 
 Son portage dans ir.cl commence par les termes (#931, P2) : `bootstrap/smt.cl` est smtterm.py ligne à
 ligne, en cpu-lang 0 (tables de lignes et hachage, les mêmes réécritures, les mêmes numéros de ligne,
-l'évaluation sous des valeurs). Les largeurs de plus de 64 bits n'y sont pas encore (vecteurs, mulhi) :
+l'évaluation sous des valeurs). Depuis P7b, les largeurs de 65 à 256 bits (les vecteurs) y sont pour les
+constantes, les variables, les fonctions inconnues, `if`, `extract`, `concat`, les sommes et les produits
+(et `=` entre eux, qui passe par une différence) : un tel nombre s'écrit dans un u64, tel quel s'il tient
+dans 64 bits, sinon comme le rang de sa valeur dans une réserve de mots de 64 bits projetée au premier
+besoin, où chaque valeur n'est qu'une fois (deux nombres égaux s'écrivent pareil). Le calcul se fait
+modulo 2^256, masqué à la largeur, et les solveurs en tirent les mêmes bits et les mêmes modèles que
+Python. Les autres opérations sur plus de 64 bits (décalages, divisions, comparaisons, opérations bit à
+bit, `sext`), les largeurs au-delà de 256 et le modèle le plus petit d'un symbole large sont refusés :
 « largeur N : pas encore dans ir.cl ». `bootstrap/smtcheck.cl` rejoue un script d'appels (un par ligne :
 `add 2 0 1`, `extract 7 0 3`, `eval ...`) et écrit chaque résultat puis les tables ;
 `tests/test_bootstrap_smt.py` enregistre les appels qu'optproof fait en prouvant des passes, et les
-compare octet pour octet à ceux de Python, avec des scripts tirés au hasard.
+compare octet pour octet à ceux de Python, avec des scripts tirés au hasard (dont une arithmétique large,
+de 65 à 256 bits, aux retenues et dépassements cherchés, comparée nombre pour nombre aux entiers de
+Python).
 
 Puis les questions (#931, P3) : `bootstrap/smtsat.cl` est le CDCL de smtsat.py et
 `bootstrap/smtblast.cl` les bits et le `Solver` de smtblast.py, ligne à ligne eux aussi : les mêmes
@@ -3043,9 +3052,15 @@ et le double pour la fonction d'après), `break`, `continue`, les étiquettes et
 flottants, comme optproof.py : `f32` et `f64` ont leur largeur, un calcul flottant est une opération
 inconnue de ses opérandes (`*:f64`, `u32 -> f32`, `sqrt:f64:f64`), un test flottant aussi, et un
 littéral vaut ses bits (`struct.pack`, calculés par `bootstrap/floatlit.cl`, partagé avec les
-constantes d'ir.cl). Le reste (les vecteurs, un contre-exemple qui montre un flottant) arrête ir.cl
-(code 3, « ir : --validate : un vecteur (pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée »
-sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
+constantes d'ir.cl) ; P7b les vecteurs (de 128 et 256 bits : `f32x8`, `u8x16`…, sur les nombres larges
+de smt.cl) : lus et écrits comme autant d'octets depuis un élément, leurs calculs des opérations
+inconnues (`+:f32x8`, `hsum:f64x4:f64`), un littéral répété sur chaque voie, `masked(a[i], on)` lu
+à 0 sur les voies éteintes (le bit haut de chaque voie du masque) ; P7c `mulhi` (le produit sur
+128 bits, sa moitié haute) et un contre-exemple qui montre un flottant (le `repr` de Python, un `f32`
+par le `f64` de même valeur, écrit par `float_write_repr_bits` de std.float). Là où Python dit
+« non vérifiée » avec le texte d'une expression ou d'une instruction (le résultat d'une fonction
+externe, par exemple), ir.cl s'arrête (code 3, « ir : --validate : …
+(pas encore) »), jamais un autre verdict. Ce que Python rend « non vérifiée » sans que ce soit une forme inconnue (plus de 8 appels imbriqués, plus de 20 000 instructions, une
 fonction qui finit sans return, un paramètre ou un résultat sans largeur) est un verdict aussi pour
 optproof.cl : la preuve s'arrête là, sans autre ligne de trace ni question au solveur, et dit « ligne
 L : pourquoi » comme Python. `bootstrap/proofcheck.cl` prouve f
@@ -8762,6 +8777,20 @@ plus un nombre sur un pointeur typé, un `ptr<A>` donné, rendu, déclaré ou mi
 `ptr<B>` est voulu ; ses erreurs écrites comme la CLI de Python, sur stderr, coupées à 80 colonnes,
 code 2. Refusé : un message qui nommerait une instance générique, une adresse donnée par une
 variable `fn(...)`.
+`narrow.check` (après `unsafes.mark`, avant `generators.fuse`) : un calcul étroit qui peut déborder
+et dont les bits perdus sont relus (`(x + x) >> 1`, `min(x * y, y)`, le test d'un `select`, une
+comparaison, une conversion plus large, un paramètre étroit) ; les intervalles d'`intervals.Ranges`
+(les `rg_*` de lftr, ici avec les types des globales, des paramètres et des déclarations, les `while`
+et les `for`, les accumulateurs d'une boucle comptée). Ses erreurs écrites comme la CLI de Python
+(stderr, 80 colonnes, code 2), dans les fonctions, les tests, les instances et les closures.
+Un `for each`, une réduction ou un `while` `@vectorize` qu'`ir.cl` déplie plus tôt que Python sont lus
+tels qu'écrits (une copie prise avant `comptime.reduction`). Refusés : un intervalle dont la décision
+dépend dans une fonction au `comptime for` déjà déplié, une analyse qui
+échoue (un calcul de plus de 255 bits, une boucle qui ne se stabilise pas), une erreur dans un
+programme sans struct ni type étroit (Python la voit selon ses instances génériques), une closure
+qui lit un nom sans le capturer. Sur x86-64, une constante hors de son type étroit (`y - 5000000000`
+pour un `u32`, l'erreur d'abaissement de `exprs.check`) est refusée : l'instruction abandonnée et la
+suite de l'abaissement ne sont pas encore écrites ; aarch64 la prend, comme Python.
 Refusé aussi : un pointeur qui ne nomme qu'une place d'un autre (`var d: ptr<u64> = p`,
 `var d: ptr<u64> = &p[i]`, `var e: ptr<u32> = ptr<u32>(u64(p) + n - 16)`, chacun écrit une fois) :
 Python le replie dans les accès (`views.fold`, `views.aliases` sur aarch64), pas encore `ir.cl`. Sur x86-64, un
@@ -9655,6 +9684,39 @@ instruction (boucles aplaties) et chaque cœur de la cible, `I "mnémonique" CŒ
 `ports=[{0 1} {5}] latency=L slots=S busy=B serial=K source="..." form="..." note="..."`. L'oracle du
 corpus : `python -m cpu_lang.bootstrap_oracle ./uarchdump --set uarchcost`. Ce que Python refuserait
 par une exception (un registre inconnu, un port hors de `PORT_DIGITS`) est refusé, code 3.
+
+### Le simulateur en cpu-lang (#947, étape 3)
+
+Les outils portés ne sont pas le compilateur : leurs sources sont dans `bootstrap/` pour importer
+ses modules (uarch.cl, uacost.cl, irread.cl...), sous le préfixe `sim_` (`subset.TOOL_PREFIXES`),
+**hors du sous-ensemble gelé** (les flottants y sont permis), et ils sont compilés par ir.cl, jamais
+par Python ni par la graine : la graine et le point fixe ne lisent qu'ir.cl, elfas.cl et ce qu'ils
+importent. La CI les bâtit dans le job `ir-cl` (`ircl.build_tool`, qui refuse le repli sur Python
+de `--compiler ircl`), pour x86-64 et aarch64, et les compare à Python dans le job `bootstrap`
+(`--set sim`).
+
+`bootstrap/sim_dump.cl` écrit ce qu'écrit `python -m cpu_lang.simdump`, octet pour octet ; ce qu'il
+ne sait pas encore simuler est refusé (code 3), jamais écrit autrement. Première marche (P1) :
+l'abaissement de chaque boucle en uops (`sim/lower.py`, `sim/lower_a64.py`, porté dans
+`bootstrap/sim_lower.cl` sur les coûts d'uacost.cl) : micro-fusion des charges, macro-fusion
+cmp + jcc, zero idiom, élimination des mov, repli des `add r, imm` au renommage, renommage mémoire,
+accès découpés ; sur aarch64 les accès nommés, l'index d'un registre q, la base mise à jour, les
+atomiques LSE, l'accumulateur de fmla lu tard. Registres canoniques, emplacements de pile
+(`mem:rsp-8`) et notes y sont des textes internés : un uop ne porte que des entiers.
+
+```sh
+cpu-lang ir prog.cl --target T > prog.ir
+./sim_dump --uops prog.ir --lib src/cpu_lang/lib | diff - <(python -m cpu_lang.simdump --uops prog.ir)
+python -m cpu_lang.bootstrap_oracle ./sim_dump --set sim     # le corpus, les deux cibles
+```
+
+Le texte : `cpu-lang-sim-uops 1`, puis pour chaque fonction `(IrFunction "nom")` et, pour chaque
+boucle (ordre d'`IrFunction.loops`) et chaque cœur de la cible, `(IrLoop K "label" CŒUR)` suivi du
+corps abaissé : pour chaque instruction abaissée `L [i j] fused=F modeled=B measured=B renamed=B`
+(ses instructions dans `IrLoop.instrs`, deux si fusionnées ; les cibles de saut sont celles
+d'`IrLoop.labels`), une ligne `N "note"` par note, puis une ligne par uop :
+`U genre ports={..} latency=L srcs=[..] uops=[..] writes=[..] secondary=B busy=N serial=N
+late={"reg": N} after="..." folded=B`.
 
 ## Développement
 

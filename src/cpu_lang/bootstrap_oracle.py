@@ -6,7 +6,7 @@ compiler's `FILE --target T --lib LIB [--asm]` must print it byte for byte (stde
 refusal (exit code 3, `ir : ...` on stderr) is allowed and counted; a file that Python itself refuses
 is left out. Any other output is a divergence: the exit code is 1.
 
-    python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self|comptime|irload|irerrors|uarchcost]
+    python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self|comptime|irload|irerrors|uarchcost|sim]
         [--part K/N] [--seed S] [--count N]
 
 `--set comptime` (#258): random `@comptime` programs (fuzzcomptime), their tables filled by the
@@ -33,6 +33,10 @@ back (code 0).
 `--set uarchcost` (#947) checks bootstrap/uarchdump.cl (EXE: it built) instead: on the IR text of each
 file of the corpus, `EXE --costs FILE.ir --lib LIB` must write what `python -m cpu_lang.uarchdump --costs`
 writes (the Cost of each instruction, for each core of the target).
+
+`--set sim` (#947, step 3) checks bootstrap/sim_dump.cl (EXE: it built by ir.cl) the same way:
+`EXE --uops FILE.ir --lib LIB` must write what `python -m cpu_lang.simdump --uops` writes (each
+loop lowered to uops, for each core of the target).
 
 `--inject` changes the first output of the built compiler before it is compared: the run must then
 report a divergence (what shows the oracle can fail).
@@ -61,8 +65,9 @@ FRONT = "front"  # `ir --front`: the tree the lowering gets (#261), asked by --m
 IRLOAD = "irload"  # --set irload: Python's IR text given to bootstrap/irload.cl (#947)
 IRERRORS = "irerrors"  # --set irerrors: altered IR texts given to bootstrap/irload.cl (#947)
 UARCHCOST = "uarchcost"  # --set uarchcost: the costs of Python's IR text, by bootstrap/uarchdump.cl (#947)
+SIM = "sim"  # --set sim: the simulator on Python's IR text, by bootstrap/sim_dump.cl (#947)
 JIT_NOTE = "comptime jit : "
-REFUSALS = ("ir : ", "irload : ", "uarchdump : ")  # what a tool that refuses (code 3) writes first
+REFUSALS = ("ir : ", "irload : ", "uarchdump : ", "simdump : ")  # what a tool that refuses (code 3) writes first
 
 
 @dataclass(frozen=True)
@@ -235,9 +240,12 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
     from cpu_lang.cli import app  # noqa: PLC0415
 
     os.chdir(Path(job.path).parent)
-    command = {FRONT: ["ir", job.path, "--front"], IRLOAD: ["ir", job.path], UARCHCOST: ["ir", job.path]}.get(
-        job.mode, [job.mode, job.path]
-    )
+    command = {
+        FRONT: ["ir", job.path, "--front"],
+        IRLOAD: ["ir", job.path],
+        UARCHCOST: ["ir", job.path],
+        SIM: ["ir", job.path],
+    }.get(job.mode, [job.mode, job.path])
     res = CliRunner().invoke(app, [*command, "--target", job.target])
     if job.mode == IRLOAD:  # the text irload.cl reads: stdout alone
         return job, res.exit_code, res.stdout, _reloaded(res.stdout)
@@ -247,6 +255,12 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
         from cpu_lang import uarchdump  # noqa: PLC0415
 
         return job, 0, res.stdout + "\0" + uarchdump.costs_of(res.stdout), ""
+    if job.mode == SIM:  # the IR text, then each loop lowered by Python
+        if res.exit_code != 0:
+            return job, res.exit_code, "", ""
+        from cpu_lang import simdump  # noqa: PLC0415
+
+        return job, 0, res.stdout + "\0" + simdump.uops_of(res.stdout), ""
     return job, res.exit_code, res.stderr + res.stdout, _reloaded(res.stdout) if job.mode == "ir" else ""
 
 
@@ -276,7 +290,7 @@ def _reloaded(text: str) -> str:
 
 def _split(job: Job, text: str) -> tuple[str, str]:
     """What the built tool reads and what it must write."""
-    if job.mode == UARCHCOST:
+    if job.mode in (UARCHCOST, SIM):
         ir, _, want = text.partition("\0")
         return ir, want
     return text, text
@@ -290,6 +304,8 @@ def _built(exe: list[str], job: Job, text: str = "") -> tuple[int, str]:
         return rc, f"code {rc}\n{out}"
     if job.mode == UARCHCOST:
         return _irload(exe, text, ["--costs"], ["--lib", str(LIB)])
+    if job.mode == SIM:
+        return _irload(exe, text, ["--uops"], ["--lib", str(LIB)])
     mode = {"asm": ["--asm"], FRONT: ["--front"]}.get(job.mode, [])
     args = [*exe, job.path, "--target", job.target, "--lib", str(LIB), *mode]
     args += ["--jit-check"] if job.comptime else []
@@ -348,7 +364,7 @@ def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = Fal
 def report(results: list[Result], out: Path | None) -> int:
     """The counts per target and mode, each divergence with the start of its diff; 1 if any."""
     for target in TARGETS:
-        for mode in (*MODES, FRONT, IRLOAD, IRERRORS, UARCHCOST):
+        for mode in (*MODES, FRONT, IRLOAD, IRERRORS, UARCHCOST, SIM):
             c = Counter(r.status for r in results if r.job.target == target and r.job.mode == mode)
             if c:
                 print(
@@ -366,6 +382,7 @@ def report(results: list[Result], out: Path | None) -> int:
             IRLOAD: " (irload)",
             IRERRORS: " (irload, texte altéré)",
             UARCHCOST: " (uarchcost)",
+            SIM: " (sim)",
         }
         args = f"--target {r.job.target}" + extra.get(r.job.mode, "")
         print(f"DIFFÉRENT {r.job.path} {args} ({r.reason})")
@@ -386,7 +403,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m cpu_lang.bootstrap_oracle", description=__doc__.splitlines()[0])
     ap.add_argument("exe", help="le compilateur bâti depuis bootstrap/ir.cl (avec son lanceur, entre guillemets)")
     ap.add_argument(
-        "--set", choices=("corpus", "fuzz", "self", "comptime", IRLOAD, IRERRORS, UARCHCOST), default="corpus"
+        "--set", choices=("corpus", "fuzz", "self", "comptime", IRLOAD, IRERRORS, UARCHCOST, SIM), default="corpus"
     )
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument(
@@ -416,11 +433,11 @@ def main(argv: list[str] | None = None) -> int:
             k, n = (int(x) for x in a.part.split("/"))
             files = files[k - 1 :: n]
             modes = (IRLOAD,)
-        elif a.set == UARCHCOST:  # the corpus and ir.cl itself: the costs of each one's IR
+        elif a.set in (UARCHCOST, SIM):  # the corpus and ir.cl itself: the costs (the loops) of each IR
             files = [Path(f).resolve() for f in a.only] if a.only else [*corpus(), ROOT / "bootstrap" / "ir.cl"]
             k, n = (int(x) for x in a.part.split("/"))
             files = files[k - 1 :: n]
-            modes = (UARCHCOST,)
+            modes = (a.set,)
         else:
             files = [Path(f).resolve() for f in a.only] if a.only else corpus()
             k, n = (int(x) for x in a.part.split("/"))

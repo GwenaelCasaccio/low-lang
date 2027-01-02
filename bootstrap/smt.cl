@@ -12,7 +12,9 @@
 // `r + c < k` en intervalle. sm_evaluate donne la valeur d'un terme sous des valeurs de ses
 // variables, des octets lus et des fonctions inconnues.
 //
-// Pas encore : les largeurs de plus de 64 bits (vecteurs, mulhi : P7), refusées
+// Les largeurs de 65 à 256 bits (P7b : les vecteurs) : constantes, variables, fonctions inconnues,
+// if, extract, concat, sommes et produits (et = entre eux) ; leurs nombres dans la réserve des
+// nombres larges. Les autres opérations sur elles, et les largeurs au-delà, sont refusées
 // (« largeur N : pas encore dans ir.cl »). Une erreur (SortError de Python) est retenue dans
 // SM_ERR et SM_MSG ; plus aucune ligne n'est faite tant qu'elle n'est pas lue (sm_clear).
 //
@@ -20,6 +22,7 @@
 // pile SM_STK : (début, nombre). Chaque fonction rend SM_SP tel qu'elle l'a trouvé.
 
 import std.io
+import std.sys
 
 const SM_BOOL = 0
 const SM_ARRAY = 0xFFFFFFFFFFFFFFFF            // -1 en Python
@@ -282,6 +285,368 @@ fn sm_hash(h: u64, x: u64) -> u64 {
     return m ^ (m >> 29)
 }
 
+// --- les nombres larges (65 à 256 bits, P7b) -----------------------------------------------------
+//
+// Un nombre d'une largeur de plus de 64 bits s'écrit dans un u64 : tel quel s'il tient dans 64 bits
+// (hors de la fenêtre SM_WTAG), sinon SM_WTAG | i, i son rang dans la réserve SM_WL (4 mots, le
+// bas d'abord), où chaque valeur n'est qu'une fois. Deux nombres égaux s'écrivent donc pareil, et
+// 0, 1, 2... restent 0, 1, 2 : les clés des dict de Python (une valeur, quelle que soit sa largeur).
+// Le calcul se fait modulo 2^256, puis masqué à la largeur. Jusqu'à 64 bits, un nombre est le u64
+// lui-même, comme avant. La réserve est projetée au premier nombre large.
+
+const SM_WTAG = 0x5A5A5A5A00000000
+const SM_WIDEST = 256
+const SM_WCAP = 1048576                 // les nombres larges
+const SM_WHCAP = 2097152                // leur table de hachage (puissance de 2)
+
+global SM_WL: u64 = 0                   // 4 × SM_WCAP mots (mmap)
+global SM_WH: u64 = 0                   // SM_WHCAP cases : rang + 1, 0 vide (mmap)
+global SM_WN: u64 = 0
+
+fn sm_wmap(bytes: u64) -> u64 {
+    var m: i64 = sys_mmap(ptr<u8>(0), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if (m < 0) {
+        return 0
+    }
+    return u64(m)
+}
+
+// 1 si e est un rang de la réserve
+fn sm_wis(e: u64) -> u64 {
+    if ((e >> 32) == (SM_WTAG >> 32) && (e & 0xFFFFFFFF) < SM_WN) {
+        return 1
+    }
+    return 0
+}
+
+// les 4 mots du nombre e de w bits
+fn sm_wget(e: u64, w: u64, out: ptr<u64>) {
+    out[0] = e
+    out[1] = 0
+    out[2] = 0
+    out[3] = 0
+    if (w > 64 && w != SM_ARRAY && sm_wis(e) == 1) {
+        var l: ptr<u64> = ptr<u64>(SM_WL)
+        var at: u64 = (e & 0xFFFFFFFF) * 4
+        for (var k: u64 = 0; k < 4; k += 1) {
+            out[k] = l[at + k]
+        }
+    }
+}
+
+// les mots masqués à w bits
+fn sm_wtrim(a: ptr<u64>, w: u64) {
+    for (var k: u64 = 0; k < 4; k += 1) {
+        var lo: u64 = k * 64
+        if (w <= lo) {
+            a[k] = 0
+        } else if (w < lo + 64) {
+            a[k] = a[k] & ((1 << (w - lo)) - 1)
+        }
+    }
+}
+
+// le nombre de w bits des mots a (masqués), écrit comme plus haut
+fn sm_wput(a: ptr<u64>, w: u64) -> u64 {
+    sm_wtrim(a, w)
+    if (w <= 64) {
+        return a[0]
+    }
+    if (a[1] == 0 && a[2] == 0 && a[3] == 0 && (a[0] >> 32) != (SM_WTAG >> 32)) {
+        return a[0]
+    }
+    if (SM_WL == 0) {
+        SM_WL = sm_wmap(32 * SM_WCAP)
+        SM_WH = sm_wmap(8 * SM_WHCAP)
+        if (SM_WL == 0 || SM_WH == 0) {
+            SM_WL = 0
+            if (sm_fail() == 1) {
+                sm_say("mémoire épuisée")
+            }
+            return 0
+        }
+    }
+    var l: ptr<u64> = ptr<u64>(SM_WL)
+    var h: ptr<u64> = ptr<u64>(SM_WH)
+    var hv: u64 = sm_hash(sm_hash(sm_hash(sm_hash(7, a[0]), a[1]), a[2]), a[3])
+    var slot: u64 = hv & (SM_WHCAP - 1)
+    while (h[slot] != 0) {
+        var i: u64 = h[slot] - 1
+        if (l[4 * i] == a[0] && l[4 * i + 1] == a[1] && l[4 * i + 2] == a[2] && l[4 * i + 3] == a[3]) {
+            return SM_WTAG | i
+        }
+        slot = (slot + 1) & (SM_WHCAP - 1)
+    }
+    if (SM_WN >= SM_WCAP) {
+        if (sm_fail() == 1) {
+            sm_say("trop de nombres larges")
+        }
+        return 0
+    }
+    var n: u64 = SM_WN
+    for (var k: u64 = 0; k < 4; k += 1) {
+        l[4 * n + k] = a[k]
+    }
+    SM_WN += 1
+    h[slot] = n + 1
+    return SM_WTAG | n
+}
+
+// x + y de w bits (jusqu'à 64 : le u64, masqué plus tard comme avant)
+fn sm_nadd(x: u64, y: u64, w: u64) -> u64 {
+    if (w <= 64) {
+        return x + y
+    }
+    var a: [u64; 4]
+    var b: [u64; 4]
+    sm_wget(x, w, &a[0])
+    sm_wget(y, w, &b[0])
+    var carry: u64 = 0
+    for (var k: u64 = 0; k < 4; k += 1) {
+        var s: u64 = a[k] + b[k]
+        var c1: u64 = 0
+        if (s < a[k]) {
+            c1 = 1
+        }
+        var s2: u64 = s + carry
+        if (s2 < s) {
+            c1 = 1
+        }
+        a[k] = s2
+        carry = c1
+    }
+    return sm_wput(&a[0], w)
+}
+
+// x * y de w bits, modulo 2^256 : des moitiés de 32 bits
+fn sm_nmul(x: u64, y: u64, w: u64) -> u64 {
+    if (w <= 64) {
+        return x * y
+    }
+    var a: [u64; 4]
+    var b: [u64; 4]
+    sm_wget(x, w, &a[0])
+    sm_wget(y, w, &b[0])
+    var p: [u64; 8]
+    var q: [u64; 8]
+    var r: [u64; 8]
+    for (var k: u64 = 0; k < 4; k += 1) {
+        p[2 * k] = a[k] & 0xFFFFFFFF
+        p[2 * k + 1] = a[k] >> 32
+        q[2 * k] = b[k] & 0xFFFFFFFF
+        q[2 * k + 1] = b[k] >> 32
+        r[2 * k] = 0
+        r[2 * k + 1] = 0
+    }
+    for (var i: u64 = 0; i < 8; i += 1) {
+        var carry: u64 = 0
+        for (var j: u64 = 0; i + j < 8; j += 1) {
+            var t: u64 = r[i + j] + p[i] * q[j] + carry
+            r[i + j] = t & 0xFFFFFFFF
+            carry = t >> 32
+        }
+    }
+    for (var k: u64 = 0; k < 4; k += 1) {
+        a[k] = r[2 * k] | (r[2 * k + 1] << 32)
+    }
+    return sm_wput(&a[0], w)
+}
+
+// -x de w bits
+fn sm_nneg(x: u64, w: u64) -> u64 {
+    if (w <= 64) {
+        return 0 - x
+    }
+    var a: [u64; 4]
+    sm_wget(x, w, &a[0])
+    var carry: u64 = 1
+    for (var k: u64 = 0; k < 4; k += 1) {
+        var s: u64 = (a[k] ^ 0xFFFFFFFFFFFFFFFF) + carry
+        if (carry == 1 && s == 0) {
+            carry = 1
+        } else {
+            carry = 0
+        }
+        a[k] = s
+    }
+    return sm_wput(&a[0], w)
+}
+
+// 2^w - 1
+fn sm_nmask(w: u64) -> u64 {
+    if (w <= 64) {
+        return sm_mask(w)
+    }
+    var a: [u64; 4]
+    for (var k: u64 = 0; k < 4; k += 1) {
+        a[k] = 0xFFFFFFFFFFFFFFFF
+    }
+    return sm_wput(&a[0], w)
+}
+
+// (x de w bits) >> lo, masqué à size bits
+fn sm_nshr(x: u64, lo: u64, w: u64, size: u64) -> u64 {
+    if (w <= 64) {
+        if (lo >= 64) {
+            return 0
+        }
+        return (x >> lo) & sm_mask(size)
+    }
+    var a: [u64; 4]
+    var r: [u64; 4]
+    sm_wget(x, w, &a[0])
+    var words: u64 = lo / 64
+    var bits: u64 = lo % 64
+    for (var k: u64 = 0; k < 4; k += 1) {
+        var v: u64 = 0
+        if (k + words < 4) {
+            v = a[k + words] >> bits
+            if (bits > 0 && k + words + 1 < 4) {
+                v = v | (a[k + words + 1] << (64 - bits))
+            }
+        }
+        r[k] = v
+    }
+    return sm_wput(&r[0], size)
+}
+
+// (h de wh bits) << wl | (l de wl bits), de wh + wl bits
+fn sm_njoin(h: u64, wh: u64, l: u64, wl: u64) -> u64 {
+    var w: u64 = wh + wl
+    if (w <= 64) {
+        if (wl >= 64) {
+            return l
+        }
+        return (h << wl) | l
+    }
+    var a: [u64; 4]
+    var b: [u64; 4]
+    var r: [u64; 4]
+    sm_wget(h, wh, &a[0])
+    sm_wget(l, wl, &b[0])
+    var words: u64 = wl / 64
+    var bits: u64 = wl % 64
+    for (var k: u64 = 0; k < 4; k += 1) {
+        var v: u64 = 0
+        if (k >= words) {
+            v = a[k - words] << bits
+            if (bits > 0 && k > words) {
+                v = v | (a[k - words - 1] >> (64 - bits))
+            }
+        }
+        r[k] = v | b[k]
+    }
+    return sm_wput(&r[0], w)
+}
+
+// le bit k du nombre x de w bits
+fn sm_nbit(x: u64, w: u64, k: u64) -> u64 {
+    if (w <= 64) {
+        if (k >= 64) {
+            return 0
+        }
+        return (x >> k) & 1
+    }
+    var a: [u64; 4]
+    sm_wget(x, w, &a[0])
+    return (a[k / 64] >> (k % 64)) & 1
+}
+
+// une largeur de plus de 64 bits qu'une opération ne connaît pas encore : SortError de Python
+fn sm_wide_refused(w: u64) -> u64 {
+    if (w != SM_ARRAY && w > 64) {
+        if (sm_fail() == 1) {
+            sm_say("largeur ")
+            sm_say_u(w)
+            sm_say(" : pas encore dans ir.cl")
+        }
+        return 1
+    }
+    return 0
+}
+
+// le nombre x en décimal (un large : ses 4 mots divisés par 10) ; sa largeur inconnue, un rang de la
+// réserve est un large
+fn sm_write_num(wr: ptr<Writer>, x: u64) {
+    if (sm_wis(x) == 0) {
+        write_u64(wr, x)
+        return
+    }
+    var a: [u64; 8]
+    var b: [u64; 4]
+    sm_wget(x, 256, &b[0])
+    for (var k: u64 = 0; k < 4; k += 1) {
+        a[2 * k] = b[k] & 0xFFFFFFFF
+        a[2 * k + 1] = b[k] >> 32
+    }
+    var d: [u8; 80]
+    var n: u64 = 0
+    var more: u64 = 1
+    while (more == 1) {
+        var rest: u64 = 0
+        more = 0
+        var k: u64 = 8
+        while (k > 0) {
+            k -= 1
+            var cur: u64 = (rest << 32) | a[k]
+            a[k] = cur / 10
+            rest = cur % 10
+            if (a[k] != 0) {
+                more = 1
+            }
+        }
+        d[n] = u8(48 + rest)
+        n += 1
+    }
+    while (n > 0) {
+        n -= 1
+        write_byte(wr, d[n])
+    }
+}
+
+// le nombre x de w bits en décimal : un large seulement au-delà de 64 bits
+fn sm_write_numw(wr: ptr<Writer>, x: u64, w: u64) {
+    if (w > 64 && w != SM_ARRAY) {
+        sm_write_num(wr, x)
+        return
+    }
+    write_u64(wr, x)
+}
+
+// en hexadécimal (show)
+fn sm_write_hexnum(wr: ptr<Writer>, x: u64, w: u64) {
+    if (w <= 64 || sm_wis(x) == 0) {
+        sm_write_hex(wr, x)
+        return
+    }
+    var a: [u64; 4]
+    sm_wget(x, w, &a[0])
+    var top: u64 = 3
+    while (top > 0 && a[top] == 0) {
+        top -= 1
+    }
+    sm_write_hex(wr, a[top])
+    while (top > 0) {
+        top -= 1
+        for (var s: u64 = 16; s > 0; s -= 1) {
+            var h: u64 = (a[top] >> ((s - 1) * 4)) & 15
+            if (h < 10) {
+                write_byte(wr, u8(48 + h))
+            } else {
+                write_byte(wr, u8(87 + h))
+            }
+        }
+    }
+}
+
+// le masque d'un nombre de w bits, comme avant jusqu'à 64 ; un large est déjà masqué
+fn sm_nmask64(w: u64) -> u64 {
+    if (w <= 64) {
+        return sm_mask(w)
+    }
+    return 0xFFFFFFFFFFFFFFFF
+}
+
 // --- les lignes ----------------------------------------------------------------------------------
 
 fn sm_same(r: u64, o: u64, w: u64, st: u64, n: u64, num: u64) -> u64 {
@@ -302,7 +667,14 @@ fn sm_row(o: u64, w: u64, st: u64, n: u64, num: u64, nm: u64) -> u64 {
     if (SM_ERR != 0) {
         return 0
     }
+    var wide: u64 = 0
     if (w != SM_ARRAY && w > 64) {
+        wide = 1
+        if (w <= SM_WIDEST && (o == SM_CONST || o == SM_VAR || o == SM_APP || o == SM_ITE || o == SM_EXTRACT || o == SM_CONCAT || o == SM_ADD || o == SM_MUL)) {
+            wide = 0
+        }
+    }
+    if (wide == 1) {
         if (sm_fail() == 1) {
             sm_say("largeur ")
             sm_say_u(w)
@@ -506,6 +878,9 @@ fn sm_const(v: u64, w: u64) -> u64 {
             b = 1
         }
         return sm_row(SM_CONST, SM_BOOL, 0, 0, b, 0)
+    }
+    if (w > 64 && w != SM_ARRAY) {                  // un nombre large : déjà écrit comme tel
+        return sm_row(SM_CONST, w, 0, 0, v, 0)
     }
     return sm_row(SM_CONST, w, 0, 0, v & sm_mask(w), 0)
 }
@@ -739,12 +1114,12 @@ fn sm_eq(a0: u64, b0: u64) -> u64 {
     }
     var terms: u64 = gap
     if (c != 0) {
-        terms = sm_add2(gap, sm_const(0 - c, wa))
+        terms = sm_add2(gap, sm_const(sm_nneg(c, wa), wa))
     }
-    if (SM_OP[terms] == SM_MUL && SM_OP[sm_arg(terms, 0)] == SM_CONST && SM_NUM[sm_arg(terms, 0)] == sm_mask(wa)) {
+    if (SM_OP[terms] == SM_MUL && SM_OP[sm_arg(terms, 0)] == SM_CONST && SM_NUM[sm_arg(terms, 0)] == sm_nmask(wa)) {
         return sm_eq(sm_arg(terms, 1), sm_const(c, wa))        // -x = -c : x = c
     }
-    return sm_row2(SM_EQ, SM_BOOL, terms, sm_const(0 - c, wa))
+    return sm_row2(SM_EQ, SM_BOOL, terms, sm_const(sm_nneg(c, wa), wa))
 }
 
 fn sm_ne(a: u64, b: u64) -> u64 {
@@ -757,17 +1132,17 @@ fn sm_ne(a: u64, b: u64) -> u64 {
 fn sm_terms(t: u64, coef: u64, w: u64) -> u64 {
     var o: u64 = SM_OP[t]
     if (o == SM_CONST) {
-        return coef * SM_NUM[t]
+        return sm_nmul(coef, SM_NUM[t], w)
     }
     if (o == SM_ADD) {
         var s: u64 = 0
         for (var k: u64 = 0; k < SM_AN[t]; k += 1) {
-            s += sm_terms(sm_arg(t, k), coef, w)
+            s = sm_nadd(s, sm_terms(sm_arg(t, k), coef, w), w)
         }
         return s
     }
     if (o == SM_MUL && SM_OP[sm_arg(t, 0)] == SM_CONST) {   // le produit d'une constante
-        return sm_terms(sm_arg(t, 1), coef * SM_NUM[sm_arg(t, 0)], w)
+        return sm_terms(sm_arg(t, 1), sm_nmul(coef, SM_NUM[sm_arg(t, 0)], w), w)
     }
     if (SM_CG[t] != SM_CGEN) {
         SM_CG[t] = SM_CGEN
@@ -775,7 +1150,7 @@ fn sm_terms(t: u64, coef: u64, w: u64) -> u64 {
         SM_TL[SM_TLN] = t
         SM_TLN += 1
     }
-    SM_CO[t] = (SM_CO[t] + coef) & sm_mask(w)
+    SM_CO[t] = sm_nadd(SM_CO[t], coef, w) & sm_nmask64(w)
     return 0
 }
 
@@ -825,9 +1200,9 @@ fn sm_add(st: u64, n: u64) -> u64 {
     SM_TLN = 0
     var base: u64 = 0
     for (var k: u64 = 0; k < n; k += 1) {
-        base += sm_terms(SM_STK[st + k], 1, w)
+        base = sm_nadd(base, sm_terms(SM_STK[st + k], 1, w), w)
     }
-    return sm_sum(base & sm_mask(w), w)
+    return sm_sum(base & sm_nmask64(w), w)
 }
 
 fn sm_add2(a: u64, b: u64) -> u64 {
@@ -840,7 +1215,7 @@ fn sm_add2(a: u64, b: u64) -> u64 {
 }
 
 fn sm_neg(a: u64) -> u64 {
-    var m1: u64 = sm_const(0xFFFFFFFFFFFFFFFF, SM_W[a])
+    var m1: u64 = sm_const(sm_nmask(SM_W[a]), SM_W[a])
     return sm_mul(m1, a)
 }
 
@@ -863,7 +1238,7 @@ fn sm_mul(a0: u64, b0: u64) -> u64 {
     if (SM_OP[a] == SM_CONST) {
         var k: u64 = SM_NUM[a]
         if (SM_OP[b] == SM_CONST) {
-            return sm_const(k * SM_NUM[b], w)
+            return sm_const(sm_nmul(k, SM_NUM[b], w), w)
         }
         if (k == 0) {
             return sm_const(0, w)
@@ -874,7 +1249,7 @@ fn sm_mul(a0: u64, b0: u64) -> u64 {
         if (SM_OP[b] == SM_ADD || SM_OP[b] == SM_MUL) {      // distribué : une somme reste une somme
             SM_CGEN += 1
             SM_TLN = 0
-            var base: u64 = sm_terms(b, k, w) & sm_mask(w)
+            var base: u64 = sm_terms(b, k, w) & sm_nmask64(w)
             return sm_sum(base, w)
         }
         return sm_row2(SM_MUL, w, a, b)
@@ -898,7 +1273,7 @@ fn sm_fold(kind: u64, x: u64, y: u64) -> u64 {
 // _bitwise : band, bor, bxor
 fn sm_bitwise(kind: u64, a0: u64, b0: u64) -> u64 {
     var w: u64 = sm_bv2(a0, b0)
-    if (SM_ERR != 0) {
+    if (SM_ERR != 0 || sm_wide_refused(w) == 1) {        // plus de 64 bits : pas encore
         return 0
     }
     var a: u64 = a0
@@ -936,7 +1311,7 @@ fn sm_bitwise(kind: u64, a0: u64, b0: u64) -> u64 {
 
 fn sm_bnot(a: u64) -> u64 {
     var w: u64 = sm_bv1(a)
-    if (SM_ERR != 0) {
+    if (SM_ERR != 0 || sm_wide_refused(w) == 1) {        // plus de 64 bits : pas encore
         return 0
     }
     if (SM_OP[a] == SM_CONST) {
@@ -979,7 +1354,7 @@ fn sm_shifted(kind: u64, v: u64, n: u64, w: u64) -> u64 {
 // a << s, a >> s (SM_ASHR, signé) ou lshr ; un décalage de la largeur ou plus : 0, ou le signe
 fn sm_shift(kind: u64, a: u64, s: u64) -> u64 {
     var w: u64 = sm_bv2(a, s)
-    if (SM_ERR != 0) {
+    if (SM_ERR != 0 || sm_wide_refused(w) == 1) {        // plus de 64 bits : pas encore
         return 0
     }
     if (SM_OP[s] == SM_CONST) {
@@ -1065,7 +1440,7 @@ fn sm_divided(kind: u64, x: u64, y: u64, w: u64) -> u64 {
 // udiv, urem, sdiv, srem ; par 0 comme SMT-LIB : udiv tout à 1, urem a, sdiv -1 ou 1, srem a
 fn sm_division(kind: u64, a: u64, b: u64) -> u64 {
     var w: u64 = sm_bv2(a, b)
-    if (SM_ERR != 0) {
+    if (SM_ERR != 0 || sm_wide_refused(w) == 1) {        // plus de 64 bits : pas encore
         return 0
     }
     if (SM_OP[a] == SM_CONST && SM_OP[b] == SM_CONST) {
@@ -1156,7 +1531,7 @@ fn sm_within(a: u64, k: u64, w: u64) -> u64 {
 // ult, ule, slt, sle
 fn sm_compare(kind: u64, a: u64, b: u64) -> u64 {
     var w: u64 = sm_bv2(a, b)
-    if (SM_ERR != 0) {
+    if (SM_ERR != 0 || sm_wide_refused(w) == 1) {        // plus de 64 bits : pas encore
         return 0
     }
     if (SM_OP[a] == SM_CONST && SM_OP[b] == SM_CONST) {
@@ -1222,7 +1597,7 @@ fn sm_extract(hi: u64, lo: u64, a: u64) -> u64 {
     var size: u64 = hi - lo + 1
     var o: u64 = SM_OP[a]
     if (o == SM_CONST) {
-        return sm_const(SM_NUM[a] >> lo, size)
+        return sm_const(sm_nshr(SM_NUM[a], lo, w, size), size)
     }
     if (o == SM_EXTRACT) {
         var inner: u64 = SM_NUM[a]
@@ -1272,11 +1647,7 @@ fn sm_extract(hi: u64, lo: u64, a: u64) -> u64 {
 fn sm_joined(high: u64, low: u64) -> u64 {
     if (SM_OP[high] == SM_CONST && SM_OP[low] == SM_CONST) {
         var w: u64 = SM_W[high] + SM_W[low]
-        var v: u64 = 0
-        if (w <= 64) {
-            v = (SM_NUM[high] << SM_W[low]) | SM_NUM[low]
-        }
-        return sm_const(v, w)
+        return sm_const(sm_njoin(SM_NUM[high], SM_W[high], SM_NUM[low], SM_W[low]), w)
     }
     if (SM_OP[high] == SM_EXTRACT && SM_OP[low] == SM_EXTRACT && sm_arg(high, 0) == sm_arg(low, 0)) {
         if (SM_NUM[high] == SM_NUM[low] + SM_W[low]) {
@@ -1353,6 +1724,9 @@ fn sm_sext(n: u64, a: u64) -> u64 {
     }
     if (n == 0) {
         return a
+    }
+    if (sm_wide_refused(w + n) == 1) {
+        return 0
     }
     if (SM_OP[a] == SM_CONST) {
         return sm_const(sm_sx(SM_NUM[a], w), w + n)
@@ -1695,12 +2069,12 @@ fn sm_value(x: u64) -> u64 {
     if (o == SM_ADD) {
         var s: u64 = 0
         for (var k: u64 = 0; k < n; k += 1) {
-            s += sm_mv(x, k)
+            s = sm_nadd(s, sm_mv(x, k), w)
         }
-        return s & sm_mask(w)
+        return s & sm_nmask64(w)
     }
     if (o == SM_MUL) {
-        return (sm_mv(x, 0) * sm_mv(x, 1)) & sm_mask(w)
+        return sm_nmul(sm_mv(x, 0), sm_mv(x, 1), w) & sm_nmask64(w)
     }
     if (o == SM_BAND || o == SM_BOR || o == SM_BXOR) {
         return sm_fold(o, sm_mv(x, 0), sm_mv(x, 1))
@@ -1718,12 +2092,15 @@ fn sm_value(x: u64) -> u64 {
         return sm_compared(o, sm_mv(x, 0), sm_mv(x, 1), SM_W[sm_arg(x, 0)])
     }
     if (o == SM_EXTRACT) {
-        return (sm_mv(x, 0) >> SM_NUM[x]) & sm_mask(w)
+        return sm_nshr(sm_mv(x, 0), SM_NUM[x], SM_W[sm_arg(x, 0)], w)
     }
     if (o == SM_CONCAT) {
         var v: u64 = 0
+        var vw: u64 = 0
         for (var k: u64 = 0; k < n; k += 1) {
-            v = (v << SM_W[sm_arg(x, k)]) | sm_mv(x, k)
+            var pw: u64 = SM_W[sm_arg(x, k)]
+            v = sm_njoin(v, vw, sm_mv(x, k), pw)
+            vw += pw
         }
         return v
     }
@@ -1827,7 +2204,7 @@ fn sm_show(w: ptr<Writer>, t: u64, depth: u64) {
             return
         }
         write_byte(w, '#')
-        sm_write_hex(w, SM_NUM[t])
+        sm_write_hexnum(w, SM_NUM[t], SM_W[t])
         write_byte(w, ':')
         write_u64(w, SM_W[t])
         return
