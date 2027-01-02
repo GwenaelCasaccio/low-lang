@@ -185,10 +185,12 @@ def test_an_error_as_the_python_parser_writes_it(tmp_path: Path) -> None:
 
 
 @needs_cc
-def test_mutations_same_verdict_same_line(tmp_path: Path) -> None:
-    """A lexeme of a file deleted, doubled, or one put before it. The full grammar of lark reads further
-    (`x y` is an instruction, `x:` a label, ptr<u8> one lexeme): the column may differ, the line not.
-    A program that only leaves cpu-lang 0 is the Python parser's alone."""
+def test_mutations_same_message(tmp_path: Path) -> None:
+    """A lexeme of a file deleted, doubled, or one put before it. parser.cl replays lark's tables on a
+    syntax error (lalr.cl, #1027): the same message, where lark stops, a syntax error further down
+    before a transformer's (lark reads the whole file first). A transformer's error: the same line;
+    parser.cl's own error in a file lark accepts, refused (code 3). A program that only leaves
+    cpu-lang 0 is the Python parser's alone."""
     runner = _build(tmp_path, "x86_64")
     rng = random.Random(250)
     extra = [
@@ -225,13 +227,15 @@ def test_mutations_same_verdict_same_line(tmp_path: Path) -> None:
             want = _python(path, mutated)
             got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
             out = got.stdout.decode()
-            assert got.returncode in (0, 1), (mutated, got.stderr)
-            if want.startswith(str(path)):  # an error: the same line
-                assert got.returncode == 1 and out.split(":")[:2] == want.split(":")[:2], (want, out)
+            assert got.returncode in (0, 1, 3), (mutated, got.stderr)
+            if "syntaxe invalide" in want:  # lark's error, where lark stops
+                assert (got.returncode, out) == (1, want), mutated
+            elif want.startswith(str(path)):  # a transformer's: the same line, or refused
+                assert got.returncode == 3 or out.split(":")[:2] == want.split(":")[:2], (want, out)
             elif got.returncode == 0:
                 assert out == want, mutated
             same += out == want
-    assert same >= 50  # 60 mutations: the message itself, almost always
+    assert same >= 55  # 60 mutations: beyond cpu-lang 0, the Python parser's alone
 
 
 def test_the_reserved_words_are_the_grammar_s() -> None:

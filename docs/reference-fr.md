@@ -8808,8 +8808,11 @@ importé, l'erreur est enveloppée comme `modules.resolve` l'enveloppe, une fois
 une ligne, code 1). Comme lark lit tout le fichier avant le transformeur, la première erreur du
 transformeur attend la fin du module : une erreur de syntaxe plus bas passe avant (#1021). Une ligne
 `unsafe { stmt }` est lue sans ses accolades (`parser._unsafe_lines`), sa colonne et son contexte
-d'erreur aussi. Le point d'arrêt d'une erreur de syntaxe diffère encore parfois de celui de lark
-(`for for (`, un label `x:` suivi d'autre chose : #1027). `modules.resolve` analyse chaque module importé seul
+d'erreur aussi. Sur une erreur de syntaxe, `parser.cl` rejoue le fichier dans les tables LALR de lark
+(`bootstrap/lalrtab.cl`, générées par `python -m cpu_lang.lalrtab --write`, lues par `bootstrap/lalr.cl`
+à la première erreur seulement) : son lexeur contextuel (un mot-clé que l'état n'attend pas se lit
+comme un nom : `for for (var i` s'arrête au `i`) et son automate, l'arrêt au lexème où lark s'arrête
+(#1027). Si lark accepte le fichier, l'erreur de `parser.cl` est refusée (code 3). `modules.resolve` analyse chaque module importé seul
 (`sema.analyze`), fonctions non atteintes comprises ; ir.cl ne le fait pas encore (#1025). Il refuse
 donc (code 3) un module local importé qui a une fonction, une globale ou un test que rien
 n'atteint, ainsi que toute erreur écrite après la lecture d'un tel module. Les modules de la
