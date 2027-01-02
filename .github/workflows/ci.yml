@@ -459,8 +459,10 @@ jobs:
           - {set: fuzz, part: 1/1}
           - {set: self, part: 1/1}
           - {set: comptime, part: 1/1}  # les tables @comptime : JIT contre interpréteur contre Python (#258)
-          - {set: validate, part: 1/1}  # --validate : les preuves de @opt, applied= contre Python (#931)
-          - {set: validate, part: 1/1, arch: aarch64}  # les mêmes, par ir-cl-aarch64 sous qemu
+          - {set: validate, part: 1/2}  # --validate : les preuves de @opt, applied= contre Python (#931)
+          - {set: validate, part: 2/2}
+          - {set: validate, part: 1/2, arch: aarch64}  # les mêmes, par ir-cl-aarch64 sous qemu
+          - {set: validate, part: 2/2, arch: aarch64}
           - {set: irload, part: 1/2}  # l'IR de Python relue et réécrite par bootstrap/irload.cl (#947)
           - {set: irload, part: 2/2}
           - {set: sim, part: 1/2}  # le simulateur de Python contre bootstrap/sim_dump.cl, bâti par ir.cl (#947)

@@ -151,3 +151,21 @@ def test_the_validate_set_compares_the_proofs_not_the_times(tmp_path: Path, caps
     other = "sys.stdout.write(out.replace('prouvée', 'non vérifiée'))\n"
     assert bootstrap_oracle.main([_validating(tmp_path, other), "--only", *run]) == 1
     assert "DIFFÉRENT" in capsys.readouterr().out
+
+
+def test_the_validate_set_leaves_python_out_of_a_refusal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--set validate: the built compiler first; what it refuses (code 3) is counted, and Python
+    (minutes for one proof) is not asked."""
+    exe = tmp_path / "refusing.py"
+    exe.write_text("import sys\nsys.stderr.write('ir : --validate : pas encore\\n')\nsys.exit(3)\n")
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    asked: list[bootstrap_oracle.Job] = []
+    monkeypatch.setattr(bootstrap_oracle, "_python", asked.append)
+    source = str(ROOT / "tests" / "data" / "bootstrap" / "proof" / "validate.cl")
+    results = bootstrap_oracle.compare(
+        [sys.executable, str(exe)], [bootstrap_oracle.Job(source, "x86_64", bootstrap_oracle.VALIDATE)], 1
+    )
+    assert [r.status for r in results] == ["#"] and not asked
+    assert results[0].reason == "ir : --validate : pas encore"

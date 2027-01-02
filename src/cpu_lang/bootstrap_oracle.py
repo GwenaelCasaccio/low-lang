@@ -364,16 +364,25 @@ def _irload(
 
 
 def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = False) -> list[Result]:
-    """Python once per job, the built compiler once per job, in parallel."""
+    """Python once per job, the built compiler once per job, in parallel. --set validate: the built
+    compiler first, and Python only on what it does not refuse (a proof in Python takes minutes)."""
+    results: list[Result] = []
+    first: dict[Job, tuple[int, str]] = {}
+    if any(job.mode == VALIDATE for job in jobs):
+        with cf.ThreadPoolExecutor(workers) as pool:
+            first = dict(zip(jobs, pool.map(lambda job: _built(exe, job), jobs), strict=True))
+        for job, (rc, got) in first.items():
+            if rc == 3 and (why := _refusal(got)):
+                results.append(Result(job, "#", reason=why))
+        jobs = [job for job in jobs if not any(r.job == job for r in results)]
     with cf.ProcessPoolExecutor(workers) as pool:
         wanted = list(pool.map(_python, jobs))
-    results: list[Result] = []
     todo = [(job, *_split(job, text)) for job, code, text, why in wanted if code == 0 and not why]
     refused = [(job, text) for job, code, text, _ in wanted if code != 0 and job.comptime]
     results.extend(Result(job, "-") for job, code, _, _ in wanted if code != 0 and not job.comptime)
     results.extend(Result(job, "!", reason=why) for job, code, _, why in wanted if code == 0 and why)
     with cf.ThreadPoolExecutor(workers) as pool:
-        outs = list(pool.map(lambda jt: _built(exe, jt[0], jt[1]), todo))
+        outs = list(pool.map(lambda jt: first.get(jt[0]) or _built(exe, jt[0], jt[1]), todo))
         refusals = list(pool.map(lambda jt: _built(exe, jt[0]), refused))
     for (job, want), (rc, got) in zip(refused, refusals, strict=True):  # refused by both, or a divergence
         results.append(Result(job, "-") if rc not in (0, 4) else Result(job, "!", want, got, reason=f"code {rc}"))
@@ -383,11 +392,16 @@ def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = Fal
     for (job, _, want), (rc, got) in zip(todo, outs, strict=True):
         if got == want:
             results.append(Result(job, "="))
-        elif rc == 3 and (why := next((ln for ln in got.splitlines() if ln.startswith(REFUSALS)), None)):
+        elif rc == 3 and (why := _refusal(got)):
             results.append(Result(job, "#", reason=why))  # after the warnings Python writes too
         else:
             results.append(Result(job, "!", want, got, reason=f"code {rc}"))
     return results
+
+
+def _refusal(got: str) -> str | None:
+    """The line of a refusal (code 3): what the tool wrote first, after the warnings."""
+    return next((ln for ln in got.splitlines() if ln.startswith(REFUSALS)), None)
 
 
 def report(results: list[Result], out: Path | None) -> int:
