@@ -159,4 +159,7 @@ def _renamed(instr: IrInstr, function: str) -> IrInstr:
     label = target(instr)
     if label is None or instr.mnemonic in isa.CALLS or instr.tail or label == function:
         return instr
-    return dataclasses.replace(instr, operands=(LabelOp(label + RENAMED),))
+    first = instr.operands[0]
+    assert isinstance(first, LabelOp)
+    # the other operands stay: `cbz x8, label` still reads x8 in the copy
+    return dataclasses.replace(instr, operands=(dataclasses.replace(first, label=label + RENAMED), *instr.operands[1:]))

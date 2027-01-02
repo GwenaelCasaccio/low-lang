@@ -17,6 +17,8 @@ from typer.testing import CliRunner
 
 from cpu_lang import bootstrap_seed, ircl, irload, simdump, subset
 from cpu_lang.cli import app
+from cpu_lang.ir import IrInstr, LabelOp, RegOp
+from cpu_lang.sim import code
 from cpu_lang.sim.analysis import variable_key
 from cpu_lang.target import AARCH64
 
@@ -143,6 +145,13 @@ def test_the_pipeline_of_python(tmp_path: Path) -> None:
     assert text.startswith('cpu-lang-sim-pipeline 1\n(IrFunction "f")\n(IrLoop 0 ')
     assert "\nS iterations=200 cycles=" in text and "\nE [" in text and "\nQ 0 {" in text
     assert "\nI 198 0 " in text and "\nI 199 0 " in text and "\nI 197 " not in text
+
+
+def test_a_renamed_copy_keeps_its_register() -> None:
+    """The @rec copy of `cbz x8, label` still reads x8 (it lost every operand but the label)."""
+    cbz = IrInstr("cbz", (LabelOp(".Lf_else0"), RegOp("x8")), 3, "cbz x8, .Lf_else0")
+    copy = code._renamed(cbz, "f")
+    assert copy.operands == (LabelOp(".Lf_else0@rec"), RegOp("x8"))
 
 
 def test_the_frontend_of_python(tmp_path: Path) -> None:
