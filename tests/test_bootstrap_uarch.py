@@ -121,8 +121,8 @@ def test_the_dump_comes_out_byte_for_byte(tmp_path: Path, target: str) -> None:
     got = subprocess.run(variants, capture_output=True, text=True, check=False, timeout=120)
     assert got.returncode == 0, got.stderr
     assert got.stdout == uarchdump.variants()
-    # the costs of an IR text (uacost.cl), its target's cores; gemm.cl: vector loads, fma
-    for name in ("gemm.cl", "atomics.cl", "search.cl"):
+    # the costs of an IR text (uacost.cl), its target's cores; data.cl: vector loads
+    for name in ("data.cl", "atomics.cl", "search.cl"):
         res = CliRunner().invoke(app, ["ir", str(ROOT / "examples" / name), "--target", target])
         assert res.exit_code == 0, res.output
         ir = tmp_path / f"{name}.ir"
