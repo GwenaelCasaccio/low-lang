@@ -158,6 +158,12 @@ fn xw_truthy(n: ptr<IrNodes>, h: u64) -> bool {
 fn xw_program(n: ptr<IrNodes>, w: ptr<Writer>, prog: u64) {
     write_str(w, "cpu-lang-ir 8\n")
     xw_lines(n, w, xw_get(n, prog, "functions"))
+    xw_program_end(n, w, prog)
+}
+
+// la suite, après les fonctions (ir.cl écrit chacune dès qu'elle est construite) : les globales,
+// externs=, applied=, structs=, target=
+fn xw_program_end(n: ptr<IrNodes>, w: ptr<Writer>, prog: u64) {
     xw_lines(n, w, xw_get(n, prog, "globals"))
     var ext: u64 = xw_get(n, prog, "externs")
     if (xw_truthy(n, ext)) {
