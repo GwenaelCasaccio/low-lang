@@ -47496,10 +47496,13 @@ fn pf_declared_in(p: ptr<P>, f: u64, owner: u64, fd: u64) {
 // _without_copies. Une somme de copies qui dépendrait de l'ordre d'un set : refusée.
 
 
+const FS_KEY = 1024                          // une clé de _Flow : rang * FS_KEY + champ aplati
+
 struct FS {
     nv: u64
     vname: [u64; 64]        // les structs tenues (_structs), dans l'ordre de walk
     vst: [u64; 64]          // leur struct (N_STRUCT)
+    vleaf: [u64; 64]        // leurs champs aplatis (exprs.STRUCTS), fs_leaves : N_PAIR chemin, type
     weight: Vec<u64>        // par nœud : son poids, un f64 logiciel (8.0 par boucle, taken par branche)
     inloop: Vec<u64>
     lends: Vec<u64>         // les structs dont l'adresse va à l'appel (bits)
@@ -47508,7 +47511,7 @@ struct FS {
     u1: Vec<u64>
     d0: Vec<u64>
     d1: Vec<u64>
-    ukeys: Vec<u64>         // les clés lues (rang * 64 + champ), chaque nœud sa plage
+    ukeys: Vec<u64>         // les clés lues (rang * FS_KEY + champ), chaque nœud sa plage
     dkeys: Vec<u64>
     efrom: Vec<u64>
     eto: Vec<u64>
@@ -47562,29 +47565,126 @@ fn fs_vi(p: ptr<P>, fs: ptr<FS>, t: u64) -> u64 {
     return NONE
 }
 
-// le rang du champ nommé t de la struct vi (STRUCTS[s]), NONE
+// un type que exprs.type_of connaît (un entier, un flottant, un pointeur) : une variante d'union
+// tenue dans STRUCTS ; les autres (bool, enum, tableau, slice) : pas encore
+fn fs_scalar(p: ptr<P>, kind: u64) -> bool {
+    if (kind == NONE || kind == NIL) {
+        return 0
+    }
+    var k: slice<u8> = text_of(p, kind)
+    if (word_is(k, "f32") || word_is(k, "f64")) {
+        return 1
+    }
+    if (k.len > 4 && word_is(k[0..4], "ptr<")) {
+        return 1
+    }
+    if (k.len < 2 || k.len > 3 || (k[0] != 'u' && k[0] != 'i')) {
+        return 0
+    }
+    var t: slice<u8> = k[1..k.len]
+    return word_is(t, "8") || word_is(t, "16") || word_is(t, "32") || word_is(t, "64")
+}
+
+fn fs_path(p: ptr<P>, prefix: u64, name: u64) -> u64 {
+    if (prefix == NONE) {
+        return name
+    }
+    var m: u64 = mark(p)
+    put_ref(p, prefix)
+    put_byte(p, '.')
+    put_ref(p, name)
+    return since(p, m)
+}
+
+// exprs.STRUCTS[st] : ses champs aplatis dans l'ordre (register_structs, _register_union), ajoutés à
+// out (N_PAIR a chemin, b type) ; b NONE : une partie que ce port ne sait pas encore aplatir (une
+// variante d'union d'un autre type, une union à niche d'une struct) : refusée si on la lit
+fn fs_leaves(p: ptr<P>, st: u64, prefix: u64, out: ptr<u64>) {
+    if (get(p, st, 3) == 1 && (get(p, st, 6) & (NICHE_BIT | NICHE_BAD)) != 0) {
+        var nf: u64 = get(p, st, 4)            // pas de tag : la charge seule, {fname: kind}
+        if (nf != NIL) {
+            var nt: slice<u8> = text_of(p, get(p, nf, 2))
+            if (word_is(nt, "tag")) {
+                nf = get(p, nf, 7)
+            }
+        }
+        if (nf == NIL || (get(p, st, 6) & NICHE_BAD) != 0 || !fs_scalar(p, get(p, nf, 3))) {
+            var whole: u64 = prefix
+            if (whole == NONE) {
+                whole = word_ref(p, "")
+            }
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, whole, NONE, 0, 0, 0))
+            return
+        }
+        out[0] = append(p, out[0], node(p, N_PAIR, 0, fs_path(p, prefix, get(p, nf, 2)), get(p, nf, 3), 0, 0, 0))
+        return
+    }
+    var first: u64 = get(p, st, 4)
+    for (var f: u64 = first; f != NIL; f = get(p, f, 7)) {
+        var fk: u64 = get(p, f, 3)
+        var path: u64 = fs_path(p, prefix, get(p, f, 2))
+        var inner: u64 = struct_named(p, fk)
+        var el: u64 = sl_elem(p, fk)
+        if (get(p, st, 3) == 1 && f != first) {        // une variante : une struct aplatie, un type connu
+            if (inner != NONE && inner != st) {
+                fs_leaves(p, inner, path, out)
+            } else if (fs_scalar(p, fk)) {
+                out[0] = append(p, out[0], node(p, N_PAIR, 0, path, fk, 0, 0, 0))
+            } else {
+                out[0] = append(p, out[0], node(p, N_PAIR, 0, path, NONE, 0, 0, 0))
+            }
+        } else if (el != NONE) {               // slices._laid_out : { ptr, len }
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, sl_named(p, path, ".ptr"), sl_ptr_kind(p, el), 0, 0, 0))
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, sl_named(p, path, ".len"), word_ref(p, "u64"), 0, 0, 0))
+        } else if (inner != NONE && inner != st) {
+            fs_leaves(p, inner, path, out)
+        } else {
+            out[0] = append(p, out[0], node(p, N_PAIR, 0, path, fk, 0, 0, 0))
+        }
+    }
+}
+
+// la struct tenue vi, ses champs aplatis : calculés une fois
+fn fs_leaf_list(p: ptr<P>, fs: ptr<FS>, vi: u64) -> u64 {
+    if (fs[0].vleaf[vi] == NONE) {
+        var out: u64 = NIL
+        fs_leaves(p, fs[0].vst[vi], NONE, &out)
+        fs[0].vleaf[vi] = out
+    }
+    return fs[0].vleaf[vi]
+}
+
+// le rang du champ nommé t de la struct vi dans STRUCTS[s] (aplati : i.x, s.len, o.Some), NONE
 fn fs_field(p: ptr<P>, fs: ptr<FS>, vi: u64, t: u64) -> u64 {
-    var f: u64 = get(p, fs[0].vst[vi], 4)
     var k: u64 = 0
-    while (f != NIL) {
-        if (same_text(p, get(p, f, 2), t)) {
+    for (var f: u64 = fs_leaf_list(p, fs, vi); f != NIL; f = get(p, f, 7)) {
+        var path: u64 = get(p, f, 2)
+        if (get(p, f, 3) == NONE) {
+            var pt: slice<u8> = text_of(p, path)
+            if (pt.len == 0 || same_text(p, path, t) || dotted_rest(p, t, path) != NONE) {
+                unsupported("fields._Flow.key : un champ d'union d'un type que ce port n'aplatit pas encore")
+            }
+        } else if (same_text(p, path, t)) {
+            if (k >= FS_KEY) {
+                unsupported("fields.promote : plus de 1024 champs aplatis")
+            }
             return k
         }
         k += 1
-        f = get(p, f, 7)
     }
     return NONE
 }
 
+// le champ aplati fi de la struct vi : N_PAIR (chemin, type)
 fn fs_field_node(p: ptr<P>, fs: ptr<FS>, vi: u64, fi: u64) -> u64 {
-    var f: u64 = get(p, fs[0].vst[vi], 4)
+    var f: u64 = fs_leaf_list(p, fs, vi)
     for (var k: u64 = 0; k < fi; k += 1) {
         f = get(p, f, 7)
     }
     return f
 }
 
-// _Flow.key : v[0].x d'une struct tenue : rang * 64 + champ ; NONE sinon
+// _Flow.key : v[0].x d'une struct tenue : rang * FS_KEY + champ ; NONE sinon
 fn fs_key(p: ptr<P>, fs: ptr<FS>, e: u64) -> u64 {
     if (e == NIL || get(p, e, 0) != N_INDEX) {
         return NONE
@@ -47597,7 +47697,7 @@ fn fs_key(p: ptr<P>, fs: ptr<FS>, e: u64) -> u64 {
     if (fi == NONE) {
         return NONE
     }
-    return vi * 64 + fi
+    return vi * FS_KEY + fi
 }
 
 // _Flow.address : &v, &v[0].x : la struct ; NONE
@@ -47727,8 +47827,8 @@ fn fs_scan(p: ptr<P>, fs: ptr<FS>, e: u64, n: u64) {
                 vec_push_or_exit(u64, &fs[0].dkeys, &p[0].heap, key)
                 if (aop.len > 0) {
                     vec_push_or_exit(u64, &fs[0].ukeys, &p[0].heap, key)
-                    if ((vget(&fs[0].lends, n) & (1 << (key / 64))) != 0) {
-                        fs[0].refused = fs[0].refused | (1 << (key / 64))
+                    if ((vget(&fs[0].lends, n) & (1 << (key / FS_KEY))) != 0) {
+                        fs[0].refused = fs[0].refused | (1 << (key / FS_KEY))
                     }
                 }
             }
@@ -48065,7 +48165,7 @@ fn fs_fill(p: ptr<P>, v: ptr<Vec<u64>>, n: u64) {
 // relu (loads) ; 0 : un chemin le lit avant qu'on l'ait écrit (None)
 fn fs_copies(p: ptr<P>, fs: ptr<FS>, key: u64, stores: ptr<Vec<u64>>, loads: ptr<Vec<u64>>) -> bool {
     var n: u64 = fs[0].weight.len
-    var vi: u64 = key / 64
+    var vi: u64 = key / FS_KEY
     var dirty: Vec<u64>
     var before: Vec<u64>
     fs_fill(p, &dirty, n)
@@ -48557,7 +48657,7 @@ fn fs_gain(p: ptr<P>, fs: ptr<FS>, key: u64) -> u64 {
     }
     // lends = {k ...} (croissants), stores et loads : des sets lus dans l'ordre de lends ;
     // sum(weight for k in [*stores, *loads]) dans l'ordre de leurs tables
-    var vi: u64 = key / 64
+    var vi: u64 = key / FS_KEY
     var lk: [u64; 256]
     var nl: u64 = 0
     for (var k: u64 = 0; k < n; k += 1) {
@@ -48910,6 +49010,7 @@ fn fs_structs(p: ptr<P>, l: ptr<FS>, f: u64, decls: u64) {
             }
             l[0].vname[l[0].nv] = get(p, o, 2)
             l[0].vst[l[0].nv] = get(p, o, 3)
+            l[0].vleaf[l[0].nv] = NONE
             l[0].nv += 1
         }
         o = fs_next(p, o)
@@ -49163,7 +49264,7 @@ fn fs_rw_expr(p: ptr<P>, fs: ptr<FS>, e: u64) -> u64 {
         if (vi != NONE) {
             var fi: u64 = fs_field(p, fs, vi, get(p, e, 3))
             for (var c: u64 = 0; c < fs[0].nchosen && fi != NONE; c += 1) {
-                if (fs[0].ckey[c] == vi * 64 + fi) {
+                if (fs[0].ckey[c] == vi * FS_KEY + fi) {
                     return node(p, N_NAME, 0, fs[0].cname[c], 0, 0, 0, 0)
                 }
             }
@@ -49224,7 +49325,7 @@ fn fs_rw_block(p: ptr<P>, fs: ptr<FS>, head: u64) -> u64 {
             var line: u64 = get(p, st, 1)
             for (var c: u64 = 0; c < fs[0].nchosen; c += 1) {
                 if (vget(&fs[0].sflags, c * nn + here) == 1) {
-                    var tgt: u64 = fs_index_of(p, fs, fs[0].ckey[c] / 64, fs[0].ckey[c] % 64)
+                    var tgt: u64 = fs_index_of(p, fs, fs[0].ckey[c] / FS_KEY, fs[0].ckey[c] % FS_KEY)
                     var src: u64 = node(p, N_NAME, 0, fs[0].cname[c], 0, 0, 0, 0)
                     out = append(p, out, node(p, N_ASSIGN, line, word_ref(p, ""), 0, tgt, src, 0))
                 }
@@ -49233,8 +49334,8 @@ fn fs_rw_block(p: ptr<P>, fs: ptr<FS>, head: u64) -> u64 {
             if (kd == N_VARDECL) {
                 var dv: u64 = fs_vi(p, fs, get(p, st, 2))
                 for (var c2: u64 = 0; c2 < fs[0].nchosen && dv != NONE; c2 += 1) {
-                    if (fs[0].ckey[c2] / 64 == dv) {
-                        var fk: u64 = get(p, fs_field_node(p, fs, dv, fs[0].ckey[c2] % 64), 3)
+                    if (fs[0].ckey[c2] / FS_KEY == dv) {
+                        var fk: u64 = get(p, fs_field_node(p, fs, dv, fs[0].ckey[c2] % FS_KEY), 3)
                         out = append(p, out, node(p, N_VARDECL, line, fs[0].cname[c2], fk, NIL, 0, 0))
                     }
                 }
@@ -49242,7 +49343,7 @@ fn fs_rw_block(p: ptr<P>, fs: ptr<FS>, head: u64) -> u64 {
             for (var c3: u64 = 0; c3 < fs[0].nchosen; c3 += 1) {
                 if (vget(&fs[0].lflags, c3 * nn + here) == 1) {
                     var dst: u64 = node(p, N_NAME, 0, fs[0].cname[c3], 0, 0, 0, 0)
-                    var from: u64 = fs_index_of(p, fs, fs[0].ckey[c3] / 64, fs[0].ckey[c3] % 64)
+                    var from: u64 = fs_index_of(p, fs, fs[0].ckey[c3] / FS_KEY, fs[0].ckey[c3] % FS_KEY)
                     out = append(p, out, node(p, N_ASSIGN, line, word_ref(p, ""), 0, dst, from, 0))
                 }
             }
@@ -49317,18 +49418,21 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
         if ((fs[0].refused & (1 << vi)) != 0) {
             continue
         }
-        var gains: [u64; 64]                   // des f64 logiciels
-        var fis: [u64; 64]
-        for (var z: u64 = 0; z < 64; z += 1) {
+        var gains: [u64; FS_KEY]               // des f64 logiciels
+        var fis: [u64; FS_KEY]
+        for (var z: u64 = 0; z < FS_KEY; z += 1) {
             gains[z] = 0
             fis[z] = 0
         }
         var np: u64 = 0
-        var fld: u64 = get(p, fs[0].vst[vi], 4)
+        var fld: u64 = fs_leaf_list(p, fs, vi)
         var fi: u64 = 0
-        while (fld != NIL && np < 64) {
-            if (fs_promotable(p, get(p, fld, 3))) {
-                var g: u64 = fs_gain(p, fs, vi * 64 + fi)
+        while (fld != NIL) {
+            if (fi == FS_KEY) {
+                unsupported("fields.promote : plus de 1024 champs aplatis")
+            }
+            if (get(p, fld, 3) != NONE && fs_promotable(p, get(p, fld, 3))) {
+                var g: u64 = fs_gain(p, fs, vi * FS_KEY + fi)
                 var at: u64 = np               // trié par gain décroissant, stable (sorted, -gain)
                 while (at > 0 && sf_lt(gains[at - 1], g)) {
                     gains[at] = gains[at - 1]
@@ -49350,7 +49454,7 @@ fn fs_function(p: ptr<P>, fs: ptr<FS>, f: u64) {
             put_ref(p, get(p, fnode, 2))
             var nw: u64 = since(p, mk)
             if (sf_lt(0, gains[j]) && !fs_in_names(p, taken, nw) && fs[0].nchosen < 8) {
-                fs[0].ckey[fs[0].nchosen] = vi * 64 + fis[j]
+                fs[0].ckey[fs[0].nchosen] = vi * FS_KEY + fis[j]
                 fs[0].cname[fs[0].nchosen] = nw
                 fs[0].nchosen += 1
             }
@@ -50196,6 +50300,7 @@ fn opt_fs(p: ptr<P>, fs: ptr<FS>, m: ptr<M>, v: u64, held: u64, lent: ptr<Vec<u6
     fs[0].nv = 1
     fs[0].vname[0] = v
     fs[0].vst[0] = held
+    fs[0].vleaf[0] = NONE
     fs[0].unknown = 0
     fs[0].bad = 0
     fs[0].m = m
