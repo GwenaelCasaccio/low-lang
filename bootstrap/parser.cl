@@ -286,10 +286,49 @@ fn quoted_repr(w: ptr<Writer>, s: slice<u8>) {
     write_byte(w, q)
 }
 
+// une forme que Python lit et que parser.cl ne lit pas encore (#971) : un refus (code 3), pas une
+// erreur de syntaxe, sinon un programme juste serait rapporté faux
+fn unported(what: slice<u8>) {
+    eprint("ir : ")
+    eprint(what)
+    eprint(" (pas encore)\n")
+    sys_exit_group(3)
+}
+
+// le lexème où la syntaxe s'arrête : une forme pas encore portée ? n: u64 copy, var q: u64 in rdx,
+// a: ptr<f32> align 32, match assume, size_of(S) dans une const ; @expect(...) devant une struct et
+// type X = ... : dans module
+fn refuse_unported(p: ptr<P>) {
+    var k: u64 = p[0].at
+    if (k == 0 || kind_at(p, k) != T_NAME) {
+        return
+    }
+    var after_kind: u64 = 0                   // après un type : u64, ptr<f32>, [u8; 4]
+    if (kind_at(p, k - 1) == T_NAME || is_at(p, k - 1, ">") || is_at(p, k - 1, "]")) {
+        after_kind = 1
+    }
+    if (after_kind == 1 && is(p, "copy")) {
+        unported("un paramètre copy")
+    }
+    if (after_kind == 1 && is(p, "in")) {
+        unported("une variable dans un registre nommé")
+    }
+    if (after_kind == 1 && is(p, "align")) {
+        unported("un paramètre aligné")
+    }
+    if (is_at(p, k - 1, "match") && is(p, "assume")) {
+        unported("match assume")
+    }
+    if (is(p, "size_of")) {
+        unported("size_of dans une constante")
+    }
+}
+
 // l'erreur de lark sur le lexème courant : FICHIER:L:C: erreur: syntaxe invalide près de
 // 'avant après\n   ^', quarante caractères de chaque côté sur sa ligne (get_context), sans les
 // blancs des bords ; T_END prend la place du lexème d'avant, comme le $END de lark
 fn fail(p: ptr<P>) {
+    refuse_unported(p)
     var tk: slice<u64> = p[0].tk
     var src: slice<u8> = p[0].src
     var i: u64 = p[0].at * 5
@@ -741,6 +780,9 @@ fn kind_text(p: ptr<P>) {
             next(p)
         } else {
             dotted(p)                          // écrit à la suite
+            if (is(p, "*") || is(p, "+") || is(p, "-") || is(p, "/")) {
+                unported("une taille de tableau calculée")
+            }
         }
         expect(p, "]")
         put_str(p, "]")
@@ -6223,6 +6265,9 @@ fn module(p: ptr<P>) {
                 expect(p, "fn")
                 vec_push_or_exit(u64, &p[0].externs, &p[0].heap, function(p, ln, attrs, 1))
             } else if (attrs != NIL) {
+                if (is(p, "struct")) {
+                    unported("un attribut devant une struct")
+                }
                 fail(p)
             } else if (is(p, "target") || is(p, "uarch")) {  // target x86_64 [uarch golden_cove], uarch golden_cove
                 if (accept(p, "target")) {
@@ -6267,6 +6312,9 @@ fn module(p: ptr<P>) {
                                     if (accept(p, "test")) {
                                         test_decl(p, ln)
                                     } else {
+                                        if (is(p, "type") && kind_at(p, p[0].at + 1) == T_NAME && is_at(p, p[0].at + 2, "=")) {
+                                            unported("un alias de type")
+                                        }
                                         fail(p)
                                     }
                                 }

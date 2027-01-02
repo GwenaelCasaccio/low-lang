@@ -842,3 +842,41 @@ def test_a_match_on_an_enum_without_else_is_refused(tmp_path: Path, x86_ir: list
     got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
     assert got.returncode == 0, got.stderr
     assert got.stdout.decode() == said.stdout
+
+
+UNPORTED_SYNTAX = {
+    "copy": "struct Big {\n    a: u64\n    b: u64\n}\n\nfn f(v: Big copy) -> u64 {\n    v.a = v.a + 1\n    return v.a\n}\n",
+    "in_register": "fn f() -> u64 {\n    var q: u64 in rdx = 0\n    return q\n}\n",
+    "match_assume": (
+        "enum Op {\n    A\n    B\n}\n\nfn f(op: Op) -> u64 {\n    match assume (op) {\n"
+        "        Op.A => {\n            return 1\n        }\n        Op.B => {\n            return 2\n        }\n"
+        "    }\n    return 0\n}\n"
+    ),
+    "align": "fn first(a: ptr<f32> align 32, n: u64) -> f32 {\n    return a[0]\n}\n",
+    "expect_struct": (
+        "@expect(padding == 0)\nstruct Item {\n    a: u64\n    b: u64\n}\n\n"
+        "fn f(p: ptr<Item>) -> u64 {\n    return p[0].a\n}\n"
+    ),
+    "distinct": "type Meters = distinct f32\n\nfn f(x: Meters) -> Meters {\n    return x\n}\n",
+    "array_size": "import m\n\nfn f() -> u64 {\n    var a: [u64; M_N * 2]\n    a[0] = 1\n    return a[0]\n}\n",
+    "size_of": "struct MOne {\n    a: u64\n}\n\nconst S: u64 = size_of(MOne)\n\nfn f() -> u64 {\n    return S\n}\n",
+}
+
+
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("form", list(UNPORTED_SYNTAX))
+def test_a_form_python_reads_is_refused_not_a_syntax_error(
+    tmp_path: Path, x86_ir: list[str], form: str, target: str
+) -> None:
+    """#971: parser.cl does not read these forms yet. Python accepts them, so ir.cl refuses them
+    (code 3) instead of reporting a syntax error on a valid program."""
+    path = tmp_path / "f.cl"
+    path.write_text(UNPORTED_SYNTAX[form])
+    (tmp_path / "m.cl").write_text("const M_N = 4\n")
+    if form != "in_register" or target == "x86_64":  # rdx: an x86 register, an error on aarch64
+        said = CliRunner().invoke(app, ["ir", str(path), "--target", target])
+        assert said.exit_code == 0, said.output
+    got = subprocess.run([*x86_ir, str(path), "--target", target], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3, got.stdout[:300]
+    assert got.stderr.startswith(b"ir : ") and b"(pas encore)" in got.stderr, got.stderr
+    assert got.stdout == b""
