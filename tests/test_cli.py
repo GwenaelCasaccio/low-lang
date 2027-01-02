@@ -40,6 +40,17 @@ def test_sim_on_every_core(tmp_path: Path) -> None:
     assert result.exit_code == 1  # Gracemont is slower: its contract fails
 
 
+def test_a_parse_error_is_written_as_is(tmp_path: Path) -> None:
+    """Line 100 stays `:100:`, not rich's emoji; a `[...]` in the path is not markup (#1022)."""
+    folder = tmp_path / "a[b]"
+    folder.mkdir()
+    bad = folder / "bad.cl"
+    bad.write_text("\n" * 99 + "fn f( -> u64 {\n}\n")
+    result = runner.invoke(app, ["ir", str(bad)])
+    assert result.exit_code == 2
+    assert "".join(result.output.split()).startswith("".join(f"{bad}:100:7: erreur:".split())), result.output
+
+
 def test_unknown_target_is_refused(tmp_path: Path) -> None:
     source = tmp_path / "t.cl"
     source.write_text("target arm\n\nfn main() -> i32 {\n    return 0\n}\n")

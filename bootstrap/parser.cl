@@ -165,56 +165,326 @@ struct P {
 
 // --- erreurs -----------------------------------------------------------------------------------
 
+// --- ir.cl : une erreur écrite comme la CLI de Python l'écrit (cli._expanded, #1019) ------------
+// parse.cl écrit l'erreur sur stdout, en code 1 (l'oracle de test_bootstrap_parse.py) ; ir.cl met
+// ERR_WRAPPED : stderr, coupée comme rich la coupe à 80 colonnes, code 2 (typer.Exit(2)). Dans un
+// module importé, modules.resolve l'enveloppe : « MAIN:L:1: erreur: import m : /abs/m.cl:L: msg »,
+// une fois par niveau ; ERR_PRE tient ce début, jusqu'au chemin et son « : » (ir.cl le construit)
+global ERR_WRAPPED: u64 = 0
+global ERR_OUT: [u8; 4096]                // le texte de l'erreur, écrit d'un coup
+global ERR_PRE: [u8; 4096]
+global ERR_PRE_LEN: u64 = 0
+global ERR_USER_IMPORT: u64 = 0           // ir.cl : un module lu ailleurs que dans la bibliothèque
+global ERR_LIB: [u8; 4096]                // ir.cl : le dossier de --lib, / au bout
+global ERR_LIB_LEN: u64 = 0
+
+fn err_writer(w: ptr<Writer>) {
+    if (ERR_WRAPPED == 1) {
+        writer_init(w, 2, ERR_OUT[..])
+        return
+    }
+    writer_init(w, 1, ERR_OUT[..])
+}
+
+// FICHIER:L:C: erreur: , ou dans un module importé le début de modules.resolve puis « L: »
+fn err_head(w: ptr<Writer>, p: ptr<P>, ln: u64, col: u64) {
+    if (ERR_PRE_LEN > 0) {
+        write_str(w, ERR_PRE[0..ERR_PRE_LEN])
+        write_u64(w, ln)
+        write_str(w, ": ")
+        return
+    }
+    write_str(w, p[0].path)
+    write_byte(w, ':')
+    write_u64(w, ln)
+    write_byte(w, ':')
+    write_u64(w, col)
+    write_str(w, ": erreur: ")
+}
+
+// la fin de la ligne : écrite, et le code de sortie
+fn err_close(w: ptr<Writer>) {
+    if (ERR_WRAPPED == 1) {
+        var n: u64 = w[0].len
+        eprint_wrapped(ERR_OUT[0..n])
+        sys_exit_group(2)
+    }
+    write_byte(w, '\n')
+    writer_flush(w)
+    sys_exit_group(1)
+}
+
+// le fichier existe (Path.is_file, à peu près : ouvert en lecture)
+fn err_exists(path: slice<u8>) -> bool {
+    var buf: [u8; 4096]
+    if (path.len >= 4096) {
+        return 1
+    }
+    for (var j: u64 = 0; j < path.len; j += 1) {
+        buf[j] = path[j]
+    }
+    buf[path.len] = 0
+    var fd: i64 = sys_openat(AT_FDCWD, &buf[0], O_RDONLY, 0)
+    if (fd < 0) {
+        return 0
+    }
+    sys_close(i32(fd))
+    return 1
+}
+
+// dir + a/b.cl pour import a.b, dans buf ; sa longueur
+fn err_module_path(dir: slice<u8>, name: slice<u8>, buf: slice<u8>) -> u64 {
+    if (dir.len + name.len + 3 >= buf.len) {
+        return 0
+    }
+    var n: u64 = 0
+    for (var j: u64 = 0; j < dir.len; j += 1) {
+        buf[n] = dir[j]
+        n += 1
+    }
+    for (var j: u64 = 0; j < name.len; j += 1) {
+        if (name[j] == '.') {
+            buf[n] = '/'
+        } else {
+            buf[n] = name[j]
+        }
+        n += 1
+    }
+    buf[n] = '.'
+    buf[n + 1] = 'c'
+    buf[n + 2] = 'l'
+    return n + 3
+}
+
+// une erreur des passes (expand_module : @comptime, defer, nulls) : Python voit d'abord celles des
+// modules importés (modules.resolve, dans parser.parse) et n'enveloppe la leur qu'à partir du
+// deuxième niveau ; écrite seulement quand tous les imports viennent de la bibliothèque (ses
+// modules n'en ont pas), sinon un refus
+fn err_expand_gate(p: ptr<P>) {
+    if (ERR_WRAPPED == 0) {
+        return
+    }
+    if (ERR_PRE_LEN > 0 || ERR_USER_IMPORT == 1) {
+        unported("une erreur des passes avec un module importé hors de la bibliothèque")
+    }
+    var path: slice<u8> = p[0].path
+    var dend: u64 = 0
+    for (var j: u64 = 0; j < path.len; j += 1) {
+        if (path[j] == '/') {
+            dend = j + 1
+        }
+    }
+    var buf: [u8; 4096]
+    var ims: slice<u64> = vec_slice(u64, &p[0].imports)
+    for (var j: u64 = 0; j < ims.len; j += 1) {
+        var name: slice<u8> = text_of(p, get(p, ims[j], 2))
+        var n: u64 = err_module_path(path[0..dend], name, buf[..])
+        if (n == 0 || err_exists(buf[0..n])) {
+            unported("une erreur des passes avec un module importé hors de la bibliothèque")
+        }
+        n = err_module_path(ERR_LIB[0..ERR_LIB_LEN], name, buf[..])
+        if (ERR_LIB_LEN == 0 || n == 0 || !err_exists(buf[0..n])) {
+            unported("une erreur des passes avec un module importé introuvable")
+        }
+    }
+}
+
+// les cellules d'un texte UTF-8 (un caractère : une cellule)
+fn cells(s: slice<u8>) -> u64 {
+    var n: u64 = 0
+    for (var j: u64 = 0; j < s.len; j += 1) {
+        n += char_cells(s[j])
+    }
+    return n
+}
+
+// les cellules du caractère qui commence à l'octet c : 0 pour la suite d'un caractère (rich_check
+// n'en laisse passer que d'une cellule)
+fn char_cells(c: u8) -> u64 {
+    if ((c & 0xC0) == 0x80) {
+        return 0
+    }
+    return 1
+}
+
+// un caractère dont rich compte une cellule : ASCII, latin, grec, cyrillique, la ponctuation
+// générale, les flèches, les opérateurs mathématiques, les traits et blocs ; les autres (chasse
+// nulle ou double : rich.cells) ne sont pas encore comptés ici
+fn rich_narrow(cp: u64) -> bool {
+    if (cp < 0x80) {
+        return cp >= 0x20
+    }
+    if (cp >= 0xA0 && cp < 0x300) {
+        return 1
+    }
+    if (cp >= 0x370 && cp < 0x483) {
+        return 1
+    }
+    if (cp >= 0x2010 && cp < 0x2028) {
+        return 1
+    }
+    if (cp >= 0x2030 && cp < 0x2060) {
+        return 1
+    }
+    if (cp >= 0x2190 && cp < 0x231A) {
+        return 1
+    }
+    if (cp >= 0x2500 && cp < 0x25FD) {
+        return 1
+    }
+    return 0
+}
+
+// chaque caractère du texte tient une cellule pour rich (rich_narrow), sinon un refus : Text.wrap
+// compte les cellules, et ceux de chasse nulle ou double ne sont pas encore comptés ici
+fn rich_check(s: slice<u8>) {
+    var j: u64 = 0
+    while (j < s.len) {
+        var c: u8 = s[j]
+        var len: u64 = 1
+        var cp: u64 = u64(c)
+        if (c >= 0xF0) {
+            len = 4
+            cp = u64(c & 0x07)
+        } else if (c >= 0xE0) {
+            len = 3
+            cp = u64(c & 0x0F)
+        } else if (c >= 0xC0) {
+            len = 2
+            cp = u64(c & 0x1F)
+        }
+        if (j + len > s.len) {
+            unported("un diagnostic en UTF-8 invalide")
+        }
+        for (var k: u64 = 1; k < len; k += 1) {
+            cp = (cp << 6) | u64(s[j + k] & 0x3F)
+        }
+        if (!rich_narrow(cp)) {
+            unported("un diagnostic avec un caractère que rich compte autrement (chasse nulle ou double)")
+        }
+        j += len
+    }
+}
+
+// une ligne de diagnostic coupée comme rich la coupe à 80 colonnes (Text.wrap, divide_line) : les
+// mots qui ne tiennent plus passent à la ligne, un mot plus long que la ligne est replié
+fn eprint_wrapped(s: slice<u8>) {
+    rich_check(s)
+    var width: u64 = 80
+    var out: [u8; 4096]
+    var n: u64 = 0
+    var ls: u64 = 0                            // le début de la ligne en cours dans out
+    var offset: u64 = 0
+    var j: u64 = 0
+    while (j < s.len && n < 3900) {
+        var a: u64 = j                         // un mot : ses caractères, puis ses espaces
+        while (j < s.len && s[j] != ' ') {
+            j += 1
+        }
+        var b: u64 = j
+        while (j < s.len && s[j] == ' ') {
+            j += 1
+        }
+        var wl: u64 = cells(s[a..b])
+        if (offset <= width && width - offset >= wl) {
+            offset += cells(s[a..j])
+            for (var x: u64 = a; x < j; x += 1) {
+                out[n] = s[x]
+                n += 1
+            }
+        } else if (wl > width) {
+            var q: u64 = a                     // replié : des morceaux de 80 cellules
+            while (q < j) {
+                var r: u64 = q
+                var got: u64 = 0
+                while (r < j) {                // rich chop_cells : le caractère qui ne tient plus passe
+                    var cw: u64 = char_cells(s[r])
+                    if (got + cw > width) {
+                        break
+                    }
+                    got += cw
+                    r += 1
+                    while (r < j && (s[r] & 0xC0) == 0x80) {
+                        r += 1
+                    }
+                }
+                if (q > 0) {
+                    n = line_end(out[0..n], ls, width)
+                    out[n] = '\n'
+                    n += 1
+                    ls = n
+                }
+                for (var x: u64 = q; x < r; x += 1) {
+                    out[n] = s[x]
+                    n += 1
+                }
+                offset = cells(s[q..r])
+                q = r
+            }
+        } else {
+            n = line_end(out[0..n], ls, width)
+            out[n] = '\n'
+            n += 1
+            ls = n
+            offset = cells(s[a..j])
+            for (var x: u64 = a; x < j; x += 1) {
+                out[n] = s[x]
+                n += 1
+            }
+        }
+    }
+    n = line_end(out[0..n], ls, width)
+    out[n] = '\n'
+    n += 1
+    eprint(out[0..n])
+}
+
+// rich, Text.rstrip_end(width) : les espaces de la fin ôtés seulement au-delà de width cellules
+fn line_end(out: slice<u8>, ls: u64, width: u64) -> u64 {
+    var n: u64 = out.len
+    while (n > ls && out[n - 1] == ' ' && cells(out[ls..n]) > width) {
+        n -= 1
+    }
+    return n
+}
+
+
 // une erreur du transformeur de parser.py, au lexème at : FICHIER:L:C: erreur: 'nom<reste>
 fn refuse(p: ptr<P>, at: u64, name: u64, rest: slice<u8>) {
     var tk: slice<u64> = p[0].tk
-    var out: [u8; 4096]
     var w: Writer
-    writer_init(&w, 1, out[..])
-    write_str(&w, p[0].path)
-    write_byte(&w, ':')
-    write_u64(&w, tk[at * 5 + 3])
-    write_byte(&w, ':')
-    write_u64(&w, tk[at * 5 + 4])
-    write_str(&w, ": erreur: '")
+    err_writer(&w)
+    err_head(&w, p, tk[at * 5 + 3], tk[at * 5 + 4])
+    write_byte(&w, '\'')
     write_str(&w, text_of(p, name))
     write_str(&w, rest)
-    write_byte(&w, '\n')
-    writer_flush(&w)
-    sys_exit_group(1)
+    err_close(&w)
 }
 
 // une erreur du transformeur à la ligne ln, colonne 1 : FICHIER:L:1: erreur: msg
 fn refuse_line(p: ptr<P>, ln: u64, msg: slice<u8>) {
-    var out: [u8; 4096]
     var w: Writer
-    writer_init(&w, 1, out[..])
-    write_str(&w, p[0].path)
-    write_byte(&w, ':')
-    write_u64(&w, ln)
-    write_str(&w, ":1: erreur: ")
+    err_writer(&w)
+    err_head(&w, p, ln, 1)
     write_str(&w, msg)
-    write_byte(&w, '\n')
-    writer_flush(&w)
-    sys_exit_group(1)
+    err_close(&w)
+}
+
+// une erreur d'une passe que Python rend en ParseError (defer.py, nulls.py) : FICHIER:L:1: erreur: msg,
+// après celles des modules importés (err_expand_gate)
+fn refuse_pass_line(p: ptr<P>, ln: u64, msg: slice<u8>) {
+    err_expand_gate(p)
+    refuse_line(p, ln, msg)
 }
 
 // une erreur du transformeur au lexème at : FICHIER:L:C: erreur: msg (meta.line, meta.column)
 fn refuse_at(p: ptr<P>, at: u64, msg: slice<u8>) {
     var tk: slice<u64> = p[0].tk
-    var out: [u8; 4096]
     var w: Writer
-    writer_init(&w, 1, out[..])
-    write_str(&w, p[0].path)
-    write_byte(&w, ':')
-    write_u64(&w, tk[at * 5 + 3])
-    write_byte(&w, ':')
-    write_u64(&w, tk[at * 5 + 4])
-    write_str(&w, ": erreur: ")
+    err_writer(&w)
+    err_head(&w, p, tk[at * 5 + 3], tk[at * 5 + 4])
     write_str(&w, msg)
-    write_byte(&w, '\n')
-    writer_flush(&w)
-    sys_exit_group(1)
+    err_close(&w)
 }
 
 // les mots-clés de la grammaire, ceux de parser.reserved_words() (test_bootstrap_parse.py)
@@ -411,15 +681,10 @@ fn fail(p: ptr<P>) {
         }
         word = src[pos..e]
     }
-    var out: [u8; 4096]
     var w: Writer
-    writer_init(&w, 1, out[..])
-    write_str(&w, p[0].path)
-    write_byte(&w, ':')
-    write_u64(&w, tk[i + 3])
-    write_byte(&w, ':')
-    write_u64(&w, tk[i + 4] + FAIL_SHIFT)
-    write_str(&w, ": erreur: syntaxe invalide près de ")
+    err_writer(&w)
+    err_head(&w, p, tk[i + 3], tk[i + 4] + FAIL_SHIFT)
+    write_str(&w, "syntaxe invalide près de ")
     quoted_repr(&w, m[a..b])
     var after: u64 = pos + word.len
     if (reserved(word) && (after >= src.len || src[after] != '<')) {             // ptr<u8> est un seul lexème pour lark : pas un mot réservé
@@ -427,9 +692,7 @@ fn fail(p: ptr<P>) {
         write_str(&w, word)
         write_str(&w, "' est un mot réservé, choisis un autre nom")
     }
-    write_byte(&w, '\n')
-    writer_flush(&w)
-    sys_exit_group(1)
+    err_close(&w)
 }
 
 // --- lexèmes -----------------------------------------------------------------------------------
@@ -4149,6 +4412,11 @@ fn gexpr(p: ptr<P>, min: u64) -> u64 {
         expect(p, ")")
     } else if (kind(p) == T_NAME && !is_at(p, p[0].at + 1, "(")) {
         lhs = node(p, N_NAME, 0, dotted(p), 0, 0, 0, 0)
+        if (is(p, "(")) {                      // m.k(10)
+            unported("un appel dans la valeur d'une constante")
+        }
+    } else if (kind(p) == T_NAME) {            // const C = k(10) : l'appel d'une fonction @comptime (#1020)
+        unported("un appel dans la valeur d'une constante")
     } else if (kind(p) == T_FLOAT || (is(p, "-") && kind_at(p, p[0].at + 1) == T_FLOAT)) {  // 1.0, -2.5
         lhs = atom(p)
     } else {
@@ -4588,6 +4856,7 @@ global EV_DEPTH: u64 = 0                 // les appels imbriqués (Evaluator.dep
 const MAX_DEPTH = 150
 
 fn ev_open(p: ptr<P>, w: ptr<Writer>) {
+    err_expand_gate(p)
     write_str(w, p[0].path)
     write_byte(w, ':')
     write_u64(w, get(p, EV_G, 1))
@@ -4612,9 +4881,7 @@ fn ev_stop_close(w: ptr<Writer>) {
 }
 
 fn ev_close(w: ptr<Writer>) {
-    write_byte(w, '\n')
-    writer_flush(w)
-    sys_exit_group(1)
+    err_close(w)
 }
 
 // un entier de Python : ses bits, son signe
@@ -4642,9 +4909,8 @@ fn ev_kind(w: ptr<Writer>, k: u64) {
 }
 
 fn ev_steps_fail(p: ptr<P>) {
-    var out: [u8; 4096]
     var w: Writer
-    writer_init(&w, 1, out[..])
+    err_writer(&w)
     ev_stop_open(p, &w)
     write_str(&w, "plus de ")
     write_u64(&w, EV_LIMIT)
@@ -4654,9 +4920,8 @@ fn ev_steps_fail(p: ptr<P>) {
 
 // l'erreur de kd_apply (KD_ERR) : a o b, dans le type k
 fn ev_apply_fail(p: ptr<P>, o: slice<u8>, k: u64, a: u64, na: u64, b: u64, nb: u64) {
-    var out: [u8; 4096]
     var w: Writer
-    writer_init(&w, 1, out[..])
+    err_writer(&w)
     ev_stop_open(p, &w)
     if (KD_ERR == 1) {
         write_str(&w, "division par zéro")
@@ -4680,9 +4945,8 @@ fn ev_apply_fail(p: ptr<P>, o: slice<u8>, k: u64, a: u64, na: u64, b: u64, nb: u
 
 // wrap(elem, v) != v pour l'élément k de la table (evaluate.fill)
 fn ev_elem_fail(p: ptr<P>, k: u64, v: u64, neg: u64, ek: u64) {
-    var out: [u8; 4096]
     var w: Writer
-    writer_init(&w, 1, out[..])
+    err_writer(&w)
     ev_open(p, &w)
     write_str(&w, "élément ")
     write_u64(&w, k)
@@ -4699,9 +4963,8 @@ fn ev_elem_fail(p: ptr<P>, k: u64, v: u64, neg: u64, ek: u64) {
 // une erreur d'Evaluator.call : « f(1, 2) : pourquoi », les arguments tels que reçus (args, la
 // liste des paramètres que run a faite : leur valeur d'origine en 5, son signe en 4)
 fn ev_call_fail(p: ptr<P>, f: u64, args: u64, why: slice<u8>) {
-    var out: [u8; 4096]
     var w: Writer
-    writer_init(&w, 1, out[..])
+    err_writer(&w)
     ev_open(p, &w)
     write_str(&w, text_of(p, get(p, f, 2)))
     write_byte(&w, '(')
