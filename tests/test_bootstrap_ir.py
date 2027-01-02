@@ -548,6 +548,29 @@ def test_opt_errors_are_pythons(x86_ir: list[str], source: Path, target: str) ->
         assert got.stderr.decode() + got.stdout.decode() == res.output, (source.name, extra)
 
 
+LOW_ERRORS = sorted((ROOT / "tests" / "data" / "bootstrap" / "ir" / "low_errors").glob("*.cl"))
+
+
+@needs_cc
+@pytest.mark.parametrize("target", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("source", LOW_ERRORS, ids=lambda s: s.stem)
+def test_lowering_errors_are_pythons(tmp_path: Path, x86_ir: list[str], source: Path, target: str) -> None:
+    """const_range.cl: a constant outside its type on x86-64 (exprs.check): FILE:L: erreur: V hors
+    de l'intervalle de T (lo..hi), the statement dropped and the lowering going on, among the
+    warnings sorted by line, code 1; aarch64 does not check (code 0). In a declaration: refused
+    (Python binds the variable to its register all the same)."""
+    lib = str(ROOT / "src" / "cpu_lang" / "lib")
+    res = CliRunner().invoke(app, ["ir", str(source), "--target", target])
+    args = [str(source), "--lib", lib, "--target", target]
+    got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
+    assert got.returncode == res.exit_code, (got.stderr[-400:], res.output[-400:])
+    assert got.stderr.decode() + got.stdout.decode() == res.output
+    declared = tmp_path / "declared.cl"
+    declared.write_text("fn f() -> u64 {\n    var x: u8 = 300\n    return u64(x)\n}\n")
+    got = subprocess.run([*x86_ir, str(declared), "--lib", lib], capture_output=True, check=False, timeout=60)
+    assert got.returncode == 3 and got.stderr.startswith(b"ir : exprs.check"), got.stderr
+
+
 @needs_cc
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="/dev/full absent")
 @pytest.mark.parametrize("extra", [[], ["--asm"], ["--asm", "--target", "aarch64"]], ids=["ir", "asm", "a64"])

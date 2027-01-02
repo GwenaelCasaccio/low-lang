@@ -9163,6 +9163,13 @@ qui lisent la mémoire ne les arrête pas si la fonction appelée est pure
 (`effects.function_effects`) : elle, et tout ce qu'elle appelle, n'écrit ni en mémoire ni dans une
 globale, sans code brut ni appel indirect ; une fonction hors du module ne l'est pas.
 
+Une constante hors de son type (`exprs.check`, un entier de moins de 64 bits) est sur x86-64 une
+erreur d'`ir.cl` comme de Python : `FICHIER:L: erreur: 300 hors de l'intervalle de u8 (0..255)`,
+l'instruction abandonnée et le reste abaissé, parmi les avertissements de l'abaissement triés par
+ligne, code 1 (aarch64 ne vérifie pas). ir.cl refuse encore (code 3) une telle constante dans une
+déclaration (Python lie quand même la variable à son registre) et un registre lu sans valeur après
+l'erreur (Python y nomme ses temporaires `__c<ligne>_<k>`).
+
 `strength_reduce` et `lftr` suivent (#261, PR 5), avec les textes d'`optinduct.py` : `i * k`, i un
 compteur de la boucle et k qui n'y change pas, devient une variable augmentée à chaque pas de i ;
 puis le test `i < n` passe sur ce produit et i disparaît. Pour une borne qui n'est pas une
