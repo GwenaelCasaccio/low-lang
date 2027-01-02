@@ -3084,8 +3084,21 @@ contre la même avec celle d'après, et écrit la preuve dans `applied=[...]` (`
 les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme est une erreur de
 passe écrite comme Python (#993 : « @opt(p) : la passe change le programme : … » à la ligne de la
 portée, code 1), la passe appliquée quand même. Une passe qui rend la portée telle quelle (le même texte)
-n'est pas prouvée. Sans `--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI
-(`cpu-lang asm --validate`) reste celle de Python jusqu'à P7.
+n'est pas prouvée. Sans `--validate`, ir.cl ne touche ni au prouveur ni à ses tables.
+
+Avec `--compiler ircl` (ou `CPU_LANG_COMPILER=ircl`), `cpu-lang asm --validate [--turns N]` fait
+prouver les passes par ir.cl (P7d) : les mêmes verdicts et le même texte que Python, ligne pour ligne,
+lus dans `applied=` ; la durée entre parenthèses est mesurée par ir.cl (`clock_gettime`, par std.sys)
+et vient de la ligne `seconds=` de l'IR (version 9). Là où ir.cl s'arrête (code 3), tout le fichier est
+compilé et prouvé par Python, après la note « compilé par Python (ir.cl : …) » : jamais un mélange
+des deux. Les arrêts qui restent : une portée qui contient un `masked(...)` que le parcours de `@opt`
+ne visite pas (#1006) ; les « non vérifiée » où Python cite le texte du source (le résultat d'une
+fonction externe, par exemple) ; les opérations sur plus de 64 bits autres que `+`, `*`, `extract`,
+`concat` et `if`. Le compilateur Python reste celui par défaut, et `asm --passes` lui reste ;
+optproof.py reste l'oracle et le repli jusqu'au retrait de Python (#263). La CI compare les deux sur
+les exemples à `@opt` (le job « --validate des exemples par ir.cl contre Python ») et sur les tests
+`@opt` du bootstrap (l'oracle, `--set validate`, les deux cibles, ir-cl-aarch64 aussi sous qemu) :
+`applied=` identique, preuves comprises, ou un arrêt compté.
 
 Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
 adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio

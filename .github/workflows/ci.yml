@@ -92,7 +92,7 @@ jobs:
         run: mise run typecheck
       - name: Tests qui mesurent la machine, seuls
         run: uv run pytest -m serial -q
-      - name: Validation des passes @opt des exemples (z3)
+      - name: Validation des passes @opt des exemples (optproof.py, le compilateur Python)
         run: |
           for f in $(grep -lE '(@opt|\bopt)\(' examples/*.cl); do
             uv run cpu-lang asm "$f" --validate -o /dev/null
@@ -199,6 +199,41 @@ jobs:
           path: ircl-${{ matrix.part }}.json
           if-no-files-found: ignore
           retention-days: 7
+
+  validate-ircl:
+    name: --validate des exemples par ir.cl contre Python (#931)
+    runs-on: ubuntu-latest
+    needs: [elfas, ir-cl]
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: elfas
+          path: elfas-bin
+      - name: elfas de cette machine (CPU_LANG_ELFAS)
+        run: chmod +x elfas-bin/* && echo "CPU_LANG_ELFAS=$PWD/elfas-bin/elfas-$(uname -m)" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ir-cl
+          path: ir-cl-bin
+      - name: ir.cl de ce commit (CPU_LANG_IR_CL, cpu_lang/ircl.py)
+        run: chmod +x ir-cl-bin/* && echo "CPU_LANG_IR_CL=$PWD/ir-cl-bin" >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@v3
+      - run: uv sync --locked
+      - name: asm --validate de chaque exemple à @opt, par Python puis par ir.cl (--compiler ircl), comparés
+        run: |
+          mkdir validate
+          for f in $(grep -lE '(@opt|\bopt)\(' examples/*.cl); do
+            n=$(basename "$f" .cl)
+            uv run cpu-lang asm "$f" --validate -o /dev/null 2> "validate/$n.python.txt"
+            uv run cpu-lang asm "$f" --validate --compiler ircl -o /dev/null 2> "validate/$n.ircl.txt"
+          done
+          uv run python .github/scripts/validate_cmp.py validate | tee cmp.txt
+          status=${PIPESTATUS[0]}
+          { echo "### --validate par ir.cl"; echo '```'; cat cmp.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
 
   fuzz:
     name: fuzz, graines ${{ matrix.seed }}${{ github.run_number }} à +299 (compilé contre l'évaluation Python)
@@ -402,7 +437,7 @@ jobs:
           retention-days: 1
 
   bootstrap:
-    name: bootstrap · ${{ matrix.set }} ${{ matrix.part }} (ir.cl bâti contre le compilateur Python, octet pour octet)
+    name: bootstrap · ${{ matrix.set }} ${{ matrix.part }}${{ matrix.arch && ' sous qemu' || '' }} (ir.cl bâti contre le compilateur Python, octet pour octet)
     runs-on: ubuntu-latest
     needs: [elfas, ir-cl]
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/master') && !inputs.light }}  # le jeu complet, pas après une fusion
@@ -417,6 +452,8 @@ jobs:
           - {set: fuzz, part: 1/1}
           - {set: self, part: 1/1}
           - {set: comptime, part: 1/1}  # les tables @comptime : JIT contre interpréteur contre Python (#258)
+          - {set: validate, part: 1/1}  # --validate : les preuves de @opt, applied= contre Python (#931)
+          - {set: validate, part: 1/1, arch: aarch64}  # les mêmes, par ir-cl-aarch64 sous qemu
           - {set: irload, part: 1/2}  # l'IR de Python relue et réécrite par bootstrap/irload.cl (#947)
           - {set: irload, part: 2/2}
     steps:
@@ -435,6 +472,9 @@ jobs:
           name: ir-cl
           path: ir-cl-bin
       - run: install -m 755 ir-cl-bin/ir-cl-x86_64 ir-cl
+      - name: qemu (ir-cl-aarch64)
+        if: matrix.arch == 'aarch64'
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends qemu-user && install -m 755 ir-cl-bin/ir-cl-aarch64 ir-cl-a64
       - name: irload.cl bâti par le compilateur Python (#947)
         if: matrix.set == 'irload'
         run: uv run cpu-lang build bootstrap/irload.cl -o irload
@@ -447,9 +487,10 @@ jobs:
           SEED=${{ github.run_number }}00
           EXE=./ir-cl
           if [ "${{ matrix.set }}" = irload ]; then EXE=./irload; fi
+          if [ "${{ matrix.arch }}" = aarch64 ]; then EXE="qemu-aarch64 ./ir-cl-a64"; fi
           uv run python -m cpu_lang.bootstrap_oracle "$EXE" --set ${{ matrix.set }} --part ${{ matrix.part }} --seed "$SEED" --count 40 --out divergences | tee oracle.txt
           status=${PIPESTATUS[0]}
-          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm|irload) |^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### bootstrap · ${{ matrix.set }} ${{ matrix.part }}"; echo '```'; grep -E "^(ir|asm|irload|validate) |^ +refus|^DIFFÉRENT|différent\(s\)" oracle.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $status
       - uses: actions/upload-artifact@v4
         if: failure()

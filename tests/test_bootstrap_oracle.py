@@ -117,3 +117,36 @@ def test_the_uarchcost_set_compares_the_costs(tmp_path: Path, capsys: pytest.Cap
     assert "uarchcost x86_64 : identiques 1" in out and "uarchcost aarch64 : identiques 1" in out
     assert _run(_fake_costs(tmp_path, ".replace('latency=1', 'latency=2')"), "--set", "uarchcost") == 1
     assert "DIFFÉRENT" in capsys.readouterr().out
+
+
+def _validating(tmp_path: Path, body: str) -> str:
+    """A stand-in for ir.cl --validate: Python's IR with each pass proved (its own times)."""
+    exe = tmp_path / "validating.py"
+    exe.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+        "from typer.testing import CliRunner\n"
+        "from cpu_lang import optproof\n"
+        "from cpu_lang.cli import app\n"
+        "assert '--validate' in sys.argv\n"
+        "args = sys.argv[1:]\n"
+        "with optproof.validated():\n"
+        "    res = CliRunner().invoke(app, ['ir', args[0], '--target', args[args.index('--target') + 1]])\n"
+        "out = res.stderr + res.stdout\n" + body
+    )
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    return f"{sys.executable} {exe}"
+
+
+def test_the_validate_set_compares_the_proofs_not_the_times(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """--set validate (#931): applied=[...] with its proofs, byte for byte; seconds=[...] left out."""
+    source = str(ROOT / "tests" / "data" / "bootstrap" / "proof" / "validate.cl")
+    assert bootstrap_oracle.SECONDS.sub("", 'applied=[]\nseconds=["0.5"]\ntarget="x"\n') == 'applied=[]\ntarget="x"\n'
+    assert any(f.name == "validate.cl" for f in bootstrap_oracle.with_opt())
+    run = [source, "--set", "validate", "--jobs", "2"]
+    times = "import re\nsys.stdout.write(re.sub(r'seconds=.*', 'seconds=[\"9.0\"]', out))\n"
+    assert bootstrap_oracle.main([_validating(tmp_path, times), "--only", *run]) == 0
+    assert "validate aarch64 : identiques 1, différents 0" in capsys.readouterr().out
+    other = "sys.stdout.write(out.replace('prouvée', 'non vérifiée'))\n"
+    assert bootstrap_oracle.main([_validating(tmp_path, other), "--only", *run]) == 1
+    assert "DIFFÉRENT" in capsys.readouterr().out
