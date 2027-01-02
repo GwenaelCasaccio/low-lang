@@ -6,8 +6,8 @@ compiler's `FILE --target T --lib LIB [--asm]` must print it byte for byte (stde
 refusal (exit code 3, `ir : ...` on stderr) is allowed and counted; a file that Python itself refuses
 is left out. Any other output is a divergence: the exit code is 1.
 
-    python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self|comptime|irload|uarchcost] [--part K/N]
-        [--seed S] [--count N]
+    python -m cpu_lang.bootstrap_oracle EXE [--set corpus|fuzz|self|comptime|irload|irerrors|uarchcost]
+        [--part K/N] [--seed S] [--count N]
 
 `--set comptime` (#258): random `@comptime` programs (fuzzcomptime), their tables filled by the
 bootstrap's JIT and checked against its interpreter (`--jit-check`: a difference exits with code 4),
@@ -24,6 +24,12 @@ the built compiler's `--front` (bootstrap/astdump.cl), a set of its own, outside
 --target T` of each file of the corpus, of bootstrap/ir.cl and of the fuzz programs (--seed, --count),
 read back and written again, must come out byte for byte (what irdump.dump(irload.load(text)) gives).
 
+`--set irerrors` (#947) checks bootstrap/irload.cl's refusals: the IR texts of a few programs, each
+altered once at random (a character taken out or added, a value replaced, a line cut, a field given
+twice, the header changed; --seed, --count), must give what Python gives: the message of
+irload.IrFormatError (`irload : ligne L, colonne C : ...`, code 2), byte for byte, or the text read
+back (code 0).
+
 `--set uarchcost` (#947) checks bootstrap/uarchdump.cl (EXE: it built) instead: on the IR text of each
 file of the corpus, `EXE --costs FILE.ir --lib LIB` must write what `python -m cpu_lang.uarchdump --costs`
 writes (the Cost of each instruction, for each core of the target).
@@ -38,6 +44,8 @@ import argparse
 import concurrent.futures as cf
 import difflib
 import os
+import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -51,6 +59,7 @@ TARGETS = ("x86_64", "aarch64")
 MODES = ("ir", "asm")
 FRONT = "front"  # `ir --front`: the tree the lowering gets (#261), asked by --mode front only
 IRLOAD = "irload"  # --set irload: Python's IR text given to bootstrap/irload.cl (#947)
+IRERRORS = "irerrors"  # --set irerrors: altered IR texts given to bootstrap/irload.cl (#947)
 UARCHCOST = "uarchcost"  # --set uarchcost: the costs of Python's IR text, by bootstrap/uarchdump.cl (#947)
 JIT_NOTE = "comptime jit : "
 REFUSALS = ("ir : ", "irload : ", "uarchdump : ")  # what a tool that refuses (code 3) writes first
@@ -117,8 +126,110 @@ def comptime_programs(out: Path, seed: int, count: int) -> list[Path]:
     return files
 
 
+# the programs whose IR texts --set irerrors alters: every kind of value (floats, dicts, tuples,
+# ranges, applied=, globals, structs=, externs=)
+IRERROR_BASES = (
+    "examples/cat.cl",
+    "examples/alias.cl",
+    "tests/data/bootstrap/ir/opt_motion.cl",
+    "examples/alloc_vs_malloc.cl",
+    "src/cpu_lang/lib/std/json.cl",
+)
+# what an alteration puts in: characters, then whole values
+_CHARS = '()[]"\\= _-.x109é«\t'
+_VALUES = (
+    "nil",
+    "0",
+    "1",
+    "2",
+    "-1",
+    "007",
+    "1_0",
+    "1__0",
+    "0x10",
+    "18446744073709551616",
+    '""',
+    '"x"',
+    '"1.5"',
+    '"abc"',
+    '"inf"',
+    '"1e5"',
+    "[]",
+    "[1]",
+    "[[1 2]]",
+    '[["a" 1]]',
+    "(Imm 1)",
+    '(Name "x")',
+    "(Nope)",
+    '(Layout "S" 8 8)',
+    '(IrFunction "f" 1 body=[])',
+    '"erreur"',
+    '"«é»"',
+    "x=1",
+    "é",
+    '"\\q"',
+)
+
+
+def irerror_texts(out: Path, seed: int, count: int) -> list[tuple[Path, str]]:
+    """count IR texts, each altered once (seeds seed..seed+count-1), and the target of the text."""
+    from typer.testing import CliRunner  # noqa: PLC0415
+
+    from cpu_lang.cli import app  # noqa: PLC0415
+
+    bases = []
+    for name in IRERROR_BASES:
+        for target in TARGETS:
+            res = CliRunner().invoke(app, ["ir", str(ROOT / name), "--target", target])
+            assert res.exit_code == 0, (name, target, res.output)
+            bases.append((res.stdout, target))
+    files = []
+    for s in range(seed, seed + count):
+        rng = random.Random(s)
+        text, target = bases[rng.randrange(len(bases))]
+        path = out / f"e{s}.ir"
+        path.write_text(_altered(text, rng))
+        files.append((path, target))
+    return files
+
+
+def _altered(text: str, rng: random.Random) -> str:
+    """text with one alteration, on a line taken at random (the header one time in twenty)."""
+    lines = text.split("\n")
+    k = 0 if rng.random() < 0.05 else rng.randrange(1, len(lines) - 1)
+    line = lines[k]
+    if k == 0:
+        line = rng.choice(["cpu-lang-ir", "cpu-lang-ir 9", "cpu-lang-ir 08", "cpu-lang-ir 0", "", "x"])
+        line = rng.choice([line, *(f"cpu-lang-ir {v}" for v in range(1, 8))])
+    else:
+        at = rng.randrange(len(line) + 1)
+        words = [m.span() for m in re.finditer(r'"(?:[^"\\]|\\.)*"|[\w.-]+|\[\]', line)]
+        pairs = [m.group(0) for m in re.finditer(r' [a-z_]+=(?:\w+|"[^"]*"|\[\])', line)]
+        how = rng.randrange(7)
+        if how == 0:
+            line = line[:at] + line[at + 1 :]
+        elif how == 1:
+            line = line[:at] + rng.choice(_CHARS) + line[at:]
+        elif how == 2 and words:
+            a, b = rng.choice(words)
+            line = line[:a] + rng.choice(_VALUES) + line[b:]
+        elif how == 3:
+            line = line[:at]
+        elif how == 4 and pairs:
+            p = rng.choice(pairs)
+            line = line.replace(p, p + p, 1) if rng.random() < 0.5 else line.replace(p, "", 1)
+        elif how == 5:
+            lines.insert(k, rng.choice(["", "foo=1", "externs", 'target="x"', "applied=[1]", "structs=[(Nope)]"]))
+        else:
+            line = line[:at] + " " + rng.choice(_VALUES) + line[at:]
+    lines[k] = line
+    return "\n".join(lines)
+
+
 def _python(job: Job) -> tuple[Job, int, str, str]:
     """The expected text, and why the IR does not read back ("" when it does)."""
+    if job.mode == IRERRORS:
+        return _python_irerrors(job)
     from typer.testing import CliRunner  # noqa: PLC0415
 
     from cpu_lang.cli import app  # noqa: PLC0415
@@ -137,6 +248,20 @@ def _python(job: Job) -> tuple[Job, int, str, str]:
 
         return job, 0, res.stdout + "\0" + uarchdump.costs_of(res.stdout), ""
     return job, res.exit_code, res.stderr + res.stdout, _reloaded(res.stdout) if job.mode == "ir" else ""
+
+
+def _python_irerrors(job: Job) -> tuple[Job, int, str, str]:
+    """An altered text read by Python: the text written again, or the message of its refusal, after
+    the exit code irload.cl must give; code 1 when Python fails otherwise (left out)."""
+    from cpu_lang import irdump, irload  # noqa: PLC0415
+
+    text = Path(job.path).read_text()
+    try:
+        return job, 0, f"code 0\n{irdump.dump(irload.load(text))}", ""
+    except (ValueError, TypeError, KeyError) as e:  # IrFormatError, or a value its type refuses
+        return job, 0, f"code 2\nirload : {e}\n", ""
+    except Exception:  # an error of Python's own, not one of the format: left out
+        return job, 1, "", ""
 
 
 def _reloaded(text: str) -> str:
@@ -160,6 +285,9 @@ def _split(job: Job, text: str) -> tuple[str, str]:
 def _built(exe: list[str], job: Job, text: str = "") -> tuple[int, str]:
     if job.mode == IRLOAD:
         return _irload(exe, text)
+    if job.mode == IRERRORS:
+        rc, out = _irload(exe, Path(job.path).read_text())
+        return rc, f"code {rc}\n{out}"
     if job.mode == UARCHCOST:
         return _irload(exe, text, ["--costs"], ["--lib", str(LIB)])
     mode = {"asm": ["--asm"], FRONT: ["--front"]}.get(job.mode, [])
@@ -220,7 +348,7 @@ def compare(exe: list[str], jobs: list[Job], workers: int, *, inject: bool = Fal
 def report(results: list[Result], out: Path | None) -> int:
     """The counts per target and mode, each divergence with the start of its diff; 1 if any."""
     for target in TARGETS:
-        for mode in (*MODES, FRONT, IRLOAD, UARCHCOST):
+        for mode in (*MODES, FRONT, IRLOAD, IRERRORS, UARCHCOST):
             c = Counter(r.status for r in results if r.job.target == target and r.job.mode == mode)
             if c:
                 print(
@@ -232,7 +360,13 @@ def report(results: list[Result], out: Path | None) -> int:
         print(f"  refus {n} × {why}")
     bad = [r for r in results if r.status == "!"]
     for r in bad:
-        extra = {"asm": " --asm", FRONT: " --front", IRLOAD: " (irload)", UARCHCOST: " (uarchcost)"}
+        extra = {
+            "asm": " --asm",
+            FRONT: " --front",
+            IRLOAD: " (irload)",
+            IRERRORS: " (irload, texte altéré)",
+            UARCHCOST: " (uarchcost)",
+        }
         args = f"--target {r.job.target}" + extra.get(r.job.mode, "")
         print(f"DIFFÉRENT {r.job.path} {args} ({r.reason})")
         diff = difflib.unified_diff(r.want.splitlines(), r.got.splitlines(), "python", "ir.cl", lineterm="", n=1)
@@ -251,7 +385,9 @@ def report(results: list[Result], out: Path | None) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m cpu_lang.bootstrap_oracle", description=__doc__.splitlines()[0])
     ap.add_argument("exe", help="le compilateur bâti depuis bootstrap/ir.cl (avec son lanceur, entre guillemets)")
-    ap.add_argument("--set", choices=("corpus", "fuzz", "self", "comptime", IRLOAD, UARCHCOST), default="corpus")
+    ap.add_argument(
+        "--set", choices=("corpus", "fuzz", "self", "comptime", IRLOAD, IRERRORS, UARCHCOST), default="corpus"
+    )
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument(
         "--count", type=int, default=50, help="fuzz, comptime : le nombre de graines (3, 5 programmes chacune)"
@@ -290,6 +426,8 @@ def main(argv: list[str] | None = None) -> int:
             k, n = (int(x) for x in a.part.split("/"))
             files = files[k - 1 :: n]
         jobs = [Job(str(f), t, m, a.set == "comptime") for f in files for t in TARGETS for m in modes]
+        if a.set == IRERRORS:  # one job per altered text, under the target it was written for
+            jobs = [Job(str(f), t, IRERRORS) for f, t in irerror_texts(Path(tmp), a.seed, a.count)]
         results = compare(exe, jobs, a.jobs, inject=a.inject)
         return report(results, a.out)
 

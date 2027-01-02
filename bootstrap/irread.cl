@@ -9,8 +9,8 @@
 //
 // Un texte que Python refuse est refusé (code 2, `irload : ligne L, colonne C : ...`) ; ce que
 // irload.cl ne sait pas encore relire comme Python (un entier de plus de 64 bits, un flottant
-// écrit autrement que par repr, un frozenset) est refusé avec le code 3. Les messages seront
-// ceux d'IrFormatError (#947, PR 2).
+// écrit autrement que par repr, un frozenset, un mot qui n'est pas en ASCII) est refusé avec le
+// code 3. Les messages sont ceux d'IrFormatError, octet pour octet (#947, étape 1, PR 3).
 
 import std.alloc
 import std.array
@@ -21,34 +21,197 @@ import irarena
 import irschema
 
 // --- les erreurs -------------------------------------------------------------------------------
+//
+// Les messages sont ceux d'irload.IrFormatError, octet pour octet : écrits dans n.msg (xm_*), puis
+// `irload : ` et le message sur stderr, code 2. Les positions comptent en caractères, comme Python ;
+// une valeur est écrite par repr (xm_raw), un type comme str(type) (xm_type).
 
-fn xr_where(n: ptr<IrNodes>) {
-    eprint("irload : ligne ")
-    var buf: [u8; 24]
-    var w: Writer
-    writer_init(&w, 2, buf[..])
-    write_u64(&w, n[0].lineno)
-    write_str(&w, ", colonne ")
-    write_u64(&w, n[0].k + 1)
-    write_str(&w, " : ")
-    writer_flush(&w)
+// le message repris à zéro
+fn xm_reset(n: ptr<IrNodes>) {
+    vec_truncate(u8, &n[0].msg, 0)
+}
+
+fn xm_s(n: ptr<IrNodes>, s: slice<u8>) {
+    vec_extend(u8, &n[0].msg, &n[0].heap, s)
+}
+
+fn xm_c(n: ptr<IrNodes>, c: u8) {
+    vec_push_or_exit(u8, &n[0].msg, &n[0].heap, c)
+}
+
+fn xm_u(n: ptr<IrNodes>, x: u64) {
+    var buf: [u8; 20]
+    var k: u64 = 20
+    while (1) {
+        k -= 1
+        buf[k] = u8('0' + x % 10)
+        x = x / 10
+        if (x == 0) {
+            break
+        }
+    }
+    xm_s(n, buf[k..20])
+}
+
+// un texte de w (un nom du schéma)
+fn xm_w(n: ptr<IrNodes>, h: u64) {
+    xm_s(n, xn_text(n, h))
+}
+
+// `irload : ` et le message, code 2
+fn xm_fail(n: ptr<IrNodes>) {
+    eprint("irload : ")
+    eprint(vec_slice(u8, &n[0].msg))
+    eprint("\n")
+    sys_exit_group(2)
+}
+
+// la longueur en octets du caractère UTF-8 qui commence par c (1 : un octet isolé)
+fn xm_clen(c: u8) -> u64 {
+    if (c >= 0xF0) {
+        return 4
+    }
+    if (c >= 0xE0) {
+        return 3
+    }
+    if (c >= 0xC0) {
+        return 2
+    }
+    return 1
+}
+
+// le nombre de caractères de s[0..k] ; au-delà de la fin, un par octet (l'index de Python)
+fn xm_chars(s: slice<u8>, k: u64) -> u64 {
+    var count: u64 = 0
+    var end: u64 = k
+    if (end > s.len) {
+        count = end - s.len
+        end = s.len
+    }
+    for (var i: u64 = 0; i < end; i += 1) {
+        if ((s[i] & 0xC0) != 0x80) {
+            count += 1
+        }
+    }
+    return count
+}
+
+// s[k..] jusqu'à m caractères (s[k:k+m] de Python)
+fn xm_take(s: slice<u8>, k: u64, m: u64) -> slice<u8> {
+    if (k >= s.len) {
+        return s[s.len..s.len]
+    }
+    var e: u64 = k
+    var count: u64 = 0
+    while (e < s.len && count < m) {
+        e += xm_clen(s[e])
+        count += 1
+    }
+    if (e > s.len) {
+        e = s.len
+    }
+    return s[k..e]
+}
+
+// le point de code du caractère à s[i] (sa longueur : xm_clen), NONE_X : de l'UTF-8 invalide
+fn xm_code(s: slice<u8>, i: u64) -> u64 {
+    var m: u64 = xm_clen(s[i])
+    var c: u64 = u64(s[i])
+    if (m == 1) {
+        if (c >= 0x80) {
+            return NONE_X
+        }
+        return c
+    }
+    if (i + m > s.len) {
+        return NONE_X
+    }
+    c = c & (0x7F >> m)
+    for (var j: u64 = 1; j < m; j += 1) {
+        if ((s[i + j] & 0xC0) != 0x80) {
+            return NONE_X
+        }
+        c = (c << 6) | u64(s[i + j] & 0x3F)
+    }
+    return c
+}
+
+fn xm_hex(n: ptr<IrNodes>, c: u64) {
+    var digits: slice<u8> = "0123456789abcdef"
+    xm_s(n, "\\x")
+    xm_c(n, digits[(c >> 4) & 15])
+    xm_c(n, digits[c & 15])
+}
+
+// un caractère au-delà d'ASCII que repr écrit tel quel (str.isprintable) : les lettres et les
+// signes latins et les guillemets typographiques ; les autres sont refusés (pas encore)
+fn xm_printable(c: u64) -> bool {
+    if (c >= 0xA1 && c <= 0x24F && c != 0xAD) {
+        return 1
+    }
+    return c == 0x2019 || c == 0x2026
+}
+
+// repr(s) : entre ' (entre " si s a un ' et pas de "), \\ \' \t \n \r \xNN échappés
+fn xm_repr(n: ptr<IrNodes>, s: slice<u8>) {
+    var single: u64 = 0
+    var double: u64 = 0
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        if (s[i] == '\'') {
+            single = 1
+        }
+        if (s[i] == '"') {
+            double = 1
+        }
+    }
+    var q: u8 = '\''
+    if (single == 1 && double == 0) {
+        q = '"'
+    }
+    xm_c(n, q)
+    var i: u64 = 0
+    while (i < s.len) {
+        var c: u64 = xm_code(s, i)
+        var m: u64 = xm_clen(s[i])
+        if (c == NONE_X) {
+            xr_refuse("un texte qui n'est pas de l'UTF-8")
+        }
+        if (c == u64(q) || c == '\\') {
+            xm_c(n, '\\')
+            xm_c(n, u8(c))
+        } else if (c == '\t') {
+            xm_s(n, "\\t")
+        } else if (c == '\n') {
+            xm_s(n, "\\n")
+        } else if (c == '\r') {
+            xm_s(n, "\\r")
+        } else if (c < 0x20 || c == 0x7F) {
+            xm_hex(n, c)
+        } else if (c < 0x80 || xm_printable(c)) {
+            xm_s(n, s[i..i + m])
+        } else {
+            xr_refuse("un caractère que repr écrirait peut-être échappé")
+        }
+        i += m
+    }
+    xm_c(n, q)
+}
+
+// `ligne L, colonne C : ` de _Reader.fail, au début du message
+fn xm_where(n: ptr<IrNodes>) {
+    xm_reset(n)
+    xm_s(n, "ligne ")
+    xm_u(n, n[0].lineno)
+    xm_s(n, ", colonne ")
+    xm_u(n, xm_chars(n[0].line, n[0].k) + 1)
+    xm_s(n, " : ")
 }
 
 // un texte que Python refuse aussi : la ligne, la colonne, pourquoi
 fn xr_fail(n: ptr<IrNodes>, why: slice<u8>) {
-    xr_where(n)
-    eprint(why)
-    eprint("\n")
-    sys_exit_group(2)
-}
-
-// pareil, avec un nom lu (une classe, un champ)
-fn xr_fail_name(n: ptr<IrNodes>, why: slice<u8>, name: slice<u8>) {
-    xr_where(n)
-    eprint(why)
-    eprint(name)
-    eprint("\n")
-    sys_exit_group(2)
+    xm_where(n)
+    xm_s(n, why)
+    xm_fail(n)
 }
 
 // ce qu'irload.cl ne relit pas encore comme Python
@@ -57,6 +220,154 @@ fn xr_refuse(why: slice<u8>) {
     eprint(why)
     eprint(" (pas encore)\n")
     sys_exit_group(3)
+}
+
+// une valeur brute comme repr l'écrit : un texte, un entier, None, [a, b], _Obj(cls=..., pos=..., named=...)
+fn xm_raw(n: ptr<IrNodes>, v: u64) {
+    var kd: u64 = xr_rkind(n, v)
+    if (kd == VK_STR) {
+        var s: slice<u8> = xr_rtext(n, v)
+        xm_repr(n, s)
+    } else if (kd == VK_INT) {
+        if (xr_raux(n, v) != 0) {
+            xm_c(n, '-')
+        }
+        xm_u(n, xr_rword(n, v, 1))
+    } else if (kd == VK_NIL) {
+        xm_s(n, "None")
+    } else if (kd == RK_LIST) {
+        xm_raws(n, v, 1, xr_raux(n, v))
+    } else {
+        var npos: u64 = xr_raux(n, v)
+        xm_s(n, "_Obj(cls=")
+        xm_raw(n, xr_rword(n, v, 1))
+        xm_s(n, ", pos=")
+        xm_raws(n, v, 3, npos)
+        xm_s(n, ", named={")
+        for (var j: u64 = 0; j < xr_rword(n, v, 2); j += 1) {
+            if (j > 0) {
+                xm_s(n, ", ")
+            }
+            xm_raw(n, xr_rword(n, v, 3 + npos + 2 * j))
+            xm_s(n, ": ")
+            xm_raw(n, xr_rword(n, v, 4 + npos + 2 * j))
+        }
+        xm_s(n, "})")
+    }
+}
+
+// [a, b] : les m valeurs brutes de v à partir du mot k
+fn xm_raws(n: ptr<IrNodes>, v: u64, k: u64, m: u64) {
+    xm_c(n, '[')
+    for (var i: u64 = 0; i < m; i += 1) {
+        if (i > 0) {
+            xm_s(n, ", ")
+        }
+        xm_raw(n, xr_rword(n, v, k + i))
+    }
+    xm_c(n, ']')
+}
+
+// le nom d'un type de base, d'une classe ou d'une enum (tp.__name__) ; 0 : un type sans nom
+fn xm_name(n: ptr<IrNodes>, t: u64) -> bool {
+    var kt: u64 = xt_kind(n, t)
+    if (kt == VT_INT) {
+        xm_s(n, "int")
+    } else if (kt == VT_BOOL) {
+        xm_s(n, "bool")
+    } else if (kt == VT_FLOAT) {
+        xm_s(n, "float")
+    } else if (kt == VT_STR) {
+        xm_s(n, "str")
+    } else if (kt == VT_RANGE) {
+        xm_s(n, "range")
+    } else if (kt == VT_CLASS) {
+        xm_w(n, xc_name(n, xt_arg(n, t, 0)))
+    } else if (kt == VT_ENUM) {
+        xm_w(n, xe_word(n, xt_arg(n, t, 0), 0))
+    } else {
+        return 0
+    }
+    return 1
+}
+
+// le module d'une classe ou d'une enum, puis un point
+fn xm_module(n: ptr<IrNodes>, t: u64) {
+    if (xt_kind(n, t) == VT_CLASS) {
+        xm_w(n, xc_word(n, xt_arg(n, t, 0), 4))
+    } else {
+        xm_w(n, xe_word(n, xt_arg(n, t, 0), 2))
+    }
+    xm_c(n, '.')
+}
+
+// str(t) : seul (top 1), `<class 'int'>`, `<class 'cpu_lang.ir.Frame'>`, `<enum 'Level'>` ; dans un
+// autre type, `int`, `cpu_lang.ir.Frame`, `None` ; un alias par son nom, un conteneur `list[...]`
+fn xm_type(n: ptr<IrNodes>, t: u64, top: u64) {
+    var kt: u64 = xt_kind(n, t)
+    if (kt == VT_NIL) {
+        if (top == 1) {
+            xm_s(n, "<class 'NoneType'>")
+        } else {
+            xm_s(n, "None")
+        }
+    } else if (kt == VT_ANY) {
+        if (top == 1) {
+            xm_s(n, "<class 'object'>")
+        } else {
+            xr_refuse("le nom d'un type any dans un autre")
+        }
+    } else if (kt == VT_ALIAS) {
+        xm_w(n, xa_word(n, xt_arg(n, t, 0), 0))
+    } else if (kt == VT_UNION) {
+        xm_types(n, t, " | ", 0, xt_nargs(n, t))
+    } else if (kt == VT_LIST || kt == VT_TUPLE || kt == VT_TUPLEV || kt == VT_DICT || kt == VT_SET) {
+        xm_container(n, t)
+    } else if (top == 1 && kt == VT_ENUM) {
+        xm_s(n, "<enum '")
+        xm_name(n, t)
+        xm_s(n, "'>")
+    } else if (top == 1) {
+        xm_s(n, "<class '")
+        if (kt == VT_CLASS) {
+            xm_module(n, t)
+        }
+        xm_name(n, t)
+        xm_s(n, "'>")
+    } else {
+        if (kt == VT_CLASS || kt == VT_ENUM) {
+            xm_module(n, t)
+        }
+        xm_name(n, t)
+    }
+}
+
+// les types lo..hi de t, dans un autre type, séparés par sep
+fn xm_types(n: ptr<IrNodes>, t: u64, sep: slice<u8>, lo: u64, hi: u64) {
+    for (var i: u64 = lo; i < hi; i += 1) {
+        if (i > lo) {
+            xm_s(n, sep)
+        }
+        xm_type(n, xt_arg(n, t, i), 0)
+    }
+}
+
+fn xm_container(n: ptr<IrNodes>, t: u64) {
+    var kt: u64 = xt_kind(n, t)
+    if (kt == VT_LIST) {
+        xm_s(n, "list[")
+    } else if (kt == VT_DICT) {
+        xm_s(n, "dict[")
+    } else if (kt == VT_SET) {
+        xm_s(n, "frozenset[")
+    } else {
+        xm_s(n, "tuple[")
+    }
+    xm_types(n, t, ", ", 0, xt_nargs(n, t))
+    if (kt == VT_TUPLEV) {
+        xm_s(n, ", ...")
+    }
+    xm_c(n, ']')
 }
 
 // --- la ligne brute ----------------------------------------------------------------------------
@@ -108,14 +419,39 @@ fn xr_wordc(c: u8) -> bool {
     return xr_alpha(c) || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
 }
 
-// un mot : son début (n.k est à sa fin)
+// le caractère à n.k, au-delà d'ASCII, est-il une lettre (alpha 1) ou une lettre ou un chiffre
+// (alpha 0) pour Python (str.isalpha, str.isalnum) ; au-delà de U+024F : refusé (pas encore)
+fn xr_letter(n: ptr<IrNodes>, alpha: u64) -> bool {
+    var c: u64 = xm_code(n[0].line, n[0].k)
+    if (c == NONE_X || c > 0x24F) {
+        xr_refuse("un caractère au-delà de U+024F hors d'un texte")
+    }
+    if (c >= 0xC0 && c != 0xD7 && c != 0xF7) {
+        return 1
+    }
+    if (c == 0xAA || c == 0xB5 || c == 0xBA) {
+        return 1
+    }
+    return alpha == 0 && (c == 0xB2 || c == 0xB3 || c == 0xB9 || (c >= 0xBC && c <= 0xBE))
+}
+
+// un mot : son début (n.k est à sa fin). str.isalnum() ou « _-. », comme _Reader.word
 fn xr_word(n: ptr<IrNodes>) -> u64 {
     var start: u64 = n[0].k
     while (n[0].k < n[0].line.len && xr_wordc(xr_at(n))) {
+        if (xr_at(n) >= 128) {
+            if (xr_letter(n, 0) == 0) {
+                break
+            }
+            n[0].k += xm_clen(xr_at(n)) - 1
+        }
         n[0].k += 1
     }
     if (start == n[0].k) {
-        xr_fail(n, "valeur attendue")
+        xm_where(n)
+        xm_s(n, "valeur attendue, lu ")
+        xm_repr(n, xm_take(n[0].line, n[0].k, 10))
+        xm_fail(n)
     }
     return start
 }
@@ -148,10 +484,18 @@ fn xr_string(n: ptr<IrNodes>) -> u64 {
         }
         if (c == '\\') {
             var e: u8 = xr_at(n)
-            n[0].k += 1
             if (e != '"' && e != '\\' && e != 'n') {
-                xr_fail(n, "échappement inconnu")
+                var esc: slice<u8> = xm_take(n[0].line, n[0].k, 1)
+                n[0].k += 1
+                if (esc.len > 1) {
+                    n[0].k += esc.len - 1        // un caractère de plus d'un octet : Python compte 1
+                }
+                xm_where(n)
+                xm_s(n, "échappement inconnu \\")
+                xm_s(n, esc)
+                xm_fail(n)
             }
+            n[0].k += 1
             c = e
             if (e == 'n') {
                 c = '\n'
@@ -257,11 +601,17 @@ fn xr_object(n: ptr<IrNodes>) -> u64 {
             return h
         }
         var at: u64 = n[0].k
-        if (xr_alpha(xr_at(n)) && xr_at(n) < 128) {
+        var letter: bool = 0
+        if (n[0].k < n[0].line.len && xr_at(n) >= 128) {
+            letter = xr_letter(n, 1)
+        } else if (xr_alpha(xr_at(n))) {
+            letter = 1
+        }
+        if (letter == 1) {
             var ws: u64 = xr_word(n)
             if (xr_at(n) == '=') {
                 var nm: u64 = xr_str(n, s[ws..n[0].k])
-                xr_dup_name(n, mark + npos, nm)
+                xr_dup_name(n, mark + npos, nm, cname)
                 n[0].k += 1
                 xr_stack(n, nm)
                 xr_stack(n, xr_value(n))
@@ -271,7 +621,10 @@ fn xr_object(n: ptr<IrNodes>) -> u64 {
             n[0].k = at
         }
         if (nnamed > 0) {
-            xr_fail(n, "un champ sans nom après un champ nommé")
+            xm_where(n)
+            xm_s(n, xr_rtext(n, cname))
+            xm_s(n, " : un champ sans nom après un champ nommé")
+            xm_fail(n)
         }
         xr_stack(n, xr_value(n))
         npos += 1
@@ -280,7 +633,7 @@ fn xr_object(n: ptr<IrNodes>) -> u64 {
 }
 
 // un champ nommé deux fois dans le même objet : refusé
-fn xr_dup_name(n: ptr<IrNodes>, from: u64, nm: u64) {
+fn xr_dup_name(n: ptr<IrNodes>, from: u64, nm: u64, cname: u64) {
     var k: u64 = from
     while (k < n[0].st.len) {
         var st: slice<u64> = vec_slice(u64, &n[0].st)
@@ -288,7 +641,12 @@ fn xr_dup_name(n: ptr<IrNodes>, from: u64, nm: u64) {
         var a: slice<u8> = xr_rtext(n, other)
         var b: slice<u8> = xr_rtext(n, nm)
         if (xn_same(a, b)) {
-            xr_fail_name(n, "champ donné deux fois : ", b)
+            xm_where(n)
+            xm_s(n, xr_rtext(n, cname))
+            xm_s(n, " : champ ")
+            xm_s(n, b)
+            xm_s(n, " donné deux fois")
+            xm_fail(n)
         }
         k += 2
     }
@@ -316,8 +674,10 @@ fn xr_value(n: ptr<IrNodes>) -> u64 {
     }
     var v: u64 = xr_int(n, w)
     if (v == 0) {
-        n[0].k = start
-        xr_fail_name(n, "valeur inconnue ", w)
+        xm_where(n)
+        xm_s(n, "valeur inconnue ")
+        xm_repr(n, w)
+        xm_fail(n)
     }
     return v
 }
@@ -338,9 +698,33 @@ fn xr_whole(n: ptr<IrNodes>, line: slice<u8>) -> u64 {
 
 // --- les valeurs typées (irload._value) --------------------------------------------------------
 
-fn xv_fail(n: ptr<IrNodes>, why: slice<u8>) {
+// la position d'une erreur de type : la fin de la ligne, lue en entier (r.fail après r.whole)
+fn xv_where(n: ptr<IrNodes>) {
     n[0].k = n[0].line.len
-    xr_fail(n, why)
+    xm_where(n)
+}
+
+fn xv_fail(n: ptr<IrNodes>, why: slice<u8>) {
+    xv_where(n)
+    xm_s(n, why)
+    xm_fail(n)
+}
+
+// `{v!r} pour un {tp}`
+fn xv_fail_for(n: ptr<IrNodes>, v: u64, t: u64) {
+    xv_where(n)
+    xm_raw(n, v)
+    xm_s(n, " pour un ")
+    xm_type(n, t, 1)
+    xm_fail(n)
+}
+
+// `{why}{tp}` : le type t seul
+fn xv_fail_type(n: ptr<IrNodes>, why: slice<u8>, t: u64) {
+    xv_where(n)
+    xm_s(n, why)
+    xm_type(n, t, 1)
+    xm_fail(n)
 }
 
 // une valeur brute sans conteneur (texte, entier, nil) copiée dans w
@@ -378,7 +762,7 @@ fn xv_value(n: ptr<IrNodes>, v: u64, t: u64) -> u64 {
         return xv_scalar(n, v)
     }
     if (rk == VK_NIL) {
-        xv_fail(n, "nil pour un type qui ne le prend pas")
+        xv_fail_type(n, "nil pour un ", t)
     }
     if (rk == RK_OBJ) {
         var built: u64 = xv_build(n, v)
@@ -388,21 +772,31 @@ fn xv_value(n: ptr<IrNodes>, v: u64, t: u64) -> u64 {
         if (kt == VT_CLASS && xn_aux(n, built) == xt_arg(n, t, 0)) {
             return built
         }
-        xv_fail(n, "un objet d'une autre classe")
+        xv_where(n)                              // `{v.cls} pour un {tp.__name__}`
+        xm_s(n, xr_rtext(n, xr_rword(n, v, 1)))
+        xm_s(n, " pour un ")
+        if (xm_name(n, t) == 0) {
+            xr_refuse("un objet pour un type sans nom")
+        }
+        xm_fail(n)
     }
     if (kt == VT_DICT) {
         return xv_dict(n, v, t)
     }
     if (kt == VT_LIST || kt == VT_TUPLEV || kt == VT_TUPLE || kt == VT_SET) {
         if (rk != RK_LIST) {
-            xv_fail(n, "[...] attendu")
+            xv_fail_type(n, "[...] attendu pour un ", t)
         }
         if (kt == VT_SET) {
             xr_refuse("un frozenset")
         }
         if (kt == VT_TUPLE) {
             if (xr_raux(n, v) != xt_nargs(n, t)) {
-                xv_fail(n, "un tuple d'une autre longueur")
+                xv_where(n)
+                xm_u(n, xr_raux(n, v))
+                xm_s(n, " valeurs pour un ")
+                xm_type(n, t, 1)
+                xm_fail(n)
             }
             return xv_items(n, v, VK_TUPLE, t, 1)
         }
@@ -416,7 +810,10 @@ fn xv_value(n: ptr<IrNodes>, v: u64, t: u64) -> u64 {
     }
     if (kt == VT_BOOL) {
         if (rk != VK_INT || xr_raux(n, v) != 0 || xr_rword(n, v, 1) > 1) {
-            xv_fail(n, "booléen attendu")
+            xv_where(n)
+            xm_s(n, "booléen attendu, lu ")
+            xm_raw(n, v)
+            xm_fail(n)
         }
         return xv_scalar(n, v)
     }
@@ -425,6 +822,7 @@ fn xv_value(n: ptr<IrNodes>, v: u64, t: u64) -> u64 {
             var s: slice<u8> = xr_rtext(n, v)
             var (bits: u64, used: u64) = float_parse_bits(s)
             if (used == 0 || used != s.len) {
+                xv_not_float(n, v)
                 xr_refuse("un flottant qui n'est pas écrit par repr")
             }
             return xn_float(n, bits)
@@ -440,8 +838,54 @@ fn xv_value(n: ptr<IrNodes>, v: u64, t: u64) -> u64 {
     if ((kt == VT_INT && rk == VK_INT) || (kt == VT_STR && rk == VK_STR)) {
         return xv_scalar(n, v)
     }
-    xv_fail(n, "une valeur d'un autre type")
+    xv_fail_for(n, v, t)
     return 0
+}
+
+// un texte que float() de Python refuse à coup sûr : ASCII, sans chiffre, et ni inf, ni infinity,
+// ni nan (au signe et aux espaces près) ; `flottant attendu, lu {v!r}`. Sinon, rien (refusé après).
+fn xv_not_float(n: ptr<IrNodes>, v: u64) {
+    var s: slice<u8> = xr_rtext(n, v)
+    var lo: u64 = 0
+    var hi: u64 = s.len
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        if (s[i] >= 128 || (s[i] >= '0' && s[i] <= '9')) {
+            return
+        }
+    }
+    while (lo < hi && (s[lo] == ' ' || (s[lo] >= 9 && s[lo] <= 13) || (s[lo] >= 28 && s[lo] <= 31))) {
+        lo += 1
+    }
+    while (hi > lo && (s[hi - 1] == ' ' || (s[hi - 1] >= 9 && s[hi - 1] <= 13) || (s[hi - 1] >= 28 && s[hi - 1] <= 31))) {
+        hi -= 1
+    }
+    if (lo < hi && (s[lo] == '+' || s[lo] == '-')) {
+        lo += 1
+    }
+    if (xv_lower_is(s[lo..hi], "inf") || xv_lower_is(s[lo..hi], "infinity") || xv_lower_is(s[lo..hi], "nan")) {
+        return
+    }
+    xv_where(n)
+    xm_s(n, "flottant attendu, lu ")
+    xm_raw(n, v)
+    xm_fail(n)
+}
+
+// s, en minuscules, est-il w
+fn xv_lower_is(s: slice<u8>, w: slice<u8>) -> bool {
+    if (s.len != w.len) {
+        return 0
+    }
+    for (var i: u64 = 0; i < s.len; i += 1) {
+        var c: u8 = s[i]
+        if (c >= 'A' && c <= 'Z') {
+            c += 32
+        }
+        if (c != w[i]) {
+            return 0
+        }
+    }
+    return 1
 }
 
 // un type d'une union (irload._member), sans ses alias résolus ; 0 : un objet, construit sans test
@@ -483,8 +927,22 @@ fn xv_member(n: ptr<IrNodes>, v: u64, t: u64) -> u64 {
     if (want == 0) {
         want = other
     }
-    if (want == 0) {
-        xv_fail(n, "une valeur qu'aucun type de l'union ne prend")
+    if (want == 0) {                             // `{v!r} pour un A | B` : les types hors None, seuls
+        xv_where(n)
+        xm_raw(n, v)
+        xm_s(n, " pour un ")
+        var first: u64 = 1
+        for (var i: u64 = 0; i < m; i += 1) {
+            var a: u64 = xt_arg(n, t, i)
+            if (xt_kind(n, a) != VT_NIL) {
+                if (first == 0) {
+                    xm_s(n, " | ")
+                }
+                xm_type(n, a, 1)
+                first = 0
+            }
+        }
+        xm_fail(n)
     }
     return want
 }
@@ -588,7 +1046,11 @@ fn xv_enum(n: ptr<IrNodes>, v: u64, e: u64) -> u64 {
             return x
         }
     }
-    xv_fail(n, "pas une valeur de l'enum")
+    xm_reset(n)                                  // la ValueError de l'enum : sans ligne ni colonne
+    xm_raw(n, v)
+    xm_s(n, " is not a valid ")
+    xm_w(n, xe_word(n, e, 0))
+    xm_fail(n)
     return 0
 }
 
@@ -610,13 +1072,25 @@ fn xv_build(n: ptr<IrNodes>, v: u64) -> u64 {
     var s: slice<u8> = xr_rtext(n, xr_rword(n, v, 1))
     var c: u64 = xc_find(n, s)
     if (c == NONE_X) {
-        xv_fail(n, "classe inconnue")
+        xv_where(n)
+        xm_s(n, "classe inconnue ")
+        xm_s(n, s)
+        xm_fail(n)
     }
     var npos: u64 = xr_raux(n, v)
     var nnamed: u64 = xr_rword(n, v, 2)
     var nf: u64 = xc_count(n, c)
+    if (v != n[0].top && xn_same(s, "IrFunction")) {
+        xr_refuse("une IrFunction dans une autre valeur (irdump l'écrit comme un nœud)")
+    }
     if (npos > nf) {
-        xv_fail(n, "plus de champs que la classe n'en a")
+        xv_where(n)
+        xm_s(n, s)
+        xm_s(n, " : ")
+        xm_u(n, npos)
+        xm_s(n, " champs pour ")
+        xm_u(n, nf)
+        xm_fail(n)
     }
     var given: [u64; 64]
     if (nf > 64) {
@@ -631,7 +1105,12 @@ fn xv_build(n: ptr<IrNodes>, v: u64) -> u64 {
     for (var j: u64 = 0; j < nnamed; j += 1) {
         var f: u64 = xv_field_named(n, c, xr_rword(n, v, 3 + npos + 2 * j))
         if (f == NONE_X || given[f] != 0) {
-            xv_fail(n, "champ inconnu ou donné deux fois")
+            xv_where(n)
+            xm_s(n, s)
+            xm_s(n, " : champ ")
+            xm_s(n, xr_rtext(n, xr_rword(n, v, 3 + npos + 2 * j)))
+            xm_s(n, " inconnu ou donné deux fois")
+            xm_fail(n)
         }
         given[f] = 1 + 3 + npos + 2 * j + 1
     }
@@ -646,12 +1125,82 @@ fn xv_build(n: ptr<IrNodes>, v: u64) -> u64 {
         var x: u64 = xv_value(n, xr_rword(n, v, 3 + npos + 2 * j + 1), xf_type(n, first + f))
         xn_set(n, h, 1 + f, x)
     }
-    for (var i: u64 = 0; i < nf; i += 1) {
-        if (given[i] == 0 && xf_default(n, first + i) == 0) {
-            xv_fail(n, "un champ sans défaut manque")
+    xv_missing(n, c, h)
+    return h
+}
+
+// les champs sans défaut que le texte ne donne pas : la TypeError de __init__, `{cls} : {cls}.__init__()
+// missing 2 required positional arguments: 'body' and 'line'`, dans l'ordre de __init__
+fn xv_missing(n: ptr<IrNodes>, c: u64, h: u64) {
+    var first: u64 = xc_first(n, c)
+    var order: u64 = xc_word(n, c, 5)
+    var miss: [u64; 64]
+    var m: u64 = 0
+    for (var i: u64 = 0; i < xc_count(n, c); i += 1) {
+        if (xn_word(n, h, 1 + i) == 0 && xf_default(n, first + i) == 0) {
+            miss[m] = i
+            m += 1
         }
     }
-    return h
+    if (m == 0) {
+        return
+    }
+    if (order != 0) {                            // xs_required : l'ordre de __init__
+        m = xv_reorder(n, c, order, miss[0..m])
+    }
+    xv_where(n)
+    xm_w(n, xc_name(n, c))
+    xm_s(n, " : ")
+    xm_w(n, xc_name(n, c))
+    xm_s(n, ".__init__() missing ")
+    xm_u(n, m)
+    xm_s(n, " required positional argument")
+    if (m > 1) {
+        xm_c(n, 's')
+    }
+    xm_s(n, ": ")
+    for (var i: u64 = 0; i < m; i += 1) {
+        if (i > 0 && m > 2) {
+            xm_c(n, ',')
+        }
+        if (i > 0) {
+            xm_c(n, ' ')
+        }
+        if (i > 0 && i == m - 1) {
+            xm_s(n, "and ")
+        }
+        xm_c(n, '\'')
+        xm_w(n, xf_name(n, first + miss[i]))
+        xm_c(n, '\'')
+    }
+    xm_fail(n)
+}
+
+// miss (les champs manquants, dans l'ordre du schéma) rangé dans l'ordre des noms de order ;
+// rend leur nombre
+fn xv_reorder(n: ptr<IrNodes>, c: u64, order: u64, miss: slice<u64>) -> u64 {
+    var names: slice<u8> = xn_text(n, order)
+    var out: [u64; 64]
+    var m: u64 = 0
+    var a: u64 = 0
+    while (a < names.len) {
+        var b: u64 = a
+        while (b < names.len && names[b] != ' ') {
+            b += 1
+        }
+        var f: u64 = xr_field_of(n, c, names[a..b])
+        for (var i: u64 = 0; i < miss.len; i += 1) {
+            if (miss[i] == f) {
+                out[m] = f
+                m += 1
+            }
+        }
+        a = b + 1
+    }
+    for (var i: u64 = 0; i < m; i += 1) {
+        miss[i] = out[i]
+    }
+    return m
 }
 
 // --- le schéma : ses types et ses défauts lus -------------------------------------------------
@@ -903,11 +1452,21 @@ fn xr_any_has(n: ptr<IrNodes>, fns: u64, lo: u64, hi: u64) -> bool {
     return 0
 }
 
-fn xr_version_fail(why: slice<u8>) {
-    eprint("irload : ")
-    eprint(why)
-    eprint("\n")
-    sys_exit_group(2)
+// `version V : why`
+fn xr_version_fail(n: ptr<IrNodes>, version: u64, why: slice<u8>) {
+    xm_reset(n)
+    xm_s(n, "version ")
+    xm_u(n, version)
+    xm_s(n, " : ")
+    xm_s(n, why)
+    xm_fail(n)
+}
+
+// la première ligne n'est pas `cpu-lang-ir N`
+fn xr_no_header(n: ptr<IrNodes>) {
+    xm_reset(n)
+    xm_s(n, "ligne 1 : « cpu-lang-ir N » attendu en tête")
+    xm_fail(n)
 }
 
 // une liste de valeurs de w rangées dans vs
@@ -943,16 +1502,24 @@ fn xr_program(n: ptr<IrNodes>, text: slice<u8>) -> (u64, u64) {
         var line: slice<u8> = text[k..end]
         n[0].lineno = lineno
         if (lineno == 1) {
-            version = xr_header(line)
+            version = xr_header(n, line)
         } else if (line.len > 0 && line[0] == '(') {
             var v: u64 = xr_whole(n, line)
+            n[0].top = v
             var item: u64 = xv_value(n, v, any)
+            n[0].top = 0
             if (xn_kind(n, item) == VK_OBJ && xn_aux(n, item) == fc) {
                 vec_push_or_exit(u64, &fns, &n[0].heap, item)
             } else if (xn_kind(n, item) == VK_OBJ && xn_aux(n, item) == gc) {
                 vec_push_or_exit(u64, &gls, &n[0].heap, item)
             } else {
-                xv_fail(n, "une fonction ou une globale attendue")
+                xv_where(n)
+                xm_s(n, "une fonction ou une globale attendue, lu ")
+                if (xn_kind(n, item) != VK_OBJ) {
+                    xr_refuse("une ligne qui n'est pas un objet")
+                }
+                xm_w(n, xc_name(n, xn_aux(n, item)))
+                xm_fail(n)
             }
         } else {
             xr_program_line(n, prog, line)
@@ -964,7 +1531,7 @@ fn xr_program(n: ptr<IrNodes>, text: slice<u8>) -> (u64, u64) {
         }
     }
     if (lineno == 1) {
-        xr_version_fail("ligne 1 : « cpu-lang-ir N » attendu en tête")
+        xr_no_header(n)
     }
     xn_set(n, prog, 1 + xr_field_of(n, pc, "functions"), xr_listed(n, &fns))
     xn_set(n, prog, 1 + xr_field_of(n, pc, "globals"), xr_listed(n, &gls))
@@ -973,14 +1540,18 @@ fn xr_program(n: ptr<IrNodes>, text: slice<u8>) -> (u64, u64) {
 }
 
 // cpu-lang-ir N : N de 1 à 8
-fn xr_header(line: slice<u8>) -> u64 {
+fn xr_header(n: ptr<IrNodes>, line: slice<u8>) -> u64 {
     var head: slice<u8> = "cpu-lang-ir "
     if (line.len < head.len || xn_same(line[0..head.len], head) == 0) {
-        xr_version_fail("ligne 1 : « cpu-lang-ir N » attendu en tête")
+        xr_no_header(n)
     }
     var v: slice<u8> = line[head.len..line.len]
     if (v.len != 1 || v[0] < '1' || v[0] > '8') {
-        xr_version_fail("ligne 1 : version inconnue (ce cpu-lang lit de 1 à 8)")
+        xm_reset(n)
+        xm_s(n, "ligne 1 : version ")
+        xm_s(n, v)
+        xm_s(n, " inconnue (ce cpu-lang lit de 1 à 8)")
+        xm_fail(n)
     }
     return u64(v[0] - '0')
 }
@@ -1000,8 +1571,12 @@ fn xr_program_line(n: ptr<IrNodes>, prog: u64, line: slice<u8>) {
         ok = 1
     }
     if (ok == 0) {
-        n[0].k = 0
-        xr_version_fail("ligne inconnue")
+        xm_reset(n)
+        xm_s(n, "ligne ")
+        xm_u(n, n[0].lineno)
+        xm_s(n, " : ligne inconnue ")
+        xm_repr(n, xm_take(line, 0, 40))
+        xm_fail(n)
     }
     var pc: u64 = xn_aux(n, prog)
     var f: u64 = xr_field_of(n, pc, name)
@@ -1017,24 +1592,24 @@ fn xr_versions(n: ptr<IrNodes>, prog: u64, version: u64) {
     var applied: u64 = xn_word(n, prog, 1 + xr_field_of(n, pc, "applied"))
     var structs: u64 = xn_word(n, prog, 1 + xr_field_of(n, pc, "structs"))
     if (version == 1 && (xr_nonempty(n, applied) || xr_any_has(n, fns, 2, 2))) {
-        xr_version_fail("version 1 : des champs de la version 2 (meta, applied=)")
+        xr_version_fail(n, version, "des champs de la version 2 (meta, applied=)")
     }
     if (version <= 2 && xr_any_has(n, fns, 3, 3)) {
-        xr_version_fail("version antérieure à 3 : des champs de la version 3 (source, variables, names)")
+        xr_version_fail(n, version, "des champs de la version 3 (source, variables, names)")
     }
     if (version <= 3 && xr_any_has(n, fns, 4, 4)) {
-        xr_version_fail("version antérieure à 4 : des champs de la version 4 (unsafe_blocks, unsafe, trusted, borrows)")
+        xr_version_fail(n, version, "des champs de la version 4 (unsafe_blocks, unsafe, trusted, borrows)")
     }
     if (version <= 4 && xr_any_has(n, fns, 5, 5)) {
-        xr_version_fail("version antérieure à 5 : des champs de la version 5 (fused)")
+        xr_version_fail(n, version, "des champs de la version 5 (fused)")
     }
     if (version <= 7 && xr_any_has(n, fns, 8, 8)) {
-        xr_version_fail("version antérieure à 8 : des champs de la version 8 (spans, segments)")
+        xr_version_fail(n, version, "des champs de la version 8 (spans, segments)")
     }
     if (version <= 5 && xr_any_has(n, fns, 6, 8)) {
-        xr_version_fail("version antérieure à 6 : des champs de la version 6 (allocated, frame_arrays)")
+        xr_version_fail(n, version, "des champs de la version 6 (allocated, frame_arrays)")
     }
     if (version <= 6 && xr_nonempty(n, structs)) {
-        xr_version_fail("version antérieure à 7 : une ligne de la version 7 (structs=)")
+        xr_version_fail(n, version, "une ligne de la version 7 (structs=)")
     }
 }
