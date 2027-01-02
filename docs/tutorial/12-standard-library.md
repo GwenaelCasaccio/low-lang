@@ -474,6 +474,14 @@ test "integers and floats, both ways" {
     assert(str_eq(slice(&buf[0], n), "1e22"))
     n = float_write_f32(&buf[0], f32(0.1))
     assert(str_eq(slice(&buf[0], n), "0.1"))
+
+    n = float_write_repr(&buf[0], 1e22)              // exactly Python's repr
+    assert(str_eq(slice(&buf[0], n), "1e+22"))
+    var wide: [u8; 64]
+    n = float_fixed(wide[..], 0.125, 2)        // f"{0.125:.2f}": the exact tie goes to even
+    assert(str_eq(wide[0..n], "0.12"))
+    n = float_general(wide[..], 1234567.0, 6)  // f"{1234567.0:g}"
+    assert(str_eq(wide[0..n], "1.23457e+06"))
 }
 ```
 
@@ -486,6 +494,9 @@ test "integers and floats, both ways" {
 - `float_write` writes the **shortest** text that reads back to the same `f64` (Schubfach), in
   Python's style: `0.1`, `1234.5`, `100.0`, `1e22`. `float_write_f32` does the same for an `f32`,
   so `0.1` prints as `0.1`, not `0.10000000149011612`.
+- `float_write_repr`, `float_fixed`, `float_exp` and `float_general` print exactly what Python's `repr`,
+  `.nf`, `.ne` and `.ng` formats print, rounding included (the tools ported from Python keep their
+  output byte for byte). They return 0 when the slice is too short.
 
 Against C++, from the README: `float_parse` takes 0.6 to 1.06 times the time of
 `std::from_chars` and is 4 to 9 times faster than glibc's `strtod`; `float_write` takes 0.37 to
@@ -614,6 +625,42 @@ test "write lines through a buffer, read them back" {
 - `reader_lines` is a generator. Each line comes without its `\n` and is valid until the next
   one. A line longer than the buffer stops the reading with `r.error == READER_TOO_LONG`: a line
   is never cut silently. To read a whole file at once, use `std.file` (`file_map`, `file_read`).
+
+## std.args: the command line
+
+`std.args` reads the arguments one at a time, in the forms of click (the Python tools of
+cpu-lang): `--name`, `--name=value`, `-x`, a group `-xyz`, `-ovalue`, and `--` before
+positionals that start with `-`. There is no option table: you decide what a name means.
+
+```cl
+import std.args
+import std.io
+
+fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
+    var a: Args
+    args_init(&a, u64(argc), argv)             // argv[0] is skipped
+    var jobs: u64 = 1
+    var files: u64 = 0
+    var k: u64 = args_next(&a)
+    while (k != ARG_END) {
+        if (k == ARG_POS) {
+            files += 1                         // a.value: the file name
+        } else if (args_is(&a, "jobs") || args_is(&a, "j")) {
+            var (n: u64, ok: u64) = args_u64(&a)   // --jobs 4, --jobs=4, -j4, -j 4
+            if (ok == 0) {
+                eprint("--jobs : un nombre attendu\n")
+                return 2
+            }
+            jobs = n
+        } else {
+            eprint("option inconnue\n")      // a.name says which
+            return 2
+        }
+        k = args_next(&a)
+    }
+    return 0
+}
+```
 
 ## std.proc: running a program
 
@@ -770,6 +817,7 @@ between threads. The simulator counts 3.0 cycles per `xoshiro_next` on Golden Co
 |---|---|
 | `std.sys` | system calls without libc: `sys_read`, `sys_write`, `sys_openat`, `sys_mmap`, `sys_clock_gettime`..., and their constants |
 | `std.file` | `file_map(path)`, `file_read(fd)`: a whole file, without libc |
+| `std.args` | the command line, one argument at a time: `args_next`, `args_is`, `args_value`, in click's forms (`--name=value`, `-xyz`, `--`) |
 | `std.proc` | `proc_run`, `proc_spawn`, `proc_wait`: a program launched and waited for, without libc |
 | `std.str` | small helpers on `slice<u8>`: `str_eq`, `str_find`, `str_hash`, `str_parse_u64`... |
 | `std.int` | `checked_*`, `saturating_*`, `wrapping_*`, `clz`, `ctz`, `rotl`, `rotr`, `bswap` |
