@@ -3015,11 +3015,20 @@ sert plus qu'aux tests, qui lui reposent les questions. Une compilation ordinair
 
 Son portage dans ir.cl commence par les termes (#931, P2) : `bootstrap/smt.cl` est smtterm.py ligne à
 ligne, en cpu-lang 0 (tables de lignes et hachage, les mêmes réécritures, les mêmes numéros de ligne,
-l'évaluation sous des valeurs). Les largeurs de plus de 64 bits n'y sont pas encore (vecteurs, mulhi) :
+l'évaluation sous des valeurs). Depuis P7b, les largeurs de 65 à 256 bits (les vecteurs) y sont pour les
+constantes, les variables, les fonctions inconnues, `if`, `extract`, `concat`, les sommes et les produits
+(et `=` entre eux, qui passe par une différence) : un tel nombre s'écrit dans un u64, tel quel s'il tient
+dans 64 bits, sinon comme le rang de sa valeur dans une réserve de mots de 64 bits projetée au premier
+besoin, où chaque valeur n'est qu'une fois (deux nombres égaux s'écrivent pareil). Le calcul se fait
+modulo 2^256, masqué à la largeur, et les solveurs en tirent les mêmes bits et les mêmes modèles que
+Python. Les autres opérations sur plus de 64 bits (décalages, divisions, comparaisons, opérations bit à
+bit, `sext`), les largeurs au-delà de 256 et le modèle le plus petit d'un symbole large sont refusés :
 « largeur N : pas encore dans ir.cl ». `bootstrap/smtcheck.cl` rejoue un script d'appels (un par ligne :
 `add 2 0 1`, `extract 7 0 3`, `eval ...`) et écrit chaque résultat puis les tables ;
 `tests/test_bootstrap_smt.py` enregistre les appels qu'optproof fait en prouvant des passes, et les
-compare octet pour octet à ceux de Python, avec des scripts tirés au hasard.
+compare octet pour octet à ceux de Python, avec des scripts tirés au hasard (dont une arithmétique large,
+de 65 à 256 bits, aux retenues et dépassements cherchés, comparée nombre pour nombre aux entiers de
+Python).
 
 Puis les questions (#931, P3) : `bootstrap/smtsat.cl` est le CDCL de smtsat.py et
 `bootstrap/smtblast.cl` les bits et le `Solver` de smtblast.py, ligne à ligne eux aussi : les mêmes
