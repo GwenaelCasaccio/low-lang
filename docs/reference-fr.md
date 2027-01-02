@@ -8782,6 +8782,18 @@ Refusé : un corps avec une instruction qu'`ir.cl` ne copie pas encore (for each
 (`if (p != 0)`, `while`, `&&`, `||`, `!`, un `return` plus tôt, une variable dont l'adresse est prise
 jamais tenue pour testée), puis écrit `ptr<T>` partout ; ses erreurs écrites comme Python
 (`FICHIER:L:1: erreur: ...`), et 0 donné à un `ptr<T>` aussi, dès qu'un `?ptr` est écrit quelque part.
+Les erreurs du parseur (syntaxe, transformeur, `@comptime`) et celles de `defer.py` et `nulls.py`
+sortent comme la CLI de Python les écrit (`cli._expanded`, #1019) : sur stderr, coupées à 80 colonnes
+comme rich les coupe, code 2. Dans un module
+importé, l'erreur est enveloppée comme `modules.resolve` l'enveloppe, une fois par niveau :
+`main.cl:1:1: erreur: import m : /chemin/absolu/m.cl:2: syntaxe invalide près de ...` ; de même
+`module introuvable (a/b.cl)` et `import circulaire (m.cl)`. `parse.cl` garde son format (stdout,
+une ligne, code 1). Refusés : une erreur des passes (`@comptime`, defer, nulls) quand un module vient
+d'ailleurs que de la bibliothèque, ou qu'un import est introuvable (Python voit d'abord les modules
+importés, et n'enveloppe la leur qu'à partir du deuxième niveau) ; un caractère que rich compte sur
+zéro ou deux cellules ; un import circulaire qui revient au fichier compilé ; deux modules qui
+définissent le même nom
+(`modules._merge`) ; l'appel d'une fonction `@comptime` dans la valeur d'une constante (#1020).
 `pointers.check` (après les instances génériques) : `p + k`, `k + p`, `p - k`, `q - p` et un tableau
 plus un nombre sur un pointeur typé, un `ptr<A>` donné, rendu, déclaré ou mis dans un champ où un
 `ptr<B>` est voulu ; ses erreurs écrites comme la CLI de Python, sur stderr, coupées à 80 colonnes,
