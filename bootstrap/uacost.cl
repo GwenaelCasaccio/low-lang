@@ -49,16 +49,16 @@ struct UcOp {
     kind: u64
     reg: u64            // UC_REG : le rang du registre dans IsaTab.regs
     name: slice<u8>           // UC_REG : son nom tel qu'écrit (RegOp.name)
-    has_base: bool      // UC_MEM : les champs de MemOp
+    has_base: u64      // UC_MEM : les champs de MemOp
     base: slice<u8>
-    has_index: bool
+    has_index: u64
     index: slice<u8>
     scale: u64
-    disp_neg: bool
+    disp_neg: u64
     disp: u64
-    has_size: bool
+    has_size: u64
     size: slice<u8>
-    neg: bool           // UC_IMM : le signe et la valeur absolue
+    neg: u64           // UC_IMM : le signe et la valeur absolue
     mag: u64
 }
 
@@ -74,6 +74,7 @@ struct UcCtx {
     keylen: u64
     found: Vec<u64>     // match : les variantes compatibles
     regidx: Vec<u64>    // _exec_latency : les opérandes registres de la variante
+    upper: u64          // _exec_latency : 1 si la latence rendue est une borne supérieure
     // les classes de l'IR (irread.cl)
     c_instr: u64
     c_loop: u64
@@ -123,7 +124,10 @@ fn uc_same(a: slice<u8>, b: slice<u8>) -> bool {
 }
 
 fn uc_starts(s: slice<u8>, p: slice<u8>) -> bool {
-    return s.len >= p.len && uc_same(s[0..p.len], p)
+    if (s.len < p.len) {
+        return 0
+    }
+    return uc_same(s[0..p.len], p)
 }
 
 fn uc_op(v: ptr<Vec<UcOp>>, i: u64) -> ptr<UcOp> {
@@ -205,14 +209,21 @@ fn uc_key(c: ptr<UcCtx>) -> slice<u8> {
 
 // --- l'instruction de l'arène ------------------------------------------------------------------
 
-fn uc_str_or_none(n: ptr<IrNodes>, v: u64, has: ptr<bool>) -> slice<u8> {
+// le texte d'une valeur VK_STR, "" pour une autre (None : uc_is_str la distingue)
+fn uc_text_or_empty(n: ptr<IrNodes>, v: u64) -> slice<u8> {
     if (xn_kind(n, v) == VK_STR) {
-        has[0] = 1
         var t: slice<u8> = xn_text(n, v)
         return t
     }
-    has[0] = 0
     return ""
+}
+
+// 1 pour une valeur VK_STR, 0 pour None
+fn uc_str_flag(n: ptr<IrNodes>, v: u64) -> u64 {
+    if (xn_kind(n, v) == VK_STR) {
+        return 1
+    }
+    return 0
 }
 
 fn uc_slot(c: ptr<UcCtx>, v: ptr<Vec<UcOp>>) -> ptr<UcOp> {
@@ -252,25 +263,27 @@ fn uc_operand(c: ptr<UcCtx>, n: ptr<IrNodes>, h: u64) {
         o[0].name = name
     } else if (cls == c[0].c_mem) {
         o[0].kind = UC_MEM
-        var has: bool = 0
-        o[0].base = uc_str_or_none(n, xw_get(n, h, "base"), &has)
-        o[0].has_base = has
-        o[0].index = uc_str_or_none(n, xw_get(n, h, "index"), &has)
-        o[0].has_index = has
-        o[0].size = uc_str_or_none(n, xw_get(n, h, "size"), &has)
-        o[0].has_size = has
+        var base: u64 = xw_get(n, h, "base")
+        o[0].base = uc_text_or_empty(n, base)
+        o[0].has_base = uc_str_flag(n, base)
+        var index: u64 = xw_get(n, h, "index")
+        o[0].index = uc_text_or_empty(n, index)
+        o[0].has_index = uc_str_flag(n, index)
+        var size: u64 = xw_get(n, h, "size")
+        o[0].size = uc_text_or_empty(n, size)
+        o[0].has_size = uc_str_flag(n, size)
         var s: u64 = xw_get(n, h, "scale")
         if (xn_aux(n, s) == 1) {
             uc_refuse("une échelle négative")
         }
         o[0].scale = xn_word(n, s, 1)
         var d: u64 = xw_get(n, h, "disp")
-        o[0].disp_neg = xn_aux(n, d) == 1
+        o[0].disp_neg = xn_aux(n, d)
         o[0].disp = xn_word(n, d, 1)
     } else if (cls == c[0].c_imm) {
         o[0].kind = UC_IMM
         var v: u64 = xw_get(n, h, "value")
-        o[0].neg = xn_aux(n, v) == 1
+        o[0].neg = xn_aux(n, v)
         o[0].mag = xn_word(n, v, 1)
     } else if (cls == c[0].c_label) {
         o[0].kind = UC_LABEL
@@ -346,7 +359,7 @@ fn uc_width(c: ptr<UcCtx>, sizes: bool) -> u64 {
         if (o[0].kind == UC_REG) {
             b = uc_bits(c, o)
             has = 1
-        } else if (sizes && o[0].kind == UC_MEM && o[0].has_size) {
+        } else if (sizes && o[0].kind == UC_MEM && (o[0].has_size == 1)) {
             b = uc_size_bits(o[0].size, 0)
             has = b != 0
         }
@@ -371,11 +384,7 @@ fn uc_cost_at(u: ptr<Uarch>, k: u64) -> ptr<UaCost> {
 // le rang du coût de clé c.key, UC_NONE sans lui
 fn uc_find_key(c: ptr<UcCtx>, u: ptr<Uarch>) -> u64 {
     var key: slice<u8> = uc_key(c)
-    var o: Option<u64> = map_get(Str, u64, &u[0].cost_index, is_str(key))
-    if (o.tag == Option.Some) {
-        return o.Some
-    }
-    return UC_NONE
+    return is_get(&u[0].cost_index, key)
 }
 
 // Uarch.cost(m, shape, bits) : `m:shape`, `m:bits`, `m`
@@ -480,29 +489,29 @@ fn uc_cc_alias(cc: slice<u8>) -> slice<u8> {
 fn uc_variants(c: ptr<UcCtx>, x: ptr<UaUops>) -> (u64, u64) {
     uc_canonical_key(c)
     var key: slice<u8> = uc_key(c)
-    var o: Option<u64> = map_get(Str, u64, &x[0].index, is_str(key))
-    if (o.tag == Option.None) {
+    var r: u64 = is_get(&x[0].index, key)
+    if (r == IS_NONE) {
         return (0, 0)
     }
     var d: ptr<UaMnem> = x[0].names.data
-    unsafe { var e: ptr<UaMnem> = &d[o.Some] }
+    unsafe { var e: ptr<UaMnem> = &d[r] }
     return (e[0].first, e[0].count)
 }
 
 // costs._lea_form dans la clé
 fn uc_lea_form(c: ptr<UcCtx>, o: ptr<UcOp>) {
     uc_key_reset(c)
-    if (o[0].has_base && uc_same(o[0].base, "rip")) {
+    if ((o[0].has_base == 1) && uc_same(o[0].base, "rip")) {
         uc_key_add(c, "LEA_R_D32 (")
         return
     }
     uc_key_add(c, "LEA_")
     var first: bool = 1
-    if (o[0].has_base && o[0].base.len > 0) {
+    if ((o[0].has_base == 1) && o[0].base.len > 0) {
         uc_key_add(c, "B")
         first = 0
     }
-    if (o[0].has_index && o[0].index.len > 0) {
+    if ((o[0].has_index == 1) && o[0].index.len > 0) {
         if (!first) {
             uc_key_byte(c, '_')
         }
@@ -517,7 +526,7 @@ fn uc_lea_form(c: ptr<UcCtx>, o: ptr<UcOp>) {
         if (!first) {
             uc_key_byte(c, '_')
         }
-        if ((o[0].disp_neg && o[0].disp <= 128) || (!o[0].disp_neg && o[0].disp <= 127)) {
+        if (((o[0].disp_neg == 1) && o[0].disp <= 128) || (!(o[0].disp_neg == 1) && o[0].disp <= 127)) {
             uc_key_add(c, "D8")
         } else {
             uc_key_add(c, "D32")
@@ -555,7 +564,16 @@ fn uc_kind_is(kind: slice<u8>, letter: u8, n: u64) -> bool {
 }
 
 fn uc_high_byte(s: slice<u8>) -> bool {
-    return uc_same(s, "ah") || uc_same(s, "bh") || uc_same(s, "ch") || uc_same(s, "dh")
+    if (uc_same(s, "ah")) {
+        return 1
+    }
+    if (uc_same(s, "bh")) {
+        return 1
+    }
+    if (uc_same(s, "ch")) {
+        return 1
+    }
+    return uc_same(s, "dh")
 }
 
 // _mem_width : le plus large des registres, 0 sans registre
@@ -589,7 +607,7 @@ fn uc_imm_fits(c: ptr<UcCtx>, ops: ptr<Vec<UcOp>>, o: ptr<UcOp>, kind: slice<u8>
     if (dest[0].kind == UC_REG) {
         width = uc_bits(c, dest)
     }
-    if (o[0].neg) {
+    if (o[0].neg == 1) {
         // -(1 << (bits - 1)) <= value
         return bits - 1 >= 64 || o[0].mag <= (1 << (bits - 1))
     }
@@ -636,7 +654,7 @@ fn uc_compatible(c: ptr<UcCtx>, ops: ptr<Vec<UcOp>>, v: ptr<UaVariant>, strict: 
                     return 0
                 }
                 var width: u64 = 0
-                if (o[0].has_size) {
+                if (o[0].has_size == 1) {
                     width = uc_size_bits(o[0].size, 1)
                 }
                 if (width == 0 && strict) {
@@ -763,7 +781,10 @@ fn uc_path(c: ptr<UcCtx>, v: ptr<UaVariant>, l: ptr<UaLatency>) -> bool {
         return 0
     }
     var from: u64 = uc_lat_need(l, UA_LAT_FROM)
-    return uc_in(&c[0].regidx, from) || uc_in(&v[0].flags_idx, from)
+    if (uc_in(&c[0].regidx, from)) {
+        return 1
+    }
+    return uc_in(&v[0].flags_idx, from)
 }
 
 // "reg" dans lat.get("upper_bound", [])
@@ -780,8 +801,8 @@ fn uc_upper(m: ptr<UaModel>, l: ptr<UaLatency>) -> bool {
     return 0
 }
 
-// costs._exec_latency : (latence, borne supérieure)
-fn uc_exec_latency(c: ptr<UcCtx>, v: ptr<UaVariant>) -> (u64, bool) {
+// costs._exec_latency : la latence ; c.upper : 1 si c'est une borne supérieure
+fn uc_exec_latency(c: ptr<UcCtx>, v: ptr<UaVariant>) -> u64 {
     if (v[0].operand_idx.len != c[0].ops.len) {
         uc_refuse("une variante dont operand_idx n'a pas un rang par opérande")
     }
@@ -799,17 +820,20 @@ fn uc_exec_latency(c: ptr<UcCtx>, v: ptr<UaVariant>) -> (u64, bool) {
         }
     }
     var best: u64 = 0
-    var upper: bool = 0
+    c[0].upper = 0
     for (var k: u64 = 0; k < v[0].latency.len; k += 1) {
         var l: ptr<UaLatency> = uc_lat(v, k)
         if (uc_path(c, v, l) && (!to_reg || uc_in(&c[0].regidx, uc_lat_need(l, UA_LAT_TO)))) {
             if (l[0].reg > best) {
                 best = l[0].reg
-                upper = uc_upper(c[0].m, l)
+                c[0].upper = 0
+                if (uc_upper(c[0].m, l)) {
+                    c[0].upper = 1
+                }
             }
         }
     }
-    return (best, upper)
+    return best
 }
 
 // costs.PORT_DIGITS
@@ -878,9 +902,9 @@ fn uc_remove(v: ptr<Vec<u64>>, mask: u64) {
 
 // Le texte t (octets du tas c.key : copiés si neufs) dans la table des textes du modèle
 fn uc_intern(c: ptr<UcCtx>, s: slice<u8>) -> u64 {
-    var o: Option<u64> = map_get(Str, u64, &c[0].m[0].text_index, is_str(s))
-    if (o.tag == Option.Some) {
-        return o.Some
+    var t: u64 = is_get(&c[0].m[0].text_index, s)
+    if (t != IS_NONE) {
+        return t
     }
     var p: ptr<u8> = alloc_or_exit(u8, c[0].m[0].h, s.len + 1)
     for (var i: u64 = 0; i < s.len; i += 1) {
@@ -897,12 +921,12 @@ fn uc_note(c: ptr<UcCtx>, s: slice<u8>) {
 }
 
 // c.out : une Cost mesurée, ses ports déjà dans c.out.ports
-fn uc_out(c: ptr<UcCtx>, v: ptr<UaVariant>, latency: u64, has_slots: bool, slots: u64) {
+fn uc_out(c: ptr<UcCtx>, v: ptr<UaVariant>, latency: u64, has_slots: u64, slots: u64) {
     c[0].out.key = 0
     c[0].out.latency = latency
     var note: slice<u8> = uc_key(c)
     c[0].out.note = uc_intern(c, note)
-    c[0].out.has_slots = has_slots
+    c[0].out.has_slots = has_slots == 1
     c[0].out.slots = slots
     c[0].out.source = uc_intern(c, "uops.info")
     c[0].out.form = v[0].form
@@ -937,12 +961,11 @@ fn uc_twin(c: ptr<UcCtx>, x: ptr<UaUops>, v: ptr<UaVariant>) -> ptr<UaVariant> {
             }
             uc_key_add(c, rest)
             var key: slice<u8> = uc_key(c)
-            var o: Option<u64> = map_get(Str, u64, &m[0].text_index, is_str(key))
-            if (o.tag == Option.None) {
+            t = is_get(&m[0].text_index, key)
+            if (t == IS_NONE) {
                 vec_free(u64, &want, m[0].h)
                 return v   // un texte que nulle variante n'a
             }
-            t = o.Some
         }
         vec_push_or_exit(u64, &want, m[0].h, t)
     }
@@ -1127,9 +1150,8 @@ fn uc_inferred_cost(c: ptr<UcCtx>, u: ptr<Uarch>, x: ptr<UaUops>, v: ptr<UaVaria
     var latency: u64 = 0
     var upper: bool = 0
     if (c[0].out.ports.len > 0) {
-        var (l: u64, up: bool) = uc_exec_latency(c, v)
-        latency = l
-        upper = up
+        latency = uc_exec_latency(c, v)
+        upper = c[0].upper == 1
         if (latency == 0) {
             latency = 1
         }
@@ -1153,7 +1175,7 @@ fn uc_from_uops(c: ptr<UcCtx>, u: ptr<Uarch>, x: ptr<UaUops>, v: ptr<UaVariant>)
     for (var i: u64 = 0; i < c[0].ops.len; i += 1) {
         var o: ptr<UcOp> = uc_op(&c[0].ops, i)
         if (o[0].kind == UC_MEM) {
-            if (o[0].has_index && o[0].index.len > 0) {
+            if ((o[0].has_index == 1) && o[0].index.len > 0) {
                 indexed = 1
             }
             if (flags & IS_ADDRESS_ONLY == 0 && (i > 0 || flags & IS_DEST_READ != 0 || flags & IS_DEST_WRITTEN == 0)) {
@@ -1184,14 +1206,16 @@ fn uc_from_uops(c: ptr<UcCtx>, u: ptr<Uarch>, x: ptr<UaUops>, v: ptr<UaVariant>)
     var latency: u64 = 0
     var upper: bool = 0
     if (groups > 0) {
-        var (l: u64, up: bool) = uc_exec_latency(c, v)
-        latency = l
-        upper = up
+        latency = uc_exec_latency(c, v)
+        upper = c[0].upper == 1
         if (latency == 0) {
             latency = 1
         }
     }
-    var has_slots: bool = v[0].has_slots
+    var has_slots: u64 = 0
+    if (v[0].has_slots) {
+        has_slots = 1
+    }
     var slots: u64 = v[0].slots
     if (indexed && v[0].has_slots_indexed) {
         has_slots = 1
@@ -1201,7 +1225,7 @@ fn uc_from_uops(c: ptr<UcCtx>, u: ptr<Uarch>, x: ptr<UaUops>, v: ptr<UaVariant>)
     if (groups == 0 && loads == 0 && stores == 0 && v[0].has_uops && v[0].uops == 0) {
         uc_note(c, "éliminé au renommage")
     }
-    if (indexed && v[0].has_slots_indexed && has_slots && v[0].has_slots && slots > v[0].slots) {
+    if (indexed && v[0].has_slots_indexed && has_slots == 1 && v[0].has_slots && slots > v[0].slots) {
         uc_note(c, "adressage indexé: dé-lamination, ")
         uc_key_u64(c, slots)
         uc_key_add(c, " slots")
@@ -1226,7 +1250,13 @@ fn uc_r32(c: ptr<UcCtx>, canonical: slice<u8>) -> u64 {
 }
 
 fn uc_gpr32_only(m: slice<u8>) -> bool {
-    return uc_same(m, "vmovmskps") || uc_same(m, "vmovmskpd") || uc_same(m, "vpmovmskb")
+    if (uc_same(m, "vmovmskps")) {
+        return 1
+    }
+    if (uc_same(m, "vmovmskpd")) {
+        return 1
+    }
+    return uc_same(m, "vpmovmskb")
 }
 
 // c.narrow : c.ops, un registre de 64 bits lu comme sa moitié de 32 bits
@@ -1353,7 +1383,16 @@ fn uc_atomic(m: slice<u8>) -> bool {
     if (uc_same(m, "swp") || uc_same(m, "swpa") || uc_same(m, "swpl") || uc_same(m, "swpal")) {
         return 1
     }
-    return uc_same(m, "cas") || uc_same(m, "casa") || uc_same(m, "casl") || uc_same(m, "casal")
+    if (uc_same(m, "cas")) {
+        return 1
+    }
+    if (uc_same(m, "casa")) {
+        return 1
+    }
+    if (uc_same(m, "casl")) {
+        return 1
+    }
+    return uc_same(m, "casal")
 }
 
 // lower_a64.is_memory
@@ -1364,7 +1403,16 @@ fn uc_a64_memory(m: slice<u8>) -> bool {
     if (uc_same(m, "prfm") || uc_starts(m, "ldr") || uc_starts(m, "ldp") || uc_starts(m, "str")) {
         return 1
     }
-    return uc_starts(m, "stp") || uc_starts(m, "ldar") || uc_starts(m, "ldapr") || uc_starts(m, "stlr")
+    if (uc_starts(m, "stp")) {
+        return 1
+    }
+    if (uc_starts(m, "ldar")) {
+        return 1
+    }
+    if (uc_starts(m, "ldapr")) {
+        return 1
+    }
+    return uc_starts(m, "stlr")
 }
 
 // lower_a64._lanes : ce qui suit le premier point du premier registre qui en a un ("" sans lui)

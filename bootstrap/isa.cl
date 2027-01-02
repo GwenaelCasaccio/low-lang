@@ -87,11 +87,24 @@ fn is_init(t: ptr<IsaTab>, h: ptr<Heap>) {
     map_init(Str, u64, &t[0].reg_index)
 }
 
-fn is_str(s: slice<u8>) -> Str {
+// La valeur de la clé s dans la table m, IS_NONE si elle n'y est pas
+fn is_get(m: ptr<Map<Str, u64>>, s: slice<u8>) -> u64 {
     var k: Str
     k.ptr = s.ptr
     k.len = s.len
-    return k
+    var o: Option<u64> = map_get(Str, u64, m, k)
+    if (o.tag == Option.Some) {
+        return o.Some
+    }
+    return IS_NONE
+}
+
+// La clé s (ses octets vivent autant que la table) vaut v dans la table m
+fn is_put(m: ptr<Map<Str, u64>>, h: ptr<Heap>, s: slice<u8>, v: u64) {
+    var k: Str
+    k.ptr = s.ptr
+    k.len = s.len
+    map_put_or_exit(Str, u64, m, h, k, v)
 }
 
 fn is_die(s: slice<u8>) {
@@ -101,11 +114,7 @@ fn is_die(s: slice<u8>) {
 
 // Le rang de l'entrée du mnémonique m, IS_NONE si elle n'existe pas
 fn is_find(t: ptr<IsaTab>, m: slice<u8>) -> u64 {
-    var o: Option<u64> = map_get(Str, u64, &t[0].sem_index, is_str(m))
-    if (o.tag == Option.Some) {
-        return o.Some
-    }
-    return IS_NONE
+    return is_get(&t[0].sem_index, m)
 }
 
 fn is_sem_at(t: ptr<IsaTab>, k: u64) -> ptr<IsSem> {
@@ -120,7 +129,7 @@ fn is_entry(t: ptr<IsaTab>, m: slice<u8>) -> ptr<IsSem> {
         return is_sem_at(t, k)
     }
     k = t[0].sems.len
-    map_put_or_exit(Str, u64, &t[0].sem_index, t[0].h, is_str(m), k)
+    is_put(&t[0].sem_index, t[0].h, m, k)
     var o: Option<ptr<IsSem>> = vec_grow(IsSem, &t[0].sems, t[0].h, 1)
     if (o.tag == Option.None) {
         is_die("isa : mémoire refusée\n")
@@ -157,11 +166,10 @@ fn is_set(t: ptr<IsaTab>, m: slice<u8>, sets: u64) {
 
 // Un registre (isatab.cl)
 fn is_reg(t: ptr<IsaTab>, name: slice<u8>, canonical: slice<u8>, bits: u64, what: u64) {
-    var k: Str = is_str(name)
-    if (map_has(Str, u64, &t[0].reg_index, k)) {
+    if (is_get(&t[0].reg_index, name) != IS_NONE) {
         is_die("isa : un registre écrit deux fois\n")
     }
-    map_put_or_exit(Str, u64, &t[0].reg_index, t[0].h, k, t[0].regs.len)
+    is_put(&t[0].reg_index, t[0].h, name, t[0].regs.len)
     var o: Option<ptr<IsReg>> = vec_grow(IsReg, &t[0].regs, t[0].h, 1)
     if (o.tag == Option.None) {
         is_die("isa : mémoire refusée\n")
@@ -203,11 +211,7 @@ fn is_reg_at(t: ptr<IsaTab>, k: u64) -> ptr<IsReg> {
 }
 
 fn is_reg_find(t: ptr<IsaTab>, name: slice<u8>) -> u64 {
-    var o: Option<u64> = map_get(Str, u64, &t[0].reg_index, is_str(name))
-    if (o.tag == Option.Some) {
-        return o.Some
-    }
-    return IS_NONE
+    return is_get(&t[0].reg_index, name)
 }
 
 // Le rang du registre de ce nom comme any_reg_info le trouve, IS_NONE s'il n'existe pas : le
