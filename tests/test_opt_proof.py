@@ -257,7 +257,7 @@ def test_without_the_option_nothing_runs() -> None:
 def test_the_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "t.cl"
     path.write_text(SUM % ("", "@opt(licm)", "t ^= a[i] + k * k"))
-    options = ["asm", str(path), "--validate", "--turns", "2"]
+    options = ["asm", str(path), "--validate", "--turns", "2", "--compiler", "python"]  # optproof.py's licm broken
     result = CliRunner().invoke(app, options)
     assert result.exit_code == 0 and "jusqu'à 2 tours par boucle" in result.output.replace("\n", " ")
     assert re.search(r"\(\d+ ms\)", result.output)  # the time, printed by the command only

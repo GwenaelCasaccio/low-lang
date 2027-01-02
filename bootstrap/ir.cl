@@ -46465,6 +46465,41 @@ fn xo_applied(p: ptr<P>, prog: u64) {
     }
     write_byte(&w, ']')
     xr_program_line(xo(), prog, buf[0..w.len])
+    var applied: u64 = xn_word(xo(), prog, 1 + XO_Program_applied)
+    var i: u64 = 0
+    for (var q: u64 = OPT_APPLIED; q != NIL; q = get(p, q, 7)) {
+        if (get(p, q, 4) != 0) {               // seconds= (version 9, irwrite : sous --validate)
+            xn_set(xo(), xn_word(xo(), applied, 1 + i), 1 + XO_Applied_seconds, xo_seconds(get(p, q, 4)))
+        }
+        i += 1
+    }
+}
+
+// ns en secondes : le texte décimal "S.NNNNNNNNN" relu en flottant (irwrite l'écrit comme repr)
+fn xo_seconds(ns: u64) -> u64 {
+    var out: [u8; 32]
+    var k: u64 = 32
+    var x: u64 = ns
+    for (var d: u64 = 0; d < 9; d += 1) {
+        k -= 1
+        out[k] = u8('0' + x % 10)
+        x = x / 10
+    }
+    k -= 1
+    out[k] = '.'
+    while (1) {
+        k -= 1
+        out[k] = u8('0' + x % 10)
+        x = x / 10
+        if (x == 0) {
+            break
+        }
+    }
+    var (bits: u64, used: u64) = float_parse_bits(out[k..32])
+    if (used != 32 - k) {
+        unsupported("seconds= : un temps illisible")
+    }
+    return xn_float(xo(), bits)
 }
 
 // la fin du programme : ses globales (puis les .LCk des littéraux flottants), externs=, applied=,
@@ -49432,6 +49467,7 @@ global OPT_VALIDATE: u64 = 0                   // --validate : chaque passe prou
 global OPT_PROOF: u64 = 0                       // Applied.proof de la passe en cours (un texte)
 global OPT_CHANGED: u64 = 0                     // --validate : « la passe change le programme : ... », 0 : prouvée
 global OPT_PROVED: u64 = 0                      // 1 : OPT_PROOF écrit
+global OPT_NS: u64 = 0                          // --validate : Applied.seconds de la passe en cours, en ns
 global IL_OPT: u64 = 0                         // opt._inline : 1 + l'indice de la fonction de la portée ; 0 : inline.py
 global IL_ALL: u64 = 0                         // opt._inline, depth écrit : opt._asked sur le corps de chaque fonction
 global IL_NF: u64 = 0                          // opt._inline : by_name, les fonctions 0..IL_NF (sans les closures)
@@ -50463,9 +50499,19 @@ fn opt_applied(p: ptr<P>, f: u64, line: u64, ps: u64, done: u64, effect: u64, af
         text(p, &aw, OPT_PROOF)
     }
     write_byte(&aw, ')')
-    var pr: u64 = node(p, N_PAIR, 0, u64(buf), aw.len, 0, 0, 0)
+    var pr: u64 = node(p, N_PAIR, 0, u64(buf), aw.len, OPT_NS, 0, 0)   // c : le temps (seconds=)
     set(p, pr, 7, NIL)
     OPT_APPLIED = append(p, OPT_APPLIED, pr)
+}
+
+// CLOCK_MONOTONIC en ns : le temps d'une passe sous --validate (Applied.seconds, écrit dans
+// seconds=, affiché par la CLI seulement : jamais dans la preuve)
+fn opt_clock() -> u64 {
+    var ts: [i64; 2]
+    ts[0] = 0
+    ts[1] = 0
+    sys_clock_gettime(1, &ts[0])
+    return u64(ts[0]) * 1000000000 + u64(ts[1])
 }
 
 // applied=[...] (irdump.dump, astdump.dump : le temps de chaque passe laissé de côté)
@@ -59963,7 +60009,9 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
         var effect: u64 = 0
         var after: u64 = NIL
         var before: u64 = NIL
+        var start: u64 = 0
         if (OPT_VALIDATE == 1) {
+            start = opt_clock()                // Applied.seconds : la passe, sa preuve comprise
             before = il_copy(p, inside, 1)     // inline marque ses appels sur place
         }
         if (word_is(on, "require")) {
@@ -60012,7 +60060,11 @@ fn opt_scope(p: ptr<P>, m: ptr<M>, jo: u64, nf: u64, mk: u64, inside0: u64, lent
         }
         inside = after
         opt_names_in(p, inside, 1)
+        if (OPT_VALIDATE == 1) {
+            OPT_NS = opt_clock() - start
+        }
         opt_applied(p, f, get(p, mk, 1), one, 1, effect, inside)
+        OPT_NS = 0
         OPT_PROVED = 0
     }
     return inside
@@ -77778,7 +77830,7 @@ fn main(argc: i32, argv: ptr<ptr<u8>>) -> i32 {
         return 0
     }
     xo_init(&p)                                // l'arène de l'IR (irarena.cl), écrite par irwrite.cl
-    write_str(&w, "cpu-lang-ir 8\n")           // irdump.HEADER : la version du format (#260)
+    write_str(&w, "cpu-lang-ir 9\n")           // irdump.HEADER : la version du format (#260)
     for (var j: u64 = 0; j < nlow; j += 1) {
         lower_function(&p, m, j, &w, 1, debug)
     }

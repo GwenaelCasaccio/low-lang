@@ -3084,8 +3084,21 @@ contre la même avec celle d'après, et écrit la preuve dans `applied=[...]` (`
 les entrées, …"`, ou `"non vérifiée : …"`) ; une passe qui change le programme est une erreur de
 passe écrite comme Python (#993 : « @opt(p) : la passe change le programme : … » à la ligne de la
 portée, code 1), la passe appliquée quand même. Une passe qui rend la portée telle quelle (le même texte)
-n'est pas prouvée. Sans `--validate`, ir.cl ne touche ni au prouveur ni à ses tables. La CLI
-(`cpu-lang asm --validate`) reste celle de Python jusqu'à P7.
+n'est pas prouvée. Sans `--validate`, ir.cl ne touche ni au prouveur ni à ses tables.
+
+Avec `--compiler ircl` (ou `CPU_LANG_COMPILER=ircl`), `cpu-lang asm --validate [--turns N]` fait
+prouver les passes par ir.cl (P7d) : les mêmes verdicts et le même texte que Python, ligne pour ligne,
+lus dans `applied=` ; la durée entre parenthèses est mesurée par ir.cl (`clock_gettime`, par std.sys)
+et vient de la ligne `seconds=` de l'IR (version 9). Là où ir.cl s'arrête (code 3), tout le fichier est
+compilé et prouvé par Python, après la note « compilé par Python (ir.cl : …) » : jamais un mélange
+des deux. Les arrêts qui restent : une portée qui contient un `masked(...)` que le parcours de `@opt`
+ne visite pas (#1006) ; les « non vérifiée » où Python cite le texte du source (le résultat d'une
+fonction externe, par exemple) ; les opérations sur plus de 64 bits autres que `+`, `*`, `extract`,
+`concat` et `if`. Le compilateur Python reste celui par défaut, et `asm --passes` lui reste ;
+optproof.py reste l'oracle et le repli jusqu'au retrait de Python (#263). La CI compare les deux sur
+les exemples à `@opt` (le job « --validate des exemples par ir.cl contre Python ») et sur les tests
+`@opt` du bootstrap (l'oracle, `--set validate`, les deux cibles, ir-cl-aarch64 aussi sous qemu) :
+`applied=` identique, preuves comprises, ou un arrêt compté.
 
 Les tables du prouveur tiennent dans la mémoire statique d'ir.cl : un programme compilé par cpu-lang
 adresse ses globales en `[rip + s]` (modèle de code petit, relocalisations PC32), donc à moins de 2 Gio
@@ -8515,7 +8528,7 @@ comblés (#248), et `lex.cl` est réécrit avec, plus court (262 lignes de code 
 
 Après l'arbre, l'analyse sémantique et l'IR : sans optimiseur, les deux compilateurs doivent
 écrire le même assembleur. `cpu-lang ir FICHIER [--target aarch64]` écrit l'IR dont
-l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 8`), une fonction par
+l'assembleur est tiré (`irdump.py`) : la version du format (`cpu-lang-ir 9`), une fonction par
 ligne, puis une globale par ligne, puis `externs=[...]`, `applied=[...]` (les passes de `@opt`,
 sans leur durée), `structs=[...]` (version 7) et `target="x86_64"`. Une fonction donne son nom, sa ligne, ses paramètres et
 leurs registres, son cadre, ses instructions (étiquettes et boucles à leur place, chaque
@@ -8548,7 +8561,11 @@ taille, son alignement, puis ses champs avec leur type et leur décalage, dans l
 montre (une struct tenue par valeur y est un champ, pas ses champs à elle ; une `slice<T>` est la
 struct `slice__T`). C'est ce qu'une globale de ce type occupe et ce que le débogueur en montre :
 le `Program` relu n'a plus besoin du registre des tailles qu'`exprs.register_structs` remplit
-pendant l'analyse (#922). `sizes.py` les lit. Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (`folded`, `raw`,
+pendant l'analyse (#922). `sizes.py` les lit. En version 9, sous `--validate` seulement (quand une
+passe porte une preuve), la ligne `seconds=[...]` suit `applied=` : le temps de chaque passe, une
+valeur par passe dans l'ordre (`Applied.seconds`), que `asm --validate` affiche en « (N ms) ».
+Mesuré, jamais le même deux fois : les comparaisons entre Python et ir.cl l'ignorent, et sans
+`--validate` l'IR reste le même texte à chaque fois (#931). Les valeurs s'écrivent comme dans `cpu-lang ast`. Les analyses (`folded`, `raw`,
 `sites`, état du simulateur) n'en font pas partie : les outils les recalculent. Aucun chemin de la machine n'y figure : le texte est
 le même partout. `source` est donc relatif : `std/sys.cl` pour un module de la bibliothèque
 (depuis son dossier), `mods/couleurs.cl` pour un module de l'utilisateur (depuis le dossier du
@@ -9596,15 +9613,16 @@ Il se compose de quatre bibliothèques :
   est **généré** depuis les dataclasses d'`ir.py` et `syntax.py` (`python -m cpu_lang.irschema
   --write`), et un test échoue s'il n'est pas à jour. Après le retrait du compilateur Python (#263),
   `ir.py` disparaît : `irschema.cl` devient alors la source de vérité et le générateur est retiré.
-- `irread.cl` : le lecteur. Il lit les versions 1 à 8 en deux temps, comme `irload.py` : les valeurs
+- `irread.cl` : le lecteur. Il lit les versions 1 à 9 en deux temps, comme `irload.py` : les valeurs
   brutes de la ligne, puis chacune typée par le champ qu'elle remplit (`_value`, `_member` : un objet
   dans un champ de liste, une union, une clé de dict répétée, un entier dans un champ flottant, tout
   se lit comme en Python). Il refuse ce que Python refuse (code 2, `irload : ...`), y compris un champ
   d'une version plus récente que l'en-tête.
-- `irwrite.cl` : l'écrivain, pour la version 8. Une valeur s'écrit comme avec `astdump.node` (un
+- `irwrite.cl` : l'écrivain, pour la version 9. Une valeur s'écrit comme avec `astdump.node` (un
   flottant comme `repr`, par `float_write_repr_bits` de std.float). Un champ égal à son défaut est
   sauté et ceux qui le suivent sont nommés, tous à partir de `vs_c` pour `IrFunction`. Le temps des
-  passes de `applied=` est mis à 0.
+  passes de `applied=` est mis à 0 ; il est écrit à part, dans `seconds=`, quand une passe a une
+  preuve.
 
 ir.cl n'a plus d'écrivain à lui : son texte de `cpu-lang ir` passe par ces mêmes bibliothèques.
 Chaque fonction est construite dans l'arène en objets des classes d'`irschema.cl` (le rang de chaque

@@ -1,7 +1,7 @@
 // bootstrap/irload.cl : relire l'IR et l'écrire à nouveau, comme irdump.dump(irload.load(texte)) (#947).
 //
 //   cpu-lang build bootstrap/irload.cl -o irload
-//   ./irload prog.ir          // le texte relu, réécrit en version 8 : octet pour octet celui de Python
+//   ./irload prog.ir          // le texte relu, réécrit en version 9 : octet pour octet celui de Python
 //
 // Le texte est lu dans l'arène (irread.cl, les classes d'irschema.cl) puis écrit par l'écrivain de
 // l'IR (irwrite.cl). Pour un texte écrit par `cpu-lang ir`, la sortie est le texte lui-même

@@ -96,7 +96,7 @@ def test_the_values_read_back() -> None:
     structs = (Layout("Pair", 16, 8, (("a", "u64", 0), ("b", "f64", 8))), Layout("Unit", 0, 1))
     program = Program([f], [g], ["puts"], "aarch64", applied, structs)
     text = irdump.dump(program)
-    assert text.startswith("cpu-lang-ir 8\n")
+    assert text.startswith("cpu-lang-ir 9\n")
     assert 'structs=[(Layout "Pair" 16 8 [["a" "u64" 0] ["b" "f64" 8]]) (Layout "Unit" 0 1)]\ntarget=' in text
     assert ' vs_c=[(Expect "vs_c" "<=" "1.05" 1 uarch="golden_cove")] scaled=["t" [1 2 4]]' in text
     assert "seconds" not in text
@@ -112,37 +112,57 @@ def test_the_version_is_checked() -> None:
     text = irdump.dump(Program([IrFunction("f", [], 1)]))
     with pytest.raises(irload.IrFormatError, match="ligne 1 : « cpu-lang-ir N » attendu"):
         irload.load(text.removeprefix(irdump.HEADER))
-    with pytest.raises(irload.IrFormatError, match="version 9 inconnue"):
-        irload.load(text.replace("cpu-lang-ir 8", "cpu-lang-ir 9"))
+    with pytest.raises(irload.IrFormatError, match="version 10 inconnue"):
+        irload.load(text.replace("cpu-lang-ir 9", "cpu-lang-ir 10"))
+
+
+def test_the_times_of_the_passes_are_a_line_of_validate_only() -> None:
+    """Version 9 (#931): `seconds=[...]`, one value for each pass of `applied=`, written only when a
+    pass carries a proof (--validate); without it, the IR has no such line and stays the same text
+    on every run. Read back into Applied.seconds."""
+    f = IrFunction("f", [IrInstr("ret", (), 2, "ret")], 1)
+    plain = (Applied("f", 3, "cse", True, "rien", (), seconds=0.25),)
+    text = irdump.dump(Program([f], applied=plain))
+    assert "seconds" not in text
+    assert irload.load(text).applied[0].seconds == 0.0
+    proved = (*plain, Applied("f", 4, "licm", True, "x", (), proof="prouvée", seconds=1.5e-05))
+    text = irdump.dump(Program([f], applied=proved))
+    assert '\nseconds=["0.25" "1.5e-05"]\n' in text
+    assert [a.seconds for a in irload.load(text).applied] == [0.25, 1.5e-05]
+    assert irdump.dump(irload.load(text)) == text
+    with pytest.raises(irload.IrFormatError, match="version 8 : une ligne de la version 9"):
+        irload.load(text.replace("cpu-lang-ir 9", "cpu-lang-ir 8"))
+    with pytest.raises(irload.IrFormatError, match="seconds= : 1 durées pour 2 passes"):
+        irload.load(text.replace('seconds=["0.25" "1.5e-05"]', 'seconds=["0.25"]'))
 
 
 def test_older_versions_are_read_without_the_later_fields() -> None:
-    """A text of an older version (1 to 7) still reads; a field of a later version in it is refused."""
+    """A text of an older version (1 to 8) still reads; a field of a later version in it is refused."""
     f = IrFunction("f", [IrInstr("ret", (), 2, "ret")], 1)
-    for old in ("1", "2", "3", "4", "5", "6", "7"):
-        text = irdump.dump(Program([f])).replace("cpu-lang-ir 8", f"cpu-lang-ir {old}")
+    for old in ("1", "2", "3", "4", "5", "6", "7", "8"):
+        text = irdump.dump(Program([f])).replace("cpu-lang-ir 9", f"cpu-lang-ir {old}")
         assert irload.load(text).functions[0].body == f.body
     f.same_as = "ref"
     with pytest.raises(irload.IrFormatError, match="version 1 : des champs de la version 2"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 1"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 9", "cpu-lang-ir 1"))
     f.same_as, f.names = None, {"x": "rax"}
     with pytest.raises(irload.IrFormatError, match="version 2 : des champs de la version 3"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 2"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 9", "cpu-lang-ir 2"))
     f.names, f.unsafe_blocks, f.trusted = {}, ((3, 5),), "why"
     with pytest.raises(irload.IrFormatError, match="version 3 : des champs de la version 4"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 3"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 9", "cpu-lang-ir 3"))
     f.unsafe_blocks, f.trusted, f.fused = (), None, ("for (x in g(n)) : fusionné, aucune frame",)
     with pytest.raises(irload.IrFormatError, match="version 4 : des champs de la version 5"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 4"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 9", "cpu-lang-ir 4"))
     f.fused, f.frame_arrays = (), (range(16, 80),)
     with pytest.raises(irload.IrFormatError, match="version 5 : des champs de la version 6"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 5"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 9", "cpu-lang-ir 5"))
     laid = Program([IrFunction("g", [], 1)], structs=(Layout("S", 8, 8, (("x", "u64", 0),)),))
     with pytest.raises(irload.IrFormatError, match="version 6 : une ligne de la version 7"):
-        irload.load(irdump.dump(laid).replace("cpu-lang-ir 8", "cpu-lang-ir 6"))
+        irload.load(irdump.dump(laid).replace("cpu-lang-ir 9", "cpu-lang-ir 6"))
     f.frame_arrays, f.spans = (), {}
     with pytest.raises(irload.IrFormatError, match="version 7 : des champs de la version 8"):
-        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 8", "cpu-lang-ir 7"))
+        irload.load(irdump.dump(Program([f])).replace("cpu-lang-ir 9", "cpu-lang-ir 7"))
     f.spans, f.frame_arrays = None, (range(16, 80),)
     with pytest.raises(irload.IrFormatError, match="un range s'écrit"):
         irload.load(irdump.dump(Program([f])).replace("[[16 80]]", "[[16 80 2]]"))
