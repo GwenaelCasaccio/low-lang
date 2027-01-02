@@ -1,12 +1,13 @@
-// ir.cl --validate (#931) : une passe sur des vecteurs, pas encore suivis (P7b) : ir.cl s'arrête
-// (code 3), jamais un autre verdict.
+// ir.cl --validate (#931) : une passe sur mulhi, pas encore suivi (P7c) : ir.cl s'arrête (code 3),
+// jamais un autre verdict.
 
-fn mul(a: f32x8, b: f32x8) -> f32x8 {
-    return a * b
+fn hi(a: u64, b: u64) -> u64 {
+    var h: u64 = mulhi(a, b)
+    return h
 }
 
-@opt(inline(mul))
-fn mix(a: f32x8, b: f32x8) -> f32x8 {
-    var x: f32x8 = mul(a, b)
-    return x
+@opt(inline(hi))
+fn mix(a: u64, b: u64) -> u64 {
+    var x: u64 = hi(a, b)
+    return x + 1
 }

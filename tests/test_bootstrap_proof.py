@@ -430,6 +430,52 @@ fn g(k: u64) -> u64 {
     return k + k
 }
 """,
+    # P7b: vectors, loads and stores of 32 bytes, unknown lane operations, a literal on each lane, masked reads
+    """
+fn f(a: ptr<f32>, b: ptr<f32>, i: u64) {
+    var x: f32x8 = a[i]
+    var y: f32x8 = b[i]
+    a[i] = x + y
+}
+fn g(a: ptr<f32>, b: ptr<f32>, i: u64) {
+    var y: f32x8 = b[i]
+    var x: f32x8 = a[i]
+    a[i] = x + y
+}
+""",
+    """
+fn f(a: ptr<f32>, b: ptr<f32>, i: u64) {
+    var x: f32x8 = a[i]
+    var y: f32x8 = b[i]
+    a[i] = x + y
+}
+fn g(a: ptr<f32>, b: ptr<f32>, i: u64) {
+    var x: f32x8 = a[i]
+    var y: f32x8 = b[i]
+    a[i] = y + x
+}
+""",
+    """
+fn f(a: ptr<f64>, i: u64) -> f64 {
+    var x: f64x4 = a[i]
+    var y: f64x4 = x * 2.0
+    return hsum(y)
+}
+fn g(a: ptr<f64>, i: u64) -> f64 {
+    var x: f64x4 = a[i]
+    return hsum(x * 2.0)
+}
+""",
+    """
+fn f(a: ptr<f32>, i: u64, m: i32x8) -> f32 {
+    var x: f32x8 = masked(a[i], m)
+    return hsum(x)
+}
+fn g(a: ptr<f32>, i: u64, m: i32x8) -> f32 {
+    var y: f32x8 = masked(a[i], m)
+    return hsum(y)
+}
+""",
     # P7a: floats, unknown operations op:kind, literals as their bits, f64(n) and i32(x)
     """
 fn f(a: f64, b: f64) -> f64 {
@@ -704,6 +750,47 @@ def test_random_memory_pairs(
     _same(random_pair(seed, memory=True), tmp_path, proofcheck)
 
 
+VECTORS = {"f32x8": "f32", "f64x4": "f64", "f32x4": "f32", "f64x2": "f64"}
+
+
+def random_vector_pair(seed: int) -> str:
+    """Vectors loaded from two pointers, a random expression of lanes (+ - *, literals, splat), stored,
+    summed; g the same with its loads swapped (proved) or an operation changed."""
+    rng = random.Random(seed)
+    kind = rng.choice(list(VECTORS))
+    elem = VECTORS[kind]
+
+    def expr(depth: int) -> str:
+        if depth == 0 or rng.random() < 0.3:
+            return rng.choice(["x", "y", "x", "y", "2.0", "0.5", "splat(1.5)"])
+        return f"({expr(depth - 1)} {rng.choice('+-*')} {expr(depth - 1)})"
+
+    e = expr(3)
+    loads = [f"    var x: {kind} = a[i]", f"    var y: {kind} = b[i + {rng.randrange(4)}]"]
+    at = rng.randrange(3)
+    tail = [f"    a[i + {at}] = {e}", "    return hsum(y)"]
+    other = [*reversed(loads), *tail]
+    if rng.random() < 0.5:
+        swapped = e.replace("+", "#").replace("*", "+").replace("#", "*")
+        other = [*loads, f"    a[i + {at}] = {swapped}", tail[1]]
+    params = f"a: ptr<{elem}>, b: ptr<{elem}>, i: u64"  # no float: a counterexample shows integers
+    return "\n".join(
+        [f"fn f({params}) -> {elem} {{", *loads, *tail, "}", f"fn g({params}) -> {elem} {{", *other, "}", ""]
+    )
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_random_vector_pairs(
+    seed: int, tmp_path: Path, proofcheck: Callable[[Path, str, str], tuple[int, str]]
+) -> None:
+    try:
+        _same(random_vector_pair(seed), tmp_path, proofcheck)
+    except AssertionError as e:
+        if "a model that does not hold" not in str(e):
+            raise
+        pytest.xfail("#1001 : le modèle de smtblast.py pour des opérations inconnues imbriquées")
+
+
 @pytest.fixture(scope="module")
 def ir_cl(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
     return [*X86_64.runner, str(built_ir_cl(tmp_path_factory.mktemp("ir"), "x86_64"))]
@@ -753,10 +840,11 @@ def test_ir_cl_validates_a_recursion_as_not_checked(ir_cl: list[str]) -> None:
     assert got.stderr.decode() + got.stdout.decode() == want
 
 
-@pytest.mark.parametrize("name", ["opt_sroa", "opt_scope", "opt_motion"])
+@pytest.mark.parametrize("name", ["ir/opt_sroa", "ir/opt_scope", "ir/opt_motion", "proof/vectors"])
 def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> None:
-    """P6, P7a: loops, break/continue, labels, floats; each pass proved (or « non vérifiée ») as Python writes it."""
-    path = DATA / "ir" / f"{name}.cl"
+    """P6, P7a, P7b: loops, break/continue, labels, floats, vectors; each pass proved (or « non vérifiée »)
+    as Python writes it."""
+    path = DATA / f"{name}.cl"
     got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
     assert got.returncode == 0, got.stderr[:300]
     want = _validated(path)
@@ -765,7 +853,7 @@ def test_ir_cl_validates_the_loops_like_python(ir_cl: list[str], name: str) -> N
 
 
 def test_ir_cl_stops_where_it_does_not_follow(ir_cl: list[str]) -> None:
-    """A pass whose proof needs vectors (P7b): ir.cl --validate stops (code 3), never another verdict;
+    """A pass whose proof needs mulhi (P7c): ir.cl --validate stops (code 3), never another verdict;
     without --validate, the same file compiles as before."""
     path = DATA / "proof" / "stops.cl"
     got = subprocess.run([*ir_cl, str(path), "--validate"], capture_output=True, check=False, timeout=300)
