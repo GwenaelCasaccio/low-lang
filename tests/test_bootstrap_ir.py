@@ -7,6 +7,7 @@ module's functions, pointers p[i], functions written in instructions), on x86-64
 from __future__ import annotations
 
 import math
+import os
 import random
 import re
 import shutil
@@ -903,23 +904,33 @@ def test_parse_errors_are_pythons(tmp_path: Path, x86_ir: list[str], target: str
         assert got.stderr.decode() == res.output, what
 
 
-def test_exempt_modules_pass_sema_alone() -> None:
-    """ir.cl takes the modules of bootstrap/ and of tests/data/bootstrap/ir/ as it takes the std
-    (#1025): never analyzed alone, their unreached functions never lowered. So each module imported
-    there must pass modules.resolve's check, its own sema.analyze: a stub importing every one of
-    them, folder by folder (a ModuleError otherwise)."""
+def _exempt_imports() -> list[tuple[Path, str]]:
+    """(folder, name) of each module imported from bootstrap/ or tests/data/bootstrap/ir/."""
     fixtures = ROOT / "tests" / "data" / "bootstrap" / "ir"
-    files = [*(ROOT / "bootstrap").glob("*.cl"), *fixtures.rglob("*.cl")]
-    wanted: dict[Path, set[str]] = {}
-    for path in files:
+    found: set[tuple[Path, str]] = set()
+    for path in [*(ROOT / "bootstrap").glob("*.cl"), *fixtures.rglob("*.cl")]:
         for line in path.read_text().splitlines():
             if m := re.match(r"import ([\w.]+)", line):
-                wanted.setdefault(path.parent, set()).add(m[1])
-    loaded: dict[Path, Module] = {}
-    for folder, names in sorted(wanted.items()):
-        stub = "".join(f"import {name} as a{k}\n" for k, name in enumerate(sorted(names)))
-        parser.parse(stub, expand=False, base=folder, _loaded=loaded)
-    assert len(loaded) > 20
+                found.add((path.parent, m[1]))
+    return sorted(found)
+
+
+EXEMPT_IMPORTS = _exempt_imports()
+_SEMA_CHECKED: dict[Path, Module] = {}  # a module imported from several places is analyzed once
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CPU_LANG_SEMA_ALONE"), reason="lent : le job ir-cl le lance (CPU_LANG_SEMA_ALONE)"
+)
+@pytest.mark.parametrize(
+    ("folder", "name"), EXEMPT_IMPORTS, ids=[f"{f.relative_to(ROOT)}:{n}" for f, n in EXEMPT_IMPORTS]
+)
+def test_exempt_modules_pass_sema_alone(folder: Path, name: str) -> None:
+    """ir.cl takes the modules of bootstrap/ and of tests/data/bootstrap/ir/ as it takes the std
+    (#1025): never analyzed alone, their unreached functions never lowered. So each module imported
+    there must pass modules.resolve's check, its own sema.analyze (a ModuleError otherwise). Slow
+    (lark and sema on ~30k lines): run by the ir-cl CI job, beside the builds of ir.cl."""
+    parser.parse(f"import {name} as a\n", expand=False, base=folder, _loaded=_SEMA_CHECKED)
 
 
 MODLOCAL = ROOT / "tests" / "data" / "bootstrap" / "modlocal"
