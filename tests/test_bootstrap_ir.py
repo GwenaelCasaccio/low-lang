@@ -217,7 +217,8 @@ def test_the_ir_in_cpu_lang_is_python_s(tmp_path: Path, target: str) -> None:
     opt_motion.cl: @opt(licm) and @opt(cse), their new variables licm.N and cse.N, their refusals;
     opt_alias.cl: what they move past a store to another base (alias.may_alias) or a call
     (effects.function_effects); opt_induct.cl: @opt(strength_reduce) and @opt(lftr); opt_loops.cl:
-    @opt(if_convert), @opt(fuse), @opt(fission)."""
+    @opt(if_convert), @opt(fuse), @opt(fission); x86/opt_by_hand.cl: an instruction or a label written
+    by hand in the scope, the pass refused under try (optscope.by_hand: str(Instr), repr(Label))."""
     runner = _build(tmp_path, target)
     for path in X86_FILES:
         got = subprocess.run([*runner, str(path)], capture_output=True, check=False, timeout=60)
@@ -591,7 +592,8 @@ def test_files_importing_the_std_are_pythons(x86_ir: list[str], source: Path, ta
     field_names.cl: a field named like an imported function reaches it (modules._mentioned takes every
     word of the tree: s[0].eprint compiles std.io's eprint); opt_flat.cl: @opt(try(flatten(it))), each
     next(&it) of a loop, an if or a call copied in (the returns jumps, a struct result built in place,
-    sroa then tidy), random iterators of test_flat_iterators.py among them."""
+    sroa then tidy), random iterators of test_flat_iterators.py among them; opt_flat_registers.cl: a
+    next whose parameter is named like a register of either target (inline._REGISTERS) not copied."""
     lib = ROOT / "src" / "cpu_lang" / "lib"
     args = [str(source), "--target", target, "--lib", str(lib)]
     got = subprocess.run([*x86_ir, *args], capture_output=True, check=False, timeout=60)
