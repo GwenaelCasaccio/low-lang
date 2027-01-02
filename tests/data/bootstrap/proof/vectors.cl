@@ -12,15 +12,16 @@ fn once(a: ptr<f32>, i: u64, k: f32) -> f32 {
     return hsum(y)
 }
 
-fn part(a: ptr<f64>, i: u64, m: i64x4) -> f64 {
-    var x: f64x4 = masked(a[i], m)
-    return hsum(x)
+fn add1(v: f64x4) -> f64x4 {
+    return v + 1.0
 }
 
-@opt(inline(part))
-fn tail(a: ptr<f64>, i: u64, m: i64x4) -> f64 {
-    var s: f64 = part(a, i, m)
-    return s + 1.0
+@opt(inline(add1))
+fn tail(a: ptr<f64>, b: ptr<f64>, i: u64) -> f64 {
+    var x: f64x4 = a[i]
+    var y: f64x4 = add1(x)
+    b[i + 1] = y
+    return hsum(y)
 }
 
 fn main() -> i32 {
